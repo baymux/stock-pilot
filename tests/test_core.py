@@ -1,0 +1,504 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from backend.broker import PaperBroker
+from backend.chanlun import (
+    analyze_chanlun,
+    build_pens,
+    find_centers,
+    find_fractals,
+    standardize_klines,
+)
+from backend.config import calc_fee
+from backend.db import Database
+from backend.indicators import compute_indicators
+from backend.kline_patterns import detect_kline_patterns, explain_single_bar
+from backend.llm import get_masked_llm_config
+from backend.news_analyzer import aggregate_news_opportunities, analyze_news_item
+from backend.news_review import classify_news_tags
+from backend.recommender import _simulate_symbol_backtest
+from backend.strategy import evaluate_intraday, evaluate_stock
+
+
+def _make_bars_from_closes(closes: list[float], spread: float = 0.015, vol: float = 100000.0) -> list[dict]:
+    base_dt = datetime(2026, 1, 2)
+    bars = []
+    prev = closes[0]
+    for i, c in enumerate(closes):
+        dt = base_dt + timedelta(days=i)
+        o = prev if i > 0 else c * 0.998
+        hi = max(o, c) * (1 + spread * 0.5)
+        lo = min(o, c) * (1 - spread * 0.5)
+        pct = 0.0 if i == 0 else (c - prev) / prev * 100.0
+        bars.append(
+            {
+                "time": dt.strftime("%Y-%m-%d"),
+                "open": round(o, 3),
+                "close": round(c, 3),
+                "high": round(hi, 3),
+                "low": round(lo, 3),
+                "volume": vol,
+                "amount": vol * c,
+                "pct": round(pct, 2),
+            }
+        )
+        prev = c
+    return bars
+
+
+def _wave_bars(pivots: list[tuple[int, float]]) -> list[dict]:
+    """根据 (idx, price) 折点线性插值生成清晰波段 K 线。"""
+    closes: list[float] = []
+    for i in range(len(pivots) - 1):
+        i0, p0 = pivots[i]
+        i1, p1 = pivots[i + 1]
+        steps = max(1, i1 - i0)
+        for s in range(steps):
+            val = p0 + (p1 - p0) * (s / steps)
+            closes.append(val)
+    closes.append(pivots[-1][1])
+    return _make_bars_from_closes(closes, spread=0.01)
+
+
+class TestIndicatorsAndChanlun(unittest.TestCase):
+    def test_indicators_basic(self):
+        closes = [10.0 + i * 0.1 for i in range(40)]
+        bars = _make_bars_from_closes(closes)
+        ind = compute_indicators(bars)
+        self.assertIsNone(ind["ma20"][18])
+        self.assertIsNotNone(ind["ma20"][19])
+        self.assertEqual(len(ind["macd"]["dif"]), 40)
+        self.assertGreater(ind["bias20"][-1], 0)
+        self.assertIsNotNone(ind["support20"])
+        self.assertIsNotNone(ind["resist20"])
+
+    def test_standardize_no_containment(self):
+        bars = _wave_bars([(0, 10), (5, 12), (10, 9), (15, 13), (20, 8), (25, 11)])
+        # 人为插入包含 K 线
+        bars.insert(
+            6,
+            {
+                "time": "2026-01-08",
+                "open": 11.5,
+                "close": 11.4,
+                "high": 11.8,
+                "low": 11.0,
+                "volume": 50000,
+                "amount": 500000,
+                "pct": -0.5,
+            },
+        )
+        std = standardize_klines(bars)
+        for i in range(len(std) - 1):
+            a, b = std[i], std[i + 1]
+            self.assertFalse(a["high"] >= b["high"] and a["low"] <= b["low"])
+            self.assertFalse(b["high"] >= a["high"] and b["low"] <= a["low"])
+
+    def test_fractals_pens_centers_invariants(self):
+        # 构造清晰多段震荡 + 突破走势
+        bars = _wave_bars(
+            [
+                (0, 10.0),
+                (7, 12.0),
+                (14, 10.5),
+                (21, 12.2),
+                (28, 10.6),
+                (35, 13.5),  # 向上离开
+                (42, 12.6),  # 三买回踩不回箱体
+                (49, 14.5),
+            ]
+        )
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        fx = chan["fractals"]
+        for i in range(len(fx) - 1):
+            self.assertNotEqual(fx[i]["type"], fx[i + 1]["type"])
+
+        pens = [p for p in chan["pens"] if not p.get("live")]
+        self.assertGreaterEqual(len(pens), 4)
+        for i in range(len(pens) - 1):
+            self.assertNotEqual(pens[i]["dir"], pens[i + 1]["dir"])
+        for z in chan["centers"]:
+            self.assertGreaterEqual(z["zg"], z["zd"])
+
+        # 确认一买绝不会输出 BUY
+        for s in chan["signals"]:
+            if s["kind"] == "chan_1b":
+                self.assertEqual(s["action"], "OBSERVE")
+
+    def test_2b_and_3b_detection(self):
+        # 构造：下跌 -> 低点1 -> 反弹 -> 回踩不破低点1（二买）-> 突破中枢 -> 回踩不回（三买）
+        bars = _wave_bars(
+            [
+                (0, 13.0),
+                (7, 10.0),
+                (14, 11.4),
+                (21, 9.2),   # 低点1（底背驰观察区）
+                (28, 11.0),  # 反弹
+                (35, 9.8),   # 回踩高于 9.2 -> 二买
+                (42, 11.6),
+                (49, 10.2),
+                (56, 13.0),  # 突破
+                (63, 12.1),  # 回踩高于中枢上沿 -> 三买
+                (70, 13.8),
+            ]
+        )
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        kinds = {s["kind"] for s in chan["signals"]}
+        self.assertTrue("chan_2b" in kinds or "chan_3b" in kinds, f"Expected 2b or 3b in {kinds}")
+
+
+class TestStrategyGates(unittest.TestCase):
+    def test_downtrend_forbids_dip_buy(self):
+        closes = [20.0 - i * 0.25 for i in range(40)]
+        bars = _make_bars_from_closes(closes)
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars, ind, chan, is_etf=False)
+        self.assertEqual(dec["action"], "FORBID")
+        self.assertIn("禁止", dec["badge"])
+
+    def test_big_surge_forbids_chase(self):
+        closes = [10.0 + i * 0.02 for i in range(35)] + [10.72, 10.80, 11.20, 11.80, 12.60]
+        bars = _make_bars_from_closes(closes)
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars, ind, chan, is_etf=False)
+        self.assertEqual(dec["action"], "FORBID")
+        self.assertIn("追高", dec["headline"])
+
+    def test_uptrend_pullback_gives_buy(self):
+        # 温和上涨 + 最后小回调后收阳在 MA20 上方附近（-1.5% ~ +3.5%）
+        closes = [10.0 + i * 0.04 for i in range(30)]
+        closes += [11.25, 11.30, 11.15, 11.05, 11.16]
+        bars = _make_bars_from_closes(closes)
+        # 抬高倒数第 2 根开盘价使其为阴线，最后 1 根为温和阳线
+        bars[-2]["open"] = bars[-2]["close"] + 0.05
+        bars[-1]["open"] = bars[-1]["close"] - 0.05
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars, ind, chan, is_etf=True)
+        self.assertEqual(dec["action"], "BUY", f"Got {dec['action']}: {dec['headline']} (bias20={dec['bias20']})")
+        self.assertIsNotNone(dec["plan"])
+        self.assertLess(dec["plan"]["stop_loss"], dec["last_price"])
+
+    def test_profit_1pct_ready_to_take(self):
+        closes = [4.0 + i * 0.005 for i in range(35)]
+        bars = _make_bars_from_closes(closes)
+        last_p = bars[-1]["close"]
+        pos = {
+            "code": "510300",
+            "name": "沪深300ETF",
+            "is_etf": 1,
+            "qty": 1000,
+            "locked_qty": 0,
+            "avg_cost": round(last_p / 1.012, 3),  # 浮盈约 1.2%
+            "stop_loss": round(last_p * 0.96, 3),
+            "peak_price": last_p,
+            "bought_date": "2026-12-20",
+            "plan_note": "",
+        }
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars, ind, chan, position=pos, is_etf=True)
+        pm = dec["position_metrics"]
+        self.assertIsNotNone(pm)
+        self.assertTrue(pm["take_profit_ready"])
+        self.assertGreater(pm["net_pnl"], 0)
+
+
+class TestBrokerAndRiskGuard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "test.db")
+        self.broker = PaperBroker(self.db)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_fee_etf_vs_stock(self):
+        # ETF 免印花税
+        self.assertEqual(calc_fee(10000, "SELL", True), 1.0)
+        # 股票卖出收最低 5 元佣金 + 万 5 印花税（5元）
+        self.assertEqual(calc_fee(10000, "SELL", False), 10.0)
+        self.assertEqual(calc_fee(10000, "BUY", False), 5.0)
+
+    def test_t1_and_100_lot_and_unlock(self):
+        # 非 100 股整数倍必须拒绝
+        r_bad = self.broker.place_order(
+            code="510300", name="沪深300ETF", is_etf=True, side="BUY", qty=150, price=4.0, strategy_action="BUY"
+        )
+        self.assertFalse(r_bad["ok"])
+
+        # 正常买入 1000 股
+        r_buy = self.broker.place_order(
+            code="510300", name="沪深300ETF", is_etf=True, side="BUY", qty=1000, price=4.0, strategy_action="BUY"
+        )
+        self.assertTrue(r_buy["ok"], r_buy)
+
+        # 当日卖出必须被 T+1 拦截
+        r_sell_same = self.broker.place_order(
+            code="510300", name="沪深300ETF", is_etf=True, side="SELL", qty=1000, price=4.05, strategy_action="SELL"
+        )
+        self.assertFalse(r_sell_same["ok"])
+        self.assertIn("T+1", r_sell_same["error"])
+
+        # 推进下一交易日解锁后再卖（盈利约 +1.25%）
+        self.broker.advance_sim_day()
+        r_sell_next = self.broker.place_order(
+            code="510300", name="沪深300ETF", is_etf=True, side="SELL", qty=1000, price=4.05, strategy_action="SELL"
+        )
+        self.assertTrue(r_sell_next["ok"], r_sell_next)
+        self.assertGreater(r_sell_next["detail"]["net_pnl"], 40.0)
+
+    def test_emergency_stop_and_forbid_gate(self):
+        # 红灯禁止买入
+        r_forbid = self.broker.place_order(
+            code="002594", name="比亚迪", is_etf=False, side="BUY", qty=100, price=75.0, strategy_action="FORBID"
+        )
+        self.assertFalse(r_forbid["ok"])
+        self.assertIn("纪律拦截", r_forbid["error"])
+
+        # 单笔金额超上限（默认 20000）
+        r_big = self.broker.place_order(
+            code="600519", name="贵州茅台", is_etf=False, side="BUY", qty=100, price=1500.0, strategy_action="BUY"
+        )
+        self.assertFalse(r_big["ok"])
+
+        # 一键急停拦截
+        self.db.save_risk_config({"emergency_stop": True})
+        r_em = self.broker.place_order(
+            code="510300", name="沪深300ETF", is_etf=True, side="BUY", qty=100, price=4.0, strategy_action="BUY"
+        )
+        self.assertFalse(r_em["ok"])
+        self.assertIn("急停", r_em["error"])
+
+    def test_legacy_pool_migration_and_diary(self):
+        # 默认新建库应为 6 只指数权重股
+        codes = {w["code"] for w in self.db.list_watchlist()}
+        self.assertIn("600519", codes)
+        self.assertIn("300750", codes)
+        self.assertNotIn("510300", codes)
+
+        saved = self.db.save_daily_review("2026-12-22", no_chase=True, no_dip=True, focus_codes="600519", note="忍住没追高")
+        self.assertEqual(saved["note"], "忍住没追高")
+        self.assertEqual(len(self.db.list_daily_reviews()), 1)
+
+
+class TestV02SimpleGatesIntradayNews(unittest.TestCase):
+    def test_simple_gates_no_false_green_on_wait(self):
+        # 横盘震荡略低于 MA20，不应给出 BUY，第 3 关绝不能是 pass
+        closes = [10.0, 10.2, 10.1, 10.3, 10.0] * 7
+        bars = _make_bars_from_closes(closes)
+        # 人为把最后 1 根压到略低于 MA20
+        bars[-1]["close"] = 9.95
+        bars[-1]["open"] = 10.05
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars, ind, chan, is_etf=False)
+        self.assertEqual(len(dec["simple_gates"]), 3)
+        self.assertTrue(bool(dec["verdict_because"]))
+        g3 = dec["simple_gates"][2]
+        if dec["action"] == "WAIT":
+            self.assertEqual(g3["status"], "wait")
+
+    def test_intraday_forbid_blocks_buy_and_signals(self):
+        # 构造 30 分钟：先稳站均价线上方，再回踩均价线抬头，最后急拉拐头
+        pts = []
+        pre = 10.0
+        for i in range(35):
+            if i < 12:
+                p = 10.08 + (i % 2) * 0.02
+                avg = 10.05
+                vol = 1000
+            elif i == 12:
+                p = 10.05
+                avg = 10.05
+                vol = 1000
+            elif i == 13:
+                p = 10.07  # 回踩黄线抬头
+                avg = 10.05
+                vol = 1800
+            elif i < 28:
+                p = 10.08 + (i - 14) * 0.02
+                avg = 10.08
+                vol = 1100
+            elif i == 28:
+                p = 10.45  # 急拉远离黄线
+                avg = 10.12
+                vol = 2000
+            elif i == 29:
+                p = 10.40
+                avg = 10.13
+                vol = 1200
+            else:
+                p = 10.30 - (i - 30) * 0.02
+                avg = 10.14
+                vol = 1200
+            pts.append(
+                {
+                    "time": f"2026-12-22 09:{30 + i:02d}" if i < 30 else f"2026-12-22 10:{i - 30:02d}",
+                    "hm": f"09:{30 + i:02d}" if i < 30 else f"10:{i - 30:02d}",
+                    "price": round(p, 2),
+                    "avg_price": round(avg, 2),
+                    "volume": vol,
+                    "amount": p * vol,
+                    "pct": round((p - pre) / pre * 100, 2),
+                }
+            )
+        intra = {"is_etf": False, "pre_close": pre, "points": pts}
+
+        # 日线 FORBID -> 分时绝不出买点
+        res_forbid = evaluate_intraday(intra, {"action": "FORBID"})
+        self.assertTrue(all(m["action"] != "BUY" for m in res_forbid["markers"]))
+        self.assertEqual(res_forbid["summary"]["action"], "FORBID")
+
+        # 日线 WAIT -> 应能抓到回踩买点与冲高卖点
+        res_ok = evaluate_intraday(intra, {"action": "WAIT"})
+        actions = {m["action"] for m in res_ok["markers"]}
+        self.assertIn("BUY", actions)
+        self.assertIn("SELL", actions)
+
+    def test_news_risk_keywords(self):
+        neg = classify_news_tags("某公司收到证监会立案调查通知并提示大股东减持")
+        self.assertEqual(neg["sentiment"], "negative")
+        self.assertIn("立案", neg["risk_hits"])
+        self.assertIn("减持", neg["risk_hits"])
+
+        pos = classify_news_tags("公司业绩预增120%并拟大额回购分红")
+        self.assertEqual(pos["sentiment"], "positive")
+        self.assertIn("业绩公告", pos["topics"])
+
+
+class TestKlinePatterns(unittest.TestCase):
+    def _bar(self, d, o, c, h, l, pct=None):
+        p = pct if pct is not None else ((c - o) / o * 100.0 if o else 0.0)
+        return {"time": d, "open": o, "close": c, "high": h, "low": l, "volume": 100000, "amount": 100000 * c, "pct": round(p, 2)}
+
+    def test_explain_single_bar(self):
+        ex = explain_single_bar(self._bar("2026-12-22", 10.0, 10.2, 10.22, 9.6))
+        self.assertIn("中阳线", ex["kind"])
+        self.assertGreater(ex["lower_ratio"], 0.5)
+        self.assertIn("下影线较长", ex["plain_sentence"])
+
+    def test_detect_single_and_combo_patterns(self):
+        # 构造 10 种典型形态片段
+        bars = [
+            # 平稳垫底
+            self._bar("2026-11-01", 10.0, 10.05, 10.1, 9.95),
+            self._bar("2026-11-02", 10.05, 10.0, 10.1, 9.95),
+            self._bar("2026-11-03", 10.0, 10.05, 10.1, 9.95),
+            self._bar("2026-11-04", 10.05, 9.95, 10.1, 9.9),
+            self._bar("2026-11-05", 9.95, 9.9, 10.0, 9.85),
+            # 大阴 -> 小星 -> 阳线反攻（早晨之星）
+            self._bar("2026-11-06", 10.0, 9.5, 10.02, 9.48, -4.0),
+            self._bar("2026-11-07", 9.48, 9.49, 9.60, 9.38, 0.1),
+            self._bar("2026-11-08", 9.50, 9.85, 9.90, 9.48, 3.8),
+            # 金针探底（锤子线）
+            self._bar("2026-11-09", 9.82, 9.85, 9.86, 9.30, 0.0),
+            # 十字星
+            self._bar("2026-11-10", 9.85, 9.86, 10.05, 9.65, 0.1),
+            # 阳包阴
+            self._bar("2026-11-11", 9.90, 9.75, 9.92, 9.72, -1.1),
+            self._bar("2026-11-12", 9.72, 10.05, 10.06, 9.70, 3.1),
+            # 大阳线
+            self._bar("2026-11-13", 10.05, 10.50, 10.52, 10.04, 4.5),
+            # 避雷针（长上影）
+            self._bar("2026-11-14", 10.50, 10.53, 11.10, 10.48, 0.3),
+            # 阴包阳
+            self._bar("2026-11-15", 10.50, 10.65, 10.68, 10.48, 1.1),
+            self._bar("2026-11-16", 10.68, 10.35, 10.70, 10.33, -2.8),
+            # 高位：大阳 -> 小星 -> 大阴（黄昏之星）
+            self._bar("2026-11-17", 10.35, 10.80, 10.82, 10.33, 4.3),
+            self._bar("2026-11-18", 10.82, 10.83, 10.95, 10.72, 0.3),
+            self._bar("2026-11-19", 10.80, 10.40, 10.82, 10.38, -4.0),
+        ]
+        ind = compute_indicators(bars)
+        res = detect_kline_patterns(bars, ind=ind, is_etf=False)
+        codes = {p["code"] for p in res["patterns"]}
+        for expected in ("morning_star", "hammer", "doji", "bull_engulf", "big_bull", "shooting_star", "bear_engulf", "evening_star"):
+            self.assertIn(expected, codes, f"Missing {expected}, got {codes}")
+        self.assertIsNotNone(res["latest_explain"])
+        self.assertTrue(res["recent_patterns"])
+        # 验证大白话标签不含生涩前缀 "K·"
+        for p in res["patterns"]:
+            self.assertFalse(p["chart_label"].startswith("K·"))
+
+
+class TestV03NewsRecommenderLLM(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self.tmp.name) / "test_v03.db")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_news_industry_mapping_and_aggregate(self):
+        item = {
+            "title": "阿斯麦计划扩大光刻机产能，半导体设备迎新机遇",
+            "summary": "国产替代和晶圆扩产持续推进。",
+            "sentiment": "positive",
+            "sentiment_label": "偏利好",
+        }
+        enriched = analyze_news_item(item)
+        self.assertTrue(enriched["impacts"])
+        self.assertEqual(enriched["impacts"][0]["sector"], "半导体")
+        self.assertEqual(enriched["impacts"][0]["direction"], "利好")
+        codes = [c["code"] for c in enriched["impacts"][0]["candidates"]]
+        self.assertIn("512480", codes)
+        agg = aggregate_news_opportunities([enriched])
+        self.assertEqual(agg["sectors"][0]["sector"], "半导体")
+
+    def test_recommendations_crud_and_backtest(self):
+        rid = self.db.add_recommendation(
+            {
+                "code": "510300",
+                "name": "沪深300ETF",
+                "is_etf": True,
+                "style": "short",
+                "source": "screener",
+                "entry_price": 4.00,
+                "stop_loss": 3.88,
+                "target_price": 4.08,
+                "hs300_entry": 4.00,
+                "reason": "回踩企稳",
+            }
+        )
+        rows = self.db.list_recommendations()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["code"], "510300")
+        self.assertTrue(self.db.delete_recommendation(rid))
+        self.assertEqual(len(self.db.list_recommendations()), 0)
+
+        # 构造 100 根温和震荡上升 K 线跑无未来数据回测
+        closes = [10.0 + i * 0.03 + (0.08 if i % 5 == 0 else -0.06 if i % 5 == 4 else 0.0) for i in range(100)]
+        bars = _make_bars_from_closes(closes)
+        trades = _simulate_symbol_backtest("510300", "沪深300ETF", True, bars, "short")
+        self.assertIsInstance(trades, list)
+        for t in trades:
+            self.assertGreaterEqual(t["hold_days"], 1)  # 严格 T+1
+
+    def test_llm_config_masks_key_and_preserves(self):
+        self.db.save_llm_config({"provider": "deepseek", "api_key": "sk-1234567890abcdef", "model": "deepseek-chat"})
+        masked = get_masked_llm_config(self.db)
+        self.assertTrue(masked["has_api_key"])
+        self.assertIn("***", masked["api_key_masked"])
+        self.assertNotIn("1234567890", masked["api_key_masked"])
+
+        # 提交空或脱敏占位符不得覆盖已有 Key
+        self.db.save_llm_config({"api_key": "", "model": "deepseek-reasoner"})
+        self.assertEqual(self.db.get_llm_config()["api_key"], "sk-1234567890abcdef")
+        self.db.save_llm_config({"api_key": "sk-1***cdef"})
+        self.assertEqual(self.db.get_llm_config()["api_key"], "sk-1234567890abcdef")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,627 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""Stock Pilot HTTP 服务（纯 Python 标准库，仅监听 127.0.0.1 回环地址）。"""
+
+import json
+import mimetypes
+import re
+import traceback
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
+from .chanlun import analyze_chanlun
+from .config import WEB_DIR, calc_fee, is_etf_code, normalize_code
+from .db import Database
+from .indicators import compute_indicators
+from .kline_patterns import detect_kline_patterns
+from .llm import (
+    DEFAULT_PROMPTS,
+    ai_analyze_news,
+    ai_diagnose_stock,
+    ai_pick_recommendations,
+    ai_post_close_review,
+    get_masked_llm_config,
+    test_llm_connection,
+)
+from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, search_symbols
+from .news_review import (
+    build_post_close_review,
+    fetch_hot_stocks,
+    fetch_market_news,
+    fetch_stock_news,
+)
+from .recommender import (
+    evaluate_tracked_recommendations,
+    run_historical_backtest,
+    screen_recommendations,
+)
+from .strategy import GLOSSARY, evaluate_intraday, evaluate_stock
+
+
+class AppContext:
+    def __init__(self, db: Database):
+        self.db = db
+        self.paper = PaperBroker(db)
+        self.qmt = QMTBridgeBroker(db)
+        self.autopilot = AutoPilot(db, self.paper)
+
+    def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False) -> dict[str, Any]:
+        norm = normalize_code(code)
+        market_data = fetch_klines(self.db, norm, period=period, limit=240, force_refresh=force_refresh)
+        bars = market_data["bars"]
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        kline_patterns = detect_kline_patterns(bars, ind=ind, is_etf=bool(market_data["is_etf"]))
+        pos = self.db.get_position(norm)
+        risk_cfg = self.db.get_risk_config()
+        decision = evaluate_stock(
+            bars=bars,
+            ind=ind,
+            chan=chan,
+            position=pos,
+            risk_cfg=risk_cfg,
+            is_etf=bool(market_data["is_etf"]),
+        )
+        # 若自选池里存在且名称曾是纯代码，顺便补全中文名
+        wl_item = self.db.get_watchlist_item(norm)
+        if wl_item and (wl_item["name"] == norm) and market_data["name"] != norm:
+            self.db.add_watchlist(norm, market_data["name"], market_data["is_etf"], wl_item.get("note", ""))
+
+        # 更新持仓峰值（仅在日K或当前价更高时记录）
+        if pos and decision.get("last_price"):
+            lp = float(decision["last_price"])
+            if lp > float(pos.get("peak_price") or 0):
+                self.db.upsert_position({**pos, "peak_price": lp})
+
+        return {
+            "code": norm,
+            "name": market_data["name"],
+            "is_etf": bool(market_data["is_etf"]),
+            "decimal": market_data["decimal"],
+            "period": market_data["period"],
+            "source": market_data["source"],
+            "fetched_at": market_data["fetched_at"],
+            "bars": bars,
+            "indicators": ind,
+            "chanlun": {
+                "std_count": chan["std_count"],
+                "pens": chan["pens"],
+                "centers": chan["centers"],
+                "signals": chan["signals"],
+            },
+            "kline_patterns": kline_patterns,
+            "decision": decision,
+            "risk_config": risk_cfg,
+        }
+
+    def get_watchlist_summary(self, force_refresh: bool = False) -> list[dict[str, Any]]:
+        items = self.db.list_watchlist()
+        out: list[dict[str, Any]] = []
+        for w in items:
+            code = w["code"]
+            try:
+                ana = self.analyze_symbol(code, period="1d", force_refresh=force_refresh)
+                dec = ana["decision"]
+                out.append(
+                    {
+                        "code": code,
+                        "name": ana["name"] or w["name"],
+                        "is_etf": bool(ana["is_etf"]),
+                        "note": w.get("note", ""),
+                        "last_price": dec["last_price"],
+                        "last_pct": dec["last_pct"],
+                        "pct_5d": dec["pct_5d"],
+                        "bias20": dec["bias20"],
+                        "trend": dec["trend"],
+                        "action": dec["action"],
+                        "badge": dec["badge"],
+                        "headline": dec["headline"],
+                        "has_position": dec.get("position_metrics") is not None,
+                        "source": ana["source"],
+                    }
+                )
+            except Exception as exc:
+                out.append(
+                    {
+                        "code": code,
+                        "name": w["name"],
+                        "is_etf": bool(w["is_etf"]),
+                        "note": w.get("note", ""),
+                        "last_price": None,
+                        "last_pct": None,
+                        "pct_5d": None,
+                        "bias20": None,
+                        "trend": "--",
+                        "action": "WAIT",
+                        "badge": "🟡 行情暂不可用",
+                        "headline": f"获取行情失败：{exc}",
+                        "has_position": self.db.get_position(code) is not None,
+                        "source": "error",
+                    }
+                )
+        return out
+
+    def get_broker_state(self) -> dict[str, Any]:
+        acc = self.db.get_account()
+        positions = self.db.list_positions()
+        risk_cfg = self.db.get_risk_config()
+        enriched_pos: list[dict[str, Any]] = []
+        total_mv = 0.0
+        total_unrealized = 0.0
+
+        for pos in positions:
+            code = pos["code"]
+            last_price = float(pos["avg_cost"])
+            try:
+                mkt = fetch_klines(self.db, code, period="1d", limit=10, force_refresh=False)
+                if mkt["bars"]:
+                    last_price = float(mkt["bars"][-1]["close"])
+            except Exception:
+                pass
+            qty = int(pos["qty"])
+            locked_qty = int(pos["locked_qty"])
+            avail_qty = max(0, qty - locked_qty)
+            is_etf = bool(pos["is_etf"])
+            avg_cost = float(pos["avg_cost"])
+            mv = round(qty * last_price, 2)
+            buy_cost = qty * avg_cost + calc_fee(qty * avg_cost, "BUY", is_etf)
+            est_sell_fee = calc_fee(mv, "SELL", is_etf)
+            net_pnl = round(mv - est_sell_fee - buy_cost, 2)
+            net_pnl_pct = round(net_pnl / buy_cost * 100.0, 2) if buy_cost > 0 else 0.0
+            be_price = round((buy_cost + est_sell_fee) / qty, 3 if is_etf else 2) if qty > 0 else avg_cost
+            total_mv += mv
+            total_unrealized += net_pnl
+
+            enriched_pos.append(
+                {
+                    **pos,
+                    "is_etf": is_etf,
+                    "avail_qty": avail_qty,
+                    "last_price": round(last_price, 3 if is_etf else 2),
+                    "market_value": mv,
+                    "est_sell_fee": est_sell_fee,
+                    "net_pnl": net_pnl,
+                    "net_pnl_pct": net_pnl_pct,
+                    "breakeven_price": be_price,
+                    "take_profit_ready": net_pnl > 0 and avail_qty > 0,
+                    "hit_stop": float(pos["stop_loss"]) > 0 and last_price <= float(pos["stop_loss"]),
+                }
+            )
+
+        total_equity = round(float(acc["cash"]) + total_mv, 2)
+        total_pnl = round(total_equity - float(acc["initial_cash"]), 2)
+        total_pnl_pct = round(total_pnl / float(acc["initial_cash"]) * 100.0, 2) if float(acc["initial_cash"]) > 0 else 0.0
+        daily_realized = round(self.db.get_daily_realized_pnl(acc["sim_date"]), 2)
+
+        return {
+            "account": {
+                **acc,
+                "market_value": round(total_mv, 2),
+                "total_equity": total_equity,
+                "total_pnl": total_pnl,
+                "total_pnl_pct": total_pnl_pct,
+                "unrealized_pnl": round(total_unrealized, 2),
+                "daily_realized_pnl": daily_realized,
+            },
+            "positions": enriched_pos,
+            "orders": self.db.list_orders(limit=100),
+            "review_stats": self.paper.get_review_stats(),
+            "risk_config": risk_cfg,
+            "broker_health": self.paper.health_check(),
+        }
+
+
+def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # 保持控制台简洁
+            return
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_file(self, file_path: Path) -> None:
+            if not file_path.exists() or not file_path.is_file():
+                self._send_json({"ok": False, "error": "页面或资源不存在"}, status=404)
+                return
+            mime, _ = mimetypes.guess_type(str(file_path))
+            content = file_path.read_bytes()
+            self.send_response(200)
+            ctype = mime or "application/octet-stream"
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                ctype += "; charset=utf-8"
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(content)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            try:
+                if path == "/api/health":
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.3.0"})
+                    return
+
+                if path == "/api/watchlist":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    items = ctx.get_watchlist_summary(force_refresh=refresh)
+                    self._send_json({"ok": True, "items": items, "risk_config": ctx.db.get_risk_config()})
+                    return
+
+                if path == "/api/search":
+                    q = qs.get("q", [""])[0]
+                    results = search_symbols(q)
+                    self._send_json({"ok": True, "items": results})
+                    return
+
+                if path == "/api/hot":
+                    mode = qs.get("mode", ["rank"])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    data = fetch_hot_stocks(ctx.db, mode=mode, force_refresh=refresh)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                m_intra = re.fullmatch(r"/api/intraday/([0-9a-zA-Z]{6})", path)
+                if m_intra:
+                    code = normalize_code(m_intra.group(1))
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    intra = fetch_intraday(ctx.db, code, force_refresh=refresh)
+                    daily_dec = None
+                    pos_metrics = None
+                    try:
+                        ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+                        daily_dec = ana["decision"]
+                        pos_metrics = daily_dec.get("position_metrics")
+                    except Exception:
+                        pass
+                    intra_eval = evaluate_intraday(intra, daily_dec, pos_metrics)
+                    self._send_json({"ok": True, "data": {**intra, **intra_eval, "daily_action": (daily_dec or {}).get("action", "WAIT"), "daily_badge": (daily_dec or {}).get("badge", "")}})
+                    return
+
+                m_news = re.fullmatch(r"/api/news/stock/([0-9a-zA-Z]{6})", path)
+                if m_news:
+                    code = normalize_code(m_news.group(1))
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    wl = ctx.db.get_watchlist_item(code)
+                    name = qs.get("name", [""])[0] or (wl["name"] if wl else code)
+                    data = fetch_stock_news(ctx.db, code, name, force_refresh=refresh)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/news/market":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    items = fetch_market_news(ctx.db, limit=25, force_refresh=refresh)
+                    self._send_json({"ok": True, "items": items})
+                    return
+
+                if path == "/api/review/daily":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    data = build_post_close_review(ctx, force_refresh=refresh)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/recommend/screen":
+                    style = qs.get("style", ["short"])[0]
+                    asset_type = qs.get("asset_type", ["all"])[0]
+                    data = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/recommend/backtest":
+                    style = qs.get("style", ["short"])[0]
+                    asset_type = qs.get("asset_type", ["all"])[0]
+                    data = run_historical_backtest(ctx, style=style, asset_type=asset_type)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/recommend/tracked":
+                    data = evaluate_tracked_recommendations(ctx)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/llm/config":
+                    self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db)})
+                    return
+
+                m = re.fullmatch(r"/api/analyze/([0-9a-zA-Z]{6})", path)
+                if m:
+                    code = m.group(1)
+                    period = qs.get("period", ["1d"])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    data = ctx.analyze_symbol(code, period=period, force_refresh=refresh)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/glossary":
+                    self._send_json({"ok": True, "items": GLOSSARY})
+                    return
+
+                if path == "/api/broker/state":
+                    self._send_json({"ok": True, "data": ctx.get_broker_state()})
+                    return
+
+                # 静态文件
+                if path == "/" or path == "":
+                    self._send_file(web_dir / "index.html")
+                    return
+                rel = path.lstrip("/")
+                target = (web_dir / rel).resolve()
+                if str(target).startswith(str(web_dir.resolve())):
+                    self._send_file(target)
+                    return
+                self._send_json({"ok": False, "error": "Forbidden"}, status=403)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+        def do_POST(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json_body()
+
+                if path == "/api/watchlist/reset-defaults":
+                    items = ctx.db.reset_watchlist_to_defaults()
+                    self._send_json({"ok": True, "items": items, "message": "已恢复为 6 只 A 股核心指数权重股"})
+                    return
+
+                if path == "/api/review/diary":
+                    from .db import today_str
+                    rdate = str(body.get("review_date") or today_str()).strip()
+                    saved = ctx.db.save_daily_review(
+                        rdate,
+                        no_chase=bool(body.get("no_chase", True)),
+                        no_dip=bool(body.get("no_dip", True)),
+                        focus_codes=str(body.get("focus_codes") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json({"ok": True, "diary": saved, "history": ctx.db.list_daily_reviews(limit=14), "message": f"已保存 {rdate} 复盘日记"})
+                    return
+
+                if path == "/api/recommend/track":
+                    code = normalize_code(body.get("code", ""))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "无效的 6 位 A 股或 ETF 代码"}, status=400)
+                        return
+                    is_etf = bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code)
+                    name = str(body.get("name") or code).strip()
+                    entry_price = float(body.get("entry_price") or 0.0)
+                    stop_loss = float(body.get("stop_loss") or 0.0)
+                    target_price = float(body.get("target_price") or 0.0)
+
+                    # 拉取当前价与沪深 300 基准价
+                    hs300_entry = 0.0
+                    try:
+                        qmap = fetch_batch_quotes(["1.510300", f"{'1' if code.startswith(('5','6','9')) else '0'}.{code}"], timeout=8)
+                        hs300_entry = float((qmap.get("510300") or {}).get("price") or 0.0)
+                        if entry_price <= 0:
+                            entry_price = float((qmap.get(code) or {}).get("price") or 0.0)
+                        if name == code and (qmap.get(code) or {}).get("name"):
+                            name = str(qmap[code]["name"])
+                    except Exception:
+                        pass
+                    if entry_price <= 0:
+                        self._send_json({"ok": False, "error": "无法获取该标的当前价格，暂时无法加入推荐跟踪"}, status=400)
+                        return
+                    if stop_loss <= 0:
+                        stop_loss = round(entry_price * 0.97, 3 if is_etf else 2)
+                    if target_price <= 0:
+                        target_price = round(entry_price * 1.03, 3 if is_etf else 2)
+
+                    rec_id = ctx.db.add_recommendation(
+                        {
+                            "code": code,
+                            "name": name,
+                            "is_etf": is_etf,
+                            "style": str(body.get("style") or "short"),
+                            "source": str(body.get("source") or "screener"),
+                            "entry_price": entry_price,
+                            "stop_loss": stop_loss,
+                            "target_price": target_price,
+                            "hs300_entry": hs300_entry,
+                            "reason": str(body.get("reason") or ""),
+                            "news_summary": str(body.get("news_summary") or ""),
+                        }
+                    )
+                    self._send_json({"ok": True, "id": rec_id, "message": f"已将 {name} ({code}) 加入推荐收益跟踪台账！"})
+                    return
+
+                if path == "/api/llm/config":
+                    if body.get("reset_prompts"):
+                        updates = dict(body)
+                        updates["prompts"] = {k: "" for k in DEFAULT_PROMPTS.keys()}
+                        ctx.db.save_llm_config(updates)
+                    else:
+                        ctx.db.save_llm_config(body)
+                    self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db), "message": "大模型配置与提示词已保存（本地 SQLite）"})
+                    return
+
+                if path == "/api/llm/test":
+                    res = test_llm_connection(ctx.db)
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                m_diag = re.fullmatch(r"/api/llm/diagnose/([0-9a-zA-Z]{6})", path)
+                if m_diag:
+                    res = ai_diagnose_stock(ctx, m_diag.group(1))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/llm/analyze-news":
+                    res = ai_analyze_news(ctx, str(body.get("title") or ""), str(body.get("summary") or ""))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/llm/review":
+                    res = ai_post_close_review(ctx)
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/llm/pick":
+                    res = ai_pick_recommendations(ctx, str(body.get("style") or "short"), str(body.get("asset_type") or "all"))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/watchlist":
+                    code = normalize_code(body.get("code", ""))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "请输入有效的 6 位 A 股或 ETF 代码"}, status=400)
+                        return
+                    name = str(body.get("name") or code).strip()
+                    is_etf = bool(body.get("is_etf")) if "is_etf" in body else is_etf_code(code)
+                    note = str(body.get("note") or "").strip()
+                    ctx.db.add_watchlist(code, name, is_etf, note)
+                    self._send_json({"ok": True, "message": f"已添加 {name} ({code}) 到自选池"})
+                    return
+
+                if path == "/api/broker/order":
+                    code = normalize_code(body.get("code", ""))
+                    side = str(body.get("side", "BUY")).upper()
+                    qty = int(body.get("qty", 0))
+                    price = float(body.get("price", 0))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "无效的股票/ETF代码"}, status=400)
+                        return
+
+                    # 尝试获取最新策略判断用于红绿灯校验与价格参考
+                    ana = None
+                    try:
+                        ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+                    except Exception:
+                        pass
+                    name = str(body.get("name") or (ana["name"] if ana else code))
+                    is_etf = bool(body["is_etf"]) if "is_etf" in body else (bool(ana["is_etf"]) if ana else is_etf_code(code))
+                    if price <= 0 and ana:
+                        price = float(ana["decision"]["last_price"])
+                    strategy_action = ana["decision"]["action"] if ana else None
+                    stop_loss = float(body.get("stop_loss") or 0)
+                    if side == "BUY" and stop_loss <= 0 and ana and ana["decision"].get("plan"):
+                        stop_loss = float(ana["decision"]["plan"].get("stop_loss") or 0)
+
+                    res = ctx.paper.place_order(
+                        code=code,
+                        name=name,
+                        is_etf=is_etf,
+                        side=side,
+                        qty=qty,
+                        price=price,
+                        reason=str(body.get("reason") or ""),
+                        signal_type=str(body.get("signal_type") or ""),
+                        stop_loss=stop_loss,
+                        strategy_action=strategy_action,
+                        ignore_gate=bool(body.get("ignore_gate", False)),
+                        source="manual",
+                    )
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/broker/raise-breakeven":
+                    code = normalize_code(body.get("code", ""))
+                    price = float(body.get("price", 0))
+                    res = ctx.paper.raise_stop_loss_to_breakeven(code, price)
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/broker/next-day":
+                    res = ctx.paper.advance_sim_day()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/broker/reset":
+                    ctx.db.reset_paper_account()
+                    self._send_json({"ok": True, "message": "模拟账户已重置为 100,000.00 元，持仓与流水已清空。"})
+                    return
+
+                if path == "/api/risk/config":
+                    allowed_keys = {
+                        "emergency_stop",
+                        "max_single_pos_pct",
+                        "max_single_order_yuan",
+                        "max_daily_loss_pct",
+                        "duplicate_cooldown_sec",
+                        "enforce_gate",
+                        "auto_pilot_enabled",
+                        "min_take_profit_pct",
+                        "trail_drawdown_pct",
+                        "default_stop_loss_pct",
+                        "broker_mode",
+                        "qmt_bridge_url",
+                        "qmt_bridge_token",
+                    }
+                    updates = {k: v for k, v in body.items() if k in allowed_keys}
+                    cfg = ctx.db.save_risk_config(updates)
+                    self._send_json({"ok": True, "risk_config": cfg, "message": "风控设置已保存"})
+                    return
+
+                if path == "/api/risk/emergency-stop":
+                    cur = bool(ctx.db.get_risk_config().get("emergency_stop"))
+                    new_val = bool(body["enabled"]) if "enabled" in body else (not cur)
+                    cfg = ctx.db.save_risk_config({"emergency_stop": new_val})
+                    msg = "🛑 已开启一键急停：所有委托与自动巡检已暂停！" if new_val else "✅ 已解除急停，恢复正常模拟交易。"
+                    self._send_json({"ok": True, "risk_config": cfg, "message": msg})
+                    return
+
+                if path == "/api/autopilot/run":
+                    res = ctx.autopilot.run_once(lambda c: ctx.analyze_symbol(c, period="1d", force_refresh=False))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/broker/qmt-test":
+                    res = ctx.qmt.health_check()
+                    self._send_json(res)
+                    return
+
+                self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
+            except Exception as exc:
+                traceback.print_exc()
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            m_rec = re.fullmatch(r"/api/recommend/track/(\d+)", path)
+            if m_rec:
+                removed = ctx.db.delete_recommendation(int(m_rec.group(1)))
+                self._send_json({"ok": True, "removed": removed, "message": "已移除该条推荐记录"})
+                return
+            m = re.fullmatch(r"/api/watchlist/([0-9a-zA-Z]{6})", path)
+            if m:
+                code = normalize_code(m.group(1))
+                removed = ctx.db.remove_watchlist(code)
+                self._send_json({"ok": True, "removed": removed, "message": f"已移除 {code}"})
+                return
+            self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
+
+    return Handler
+
+
+def create_server(host: str = "127.0.0.1", port: int = 8765, db: Database | None = None) -> ThreadingHTTPServer:
+    if host not in ("127.0.0.1", "localhost"):
+        raise ValueError("出于安全考虑，Stock Pilot 仅允许绑定回环地址 127.0.0.1")
+    database = db or Database()
+    ctx = AppContext(database)
+    handler = make_handler(ctx, WEB_DIR)
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    return server

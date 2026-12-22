@@ -1,0 +1,1596 @@
+/* Stock Pilot v0.3 前端逻辑 */
+
+const state = {
+  activeTab: "watchlist",
+  currentCode: "600519",
+  currentPeriod: "1d",
+  currentAnalysis: null,
+  currentIntraday: null,
+  hotMode: "rank",
+  newsFilter: "all",
+  recStyle: "short",
+  recAsset: "all",
+  marketNews: [],
+  watchlist: [],
+  brokerState: null,
+  glossary: [],
+  riskConfig: {},
+  llmConfig: null,
+  activePromptKey: "stock_diagnosis",
+  mainChart: null,
+  macdChart: null,
+  candleSeries: null,
+  boxPrimitive: null,
+  syncingRange: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function fmtPrice(v, isEtf) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  return Number(v).toFixed(isEtf ? 3 : 2);
+}
+
+function fmtMoney(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  return "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  const n = Number(v);
+  if (Math.abs(n) < 0.005) return "0.00%";
+  return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
+}
+
+function fmtSignedMoney(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+  const n = Number(v);
+  const sign = n > 0 ? "+" : n < 0 ? "-" : "";
+  return `${sign}¥${Math.abs(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function pctClass(v) {
+  const n = Number(v);
+  if (Number.isNaN(n) || n === 0) return "";
+  return n > 0 ? "price-up" : "price-down";
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function actionPillClass(action) {
+  if (action === "BUY") return "pill-buy";
+  if (action === "SELL") return "pill-sell";
+  if (action === "FORBID") return "pill-forbid";
+  return "pill-wait";
+}
+
+let toastTimer = null;
+function showToast(msg, kind = "") {
+  const el = $("toast");
+  el.textContent = msg;
+  el.className = "toast" + (kind ? " " + kind : "");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 3800);
+}
+
+async function apiGet(url) {
+  const resp = await fetch(url);
+  const data = await resp.json();
+  if (!resp.ok || data.ok === false) throw new Error(data.error || "请求失败");
+  return data;
+}
+
+async function apiPost(url, body = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return await resp.json();
+}
+
+async function apiDelete(url) {
+  const resp = await fetch(url, { method: "DELETE" });
+  return await resp.json();
+}
+
+function toChartTime(tStr, period) {
+  if (period === "1d") return tStr;
+  const parts = String(tStr).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
+  if (!parts) return tStr;
+  const [, y, m, d, hh, mm] = parts;
+  return Math.floor(Date.UTC(+y, +m - 1, +d, +hh, +mm) / 1000);
+}
+
+function applyEmergencyUI(cfg) {
+  state.riskConfig = cfg || {};
+  const on = Boolean(state.riskConfig.emergency_stop);
+  const btn = $("btnEmergency");
+  btn.textContent = on ? "🛑 急停中（点解除）" : "🛑 急停：关";
+  btn.classList.toggle("active", on);
+  $("emergencyBanner").classList.toggle("hidden", !on);
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
+  window.scrollTo({ top: 0, behavior: "instant" });
+
+  if (tab === "chart") {
+    loadChartView(state.currentCode, state.currentPeriod, false);
+  } else if (tab === "recommend") {
+    loadRecommendAll();
+  } else if (tab === "review") {
+    loadDailyReview(false);
+  } else if (tab === "ledger") {
+    loadBrokerState();
+  } else {
+    loadWatchlist(false);
+    loadHotStocks(state.hotMode, false);
+  }
+}
+
+/* ---------- 快捷加入推荐跟踪 ---------- */
+async function trackRecommendation(payload) {
+  const res = await apiPost("/api/recommend/track", payload);
+  if (res.ok) {
+    showToast(res.message, "ok");
+    if (state.activeTab === "recommend") loadTrackedRecommendations();
+  } else {
+    showToast(res.error || "加入跟踪失败", "error");
+  }
+}
+
+/* ---------- Tab 1: 自选 + 热门榜 ---------- */
+async function loadWatchlist(forceRefresh = false) {
+  const tbody = $("watchlistBody");
+  if (forceRefresh) tbody.innerHTML = '<tr><td colspan="9" class="center muted pad-lg">正在刷新真实行情…</td></tr>';
+  try {
+    const res = await apiGet(`/api/watchlist${forceRefresh ? "?refresh=1" : ""}`);
+    state.watchlist = res.items || [];
+    applyEmergencyUI(res.risk_config);
+    renderWatchlist();
+    if (state.watchlist.length && !state.watchlist.some((w) => w.code === state.currentCode)) {
+      state.currentCode = state.watchlist[0].code;
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="9" class="center price-up pad-lg">加载失败：${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function renderWatchlist() {
+  const tbody = $("watchlistBody");
+  if (!state.watchlist.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="center muted pad-lg">自选池为空，请搜索添加或点「恢复指数权重池」。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.watchlist
+    .map((item) => {
+      const etf = Boolean(item.is_etf);
+      const typeTag = etf ? '<span class="tag tag-etf">ETF·免税</span>' : '<span class="tag tag-stock">A股</span>';
+      const holdTag = item.has_position ? '<span class="tag tag-hold">持仓</span>' : "";
+      const trendIcon = item.trend === "向上" ? "↑ 向上" : item.trend === "向下" ? "↓ 向下" : "→ 震荡";
+      const trendCls = item.trend === "向上" ? "price-up" : item.trend === "向下" ? "price-down" : "muted";
+      return `
+        <tr class="clickable" data-code="${escapeHtml(item.code)}">
+          <td><strong>${escapeHtml(item.name)}</strong>${holdTag}<div class="muted small">${escapeHtml(item.code)}</div></td>
+          <td>${typeTag}</td>
+          <td class="num"><strong>${fmtPrice(item.last_price, etf)}</strong></td>
+          <td class="num ${pctClass(item.last_pct)}">${fmtPct(item.last_pct)}</td>
+          <td class="num ${pctClass(item.pct_5d)}">${fmtPct(item.pct_5d)}</td>
+          <td class="${trendCls}"><strong>${trendIcon}</strong></td>
+          <td><span class="pill ${actionPillClass(item.action)}">${escapeHtml(item.badge)}</span></td>
+          <td class="reason-cell">${escapeHtml(item.headline)}</td>
+          <td class="center">
+            <button class="btn btn-secondary btn-sm btn-open-chart" data-code="${escapeHtml(item.code)}">看盘</button>
+            <button class="btn btn-ghost btn-sm btn-del-wl" data-code="${escapeHtml(item.code)}">删</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest(".btn-del-wl")) return;
+      state.currentCode = tr.dataset.code;
+      switchTab("chart");
+    });
+  });
+  tbody.querySelectorAll(".btn-del-wl").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await apiDelete(`/api/watchlist/${btn.dataset.code}`);
+      showToast(`已移除 ${btn.dataset.code}`, "ok");
+      loadWatchlist(false);
+    });
+  });
+}
+
+async function loadHotStocks(mode = "rank", forceRefresh = false) {
+  state.hotMode = mode;
+  const tbody = $("hotBody");
+  try {
+    const res = await apiGet(`/api/hot?mode=${mode}${forceRefresh ? "&refresh=1" : ""}`);
+    const d = res.data || {};
+    $("hotMeta").textContent = `来源：${d.source_label || (mode === "rank" ? "东方财富股吧人气榜" : "东方财富沪深成交额榜")} ｜ 更新：${d.fetched_at || "--"}`;
+    const items = d.items || [];
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="center muted pad-lg">暂无热门股数据。</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items
+      .map((it) => {
+        const rankCls = it.rank <= 3 ? "rank-num rank-top" : "rank-num";
+        const deltaTxt = it.rank_delta > 0 ? `<span class="small price-up">↑${it.rank_delta}</span>` : it.rank_delta < 0 ? `<span class="small price-down">↓${Math.abs(it.rank_delta)}</span>` : "";
+        return `
+          <tr class="clickable" data-code="${escapeHtml(it.code)}">
+            <td class="center"><span class="${rankCls}">${it.rank}</span> ${deltaTxt}</td>
+            <td><strong>${escapeHtml(it.name)}</strong> <span class="muted small">${escapeHtml(it.code)}</span></td>
+            <td class="num"><strong>${fmtPrice(it.price, it.is_etf)}</strong></td>
+            <td class="num ${pctClass(it.pct)}">${fmtPct(it.pct)}</td>
+            <td class="num">${Number(it.amount_yi || 0).toFixed(2)} 亿</td>
+            <td class="center">
+              <button class="btn btn-secondary btn-sm btn-hot-view" data-code="${escapeHtml(it.code)}">看盘</button>
+              <button class="btn ${it.in_watchlist ? "btn-ghost" : "btn-primary"} btn-sm btn-hot-add" data-code="${escapeHtml(it.code)}" data-name="${escapeHtml(it.name)}" data-etf="${it.is_etf ? 1 : 0}" ${it.in_watchlist ? "disabled" : ""}>
+                ${it.in_watchlist ? "已在自选" : "+ 加自选"}
+              </button>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+
+    tbody.querySelectorAll("tr.clickable").forEach((tr) => {
+      tr.addEventListener("click", (e) => {
+        if (e.target.closest(".btn-hot-add")) return;
+        state.currentCode = tr.dataset.code;
+        switchTab("chart");
+      });
+    });
+    tbody.querySelectorAll(".btn-hot-add").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const r = await apiPost("/api/watchlist", {
+          code: btn.dataset.code,
+          name: btn.dataset.name,
+          is_etf: btn.dataset.etf === "1",
+          note: state.hotMode === "rank" ? "来自人气热议榜" : "来自成交额榜",
+        });
+        if (r.ok) {
+          showToast(r.message, "ok");
+          loadWatchlist(false);
+          loadHotStocks(state.hotMode, false);
+        }
+      });
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="6" class="center price-up pad-lg">加载失败：${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+/* ---------- 搜索 ---------- */
+let searchTimer = null;
+function initSearch() {
+  const input = $("searchInput");
+  const dd = $("searchDropdown");
+  input.addEventListener("input", () => {
+    const q = input.value.trim();
+    if (searchTimer) clearTimeout(searchTimer);
+    if (!q) { dd.classList.add("hidden"); return; }
+    searchTimer = setTimeout(async () => {
+      try {
+        const res = await apiGet(`/api/search?q=${encodeURIComponent(q)}`);
+        const items = res.items || [];
+        dd.innerHTML = items.length
+          ? items.map((it) => `
+              <div class="search-item" data-code="${escapeHtml(it.code)}" data-name="${escapeHtml(it.name)}" data-etf="${it.is_etf ? 1 : 0}">
+                <div><strong>${escapeHtml(it.name)}</strong> <span class="muted small">${escapeHtml(it.code)}</span><div class="muted small">${escapeHtml(it.market_label)}</div></div>
+                <span class="tag tag-etf">+ 加入自选</span>
+              </div>
+            `).join("")
+          : '<div class="search-item muted">没有找到匹配的 A 股或场内 ETF</div>';
+        dd.querySelectorAll(".search-item[data-code]").forEach((el) => {
+          el.addEventListener("click", async () => {
+            const addRes = await apiPost("/api/watchlist", { code: el.dataset.code, name: el.dataset.name, is_etf: el.dataset.etf === "1" });
+            if (addRes.ok) {
+              showToast(addRes.message, "ok");
+              input.value = "";
+              dd.classList.add("hidden");
+              loadWatchlist(false);
+            }
+          });
+        });
+        dd.classList.remove("hidden");
+      } catch (err) {
+        dd.innerHTML = `<div class="search-item price-up">搜索失败：${escapeHtml(err.message)}</div>`;
+        dd.classList.remove("hidden");
+      }
+    }, 260);
+  });
+  document.addEventListener("click", (e) => { if (!e.target.closest(".search-wrap")) dd.classList.add("hidden"); });
+}
+
+/* ---------- 缠论中枢箱体 Primitive ---------- */
+class CenterBoxPrimitive {
+  constructor(boxes) { this._boxes = boxes || []; this._chart = null; this._series = null; }
+  attached(param) { this._chart = param.chart; this._series = param.series; }
+  detached() { this._chart = null; this._series = null; }
+  paneViews() {
+    const self = this;
+    return [{
+      zOrder: () => "bottom",
+      renderer: () => ({
+        draw: (target) => {
+          if (!self._chart || !self._series || !self._boxes.length) return;
+          target.useBitmapCoordinateSpace((scope) => {
+            const ctx = scope.context;
+            const ts = self._chart.timeScale();
+            const hr = scope.horizontalPixelRatio;
+            const vr = scope.verticalPixelRatio;
+            ctx.save();
+            for (const b of self._boxes) {
+              const x1Raw = ts.timeToCoordinate(b.t1);
+              const x2Raw = ts.timeToCoordinate(b.t2);
+              const y1Raw = self._series.priceToCoordinate(b.zg);
+              const y2Raw = self._series.priceToCoordinate(b.zd);
+              if ((x1Raw === null && x2Raw === null) || y1Raw === null || y2Raw === null) continue;
+              const x1 = (x1Raw === null ? 0 : x1Raw) * hr;
+              const x2 = (x2Raw === null ? scope.bitmapSize.width / hr : x2Raw) * hr;
+              const yTop = Math.min(y1Raw, y2Raw) * vr;
+              const yBot = Math.max(y1Raw, y2Raw) * vr;
+              ctx.fillStyle = b.live ? "rgba(37, 99, 235, 0.08)" : "rgba(100, 116, 139, 0.08)";
+              ctx.fillRect(x1, yTop, Math.max(6 * hr, x2 - x1), Math.max(2 * vr, yBot - yTop));
+              ctx.strokeStyle = b.live ? "rgba(37, 99, 235, 0.65)" : "rgba(71, 85, 105, 0.45)";
+              ctx.lineWidth = Math.max(1, 1.2 * hr);
+              ctx.setLineDash(b.live ? [5 * hr, 4 * hr] : []);
+              ctx.strokeRect(x1, yTop, Math.max(6 * hr, x2 - x1), Math.max(2 * vr, yBot - yTop));
+              ctx.setLineDash([]);
+              const label = `箱体 [${b.zdLabel}, ${b.zgLabel}]`;
+              ctx.font = `600 ${Math.round(10 * vr)}px sans-serif`;
+              const tw = ctx.measureText(label).width;
+              const pillH = Math.round(13 * vr);
+              const pillY = Math.max(2 * vr, yTop - pillH - 2 * vr);
+              ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+              ctx.fillRect(x1 + 2 * hr, pillY, tw + 8 * hr, pillH);
+              ctx.fillStyle = b.live ? "#1d4ed8" : "#475569";
+              ctx.fillText(label, x1 + 6 * hr, pillY + pillH - 3 * vr);
+            }
+            ctx.restore();
+          });
+        },
+      }),
+    }];
+  }
+}
+
+/* ---------- Tab 2: 看盘与分时 ---------- */
+async function loadChartView(code, period = "1d", forceRefresh = false) {
+  const isIntra = period === "intraday";
+  $("klineToggles").classList.toggle("hidden", isIntra);
+  $("klineLegend").classList.toggle("hidden", isIntra);
+  $("intradayLegend").classList.toggle("hidden", !isIntra);
+  $("intradayTipBox").classList.toggle("hidden", !isIntra);
+  $("macdSection").classList.toggle("hidden", isIntra);
+  $("klineExplainCard").classList.toggle("hidden", isIntra);
+  $("chartHoverFloat").classList.add("hidden");
+  $("aiDiagBox").classList.add("hidden");
+
+  try {
+    const klinePeriod = isIntra ? "1d" : period;
+    const res = await apiGet(`/api/analyze/${code}?period=${klinePeriod}${forceRefresh ? "&refresh=1" : ""}`);
+    state.currentAnalysis = res.data;
+    applyEmergencyUI(res.data.risk_config);
+    renderAnalysisHeaderAndSide(res.data);
+    loadStockNews(code, res.data.name, forceRefresh);
+
+    if (isIntra) {
+      const iRes = await apiGet(`/api/intraday/${code}${forceRefresh ? "?refresh=1" : ""}`);
+      state.currentIntraday = iRes.data;
+      renderIntradayChart(iRes.data);
+    } else {
+      renderKlineCharts(res.data);
+    }
+  } catch (err) {
+    $("decHeadline").textContent = "加载分析失败：" + err.message;
+    showToast("加载分析失败：" + err.message, "error");
+  }
+}
+
+function renderAnalysisHeaderAndSide(data) {
+  const dec = data.decision;
+  const etf = Boolean(data.is_etf);
+  const clsMap = { BUY: "decision-buy", SELL: "decision-sell", WAIT: "decision-wait", FORBID: "decision-forbid" };
+  $("decisionBanner").className = "decision-banner " + (clsMap[dec.action] || "decision-wait");
+  $("decSymbolTitle").textContent = `${data.name} (${data.code})`;
+  $("decTypeBadge").textContent = etf ? "ETF · 免印花税" : "A股 · 有印花税";
+  $("decTypeBadge").className = "tag " + (etf ? "tag-etf" : "tag-stock");
+  $("decPriceText").textContent = "¥" + fmtPrice(dec.last_price, etf);
+  $("decPriceText").className = "price-big " + pctClass(dec.last_pct);
+  $("decPctText").textContent = fmtPct(dec.last_pct);
+  $("decPctText").className = "pct-big " + pctClass(dec.last_pct);
+  $("decBadge").textContent = dec.badge;
+  $("decHeadline").textContent = dec.headline;
+  $("decSummary").textContent = dec.summary;
+  $("decDataMeta").textContent = `来源：东方财富(${data.source}) ｜ ${data.fetched_at}`;
+
+  const gatesEl = $("simpleGatesList");
+  gatesEl.innerHTML = (dec.simple_gates || [])
+    .map((g) => {
+      const meterHtml =
+        g.id === "gate_position" && g.meter_pct !== undefined
+          ? `<div class="pos-meter"><div class="pos-meter-track"><div class="pos-meter-pin" style="left:${g.meter_pct}%"></div></div><div class="pos-meter-labels"><span>安全低位</span><span>舒适区</span><span>偏高警戒</span><span>追高红线</span></div></div>`
+          : "";
+      return `
+        <div class="gate-card ${g.status}">
+          <div class="gate-top">
+            <span class="gate-title">${escapeHtml(g.step)} · ${escapeHtml(g.question)} <button class="help-dot" data-key="${escapeHtml(g.glossary_key)}">?</button></span>
+            <span class="gate-badge">${escapeHtml(g.label)}</span>
+          </div>
+          <div class="gate-text">${escapeHtml(g.text)}</div>
+          ${meterHtml}
+        </div>
+      `;
+    })
+    .join("");
+  gatesEl.querySelectorAll(".help-dot").forEach((b) => b.addEventListener("click", () => openGlossary(b.dataset.key)));
+  $("verdictBecause").innerHTML = `<strong>总结：</strong>${escapeHtml(dec.verdict_because || dec.summary)}`;
+
+  const checksEl = $("checksList");
+  checksEl.innerHTML = (dec.checks || [])
+    .map((c) => {
+      const icon = c.status === "fail" ? "🔴" : c.status === "warn" ? "🟡" : "🟢";
+      return `
+        <div class="check-item ${c.status}">
+          <div class="check-top"><span class="check-name">${icon} ${escapeHtml(c.name)} <button class="help-dot" data-key="${escapeHtml(c.glossary_key)}">?</button></span><span class="check-metric">${escapeHtml(c.metric)}</span></div>
+          <div class="check-text">${escapeHtml(c.plain_text)}</div>
+        </div>
+      `;
+    })
+    .join("");
+  checksEl.querySelectorAll(".help-dot").forEach((b) => b.addEventListener("click", () => openGlossary(b.dataset.key)));
+
+  renderOrderCard(data);
+}
+
+async function loadStockNews(code, name, forceRefresh = false) {
+  const listEl = $("stockNewsList");
+  const riskBadge = $("stockRiskBadge");
+  const riskBanner = $("stockRiskBanner");
+  try {
+    const res = await apiGet(`/api/news/stock/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
+    const d = res.data || {};
+    const items = d.items || [];
+    if (d.risk_count > 0) {
+      riskBadge.textContent = `⚠ 发现 ${d.risk_count} 条风险词`;
+      riskBadge.className = "tag pill-forbid";
+      riskBanner.classList.remove("hidden");
+      riskBanner.textContent = `排雷提示：命中【${(d.risk_alerts || []).join("、")}】，买入前请核实！`;
+    } else {
+      riskBadge.textContent = "✅ 暂未扫到雷词";
+      riskBadge.className = "tag pill-buy";
+      riskBanner.classList.add("hidden");
+    }
+    listEl.innerHTML = items.length
+      ? items.map((n) => `
+          <div class="news-mini-item ${n.sentiment}">
+            <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+            <div class="news-meta"><span class="sent-tag sent-${n.sentiment}">${escapeHtml(n.sentiment_label)}</span><span>${escapeHtml(n.media)}</span><span>${escapeHtml((n.date || "").slice(5, 16))}</span></div>
+          </div>
+        `).join("")
+      : '<div class="muted small">暂无相关新闻。</div>';
+  } catch (err) {
+    riskBadge.textContent = "暂不可用";
+    listEl.innerHTML = `<div class="muted small">加载失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderOrderCard(data) {
+  const dec = data.decision;
+  const etf = Boolean(data.is_etf);
+  const pm = dec.position_metrics;
+  const plan = dec.plan || {};
+
+  apiGet("/api/broker/state").then((r) => {
+    if (r.ok && r.data && r.data.account) $("simDateTag").textContent = `模拟日：${r.data.account.sim_date}`;
+  }).catch(() => {});
+
+  const posBox = $("posBox");
+  if (pm) {
+    posBox.classList.remove("hidden");
+    $("posQtyText").textContent = `${pm.qty} 股`;
+    $("posAvailText").textContent = pm.avail_qty > 0 ? `${pm.avail_qty} 股` : `0 股（T+1 锁定）`;
+    $("posCostText").textContent = "¥" + fmtPrice(pm.avg_cost, etf);
+    $("posPnlText").textContent = `${fmtSignedMoney(pm.net_pnl)} (${fmtPct(pm.net_pnl_pct)})`;
+    $("posPnlText").className = pm.net_pnl >= 0 ? "price-up" : "price-down";
+    $("posStopText").textContent = "¥" + fmtPrice(pm.stop_loss, etf);
+    $("posBeText").textContent = "¥" + fmtPrice(pm.breakeven_price, etf);
+    const sellAllBtn = $("btnSellAll");
+    if (pm.avail_qty <= 0) {
+      sellAllBtn.disabled = true; sellAllBtn.textContent = "T+1 锁定中（去模拟账本推进交易日）"; sellAllBtn.className = "btn btn-secondary btn-block";
+    } else if (pm.net_pnl > 0) {
+      sellAllBtn.disabled = false; sellAllBtn.textContent = `已净赚 ¥${pm.net_pnl.toFixed(2)} · 一键落袋为安`; sellAllBtn.className = "btn btn-profit is-green btn-block";
+    } else {
+      sellAllBtn.disabled = false; sellAllBtn.textContent = pm.hit_stop ? "破止损线 · 立即纪律止损卖出" : "全部卖出"; sellAllBtn.className = "btn btn-profit btn-block";
+    }
+    $("btnSellHalf").disabled = pm.avail_qty < 200;
+  } else {
+    posBox.classList.add("hidden");
+  }
+
+  const price = Number(dec.last_price || 0);
+  const suggestedYuan = Math.min(Number(data.risk_config.max_single_order_yuan || 20000), 100000 * Number(plan.suggested_pos_pct || 0.1));
+  $("buyQty").value = price > 0 ? Math.max(100, Math.floor(suggestedYuan / (price * 100)) * 100) : 100;
+  $("buyStopLoss").step = etf ? "0.001" : "0.01";
+  $("buyStopLoss").value = fmtPrice(plan.stop_loss, etf);
+  updateOrderEstimate();
+
+  const buyBtn = $("btnBuySubmit");
+  const lockHint = $("buyLockHint");
+  if (Boolean(data.risk_config.emergency_stop)) {
+    buyBtn.disabled = true; lockHint.classList.remove("hidden"); lockHint.textContent = "🛑 「一键急停」已开启。";
+  } else if (dec.action === "FORBID" && Boolean(data.risk_config.enforce_gate)) {
+    buyBtn.disabled = true; lockHint.classList.remove("hidden"); lockHint.textContent = "🔴 已触发「不抄底 / 不追高」红灯规则，买入按钮已锁定保护你。";
+  } else {
+    buyBtn.disabled = false; lockHint.classList.add("hidden");
+  }
+}
+
+function updateOrderEstimate() {
+  const data = state.currentAnalysis;
+  if (!data) return;
+  const etf = Boolean(data.is_etf);
+  const price = Number(data.decision.last_price || 0);
+  const qty = Math.max(0, Math.floor(Number($("buyQty").value || 0) / 100) * 100);
+  const amt = qty * price;
+  const feeBuy = etf ? Math.max(0.5, amt * 0.0001) : Math.max(5.0, amt * 0.00025);
+  const feeSell = etf ? Math.max(0.5, amt * 0.0001) : Math.max(5.0, amt * 0.00025) + amt * 0.0005;
+  const bePct = amt > 0 ? ((feeBuy + feeSell) / amt) * 100 : 0;
+  $("orderEstInfo").textContent = `预计金额：${fmtMoney(amt)} ｜ 往返估算费：¥${(feeBuy + feeSell).toFixed(2)}（涨 ${bePct.toFixed(2)}% 即可回本）`;
+}
+
+function disposeCharts() {
+  if (state.mainChart) { state.mainChart.remove(); state.mainChart = null; }
+  if (state.macdChart) { state.macdChart.remove(); state.macdChart = null; }
+  state.candleSeries = null;
+  state.boxPrimitive = null;
+}
+
+function renderIntradayChart(intra) {
+  disposeCharts();
+  const mainEl = $("mainChart");
+  if (!mainEl || typeof LightweightCharts === "undefined") return;
+  const etf = Boolean(intra.is_etf);
+  const points = intra.points || [];
+  const preClose = Number(intra.pre_close || 0);
+  const sum = intra.summary || {};
+
+  $("intradayTipBox").className = `intraday-tip act-${sum.action || "WAIT"}`;
+  $("intraBadge").textContent = sum.badge || "🟡 分时观察";
+  $("intraBadge").className = "pill " + actionPillClass(sum.action);
+  $("intraHeadline").textContent = sum.headline || "";
+  $("intraDetail").textContent = `${sum.detail || ""}（交易日：${intra.trade_date || "--"}）`;
+
+  const chart = LightweightCharts.createChart(mainEl, {
+    width: mainEl.clientWidth || 760,
+    height: 450,
+    layout: { background: { type: "solid", color: "#ffffff" }, textColor: "#334155" },
+    grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#f1f5f9" } },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    rightPriceScale: { borderColor: "#e2e8f0" },
+    timeScale: { borderColor: "#e2e8f0", timeVisible: true, secondsVisible: false },
+  });
+  state.mainChart = chart;
+
+  const priceSeries = chart.addAreaSeries({
+    lineColor: "#2563eb",
+    topColor: "rgba(37, 99, 235, 0.16)",
+    bottomColor: "rgba(37, 99, 235, 0.01)",
+    lineWidth: 2,
+    priceFormat: { type: "price", precision: etf ? 3 : 2, minMove: etf ? 0.001 : 0.01 },
+  });
+  const avgSeries = chart.addLineSeries({
+    color: "#f59e0b", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: true,
+    priceFormat: { type: "price", precision: etf ? 3 : 2, minMove: etf ? 0.001 : 0.01 },
+  });
+
+  const seen = new Set();
+  const areaData = [], avgData = [], volData = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const t = toChartTime(p.time, "intraday");
+    if (seen.has(t)) continue;
+    seen.add(t);
+    const prevP = i > 0 ? Number(points[i - 1].price) : preClose;
+    areaData.push({ time: t, value: Number(p.price) });
+    avgData.push({ time: t, value: Number(p.avg_price) });
+    volData.push({ time: t, value: Number(p.volume || 0), color: Number(p.price) >= prevP ? "rgba(220,38,38,0.35)" : "rgba(22,163,74,0.35)" });
+  }
+  priceSeries.setData(areaData);
+  avgSeries.setData(avgData);
+  if (preClose > 0) {
+    priceSeries.createPriceLine({ price: preClose, color: "#64748b", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "昨收" });
+  }
+  const volSeries = chart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "" });
+  volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.78, bottom: 0 } });
+  volSeries.setData(volData);
+
+  const markers = intra.markers || [];
+  if (markers.length) {
+    const lwcMarkers = [];
+    const mSeen = new Set();
+    for (const m of markers) {
+      const t = toChartTime(m.time, "intraday");
+      if (mSeen.has(t)) continue;
+      mSeen.add(t);
+      lwcMarkers.push({ time: t, position: m.action === "BUY" ? "belowBar" : "aboveBar", color: m.action === "BUY" ? "#15803d" : "#c2410c", shape: m.action === "BUY" ? "arrowUp" : "arrowDown", text: m.label });
+    }
+    lwcMarkers.sort((a, b) => a.time - b.time);
+    priceSeries.setMarkers(lwcMarkers);
+  }
+  chart.timeScale().fitContent();
+
+  $("markerFeed").innerHTML = markers.length
+    ? markers.slice(-5).reverse().map((m) => `<span class="marker-chip" title="${escapeHtml(m.reason)}"><strong>${escapeHtml(m.label)}</strong> · ${escapeHtml(m.hm)} · ¥${fmtPrice(m.price, etf)}</span>`).join("")
+    : `<span class="muted small">${sum.daily_forbid ? "日线禁入区，分时已屏蔽买点提示。" : "今日分时暂未触发回踩买点或冲高卖点。"}</span>`;
+}
+
+function renderKlineCharts(data) {
+  disposeCharts();
+  const mainEl = $("mainChart");
+  const macdEl = $("macdChart");
+  if (!mainEl || !macdEl || typeof LightweightCharts === "undefined") return;
+
+  const period = data.period;
+  const etf = Boolean(data.is_etf);
+  const bars = data.bars || [];
+  const ind = data.indicators || {};
+  const chan = data.chanlun || {};
+  const showMA = $("chkMA").checked;
+  const showChan = $("chkChan").checked;
+  const showMarkers = $("chkMarkers").checked;
+  const showPatterns = $("chkPatterns").checked;
+
+  const kpData = data.kline_patterns || { patterns: [], recent_patterns: [], latest_explain: null };
+  const patByChartTime = new Map();
+  (kpData.patterns || []).forEach((p) => patByChartTime.set(toChartTime(p.time, period), p));
+  const sigByChartTime = new Map();
+  (data.decision.chart_markers || []).forEach((m) => sigByChartTime.set(toChartTime(m.time, period), m));
+  const barByChartTime = new Map();
+  bars.forEach((b, i) => barByChartTime.set(toChartTime(b.time, period), { bar: b, idx: i }));
+
+  const baseOpts = {
+    layout: { background: { type: "solid", color: "#ffffff" }, textColor: "#334155" },
+    grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#f1f5f9" } },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+    rightPriceScale: { borderColor: "#e2e8f0" },
+    timeScale: { borderColor: "#e2e8f0", timeVisible: period !== "1d", secondsVisible: false },
+  };
+  const mainChart = LightweightCharts.createChart(mainEl, { ...baseOpts, width: mainEl.clientWidth || 760, height: 420 });
+  const macdChart = LightweightCharts.createChart(macdEl, { ...baseOpts, width: macdEl.clientWidth || 760, height: 150 });
+  state.mainChart = mainChart;
+  state.macdChart = macdChart;
+
+  const candleSeries = mainChart.addCandlestickSeries({
+    upColor: "#dc2626", downColor: "#16a34a",
+    borderUpColor: "#dc2626", borderDownColor: "#16a34a",
+    wickUpColor: "#dc2626", wickDownColor: "#16a34a",
+    priceFormat: { type: "price", precision: etf ? 3 : 2, minMove: etf ? 0.001 : 0.01 },
+  });
+  state.candleSeries = candleSeries;
+
+  const times = bars.map((b) => toChartTime(b.time, period));
+  candleSeries.setData(bars.map((b, i) => ({ time: times[i], open: Number(b.open), high: Number(b.high), low: Number(b.low), close: Number(b.close) })));
+
+  const volSeries = mainChart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "" });
+  volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+  volSeries.setData(bars.map((b, i) => ({ time: times[i], value: Number(b.volume || 0), color: Number(b.close) >= Number(b.open) ? "rgba(220,38,38,0.22)" : "rgba(22,163,74,0.22)" })));
+
+  if (showMA) {
+    const addMa = (arr, color, width) => {
+      const s = mainChart.addLineSeries({ color, lineWidth: width, priceLineVisible: false, lastValueVisible: false });
+      const pts = [];
+      for (let i = 0; i < bars.length; i++) if (arr[i] !== null && arr[i] !== undefined) pts.push({ time: times[i], value: Number(arr[i]) });
+      s.setData(pts);
+    };
+    addMa(ind.ma5 || [], "#f59e0b", 1.5);
+    addMa(ind.ma20 || [], "#2563eb", 2);
+    addMa(ind.ma60 || [], "#7c3aed", 1.5);
+  }
+
+  if (showChan) {
+    const pens = chan.pens || [];
+    if (pens.length) {
+      const closedPens = pens.filter((p) => !p.live);
+      const penPts = [];
+      const seenT = new Set();
+      closedPens.forEach((p, idx) => {
+        if (idx === 0) { const t = toChartTime(p.start_time, period); if (!seenT.has(t)) { seenT.add(t); penPts.push({ time: t, value: Number(p.start_price) }); } }
+        const t2 = toChartTime(p.end_time, period);
+        if (!seenT.has(t2)) { seenT.add(t2); penPts.push({ time: t2, value: Number(p.end_price) }); }
+      });
+      penPts.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+      if (penPts.length >= 2) {
+        const pl = mainChart.addLineSeries({ color: "#0f172a", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+        pl.setData(penPts);
+      }
+      const livePen = pens.find((p) => p.live);
+      if (livePen) {
+        const t0 = toChartTime(livePen.start_time, period);
+        const t1 = toChartTime(livePen.end_time, period);
+        if (t0 !== t1) {
+          const ll = mainChart.addLineSeries({ color: "#334155", lineWidth: 1.8, lineStyle: LightweightCharts.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+          ll.setData([{ time: t0, value: Number(livePen.start_price) }, { time: t1, value: Number(livePen.end_price) }]);
+        }
+      }
+    }
+    const centers = chan.centers || [];
+    if (centers.length && typeof candleSeries.attachPrimitive === "function") {
+      try {
+        const prim = new CenterBoxPrimitive(centers.map((z) => ({
+          t1: toChartTime(z.start_time, period), t2: toChartTime(z.end_time, period),
+          zd: Number(z.zd), zg: Number(z.zg),
+          zdLabel: fmtPrice(z.zd, etf), zgLabel: fmtPrice(z.zg, etf), live: Boolean(z.live),
+        })));
+        candleSeries.attachPrimitive(prim);
+        state.boxPrimitive = prim;
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  // ★ 严格稀疏防重叠：合并买卖提示与 K 线大白话形态（间距 >= 6 根，最多保留最近 10 个核心标记！）
+  const candidates = [];
+  if (showMarkers) {
+    (data.decision.chart_markers || []).forEach((m) => {
+      candidates.push({
+        bar_idx: Number(m.bar_idx),
+        time: toChartTime(m.time, period),
+        priority: 2,
+        position: m.action === "SELL" ? "aboveBar" : "belowBar",
+        color: m.action === "BUY" ? "#15803d" : m.action === "SELL" ? "#c2410c" : "#64748b",
+        shape: m.action === "BUY" ? "arrowUp" : m.action === "SELL" ? "arrowDown" : "circle",
+        text: m.label,
+      });
+    });
+  }
+  if (showPatterns) {
+    (kpData.patterns || []).forEach((p) => {
+      // 默认过滤吵闹的十字星/光头光脚不上图
+      if (p.show_on_chart === false) return;
+      candidates.push({
+        bar_idx: Number(p.bar_idx),
+        time: toChartTime(p.time, period),
+        priority: 1,
+        position: p.bias === "bear" ? "aboveBar" : "belowBar",
+        color: p.bias === "bull" ? "#0284c7" : "#9333ea",
+        shape: p.bias === "bull" ? "arrowUp" : "arrowDown",
+        text: p.chart_label || p.short_label,
+      });
+    });
+  }
+
+  // 只看最近 120 根视口范围，倒序贪心挑选间距 >= 6 根且不超过 10 个的标记
+  const minBar = Math.max(0, bars.length - 115);
+  const filtered = candidates
+    .filter((c) => c.bar_idx >= minBar)
+    .sort((a, b) => (b.bar_idx !== a.bar_idx ? b.bar_idx - a.bar_idx : b.priority - a.priority));
+
+  const picked = [];
+  for (const c of filtered) {
+    if (picked.length >= 10) break;
+    if (picked.some((p) => Math.abs(p.bar_idx - c.bar_idx) < 6)) continue;
+    picked.push(c);
+  }
+  picked.sort((a, b) => a.bar_idx - b.bar_idx);
+  if (picked.length) {
+    candleSeries.setMarkers(picked.map(({ time, position, color, shape, text }) => ({ time, position, color, shape, text })));
+  }
+
+  const recentFeed = (data.decision.chart_markers || []).slice(-4).reverse();
+  $("markerFeed").innerHTML = recentFeed.length
+    ? recentFeed.map((m) => `<span class="marker-chip" title="${escapeHtml(m.reason)}"><strong>${escapeHtml(m.label)}</strong> · ${escapeHtml(m.time)} · ¥${fmtPrice(m.price, etf)}</span>`).join("")
+    : '<span class="muted small">当前区间暂无显著买卖提示</span>';
+
+  const macd = ind.macd || { dif: [], dea: [], hist: [] };
+  const histSeries = macdChart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
+  histSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.hist[i] || 0), color: Number(macd.hist[i] || 0) >= 0 ? "rgba(220,38,38,0.72)" : "rgba(22,163,74,0.72)" })));
+  const difSeries = macdChart.addLineSeries({ color: "#2563eb", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+  difSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dif[i] || 0) })));
+  const deaSeries = macdChart.addLineSeries({ color: "#f59e0b", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+  deaSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dea[i] || 0) })));
+
+  if (bars.length > 110) {
+    const range = { from: bars.length - 110, to: bars.length + 3 };
+    mainChart.timeScale().setVisibleLogicalRange(range);
+    macdChart.timeScale().setVisibleLogicalRange(range);
+  } else {
+    mainChart.timeScale().fitContent();
+    macdChart.timeScale().fitContent();
+  }
+
+  mainChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+    if (state.syncingRange || !range) return;
+    state.syncingRange = true; macdChart.timeScale().setVisibleLogicalRange(range); state.syncingRange = false;
+  });
+  macdChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+    if (state.syncingRange || !range) return;
+    state.syncingRange = true; mainChart.timeScale().setVisibleLogicalRange(range); state.syncingRange = false;
+  });
+
+  // 渲染底部解读卡 + 图表内左上角浮动白话气泡
+  renderKlineExplainCard(data, kpData);
+  const floatEl = $("chartHoverFloat");
+  mainChart.subscribeCrosshairMove((param) => {
+    if (!param || !param.time) {
+      floatEl.classList.add("hidden");
+      updateLiveKlineExplain(kpData.latest_explain, etf, true);
+      return;
+    }
+    const hit = barByChartTime.get(param.time);
+    if (!hit) {
+      floatEl.classList.add("hidden");
+      return;
+    }
+    const prevBar = hit.idx > 0 ? bars[hit.idx - 1] : null;
+    const info = explainBarClient(hit.bar, prevBar, etf);
+    const pat = patByChartTime.get(param.time) || null;
+    const sig = sigByChartTime.get(param.time) || null;
+    info.pattern = pat;
+    updateLiveKlineExplain(info, etf, hit.idx === bars.length - 1);
+
+    let extraHtml = "";
+    if (sig) extraHtml += `<div style="margin-top:3px;color:#15803d"><strong>提示「${escapeHtml(sig.label)}」：</strong>${escapeHtml(sig.reason)}</div>`;
+    if (pat) extraHtml += `<div style="margin-top:3px;color:#4338ca"><strong>形态「${escapeHtml(pat.chart_label)}（${escapeHtml(pat.name)}）」：</strong>${escapeHtml(pat.meaning)}</div>`;
+    floatEl.innerHTML = `
+      <div class="hf-title">
+        <span>${escapeHtml(info.time)}</span>
+        <span class="${pctClass(info.pct)}">${escapeHtml(info.kind)} ${fmtPct(info.pct)}</span>
+      </div>
+      <div>${escapeHtml(info.plain_sentence)}</div>
+      ${extraHtml}
+    `;
+    floatEl.classList.remove("hidden");
+  });
+}
+
+function explainBarClient(bar, prevBar, isEtf) {
+  const o = Number(bar.open), c = Number(bar.close), h = Number(bar.high), l = Number(bar.low);
+  const upper = Math.max(0, h - Math.max(o, c));
+  const lower = Math.max(0, Math.min(o, c) - l);
+  const rng = Math.max(h - l, 1e-9);
+  const bp = o > 0 ? (Math.abs(c - o) / o) * 100 : 0;
+  let pct = Number(bar.pct || 0);
+  if (!pct && prevBar && Number(prevBar.close) > 0) pct = ((c - Number(prevBar.close)) / Number(prevBar.close)) * 100;
+  const bigTh = isEtf ? 2.0 : 3.2, midTh = isEtf ? 0.8 : 1.2;
+  let kind = "平盘/十字", tone = "多空打成平手";
+  if (c > o) {
+    if (bp >= bigTh) { kind = "大阳线"; tone = "买方非常强势"; }
+    else if (bp >= midTh) { kind = "中阳线"; tone = "买方明显占优"; }
+    else { kind = "小阳线"; tone = "买方略占上风"; }
+  } else if (c < o) {
+    if (bp >= bigTh) { kind = "大阴线"; tone = "卖方砸盘很猛"; }
+    else if (bp >= midTh) { kind = "中阴线"; tone = "卖方占优"; }
+    else { kind = "小阴线"; tone = "小幅回落"; }
+  }
+  const ur = upper / rng, lr = lower / rng;
+  const uTxt = ur >= 0.35 ? "冲高有明显卖压" : ur <= 0.12 ? "上方抛压较轻" : "上方正常换手";
+  const lTxt = lr >= 0.35 ? "跌下去有资金托住" : lr <= 0.12 ? "下方承接试探少" : "下方有一定缓冲";
+  return { time: String(bar.time), kind, pct: Number(pct.toFixed(2)), open: o, close: c, high: h, low: l, plain_sentence: `${kind}（${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%），${tone}；${uTxt}，${lTxt}。` };
+}
+
+function updateLiveKlineExplain(info, isEtf, isLatest) {
+  const el = $("klineLiveBar");
+  if (!el || !info) return;
+  const pat = info.pattern;
+  const patBadge = pat ? `<span class="tag pat-${escapeHtml(pat.bias)}">白话提示：${escapeHtml(pat.chart_label || pat.short_label)}（${escapeHtml(pat.name)}）</span>` : '<span class="tag tag-neutral">常规 K 线</span>';
+  el.innerHTML = `
+    <div class="kline-live-top">
+      <strong>${isLatest ? "最新一根" : "当前所指"} · ${escapeHtml(info.time)}</strong>
+      <span class="${pctClass(info.pct)}"><strong>${escapeHtml(info.kind)} ${fmtPct(info.pct)}</strong></span>
+      <span class="muted small">开 ${fmtPrice(info.open, isEtf)} / 高 ${fmtPrice(info.high, isEtf)} / 低 ${fmtPrice(info.low, isEtf)} / 收 ${fmtPrice(info.close, isEtf)}</span>
+      ${patBadge}
+    </div>
+    <div>${escapeHtml(info.plain_sentence)}</div>
+    ${pat ? `<div class="small mt-4"><strong>实操提醒：</strong>${escapeHtml(pat.action_tip)}</div>` : ""}
+  `;
+}
+
+function renderKlineExplainCard(data, kpData) {
+  updateLiveKlineExplain(kpData.latest_explain, Boolean(data.is_etf), true);
+  const chipsEl = $("klinePatternChips");
+  const detailEl = $("klinePatternDetail");
+  const recents = kpData.recent_patterns || [];
+  if (!recents.length) {
+    chipsEl.innerHTML = '<span class="muted small">近期暂无显著经典形态。</span>';
+    detailEl.classList.add("hidden");
+    return;
+  }
+  const showDetail = (pat, activeBtn) => {
+    chipsEl.querySelectorAll(".pat-chip").forEach((c) => c.classList.remove("active"));
+    if (activeBtn) activeBtn.classList.add("active");
+    const biasTxt = pat.bias === "bull" ? "偏多参考" : pat.bias === "bear" ? "偏空警示" : "变盘犹豫";
+    detailEl.className = `kline-pat-detail bias-${pat.bias}`;
+    detailEl.innerHTML = `
+      <div class="pat-d-title">${escapeHtml(pat.chart_label || pat.short_label)} · ${escapeHtml(pat.name)} · ${escapeHtml(pat.time)}（${biasTxt}）</div>
+      <div class="pat-d-line"><strong>长啥样：</strong>${escapeHtml(pat.what)}</div>
+      <div class="pat-d-line"><strong>说明啥：</strong>${escapeHtml(pat.meaning)}</div>
+      <div class="pat-d-line"><strong>怎么应对：</strong>${escapeHtml(pat.action_tip)}</div>
+    `;
+  };
+  chipsEl.innerHTML = recents
+    .map((p, idx) => {
+      const icon = p.bias === "bull" ? "🟢" : p.bias === "bear" ? "🟠" : "⚪";
+      return `<button class="pat-chip pat-${escapeHtml(p.bias)}" data-idx="${idx}">${icon} ${escapeHtml(p.chart_label || p.short_label)} · ${escapeHtml(String(p.time).slice(5, 16))}</button>`;
+    })
+    .join("");
+  chipsEl.querySelectorAll(".pat-chip").forEach((btn) => btn.addEventListener("click", () => showDetail(recents[Number(btn.dataset.idx)], btn)));
+  showDetail(recents[0], chipsEl.querySelector(".pat-chip"));
+}
+
+/* ---------- Tab 3: 智能筛选推荐与双维度回测 ---------- */
+async function loadRecommendAll() {
+  loadScreenerAndBacktest();
+  loadTrackedRecommendations();
+}
+
+async function loadScreenerAndBacktest() {
+  $("recBody").innerHTML = '<tr><td colspan="7" class="center muted pad-lg">正在结合新闻与技术指标筛选候选池，约需 2~5 秒…</td></tr>';
+  try {
+    const [scrRes, btRes] = await Promise.all([
+      apiGet(`/api/recommend/screen?style=${state.recStyle}&asset_type=${state.recAsset}`),
+      apiGet(`/api/recommend/backtest?style=${state.recStyle}&asset_type=${state.recAsset}`),
+    ]);
+    renderScreener(scrRes.data);
+    renderBacktest(btRes.data);
+  } catch (err) {
+    $("recBody").innerHTML = `<tr><td colspan="7" class="center price-up pad-lg">筛选失败：${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
+function renderScreener(d) {
+  $("recSourcePill").textContent = `来源：${d.source_label || ""}`;
+  $("recScreenMeta").textContent = `当前风格：${d.style_label} ｜ 共评估 ${d.scanned_count} 只候选 ｜ 更新：${d.generated_at}`;
+
+  const secStrip = $("hotNewsSectorStrip");
+  const secs = d.hot_news_sectors || [];
+  secStrip.innerHTML = secs.length
+    ? `<div class="hot-sector-strip"><strong class="small">今日快讯催化行业：</strong>` +
+      secs.map((s) => `<span class="tag ${s.score > 0 ? "pill-buy" : s.score < 0 ? "pill-forbid" : "tag-neutral"}">${escapeHtml(s.sector)} (${s.score > 0 ? "+" : ""}${s.score})</span>`).join("") +
+      `</div>`
+    : "";
+
+  const tbody = $("recBody");
+  const items = d.items || [];
+  if (!items.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="center muted pad-lg">当前筛选条件下暂无符合标的。</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items
+    .map((it) => {
+      const etf = Boolean(it.is_etf);
+      const sCls = it.score >= 72 ? "score-high" : it.score >= 52 ? "score-mid" : "score-low";
+      return `
+        <tr>
+          <td class="center"><span class="score-badge ${sCls}">${it.score}</span></td>
+          <td><strong>${escapeHtml(it.name)}</strong> <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span><div class="muted small">${escapeHtml(it.code)}</div></td>
+          <td class="num"><strong>¥${fmtPrice(it.last_price, etf)}</strong><div class="small ${pctClass(it.last_pct)}">${fmtPct(it.last_pct)}</div></td>
+          <td><span class="pill ${actionPillClass(it.action)}">${escapeHtml(it.badge)}</span></td>
+          <td class="small" style="max-width:340px">${(it.reasons || []).map((r) => `• ${escapeHtml(r)}`).join("<br/>")}</td>
+          <td class="num small">止 ¥${fmtPrice(it.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(it.target_price, etf)}</div></td>
+          <td class="center">
+            <button class="btn btn-secondary btn-sm btn-rec-view" data-code="${escapeHtml(it.code)}">看盘</button>
+            <button class="btn btn-primary btn-sm btn-rec-track" data-idx="${items.indexOf(it)}">📌 跟踪</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".btn-rec-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+  tbody.querySelectorAll(".btn-rec-track").forEach((b) => {
+    b.addEventListener("click", () => {
+      const it = items[Number(b.dataset.idx)];
+      trackRecommendation({
+        code: it.code, name: it.name, is_etf: it.is_etf,
+        style: state.recStyle, source: state.recStyle === "news" ? "news_driven" : "screener",
+        entry_price: it.last_price, stop_loss: it.stop_loss, target_price: it.target_price,
+        reason: (it.reasons || []).join("；"), news_summary: it.news_summary || "",
+      });
+    });
+  });
+}
+
+function renderBacktest(bt) {
+  $("btSourcePill").textContent = bt.source_label || "";
+  $("btTrades").textContent = `${bt.trade_count} 笔`;
+  $("btSample").textContent = `抽样 ${bt.sample_count} 只代表标的`;
+  $("btWinRate").textContent = bt.trade_count ? `${bt.win_rate.toFixed(1)}%` : "--";
+  $("btAvgRet").textContent = bt.trade_count ? fmtPct(bt.avg_return_pct) : "--";
+  $("btAvgRet").className = "kpi-val " + pctClass(bt.avg_return_pct);
+  $("btTotalRet").textContent = `${fmtPct(bt.total_return_pct)} / ${fmtPct(bt.hs300_return_pct)}`;
+  $("btExcess").textContent = `超额收益：${fmtPct(bt.excess_return_pct)}`;
+  $("btMaxDD").textContent = `-${Number(bt.max_drawdown_pct || 0).toFixed(2)}%`;
+
+  const tbody = $("btTradesBody");
+  const trades = bt.recent_trades || [];
+  tbody.innerHTML = trades.length
+    ? trades.map((t) => `
+        <tr>
+          <td><strong>${escapeHtml(t.name)}</strong> <span class="muted small">${escapeHtml(t.code)}</span></td>
+          <td class="small">${escapeHtml(t.entry_date)}</td>
+          <td class="small">${escapeHtml(t.exit_date)}</td>
+          <td class="num small">${fmtPrice(t.entry_price, t.is_etf)} → ${fmtPrice(t.exit_price, t.is_etf)}</td>
+          <td class="num ${pctClass(t.net_return_pct)}"><strong>${fmtPct(t.net_return_pct)}</strong></td>
+          <td class="small">${escapeHtml(t.exit_reason)}</td>
+        </tr>
+      `).join("")
+    : '<tr><td colspan="6" class="center muted">该周期内暂无符合入场条件的回测成交。</td></tr>';
+}
+
+async function loadTrackedRecommendations() {
+  try {
+    const res = await apiGet("/api/recommend/tracked");
+    const d = res.data || {};
+    const sum = d.summary || {};
+    $("trackedMeta").textContent = `来源：${d.source_label || ""}`;
+    const srcParts = Object.entries(sum.by_source || {}).map(([k, v]) => `${k}：${v.count}笔 / 胜率 ${v.win_rate}% / 均 ${fmtPct(v.avg_return_pct)}`);
+    $("trackedSummaryBar").innerHTML = sum.total
+      ? `<strong>共跟踪 ${sum.total} 条</strong> ｜ 胜率 <strong>${sum.win_rate}%</strong> ｜ 平均净收益 <strong class="${pctClass(sum.avg_net_return_pct)}">${fmtPct(sum.avg_net_return_pct)}</strong> ｜ 对比沪深300 <strong class="${pctClass(sum.avg_excess_pct)}">${fmtPct(sum.avg_excess_pct)}</strong>${srcParts.length ? ` ｜ ${escapeHtml(srcParts.join("；"))}` : ""}`
+      : "暂无跟踪记录。点上方推荐列表或快讯里关联股票的「📌 跟踪」，以后就能自动看它到底有没有帮你赚到钱！";
+
+    const tbody = $("trackedBody");
+    const items = d.items || [];
+    tbody.innerHTML = items.length
+      ? items.map((r) => `
+          <tr>
+            <td class="small">${escapeHtml(r.trade_date)}</td>
+            <td><strong>${escapeHtml(r.name)}</strong> <span class="muted small">${escapeHtml(r.code)}</span></td>
+            <td class="small">${escapeHtml(r.source)} · ${escapeHtml(r.style)}</td>
+            <td class="num small">${fmtPrice(r.entry_price, r.is_etf)} → <strong>${fmtPrice(r.current_price, r.is_etf)}</strong></td>
+            <td class="num ${pctClass(r.net_return_pct)}"><strong>${fmtPct(r.net_return_pct)}</strong></td>
+            <td class="num ${pctClass(r.excess_pct)}">${fmtPct(r.excess_pct)}</td>
+            <td><span class="tag tag-neutral">${escapeHtml(r.status_label)}</span></td>
+            <td class="small" style="max-width:260px">${escapeHtml(r.reason)}</td>
+            <td class="center">
+              <button class="btn btn-secondary btn-sm btn-trk-view" data-code="${escapeHtml(r.code)}">看盘</button>
+              <button class="btn btn-ghost btn-sm btn-trk-del" data-id="${r.id}">删</button>
+            </td>
+          </tr>
+        `).join("")
+      : '<tr><td colspan="9" class="center muted pad-lg">还没有加入跟踪的推荐票。</td></tr>';
+
+    tbody.querySelectorAll(".btn-trk-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+    tbody.querySelectorAll(".btn-trk-del").forEach((b) => b.addEventListener("click", async () => {
+      await apiDelete(`/api/recommend/track/${b.dataset.id}`);
+      loadTrackedRecommendations();
+    }));
+  } catch (err) {
+    showToast("加载跟踪台账失败：" + err.message, "error");
+  }
+}
+
+/* ---------- Tab 4: 休市复盘与新闻拆解 ---------- */
+async function loadDailyReview(forceRefresh = false) {
+  try {
+    const res = await apiGet(`/api/review/daily${forceRefresh ? "?refresh=1" : ""}`);
+    renderDailyReview(res.data);
+  } catch (err) {
+    showToast("加载休市复盘失败：" + err.message, "error");
+  }
+}
+
+function renderDailyReview(d) {
+  const ov = d.overview || {};
+  $("indicesGrid").innerHTML = (ov.indices || []).map((idx) => `
+    <div class="card index-card">
+      <div class="index-name">${escapeHtml(idx.name)} (${escapeHtml(idx.code)})</div>
+      <div class="index-val ${pctClass(idx.pct)}">${Number(idx.price || 0).toFixed(2)}</div>
+      <div class="index-pct ${pctClass(idx.pct)}">${fmtPct(idx.pct)} (${idx.chg >= 0 ? "+" : ""}${Number(idx.chg || 0).toFixed(2)})</div>
+    </div>
+  `).join("");
+
+  const br = ov.breadth || {};
+  const score = Number(br.temp_score || 0);
+  $("tempLabel").textContent = br.temp_label || "--";
+  $("tempLabel").className = "pill " + (score >= 68 ? "pill-forbid" : score >= 45 ? "pill-wait" : "pill-buy");
+  $("tempScoreText").textContent = `（${score} / 100 分）`;
+  $("breadthCounts").innerHTML = `上涨 <strong class="price-up">${br.up || 0}</strong> 家 ｜ 平盘 ${br.flat || 0} ｜ 下跌 <strong class="price-down">${br.down || 0}</strong> 家`;
+  $("tempBarFill").style.width = `${Math.max(4, Math.min(100, score))}%`;
+  $("tempTip").textContent = br.temp_tip || "";
+
+  const renderSectors = (id, arr) => {
+    $(id).innerHTML = (arr && arr.length)
+      ? arr.map((s) => `<tr><td><strong>${escapeHtml(s.name)}</strong></td><td class="num ${pctClass(s.pct)}">${fmtPct(s.pct)}</td><td class="small">${escapeHtml(s.leader_name)} <span class="muted">${escapeHtml(s.leader_code)}</span></td></tr>`).join("")
+      : '<tr><td colspan="3" class="center muted">暂无数据</td></tr>';
+  };
+  renderSectors("topSectorsBody", ov.top_sectors);
+  renderSectors("worstSectorsBody", ov.worst_sectors);
+
+  const lists = d.lists || {};
+  const renderRevItems = (id, arr, emptyTxt) => {
+    const el = $(id);
+    el.innerHTML = (arr && arr.length)
+      ? arr.map((it) => `<div class="rev-item" data-code="${escapeHtml(it.code)}"><div><strong>${escapeHtml(it.name)}</strong> <span class="muted small">${escapeHtml(it.code)}</span> <span class="${pctClass(it.last_pct)} small">${fmtPct(it.last_pct)}</span></div><div class="muted small">${escapeHtml(it.headline)}</div></div>`).join("")
+      : `<div class="muted small">${emptyTxt}</div>`;
+    el.querySelectorAll(".rev-item").forEach((r) => r.addEventListener("click", () => { state.currentCode = r.dataset.code; switchTab("chart"); }));
+  };
+  renderRevItems("revFocusBuy", lists.focus_buy, "今天没有完全过 3 关的绿灯票，明天继续耐心等。");
+  renderRevItems("revForbid", lists.forbid_list, "暂无触发红灯禁入的标的。");
+
+  const holds = lists.holding_alerts || [];
+  $("revHoldings").innerHTML = holds.length
+    ? holds.map((h) => `<div class="rev-item" data-code="${escapeHtml(h.code)}"><div><strong>${escapeHtml(h.name)}</strong> <span class="small ${pctClass(h.net_pnl)}">${fmtSignedMoney(h.net_pnl)} (${fmtPct(h.net_pnl_pct)})</span></div><div class="muted small">${escapeHtml(h.tip)}</div></div>`).join("")
+    : '<div class="muted small">当前没有模拟持仓。</div>';
+  $("revHoldings").querySelectorAll(".rev-item").forEach((r) => r.addEventListener("click", () => { state.currentCode = r.dataset.code; switchTab("chart"); }));
+
+  const dt = d.diary_today || {};
+  $("diaryDateTag").textContent = d.review_date || "--";
+  $("diaryNoChase").checked = Boolean(dt.no_chase);
+  $("diaryNoDip").checked = Boolean(dt.no_dip);
+  $("diaryFocus").value = dt.focus_codes || "";
+  $("diaryNote").value = dt.note || "";
+  renderDiaryHistory(d.diary_history || []);
+
+  state.marketNews = d.news || [];
+  renderMarketNews();
+}
+
+function renderDiaryHistory(history) {
+  $("diaryHistory").innerHTML = history.length
+    ? history.map((r) => `<div class="diary-row"><div><strong>${escapeHtml(r.review_date)}</strong> · 不追高 ${r.no_chase ? "✅" : "❌"} · 不抄底 ${r.no_dip ? "✅" : "❌"}</div>${r.focus_codes ? `<div class="small">明日重点：${escapeHtml(r.focus_codes)}</div>` : ""}${r.note ? `<div class="muted small">${escapeHtml(r.note)}</div>` : ""}</div>`).join("")
+    : '<div class="muted small">还没有保存过复盘日记。</div>';
+}
+
+function renderMarketNews() {
+  const el = $("marketNewsList");
+  const filter = state.newsFilter;
+  const rows = state.marketNews.filter((n) => {
+    if (filter === "all") return true;
+    if (filter === "has_impact") return (n.impacts || []).length > 0;
+    return n.sentiment === filter;
+  });
+  if (!rows.length) {
+    el.innerHTML = '<div class="muted small">该筛选下暂无快讯。</div>';
+    return;
+  }
+  el.innerHTML = rows
+    .map((n, idx) => {
+      const impHtml = (n.impacts || []).map((imp) => {
+        const dirCls = imp.direction === "利好" ? "pill-buy" : imp.direction === "利空" ? "pill-forbid" : "tag-neutral";
+        const candsHtml = (imp.candidates || []).map((c) => `
+          <span class="cand-chip">
+            <strong>${escapeHtml(c.name)}</strong><span class="muted">${escapeHtml(c.code)}</span>
+            <button class="btn-news-view" data-code="${escapeHtml(c.code)}" title="看盘">看</button>
+            <button class="btn-news-track" data-code="${escapeHtml(c.code)}" data-name="${escapeHtml(c.name)}" data-etf="${c.is_etf ? 1 : 0}" data-sector="${escapeHtml(imp.sector)}" data-why="${escapeHtml(imp.why)}" data-title="${escapeHtml(n.title)}" title="加入推荐跟踪">📌</button>
+          </span>
+        `).join("");
+        return `
+          <div class="news-impact-box">
+            <div class="impact-line"><span class="tag ${dirCls}">${escapeHtml(imp.direction)} · ${escapeHtml(imp.sector)}</span><span class="muted">${escapeHtml(imp.why)}</span></div>
+            <div class="impact-cands">${candsHtml}</div>
+          </div>
+        `;
+      }).join("");
+      return `
+        <div class="fastnews-item ${n.sentiment}">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+            <div class="fastnews-title">${escapeHtml(n.title)}</div>
+            <button class="btn btn-ai btn-sm btn-ai-news" data-idx="${idx}" style="padding:2px 8px;font-size:11px">🤖 深挖</button>
+          </div>
+          <div class="fastnews-summary">${escapeHtml(n.summary)}</div>
+          <div class="news-meta">
+            <span class="sent-tag sent-${n.sentiment}">${escapeHtml(n.sentiment_label)}</span>
+            ${(n.topics || []).map((t) => `<span class="tag tag-neutral">${escapeHtml(t)}</span>`).join("")}
+            <span>${escapeHtml((n.time || "").slice(5, 16))}</span>
+            <span class="muted">东方财富7×24电报</span>
+          </div>
+          ${impHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  el.querySelectorAll(".btn-news-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+  el.querySelectorAll(".btn-news-track").forEach((b) => b.addEventListener("click", () => {
+    trackRecommendation({
+      code: b.dataset.code, name: b.dataset.name, is_etf: b.dataset.etf === "1",
+      style: "news", source: "news_fast",
+      reason: `快讯${b.dataset.sector}：${b.dataset.why}`, news_summary: b.dataset.title,
+    });
+  }));
+  el.querySelectorAll(".btn-ai-news").forEach((b) => b.addEventListener("click", async () => {
+    const n = rows[Number(b.dataset.idx)];
+    $("aiNewsTitle").textContent = n.title;
+    $("aiNewsBody").textContent = "🤖 正在请大模型拆解产业链与关联标的，请稍候…";
+    $("aiNewsModal").classList.remove("hidden");
+    const res = await apiPost("/api/llm/analyze-news", { title: n.title, summary: n.summary });
+    if (res.ok) {
+      $("aiNewsBody").textContent = res.content;
+    } else {
+      $("aiNewsBody").textContent = "❌ " + (res.error || "调用失败");
+      if (res.need_config) showToast("请先点击右上角「⚙ AI配置」填入 API Key", "error");
+    }
+  }));
+}
+
+/* ---------- Tab 5: 模拟账本 ---------- */
+async function loadBrokerState() {
+  try {
+    const res = await apiGet("/api/broker/state");
+    state.brokerState = res.data;
+    applyEmergencyUI(res.data.risk_config);
+    renderBrokerState(res.data);
+  } catch (err) { showToast("加载账本失败：" + err.message, "error"); }
+}
+
+function renderBrokerState(bs) {
+  const acc = bs.account, st = bs.review_stats, cfg = bs.risk_config;
+  $("ledgerSimDate").textContent = acc.sim_date;
+  $("kpiEquity").textContent = fmtMoney(acc.total_equity);
+  $("kpiCash").textContent = `可用现金：${fmtMoney(acc.cash)}`;
+  $("kpiTotalPnl").textContent = `${fmtSignedMoney(acc.total_pnl)} (${fmtPct(acc.total_pnl_pct)})`;
+  $("kpiTotalPnl").className = "kpi-val " + pctClass(acc.total_pnl);
+  $("kpiDailyPnl").textContent = `今日已实现：${fmtSignedMoney(acc.daily_realized_pnl)}`;
+  $("kpiWinRate").textContent = st.total_trades ? `${st.win_rate.toFixed(1)}%` : "--";
+  $("kpiTradeCount").textContent = `共 ${st.total_trades} 笔平仓（胜 ${st.win_count} / 负 ${st.loss_count}）`;
+  $("kpiAvgCompare").textContent = st.total_trades ? `+¥${st.avg_win.toFixed(0)} / -¥${st.avg_loss.toFixed(0)}` : "--";
+  $("kpiPlRatio").textContent = `盈亏比：${st.total_trades ? st.pl_ratio.toFixed(2) : "--"}`;
+  $("kpiDiscipline").textContent = `${st.discipline_rate.toFixed(1)}%`;
+
+  const positions = bs.positions || [];
+  $("positionsBody").innerHTML = positions.length
+    ? positions.map((p) => {
+        const etf = Boolean(p.is_etf);
+        const statusBadge = p.hit_stop ? '<span class="pill pill-forbid">破止损·快走</span>' : p.take_profit_ready ? '<span class="pill pill-buy">盈利可落袋</span>' : p.avail_qty <= 0 ? '<span class="pill pill-wait">T+1 锁仓</span>' : '<span class="pill pill-wait">持有观察</span>';
+        return `
+          <tr>
+            <td><strong>${escapeHtml(p.name)}</strong><div class="muted small">${escapeHtml(p.code)} ${etf ? "· ETF" : ""}</div></td>
+            <td class="num">${p.qty} / <strong>${p.avail_qty}</strong></td>
+            <td class="num">¥${fmtPrice(p.avg_cost, etf)}</td>
+            <td class="num">¥${fmtPrice(p.last_price, etf)}</td>
+            <td class="num ${pctClass(p.net_pnl)}"><strong>${fmtSignedMoney(p.net_pnl)}</strong><div class="small">${fmtPct(p.net_pnl_pct)}</div></td>
+            <td class="num">¥${fmtPrice(p.stop_loss, etf)} / ¥${fmtPrice(p.breakeven_price, etf)}</td>
+            <td>${statusBadge}</td>
+            <td class="center"><button class="btn btn-secondary btn-sm btn-pos-view" data-code="${escapeHtml(p.code)}">看图</button> <button class="btn btn-profit btn-sm btn-pos-sell ${p.net_pnl > 0 ? "is-green" : ""}" data-code="${escapeHtml(p.code)}" data-name="${escapeHtml(p.name)}" data-etf="${etf ? 1 : 0}" data-qty="${p.avail_qty}" data-price="${p.last_price}" ${p.avail_qty <= 0 ? "disabled" : ""}>${p.net_pnl > 0 ? "一键落袋" : "卖出"}</button></td>
+          </tr>
+        `;
+      }).join("")
+    : '<tr><td colspan="8" class="center muted pad-lg">暂无持仓。</td></tr>';
+
+  $("positionsBody").querySelectorAll(".btn-pos-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+  $("positionsBody").querySelectorAll(".btn-pos-sell").forEach((b) => b.addEventListener("click", async () => {
+    const res = await apiPost("/api/broker/order", { code: b.dataset.code, name: b.dataset.name, is_etf: b.dataset.etf === "1", side: "SELL", qty: Number(b.dataset.qty), price: Number(b.dataset.price), reason: "模拟账本一键落袋/卖出" });
+    showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
+    if (res.ok) loadBrokerState();
+  }));
+
+  const orders = bs.orders || [];
+  $("ordersBody").innerHTML = orders.length
+    ? orders.map((o) => `
+        <tr>
+          <td class="small">${escapeHtml(o.created_at)}<div class="muted">${escapeHtml(o.sim_date)}</div></td>
+          <td><strong>${escapeHtml(o.name)}</strong> <span class="muted small">${escapeHtml(o.code)}</span></td>
+          <td>${o.side === "BUY" ? '<span class="pill pill-buy">买入</span>' : '<span class="pill pill-sell">卖出</span>'}</td>
+          <td class="num">${o.qty}</td>
+          <td class="num">¥${Number(o.price).toFixed(3)}</td>
+          <td class="num">¥${Number(o.fee).toFixed(2)}</td>
+          <td class="num">${o.net_pnl == null ? "--" : `<span class="${pctClass(o.net_pnl)}">${fmtSignedMoney(o.net_pnl)} (${fmtPct(o.net_pnl_pct)})</span>`}</td>
+          <td class="small">${o.source === "autopilot" ? "自动巡检" : "手动"} · ${o.discipline_ok ? "守纪" : "违规"}</td>
+          <td class="small">${escapeHtml(o.reason)}</td>
+        </tr>
+      `).join("")
+    : '<tr><td colspan="9" class="center muted pad-lg">暂无成交记录。</td></tr>';
+
+  $("cfgMaxPosPct").value = Math.round(Number(cfg.max_single_pos_pct || 0.2) * 100);
+  $("cfgMaxOrderYuan").value = Number(cfg.max_single_order_yuan || 20000);
+  $("cfgMaxDailyLoss").value = Number((Number(cfg.max_daily_loss_pct || 0.02) * 100).toFixed(1));
+  $("cfgCooldown").value = Number(cfg.duplicate_cooldown_sec || 60);
+  $("cfgDefaultSL").value = Number(cfg.default_stop_loss_pct || 3.0);
+  $("cfgMinTP").value = Number(cfg.min_take_profit_pct || 1.0);
+  $("cfgEnforceGate").checked = Boolean(cfg.enforce_gate);
+  $("cfgQmtUrl").value = cfg.qmt_bridge_url || "";
+  $("cfgQmtToken").value = cfg.qmt_bridge_token || "";
+}
+
+/* ---------- 大模型配置与提示词弹窗 ---------- */
+async function openLlmModal() {
+  try {
+    const res = await apiGet("/api/llm/config");
+    state.llmConfig = res.data;
+    const cfg = res.data;
+    const sel = $("llmProvider");
+    sel.innerHTML = (cfg.presets || []).map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("");
+    sel.value = cfg.provider || "deepseek";
+    $("llmBaseUrl").value = cfg.base_url || "";
+    $("llmModel").value = cfg.model || "";
+    $("llmApiKey").value = "";
+    $("llmApiKey").placeholder = cfg.has_api_key ? `已保存密钥：${cfg.api_key_masked}（留空保持不变）` : "粘贴你的 API Key（Ollama 本地免填）";
+    $("llmTestStatus").textContent = cfg.has_api_key ? "当前已配置密钥" : "尚未配置 API Key";
+
+    const pTabs = $("promptTabs");
+    const metas = cfg.prompt_meta || [];
+    pTabs.innerHTML = metas.map((m) => `<button class="chip ${m.key === state.activePromptKey ? "active" : ""}" data-pkey="${escapeHtml(m.key)}">${escapeHtml(m.title)}</button>`).join("");
+    const loadPromptTab = (key) => {
+      state.activePromptKey = key;
+      pTabs.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.pkey === key));
+      const meta = metas.find((m) => m.key === key);
+      $("promptDesc").textContent = meta ? meta.desc : "";
+      $("promptEditor").value = (cfg.prompts || {})[key] || "";
+    };
+    pTabs.querySelectorAll(".chip").forEach((c) => {
+      c.addEventListener("click", () => {
+        // 先暂存当前编辑内容
+        state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
+        loadPromptTab(c.dataset.pkey);
+      });
+    });
+    loadPromptTab(state.activePromptKey);
+    $("llmModal").classList.remove("hidden");
+  } catch (err) {
+    showToast("加载 AI 配置失败：" + err.message, "error");
+  }
+}
+
+/* ---------- 学习词典弹窗 ---------- */
+async function openGlossary(highlightKey = "") {
+  if (!state.glossary.length) {
+    const res = await apiGet("/api/glossary");
+    state.glossary = res.items || [];
+  }
+  const body = $("glossaryBody");
+  body.innerHTML = state.glossary
+    .map((g) => `<div class="glossary-item ${g.key === highlightKey ? "highlight" : ""}" data-key="${escapeHtml(g.key)}"><div class="glossary-term">${escapeHtml(g.term)}</div><div class="glossary-line"><strong>是什么：</strong>${escapeHtml(g.short)}</div><div class="glossary-line"><strong>怎么用：</strong>${escapeHtml(g.usage)}</div><div class="glossary-line muted"><strong>避坑提醒：</strong>${escapeHtml(g.pitfall)}</div></div>`)
+    .join("");
+  $("glossaryModal").classList.remove("hidden");
+  if (highlightKey) {
+    const t = body.querySelector(`[data-key="${highlightKey}"]`);
+    if (t) t.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+/* ---------- 事件绑定 ---------- */
+function bindEvents() {
+  document.querySelectorAll(".tab-btn").forEach((btn) => btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+  $("btnRefreshWatchlist").addEventListener("click", () => loadWatchlist(true));
+  $("btnResetDefaults").addEventListener("click", async () => {
+    const r = await apiPost("/api/watchlist/reset-defaults", {});
+    if (r.ok) { showToast(r.message, "ok"); loadWatchlist(false); }
+  });
+
+  document.querySelectorAll("#hotModeGroup .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.querySelectorAll("#hotModeGroup .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      loadHotStocks(chip.dataset.mode, false);
+    });
+  });
+  $("btnRefreshHot").addEventListener("click", () => loadHotStocks(state.hotMode, true));
+
+  $("btnRefreshChart").addEventListener("click", () => loadChartView(state.currentCode, state.currentPeriod, true));
+  document.querySelectorAll("#periodGroup .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.querySelectorAll("#periodGroup .chip").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.currentPeriod = chip.dataset.period;
+      loadChartView(state.currentCode, state.currentPeriod, false);
+    });
+  });
+  ["chkMA", "chkChan", "chkMarkers", "chkPatterns"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      if (state.currentPeriod !== "intraday" && state.currentAnalysis) renderKlineCharts(state.currentAnalysis);
+    });
+  });
+  $("btnKlineHelp").addEventListener("click", () => openGlossary("kline_basic"));
+  $("buyQty").addEventListener("input", updateOrderEstimate);
+
+  // AI 诊断单股
+  $("btnAiDiagnose").addEventListener("click", async () => {
+    const box = $("aiDiagBox");
+    box.classList.remove("hidden");
+    box.textContent = "🤖 正在请大模型体检当前标的，请稍候…";
+    const res = await apiPost(`/api/llm/diagnose/${state.currentCode}`, {});
+    if (res.ok) box.textContent = res.content;
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+  });
+
+  // Tab 3 筛选推荐与回测
+  document.querySelectorAll("#recStyleGroup .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    state.recStyle = c.dataset.style;
+    loadScreenerAndBacktest();
+  }));
+  document.querySelectorAll("#recAssetGroup .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#recAssetGroup .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    state.recAsset = c.dataset.asset;
+    loadScreenerAndBacktest();
+  }));
+  $("btnRunScreen").addEventListener("click", () => loadScreenerAndBacktest());
+  $("btnRefreshTracked").addEventListener("click", () => loadTrackedRecommendations());
+  $("btnAiPick").addEventListener("click", async () => {
+    const box = $("aiPickBox");
+    box.classList.remove("hidden");
+    box.textContent = "🤖 正在请大模型结合今日快讯与技术指标精选，请稍候…";
+    const res = await apiPost("/api/llm/pick", { style: state.recStyle, asset_type: state.recAsset });
+    if (res.ok) box.textContent = res.content;
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+  });
+
+  // Tab 4 复盘与新闻
+  $("btnRefreshReview").addEventListener("click", () => loadDailyReview(true));
+  $("btnAiReview").addEventListener("click", async () => {
+    const box = $("aiReviewBox");
+    box.classList.remove("hidden");
+    box.textContent = "🤖 正在生成今日休市 AI 复盘总结，请稍候…";
+    const res = await apiPost("/api/llm/review", {});
+    if (res.ok) box.textContent = res.content;
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+  });
+  document.querySelectorAll("#newsFilterGroup .chip").forEach((chip) => chip.addEventListener("click", () => {
+    document.querySelectorAll("#newsFilterGroup .chip").forEach((c) => c.classList.remove("active"));
+    chip.classList.add("active");
+    state.newsFilter = chip.dataset.filter;
+    renderMarketNews();
+  }));
+  $("btnSaveDiary").addEventListener("click", async () => {
+    const res = await apiPost("/api/review/diary", {
+      review_date: $("diaryDateTag").textContent,
+      no_chase: $("diaryNoChase").checked, no_dip: $("diaryNoDip").checked,
+      focus_codes: $("diaryFocus").value.trim(), note: $("diaryNote").value.trim(),
+    });
+    if (res.ok) { showToast(res.message, "ok"); renderDiaryHistory(res.history || []); }
+  });
+
+  // 下单 / 持仓 / 急停 / 账本
+  $("btnEmergency").addEventListener("click", async () => {
+    const res = await apiPost("/api/risk/emergency-stop", {});
+    if (res.ok) {
+      applyEmergencyUI(res.risk_config);
+      showToast(res.message, res.risk_config.emergency_stop ? "error" : "ok");
+      if (state.activeTab === "chart") loadChartView(state.currentCode, state.currentPeriod, false);
+    }
+  });
+  $("btnBuySubmit").addEventListener("click", async () => {
+    const data = state.currentAnalysis; if (!data) return;
+    const res = await apiPost("/api/broker/order", {
+      code: data.code, name: data.name, is_etf: data.is_etf, side: "BUY",
+      qty: Math.floor(Number($("buyQty").value || 0)), price: data.decision.last_price,
+      stop_loss: Number($("buyStopLoss").value || 0),
+      signal_type: (data.decision.plan && data.decision.plan.signal_type) || "manual",
+      reason: data.decision.headline,
+    });
+    showToast(res.ok ? res.message : (res.error || "下单失败"), res.ok ? "ok" : "error");
+    if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
+  });
+  $("btnSellAll").addEventListener("click", async () => {
+    const data = state.currentAnalysis, pm = data && data.decision.position_metrics;
+    if (!pm || pm.avail_qty <= 0) return;
+    const res = await apiPost("/api/broker/order", { code: data.code, name: data.name, is_etf: data.is_etf, side: "SELL", qty: pm.avail_qty, price: data.decision.last_price, reason: pm.net_pnl > 0 ? "一键落袋为安" : "纪律卖出/止损" });
+    showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
+    if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
+  });
+  $("btnSellHalf").addEventListener("click", async () => {
+    const data = state.currentAnalysis, pm = data && data.decision.position_metrics;
+    const half = pm ? Math.floor(pm.avail_qty / 200) * 100 : 0;
+    if (half < 100) { showToast("可卖不足 200 股", "error"); return; }
+    const res = await apiPost("/api/broker/order", { code: data.code, name: data.name, is_etf: data.is_etf, side: "SELL", qty: half, price: data.decision.last_price, reason: "卖一半落袋锁利" });
+    showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
+    if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
+  });
+  $("btnRaiseBE").addEventListener("click", async () => {
+    const data = state.currentAnalysis; if (!data) return;
+    const res = await apiPost("/api/broker/raise-breakeven", { code: data.code, price: data.decision.last_price });
+    showToast(res.ok ? res.message : (res.error || "操作失败"), res.ok ? "ok" : "error");
+    if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
+  });
+  $("btnNextDay").addEventListener("click", async () => { const r = await apiPost("/api/broker/next-day", {}); if (r.ok) { showToast(r.message, "ok"); loadBrokerState(); } });
+  $("btnResetAccount").addEventListener("click", async () => {
+    if (!confirm("确定重置模拟盘回 100,000.00 元？")) return;
+    const r = await apiPost("/api/broker/reset", {}); if (r.ok) { showToast(r.message, "ok"); loadBrokerState(); }
+  });
+  $("btnRunAutopilot").addEventListener("click", async () => {
+    $("autopilotStatus").textContent = "巡检中…";
+    const res = await apiPost("/api/autopilot/run", {});
+    $("autopilotStatus").textContent = res.ran_at ? `上次运行：${res.ran_at}` : "";
+    $("autopilotLog").innerHTML = `<div class="small"><strong>${escapeHtml(res.message || "")}</strong></div>` + (res.actions || []).map((a) => `<div class="ap-row"><span class="ap-tag ap-${escapeHtml(a.event)}">${escapeHtml(a.event)}</span><span><strong>${escapeHtml(a.name)} (${escapeHtml(a.code)})</strong>：${escapeHtml(a.detail)}</span></div>`).join("");
+    showToast(res.message, res.ok ? "ok" : "error");
+    loadBrokerState();
+  });
+  $("btnSaveRisk").addEventListener("click", async () => {
+    const res = await apiPost("/api/risk/config", {
+      max_single_pos_pct: Number($("cfgMaxPosPct").value || 20) / 100,
+      max_single_order_yuan: Number($("cfgMaxOrderYuan").value || 20000),
+      max_daily_loss_pct: Number($("cfgMaxDailyLoss").value || 2) / 100,
+      duplicate_cooldown_sec: Number($("cfgCooldown").value || 60),
+      default_stop_loss_pct: Number($("cfgDefaultSL").value || 3),
+      min_take_profit_pct: Number($("cfgMinTP").value || 1),
+      enforce_gate: $("cfgEnforceGate").checked,
+      qmt_bridge_url: $("cfgQmtUrl").value.trim(),
+      qmt_bridge_token: $("cfgQmtToken").value.trim(),
+    });
+    if (res.ok) { applyEmergencyUI(res.risk_config); showToast(res.message, "ok"); }
+  });
+  $("btnTestQmt").addEventListener("click", async () => {
+    await apiPost("/api/risk/config", { qmt_bridge_url: $("cfgQmtUrl").value.trim(), qmt_bridge_token: $("cfgQmtToken").value.trim() });
+    const res = await apiPost("/api/broker/qmt-test", {});
+    $("qmtTestMsg").textContent = res.message || "";
+    $("qmtTestMsg").className = "small " + (res.ok ? "price-down" : "price-up");
+  });
+
+  // 大模型配置弹窗事件
+  $("btnLlmConfig").addEventListener("click", openLlmModal);
+  $("btnCloseLlm").addEventListener("click", () => $("llmModal").classList.add("hidden"));
+  $("llmModal").querySelector(".modal-backdrop").addEventListener("click", () => $("llmModal").classList.add("hidden"));
+  $("llmProvider").addEventListener("change", () => {
+    const pid = $("llmProvider").value;
+    const preset = ((state.llmConfig && state.llmConfig.presets) || []).find((p) => p.id === pid);
+    if (preset && preset.id !== "custom") {
+      $("llmBaseUrl").value = preset.base_url;
+      $("llmModel").value = preset.model;
+    }
+  });
+  $("btnSaveLlm").addEventListener("click", async () => {
+    if (state.llmConfig) state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
+    const res = await apiPost("/api/llm/config", {
+      provider: $("llmProvider").value,
+      base_url: $("llmBaseUrl").value.trim(),
+      model: $("llmModel").value.trim(),
+      api_key: $("llmApiKey").value.trim(),
+      prompts: (state.llmConfig && state.llmConfig.prompts) || {},
+    });
+    if (res.ok) {
+      state.llmConfig = res.data;
+      $("llmApiKey").value = "";
+      $("llmApiKey").placeholder = res.data.has_api_key ? `已保存密钥：${res.data.api_key_masked}（留空保持不变）` : "粘贴你的 API Key";
+      showToast(res.message, "ok");
+    }
+  });
+  $("btnResetPrompts").addEventListener("click", async () => {
+    const res = await apiPost("/api/llm/config", { reset_prompts: true });
+    if (res.ok) {
+      state.llmConfig = res.data;
+      $("promptEditor").value = (res.data.prompts || {})[state.activePromptKey] || "";
+      showToast("已恢复全部默认提示词", "ok");
+    }
+  });
+  $("btnTestLlm").addEventListener("click", async () => {
+    // 先保存再测
+    if (state.llmConfig) state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
+    await apiPost("/api/llm/config", {
+      provider: $("llmProvider").value, base_url: $("llmBaseUrl").value.trim(),
+      model: $("llmModel").value.trim(), api_key: $("llmApiKey").value.trim(),
+    });
+    $("llmTestStatus").textContent = "正在测试连接…";
+    const res = await apiPost("/api/llm/test", {});
+    $("llmTestStatus").textContent = res.ok ? res.message : ("❌ " + (res.error || "连接失败"));
+    $("llmTestStatus").className = "small " + (res.ok ? "price-down" : "price-up");
+  });
+
+  // 其他弹窗
+  $("btnGlossary").addEventListener("click", () => openGlossary());
+  $("btnCloseGlossary").addEventListener("click", () => $("glossaryModal").classList.add("hidden"));
+  $("glossaryModal").querySelector(".modal-backdrop").addEventListener("click", () => $("glossaryModal").classList.add("hidden"));
+  $("btnCloseAiNews").addEventListener("click", () => $("aiNewsModal").classList.add("hidden"));
+  $("aiNewsModal").querySelector(".modal-backdrop").addEventListener("click", () => $("aiNewsModal").classList.add("hidden"));
+
+  window.addEventListener("resize", () => {
+    if (state.mainChart && $("mainChart").clientWidth > 0) state.mainChart.applyOptions({ width: $("mainChart").clientWidth });
+    if (state.macdChart && $("macdChart").clientWidth > 0) state.macdChart.applyOptions({ width: $("macdChart").clientWidth });
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initSearch();
+  bindEvents();
+  loadWatchlist(false);
+  loadHotStocks("rank", false);
+});
