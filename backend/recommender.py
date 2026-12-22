@@ -13,6 +13,7 @@ from .config import (
     LOW_PRICE_BLUECHIP_POOL,
     calc_fee,
     calc_min_lot_cost,
+    estimate_roundtrip_fee,
     is_etf_code,
     normalize_code,
 )
@@ -22,6 +23,7 @@ from .indicators import calc_quality_momentum, compute_indicators, detect_sequoi
 from .market import fetch_batch_quotes, fetch_klines
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
+from .strategy import evaluate_holding_coach
 
 STYLE_LABELS: dict[str, str] = {
     "etf_rotation": "🏆 稳健ETF轮动（首选）",
@@ -438,6 +440,311 @@ def apply_budget_and_dedupe(
     }
 
 
+def build_real_asset_trend_advice(
+    total_assets: float,
+    deposited_capital: float,
+    total_pnl_pct: float,
+    position_ratio: float,
+    real_cash: float,
+    regime: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """根据真实总资产、累计浮盈亏与仓位占比，给出通俗直接的资金级操作建议。"""
+    max_pos = float((regime or {}).get("max_pos_pct", 40))
+    mode_lbl = str((regime or {}).get("label") or "震荡市")
+    if deposited_capital <= 0 or total_assets <= 0:
+        return {
+            "level": "neutral",
+            "title": "先设置你的真实入场资金",
+            "detail": "点击「存入/取出/校准资金」填写你真正准备投入的本金，系统就会按真实余额帮你算清每天买几手、留多少。",
+        }
+    if total_pnl_pct <= -3.0:
+        return {
+            "level": "warn",
+            "title": "⚠️ 总资金回撤已超 3%，先管住手进入防守！",
+            "detail": f"当前总资产较本金回撤 {total_pnl_pct:.2f}%（仓位 {position_ratio:.1f}%）。先暂停新开仓，严格检查每只持仓的止损线，绝不亏钱补仓摊平，等趋势企稳再恢复。",
+        }
+    if total_pnl_pct >= 2.0 and position_ratio >= 20.0:
+        return {
+            "level": "good",
+            "title": "🎉 总资金已稳步盈利，记得抬保本锁住利润！",
+            "detail": f"当前累计净浮盈 +{total_pnl_pct:.2f}%（仓位 {position_ratio:.1f}%）。赚钱不吐回是第一铁律：优先给盈利持仓点「🛡 抬保本」，跌破保本线就落袋为安。",
+        }
+    if position_ratio >= max_pos:
+        return {
+            "level": "caution",
+            "title": f"✋ 当前仓位 {position_ratio:.1f}% 已达大盘风控上限（{max_pos:.0f}%）",
+            "detail": f"结合当前大盘环境（{mode_lbl}），今天不要再加买新票，手里剩余 ¥{real_cash:,.1f} 现金留作防守底仓或放国债逆回购/货币 ETF 吃息。",
+        }
+    if position_ratio < 15.0:
+        return {
+            "level": "neutral",
+            "title": "🌱 当前轻仓试水中，耐心等高性价比绿灯再出手",
+            "detail": f"当前仓位仅 {position_ratio:.1f}%（现金 ¥{real_cash:,.1f}，浮盈亏 {total_pnl_pct:+.2f}%）。小资金最怕碎单手续费吃利润：下次只买绿灯标的，且尽量单笔 ≥ ¥300（ETF 优先免印花税）。",
+        }
+    return {
+        "level": "good",
+        "title": "✅ 总资金与仓位节奏健康，按纪律持有即可",
+        "detail": f"当前仓位 {position_ratio:.1f}% / 上限 {max_pos:.0f}%（浮盈亏 {total_pnl_pct:+.2f}%）。有好绿灯可小步补齐上限，没好机会就安心拿着现有持仓与剩余现金。",
+    }
+
+
+def _one_line_holding_action(h: dict[str, Any], coach: dict[str, Any]) -> str:
+    etf = bool(h.get("is_etf"))
+    prec = 3 if etf else 2
+    act = str(coach.get("coach_action") or "HOLD")
+    price = float(coach.get("last_price") or h.get("avg_cost") or 0.0)
+    sl = float(coach.get("stop_loss") or h.get("stop_loss") or 0.0)
+    be = float(coach.get("breakeven_price") or h.get("avg_cost") or 0.0)
+    qty = int(h.get("qty") or 0)
+    name = str(h.get("name") or h.get("code") or "")
+    prefix = f"{name}（{qty}股，现 ¥{price:.{prec}f}）："
+    if act == "SELL":
+        return f"{prefix}立即止损/卖出离场！已触及纪律线，不要扛单。"
+    if act == "TRIM":
+        return f"{prefix}建议减仓一半落袋锁利，剩余设保本 ¥{be:.{prec}f}。"
+    if act == "ADD":
+        return f"{prefix}趋势顺且已盈利，可考虑顺势轻加，止损抬至 ¥{be:.{prec}f}。"
+    if act == "PROTECT":
+        return f"{prefix}已浮盈，点击「🛡 抬保本」把止损抬到 ¥{be:.{prec}f} 锁住不亏。"
+    if sl > 0:
+        return f"{prefix}继续拿着不动，守住止损线 ¥{sl:.{prec}f}，不亏钱补仓。"
+    return f"{prefix}继续拿着观察，先补设好硬止损线。"
+
+
+def build_daily_capital_plan(
+    ctx: Any,
+    screen_items: list[dict[str, Any]],
+    market_regime: dict[str, Any] | None = None,
+    real_holdings_evaluated: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """根据真实账户剩余现金、现有持仓、大盘仓位上限与佣金损耗，生成今日明确可执行操作方案。"""
+    regime = market_regime or {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
+    risk_cfg = ctx.db.get_risk_config()
+    real_acc = ctx.db.get_real_account()
+    deposited_capital = float(real_acc.get("deposited_capital") or 0.0)
+    real_cash = float(real_acc.get("cash") or 0.0)
+
+    # 评估现有实盘持仓（回答「昨天买的今天怎么办？」）
+    evaluated_rows: list[dict[str, Any]] = []
+    if real_holdings_evaluated is not None:
+        evaluated_rows = [r for r in real_holdings_evaluated if r.get("account_type", "real") == "real"]
+    else:
+        open_real = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
+        for h in open_real:
+            try:
+                ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                coach = evaluate_holding_coach(h, ana, usable_budget=max(real_cash, deposited_capital), risk_cfg=risk_cfg)
+            except Exception:
+                last_p = float(h.get("avg_cost") or 0.0)
+                coach = {
+                    "coach_action": "HOLD",
+                    "coach_badge": "🟡 安心持有",
+                    "coach_pill": "pill-wait",
+                    "last_price": last_p,
+                    "net_pnl": 0.0,
+                    "net_pnl_pct": 0.0,
+                    "stop_loss": float(h.get("stop_loss") or 0.0),
+                    "breakeven_price": last_p,
+                    "fee_warning": "",
+                }
+            evaluated_rows.append({**h, "coach": coach})
+
+    holdings_mv = 0.0
+    existing_actions: list[dict[str, Any]] = []
+    held_codes: set[str] = set()
+    for row in evaluated_rows:
+        c = row.get("coach") or {}
+        last_p = float(c.get("last_price") or row.get("avg_cost") or 0.0)
+        qty = int(row.get("qty") or 0)
+        mv = round(qty * last_p, 2)
+        holdings_mv += mv
+        held_codes.add(str(row.get("code") or ""))
+        existing_actions.append(
+            {
+                "id": row.get("id"),
+                "code": row.get("code"),
+                "name": row.get("name"),
+                "is_etf": bool(row.get("is_etf")),
+                "qty": qty,
+                "avg_cost": float(row.get("avg_cost") or 0.0),
+                "last_price": last_p,
+                "market_value": mv,
+                "net_pnl": float(c.get("net_pnl") or 0.0),
+                "net_pnl_pct": float(c.get("net_pnl_pct") or 0.0),
+                "coach_action": str(c.get("coach_action") or "HOLD"),
+                "coach_badge": str(c.get("coach_badge") or "🟡 安心持有"),
+                "coach_pill": str(c.get("coach_pill") or "pill-wait"),
+                "one_line_action": _one_line_holding_action(row, c),
+                "fee_warning": str(c.get("fee_warning") or ""),
+            }
+        )
+
+    holdings_mv = round(holdings_mv, 2)
+    total_assets = round(real_cash + holdings_mv, 2)
+    total_pnl = round(total_assets - deposited_capital, 2)
+    total_pnl_pct = round((total_pnl / deposited_capital * 100.0) if deposited_capital > 0 else 0.0, 2)
+    position_ratio = round((holdings_mv / total_assets * 100.0) if total_assets > 0 else 0.0, 1)
+
+    regime_max_pos_pct = float(regime.get("max_pos_pct", 40) or 40)
+    target_max_invest = round(total_assets * regime_max_pos_pct / 100.0, 2)
+    deployable_cash = round(min(real_cash, max(0.0, target_max_invest - holdings_mv)), 2)
+
+    # 从筛选结果里挑出绿灯可买候选（严格不强买红灯/黄灯）
+    green_cands = [
+        it for it in (screen_items or [])
+        if str(it.get("action") or "").upper() == "BUY"
+        and not it.get("hard_veto")
+        and float(it.get("last_price") or 0.0) > 0
+        and float(it.get("lot_cost") or 0.0) > 0
+    ]
+    # 优先未持有、ETF 免税且得分高
+    green_cands.sort(
+        key=lambda x: (
+            1 if str(x.get("code")) in held_codes else 0,
+            0 if bool(x.get("is_etf")) else 1,
+            -float(x.get("score") or 0),
+            float(x.get("lot_cost") or 0),
+        )
+    )
+
+    suggested_buys: list[dict[str, Any]] = []
+    hold_cash_reason = ""
+    watch_next: list[dict[str, Any]] = []
+
+    if position_ratio >= regime_max_pos_pct:
+        hold_cash_reason = (
+            f"✋ 今日不用买新票！当前仓位已达 {position_ratio:.1f}%"
+            f"（大盘风控上限 {regime_max_pos_pct:.0f}%），管住手守好现有持仓与止损线。"
+        )
+    elif total_pnl_pct <= -3.0:
+        hold_cash_reason = (
+            f"🛡 当前总资金回撤 {total_pnl_pct:.2f}%（超 -3% 防守线），今日暂停开新仓，先控风险稳住心态。"
+        )
+    elif not green_cands:
+        hold_cash_reason = "✋ 今天候选池没有触发绿灯买点的稳健标的，宁可空着等机会，也绝不手痒乱买！"
+    else:
+        affordable_greens = [g for g in green_cands if float(g["lot_cost"]) <= deployable_cash]
+        if not affordable_greens:
+            cheapest = min(green_cands, key=lambda x: float(x["lot_cost"]))
+            new_ratio = round(((holdings_mv + float(cheapest["lot_cost"])) / total_assets * 100.0) if total_assets > 0 else 100.0, 1)
+            hold_cash_reason = (
+                f"✋ 今日最稳做法：暂时不买新票！按当前大盘上限 {regime_max_pos_pct:.0f}%，"
+                f"今日建议新增额度仅 ¥{deployable_cash:,.0f}，买不起绿灯标的 {cheapest['name']}"
+                f"（1手约 ¥{float(cheapest['lot_cost']):,.0f}，若强买会让总仓位升至 {new_ratio:.1f}% 超过风控线）。"
+                f"拿好现有持仓，等更低单价的绿灯机会或回踩再出手！"
+            )
+            watch_next = [
+                {
+                    "code": it["code"],
+                    "name": it["name"],
+                    "badge": it.get("badge", "持有观察"),
+                    "lot_cost": float(it.get("lot_cost") or 0.0),
+                    "last_price": float(it.get("last_price") or 0.0),
+                    "is_etf": bool(it.get("is_etf")),
+                }
+                for it in (screen_items or [])
+                if not it.get("hard_veto") and str(it.get("action") or "").upper() != "FORBID"
+                and float(it.get("lot_cost") or 0.0) <= real_cash
+            ][:3]
+        else:
+            rem_budget = deployable_cash
+            max_picks = 2 if deployable_cash >= 600 else 1
+            used_buckets: set[str] = set()
+            for idx, cand in enumerate(affordable_greens):
+                if len(suggested_buys) >= max_picks:
+                    break
+                bkt = str(cand.get("bucket") or "")
+                if bkt and bkt in used_buckets:
+                    continue
+                price = float(cand["last_price"])
+                etf = bool(cand.get("is_etf"))
+                lot_cost = float(cand["lot_cost"])
+                # 若剩余有多只可选且金额够分散，单只最多用 60%（至少留 1 手给第二只）
+                cap_for_this = rem_budget * 0.6 if (len(affordable_greens) > 1 and max_picks > 1 and idx == 0 and rem_budget >= lot_cost * 2) else rem_budget
+                lots = int(cap_for_this // lot_cost)
+                if lots < 1:
+                    lots = 1
+                while lots >= 1:
+                    qty = lots * 100
+                    amt = qty * price
+                    total_need = round(amt + calc_fee(amt, "BUY", etf), 2)
+                    if total_need <= rem_budget:
+                        break
+                    lots -= 1
+                if lots < 1:
+                    continue
+                qty = lots * 100
+                amt = qty * price
+                buy_fee = calc_fee(amt, "BUY", etf)
+                est_cost = round(amt + buy_fee, 2)
+                rt_fee = estimate_roundtrip_fee(amt, amt, etf)
+                rt_fee_pct = round((rt_fee / amt * 100.0) if amt > 0 else 0.0, 2)
+                suggested_buys.append(
+                    {
+                        "code": cand["code"],
+                        "name": cand["name"],
+                        "is_etf": etf,
+                        "price": price,
+                        "suggested_qty": qty,
+                        "lots": lots,
+                        "est_cost": est_cost,
+                        "buy_fee": buy_fee,
+                        "roundtrip_fee": rt_fee,
+                        "roundtrip_fee_pct": rt_fee_pct,
+                        "fee_tip": "⚠ 金额偏小，最低佣金占比偏高" if rt_fee_pct >= 0.8 else "✅ 费率友好",
+                        "stop_loss": float(cand.get("stop_loss") or 0.0),
+                        "target_price": float(cand.get("target_price") or 0.0),
+                        "tag": "优先建仓" if len(suggested_buys) == 0 else "分散搭配",
+                        "reason": (cand.get("reasons") or [cand.get("headline", "")])[0],
+                    }
+                )
+                rem_budget = round(max(0.0, rem_budget - est_cost), 2)
+                if bkt:
+                    used_buckets.add(bkt)
+
+    planned_spend = round(sum(float(b["est_cost"]) for b in suggested_buys), 2)
+    remaining_cash_after = round(max(0.0, real_cash - planned_spend), 2)
+    if remaining_cash_after <= 0:
+        remaining_cash_advice = "当前可用现金已用完，记住不要随意借钱加杠杆，耐心等待现有持仓止盈/止损。"
+    elif remaining_cash_after < 300:
+        remaining_cash_advice = f"剩余 ¥{remaining_cash_after:,.2f} 现金留作应急备用金，不强行买碎单（避免最低佣金吃利润）。"
+    else:
+        remaining_cash_advice = (
+            f"剩余 ¥{remaining_cash_after:,.2f} 现金别手痒满仓！留作大盘急跌的防守子弹。"
+            f"闲置期间可在券商 App 放「国债逆回购（GC001/R-001）」或场内货币 ETF（如 511990 华宝添益 / 511880 银华日利）稳健吃利息，随用随取。"
+        )
+
+    trend_advice = build_real_asset_trend_advice(
+        total_assets=total_assets,
+        deposited_capital=deposited_capital,
+        total_pnl_pct=total_pnl_pct,
+        position_ratio=position_ratio,
+        real_cash=real_cash,
+        regime=regime,
+    )
+
+    return {
+        "deposited_capital": round(deposited_capital, 2),
+        "real_cash": round(real_cash, 2),
+        "holdings_mv": holdings_mv,
+        "total_assets": total_assets,
+        "total_pnl": total_pnl,
+        "total_pnl_pct": total_pnl_pct,
+        "position_ratio": position_ratio,
+        "regime_max_pos_pct": regime_max_pos_pct,
+        "target_max_invest": target_max_invest,
+        "deployable_cash": deployable_cash,
+        "existing_holdings_actions": existing_actions,
+        "suggested_buys": suggested_buys,
+        "planned_spend": planned_spend,
+        "hold_cash_reason": hold_cash_reason,
+        "watch_next": watch_next,
+        "remaining_cash_after_plan": remaining_cash_after,
+        "remaining_cash_advice": remaining_cash_advice,
+        "asset_trend_advice": trend_advice,
+    }
+
+
 def screen_recommendations(
     ctx: Any,
     style: str = "etf_rotation",
@@ -451,7 +758,12 @@ def screen_recommendations(
     at = "etf" if st == "etf_rotation" else (asset_type if asset_type in ("all", "etf", "stock") else "all")
 
     if max_budget is None:
-        budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or 0)
+        real_acc = ctx.db.get_real_account()
+        open_real = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
+        if open_real and float(real_acc.get("cash") or 0) > 0:
+            budget = float(real_acc["cash"])
+        else:
+            budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or real_acc.get("cash") or 0)
     else:
         budget = float(max_budget or 0)
 
@@ -508,6 +820,8 @@ def screen_recommendations(
         dedupe_sector=dedupe_sector,
     )
 
+    capital_plan = build_daily_capital_plan(ctx, final_items, regime)
+
     return {
         "style": st,
         "style_label": STYLE_LABELS[st],
@@ -520,6 +834,7 @@ def screen_recommendations(
         "deduped_count": filter_meta["deduped_count"],
         "hot_news_sectors": (news_opp.get("sectors") or [])[:5],
         "items": final_items,
+        "capital_plan": capital_plan,
         "source_label": (
             "东方财富实时日K/7×24快讯 + Tushare Pro 基本面 + 质量动量/硬排雷引擎"
             if has_tushare

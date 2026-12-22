@@ -238,6 +238,31 @@ class Database:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS real_account (
+                    id INTEGER PRIMARY KEY,
+                    deposited_capital REAL NOT NULL,
+                    cash REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS real_equity_snapshots (
+                    snap_date TEXT PRIMARY KEY,
+                    deposited_capital REAL NOT NULL,
+                    cash REAL NOT NULL,
+                    holdings_mv REAL NOT NULL,
+                    total_assets REAL NOT NULL,
+                    total_pnl REAL NOT NULL,
+                    total_pnl_pct REAL NOT NULL,
+                    position_ratio REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -980,6 +1005,8 @@ class Database:
                 """,
                 (hid, ts, tdate, str(code), str(name or code), act, qty_i, round(price_f, 4), fee, str(note or ("记录加仓" if act == "ADD" else "记录买入"))),
             )
+            if acc_t == "real":
+                self._deduct_real_cash_locked(qty_i * price_f + fee, ts)
             self._conn.commit()
             return self.get_holding(hid) or {}
 
@@ -1055,6 +1082,11 @@ class Database:
                 """,
                 (int(holding_id), ts, tdate, h["code"], h["name"], act, q, round(p, 4), fee, net_pnl, str(reason or "")),
             )
+            if str(h.get("account_type") or "real") == "real":
+                if act == "ADD":
+                    self._deduct_real_cash_locked(q * p + fee, ts)
+                else:
+                    self._credit_real_cash_locked(max(0.0, q * p - fee), ts)
             self._conn.commit()
             return {"holding": self.get_holding(holding_id), "net_pnl": net_pnl, "fee": fee, "action": act, "qty": q}
 
@@ -1091,6 +1123,160 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # ---------- 实盘真实资金账本与每日浮动资产快照 ----------
+    def _ensure_real_account_locked(self) -> dict[str, Any]:
+        row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at FROM real_account WHERE id = 1").fetchone()
+        if row:
+            return dict(row)
+        cfg_row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'risk_config'").fetchone()
+        usable_budget = 10000.0
+        if cfg_row:
+            try:
+                loaded = json.loads(cfg_row["value"])
+                b = float(loaded.get("usable_budget", 0) or 0)
+                if b > 0:
+                    usable_budget = b
+            except Exception:
+                pass
+        spent = 0.0
+        hrows = self._conn.execute(
+            "SELECT qty, avg_cost, is_etf FROM user_holdings WHERE account_type = 'real' AND status = 'open'"
+        ).fetchall()
+        for hr in hrows:
+            amt = float(hr["qty"]) * float(hr["avg_cost"])
+            spent += amt + calc_fee(amt, "BUY", bool(hr["is_etf"]))
+        deposited = round(max(usable_budget, spent), 2)
+        cash = round(max(0.0, deposited - spent), 2)
+        ts = now_str()
+        self._conn.execute(
+            "INSERT INTO real_account(id, deposited_capital, cash, updated_at) VALUES (1, ?, ?, ?)",
+            (deposited, cash, ts),
+        )
+        self._conn.commit()
+        return {"id": 1, "deposited_capital": deposited, "cash": cash, "updated_at": ts}
+
+    def _deduct_real_cash_locked(self, cost_total: float, ts: str) -> None:
+        acc = self._ensure_real_account_locked()
+        deposited = float(acc["deposited_capital"])
+        cash = float(acc["cash"])
+        need = max(0.0, float(cost_total))
+        if cash >= need:
+            new_cash = round(cash - need, 2)
+            new_dep = deposited
+        else:
+            shortfall = round(need - cash, 2)
+            new_dep = round(deposited + shortfall, 2)
+            new_cash = 0.0
+        self._conn.execute(
+            "UPDATE real_account SET deposited_capital=?, cash=?, updated_at=? WHERE id=1",
+            (new_dep, new_cash, ts),
+        )
+
+    def _credit_real_cash_locked(self, proceed: float, ts: str) -> None:
+        acc = self._ensure_real_account_locked()
+        new_cash = round(float(acc["cash"]) + max(0.0, float(proceed)), 2)
+        self._conn.execute(
+            "UPDATE real_account SET cash=?, updated_at=? WHERE id=1",
+            (new_cash, ts),
+        )
+
+    def get_real_account(self) -> dict[str, Any]:
+        with self._lock:
+            return self._ensure_real_account_locked()
+
+    def adjust_real_account(
+        self,
+        mode: str,
+        amount: float = 0.0,
+        deposited_capital: float | None = None,
+        cash: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            acc = self._ensure_real_account_locked()
+            dep = float(acc["deposited_capital"])
+            cur_cash = float(acc["cash"])
+            m = str(mode or "").lower()
+            amt = max(0.0, float(amount or 0.0))
+            if m == "deposit":
+                dep = round(dep + amt, 2)
+                cur_cash = round(cur_cash + amt, 2)
+            elif m == "withdraw":
+                take = min(amt, cur_cash)
+                dep = round(max(0.0, dep - take), 2)
+                cur_cash = round(max(0.0, cur_cash - take), 2)
+            elif m == "set":
+                if deposited_capital is not None:
+                    dep = round(max(0.0, float(deposited_capital)), 2)
+                if cash is not None:
+                    cur_cash = round(max(0.0, float(cash)), 2)
+            else:
+                raise ValueError(f"不支持的资金调整模式：{mode}")
+            ts = now_str()
+            self._conn.execute(
+                "UPDATE real_account SET deposited_capital=?, cash=?, updated_at=? WHERE id=1",
+                (dep, cur_cash, ts),
+            )
+            self._conn.commit()
+            return {"id": 1, "deposited_capital": dep, "cash": cur_cash, "updated_at": ts}
+
+    def upsert_real_equity_snapshot(
+        self,
+        snap_date: str,
+        deposited_capital: float,
+        cash: float,
+        holdings_mv: float,
+    ) -> dict[str, Any]:
+        with self._lock:
+            dep = round(max(0.0, float(deposited_capital)), 2)
+            c = round(max(0.0, float(cash)), 2)
+            mv = round(max(0.0, float(holdings_mv)), 2)
+            total = round(c + mv, 2)
+            pnl = round(total - dep, 2)
+            pnl_pct = round((pnl / dep * 100.0) if dep > 0 else 0.0, 2)
+            pos_ratio = round((mv / total * 100.0) if total > 0 else 0.0, 1)
+            ts = now_str()
+            sdate = str(snap_date or today_str())
+            self._conn.execute(
+                """
+                INSERT INTO real_equity_snapshots(
+                    snap_date, deposited_capital, cash, holdings_mv, total_assets,
+                    total_pnl, total_pnl_pct, position_ratio, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(snap_date) DO UPDATE SET
+                    deposited_capital=excluded.deposited_capital,
+                    cash=excluded.cash,
+                    holdings_mv=excluded.holdings_mv,
+                    total_assets=excluded.total_assets,
+                    total_pnl=excluded.total_pnl,
+                    total_pnl_pct=excluded.total_pnl_pct,
+                    position_ratio=excluded.position_ratio,
+                    updated_at=excluded.updated_at
+                """,
+                (sdate, dep, c, mv, total, pnl, pnl_pct, pos_ratio, ts),
+            )
+            self._conn.commit()
+            return {
+                "snap_date": sdate,
+                "deposited_capital": dep,
+                "cash": c,
+                "holdings_mv": mv,
+                "total_assets": total,
+                "total_pnl": pnl,
+                "total_pnl_pct": pnl_pct,
+                "position_ratio": pos_ratio,
+                "updated_at": ts,
+            }
+
+    def list_real_equity_snapshots(self, limit: int = 90) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM real_equity_snapshots ORDER BY snap_date DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            out = [dict(r) for r in rows]
+            out.reverse()
+            return out
+
     # ---------- 增强数据源与通知推送配置 ----------
     def get_datasource_config(self) -> dict[str, Any]:
         with self._lock:
@@ -1110,7 +1296,14 @@ class Database:
     def save_datasource_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             cfg = self.get_datasource_config()
-            secret_fields = ("tushare_token", "bocha_api_key", "tavily_api_key", "notify_webhook_url")
+            secret_fields = (
+                "tushare_token",
+                "bocha_api_key",
+                "tavily_api_key",
+                "eastmoney_qgqp_bid",
+                "iwencai_cookie",
+                "notify_webhook_url",
+            )
             for field in secret_fields:
                 if field in updates:
                     val = str(updates.get(field) or "").strip()

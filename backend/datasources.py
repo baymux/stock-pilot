@@ -18,7 +18,7 @@ import urllib.request
 from datetime import datetime, timedelta
 from typing import Any
 
-from .config import DATASOURCE_GUIDE, NOTIFY_GUIDE, is_etf_code, market_of, normalize_code
+from .config import DATASOURCE_GUIDE, NOTIFY_GUIDE, calc_min_lot_cost, is_etf_code, market_of, normalize_code
 from .db import Database
 from .news_review import fetch_stock_news
 
@@ -101,8 +101,10 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
     tushare_raw = str(cfg.get("tushare_token") or "")
     bocha_raw = str(cfg.get("bocha_api_key") or "")
     tavily_raw = str(cfg.get("tavily_api_key") or "")
+    em_bid_raw = str(cfg.get("eastmoney_qgqp_bid") or "")
+    iwc_cookie_raw = str(cfg.get("iwencai_cookie") or "")
     webhook_raw = str(cfg.get("notify_webhook_url") or "")
-    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw) if x)
+    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, iwc_cookie_raw) if x)
     return {
         "has_tushare": bool(tushare_raw),
         "tushare_token_masked": _mask_secret(tushare_raw),
@@ -110,6 +112,11 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "bocha_api_key_masked": _mask_secret(bocha_raw),
         "has_tavily": bool(tavily_raw),
         "tavily_api_key_masked": _mask_secret(tavily_raw),
+        "has_eastmoney_qgqp_bid": bool(em_bid_raw),
+        "eastmoney_qgqp_bid_masked": _mask_secret(em_bid_raw),
+        "eastmoney_smart_tag_ready": True,
+        "has_iwencai_cookie": bool(iwc_cookie_raw),
+        "iwencai_cookie_masked": _mask_secret(iwc_cookie_raw),
         "has_notify": bool(webhook_raw),
         "notify_webhook_url_masked": _mask_secret(webhook_raw),
         "notify_type": cfg.get("notify_type", "feishu"),
@@ -117,6 +124,7 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "enabled_count": enabled_count,
         "free_sources": [
             {"name": "东方财富公开行情 / 日K / 分时 / 官方公告", "status": "已内置 · 免配置"},
+            {"name": "东方财富妙想 / 智能问句选股（全市场5,000+）", "status": "已内置 · 免登录直连"},
             {"name": "腾讯行情（断线第 2 备源）", "status": "已内置 · 免配置"},
             {"name": "东方财富股吧人气榜 / 7×24快讯 / 个股资讯", "status": "已内置 · 免配置"},
         ],
@@ -672,7 +680,266 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
         except Exception as exc:
             return {"ok": False, "error": f"连接 Tavily 失败：{exc}"}
 
+    if sid == "eastmoney_qgqp_bid":
+        res = search_eastmoney_smart_tag(db, "股价小于10元 且 成交额大于1亿", page_size=5)
+        if res.get("ok"):
+            has_bid = bool(str(cfg.get("eastmoney_qgqp_bid") or "").strip())
+            mode_txt = "已携带 QgqpBId" if has_bid else "免登录直连成功（未填 QgqpBId 也可用）"
+            return {"ok": True, "message": f"✅ 东财妙想/智能选股连通成功（{mode_txt}，全市场匹配 {res.get('total', len(res.get('items', [])))} 只）。"}
+        return {"ok": False, "error": res.get("message") or "东财智能选股连接失败"}
+
+    if sid == "iwencai_cookie":
+        cookie = str(cfg.get("iwencai_cookie") or "").strip()
+        if not cookie:
+            return {"ok": False, "error": "请先粘贴并保存同花顺问财 Cookie（或直接使用免登录的东财妙想问句选股）。"}
+        res = search_iwencai_screener(db, "股价小于10元", page_size=3)
+        if res.get("ok"):
+            return {"ok": True, "message": f"✅ 同花顺问财连接成功（返回 {len(res.get('items') or [])} 条测试结果）。"}
+        return {"ok": False, "error": res.get("message") or "同花顺问财连接失败"}
+
     if sid == "notify":
         return send_webhook_notification(db, "连接测试", "🎉 恭喜！你的稳赚小助手通知推送已连通，后续可接收持仓体检与告警提醒。")
 
     return {"ok": False, "error": f"未知数据源：{sid}"}
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or val == "" or val == "-" or val == "--":
+        return None
+    try:
+        return float(str(val).replace("%", "").replace(",", "").strip())
+    except Exception:
+        return None
+
+
+def _pick_field(row: dict[str, Any], prefixes: tuple[str, ...]) -> Any:
+    for p in prefixes:
+        if p in row:
+            return row[p]
+    for k, v in row.items():
+        ku = str(k).upper()
+        for p in prefixes:
+            if ku.startswith(p.upper()):
+                return v
+    return None
+
+
+def _parse_eastmoney_smart_tag_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """健壮解析东方财富 smart-tag 返回的 dataList（兼容带 <140> 等动态后缀的字段名）。"""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        raw_code = _pick_field(row, ("SECURITY_CODE", "CODE"))
+        code = normalize_code(str(raw_code or ""))
+        if len(code) != 6 or not code.isdigit() or code in seen:
+            continue
+        seen.add(code)
+        name = str(_pick_field(row, ("SECURITY_SHORT_NAME", "NAME")) or code).strip()
+        price = _safe_float(_pick_field(row, ("NEWEST_PRICE", "CLOSE_PRICE"))) or 0.0
+        chg = _safe_float(_pick_field(row, ("CHG", "PCT_CHG"))) or 0.0
+        pe = _safe_float(_pick_field(row, ("PE_DYNAMIC", "PE_TTM", "PE")))
+        pb = _safe_float(_pick_field(row, ("PB",)))
+        turnover = _safe_float(_pick_field(row, ("TURNOVER_RATE",)))
+        amount = _safe_float(_pick_field(row, ("TRADING_VOLUMES", "AMOUNT")))
+        etf = is_etf_code(code)
+        lot_cost = calc_min_lot_cost(price, etf) if price > 0 else 0.0
+        out.append(
+            {
+                "code": code,
+                "name": name,
+                "is_etf": etf,
+                "price": round(price, 3 if etf else 2),
+                "pct": round(chg, 2),
+                "pe": round(pe, 2) if pe is not None else None,
+                "pb": round(pb, 2) if pb is not None else None,
+                "turnover_rate": round(turnover, 2) if turnover is not None else None,
+                "amount": amount,
+                "min_lot_cost": lot_cost,
+                "source": "东财妙想智能选股",
+            }
+        )
+    return out
+
+
+def search_eastmoney_smart_tag(db: Database, keyword: str, page_size: int = 15, force_refresh: bool = False) -> dict[str, Any]:
+    """东方财富妙想 / 智能选股（np-tjxg-g）全市场自然语言问句筛选。无需登录也可直连。"""
+    kw = str(keyword or "").strip()
+    if not kw:
+        return {"ok": False, "source": "eastmoney", "message": "请输入选股问句", "items": [], "total": 0}
+    ps = max(1, min(30, int(page_size or 15)))
+    cache_key = f"em_nl:{kw}:{ps}"
+    if not force_refresh:
+        cached = _cache_get(db, cache_key, ttl=120)
+        if cached is not None:
+            return cached
+
+    cfg = db.get_datasource_config()
+    qgqp_bid = str(cfg.get("eastmoney_qgqp_bid") or "").strip()
+    ts_ms = str(int(time.time() * 1000))
+    payload = {
+        "keyWord": kw,
+        "pageSize": ps,
+        "pageNo": 1,
+        "fingerprint": qgqp_bid or "stockpilot0000000000000000000001",
+        "gids": [],
+        "matchWord": "",
+        "timestamp": ts_ms,
+        "shareToGuba": False,
+        "requestId": f"sp{ts_ms}",
+        "needCorrect": True,
+        "removedConditionIdList": [],
+        "xcId": "",
+        "ownSelectAll": False,
+        "dxInfo": [],
+        "extraCondition": "",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        "Origin": "https://xuangu.eastmoney.com",
+        "Referer": "https://xuangu.eastmoney.com/",
+    }
+    if qgqp_bid:
+        headers["Cookie"] = f"qgqp_b_id={qgqp_bid}"
+
+    try:
+        resp = _post_json(
+            "https://np-tjxg-g.eastmoney.com/api/smart-tag/stock/v3/pw/search-code",
+            payload,
+            headers=headers,
+            timeout=12,
+        )
+        code = str(resp.get("code") or "")
+        if code not in ("100", "0"):
+            return {
+                "ok": False,
+                "source": "eastmoney",
+                "message": str(resp.get("msg") or f"东财返回状态 {code}"),
+                "items": [],
+                "total": 0,
+            }
+        result_node = ((resp.get("data") or {}).get("result") or {})
+        raw_list = result_node.get("dataList") or []
+        total = int(result_node.get("total") or len(raw_list))
+        parsed = _parse_eastmoney_smart_tag_rows(raw_list)
+        out = {
+            "ok": True,
+            "source": "eastmoney",
+            "source_label": "东方财富妙想/智能选股（携带 QgqpBId）" if qgqp_bid else "东方财富妙想/智能选股（免登录直连）",
+            "keyword": kw,
+            "total": total,
+            "items": parsed,
+            "fetched_at": datetime.now().strftime("%H:%M:%S"),
+        }
+        db.set_kline_cache(cache_key, out)
+        return out
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "source": "eastmoney", "message": f"东财智能选股接口异常（HTTP {exc.code}），可尝试在配置中心填入浏览器 QgqpBId。", "items": [], "total": 0}
+    except Exception as exc:
+        return {"ok": False, "source": "eastmoney", "message": f"连接东财智能选股失败：{exc}", "items": [], "total": 0}
+
+
+def search_iwencai_screener(db: Database, keyword: str, page_size: int = 15) -> dict[str, Any]:
+    """同花顺问财全市场问句选股（需用户自备 Cookie）。"""
+    kw = str(keyword or "").strip()
+    if not kw:
+        return {"ok": False, "source": "iwencai", "message": "请输入选股问句", "items": [], "total": 0}
+    cfg = db.get_datasource_config()
+    cookie = str(cfg.get("iwencai_cookie") or "").strip()
+    if not cookie:
+        return {
+            "ok": False,
+            "source": "iwencai",
+            "need_cookie": True,
+            "message": "未配置同花顺问财 Cookie（可在「⚙ 配置中心 → ③ 增强数据源」填入，或直接切换为免登录的「东财妙想」引擎）",
+            "items": [],
+            "total": 0,
+        }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        "Origin": "https://www.iwencai.com",
+        "Referer": "https://www.iwencai.com/unifiedwap/result",
+        "Cookie": cookie,
+    }
+    payload = {
+        "question": kw,
+        "perpage": max(1, min(30, int(page_size or 15))),
+        "page": 1,
+        "secondary_intent": "stock",
+        "log_info": '{"input_type":"typewrite"}',
+        "source": "Ths_iwencai_Xuangu",
+        "version": "2.0",
+        "query_area": "",
+        "block_list": "",
+        "add_info": '{"urp":{"scene":1,"company":1,"business":1},"contentType":"json","searchInfo":true}',
+    }
+    try:
+        resp = _post_json(
+            "https://www.iwencai.com/customized/chart/get-robot-data",
+            payload,
+            headers=headers,
+            timeout=12,
+        )
+        answer_list = ((resp.get("data") or {}).get("answer") or [])
+        datas: list[dict[str, Any]] = []
+        total = 0
+        for blk in answer_list:
+            txt = (blk.get("txt") or [{}])[0] if isinstance(blk.get("txt"), list) else {}
+            content = txt.get("content") or {}
+            comps = content.get("components") or []
+            for comp in comps:
+                cdata = comp.get("data") or {}
+                if isinstance(cdata.get("datas"), list) and cdata["datas"]:
+                    datas = cdata["datas"]
+                    total = int((cdata.get("meta") or {}).get("extra", {}).get("row_count") or len(datas))
+                    break
+            if datas:
+                break
+        if not datas:
+            return {"ok": False, "source": "iwencai", "message": "问财未返回表格数据（可能 Cookie 已过期或问句需调整），可先用免登录的东财妙想。", "items": [], "total": 0}
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in datas:
+            if not isinstance(row, dict):
+                continue
+            raw_code = row.get("code") or row.get("股票代码") or ""
+            code = normalize_code(str(raw_code))
+            if len(code) != 6 or not code.isdigit() or code in seen:
+                continue
+            seen.add(code)
+            name = str(row.get("股票简称") or row.get("name") or code).strip()
+            price = _safe_float(_pick_field(row, ("最新价", "收盘价"))) or 0.0
+            pct = _safe_float(_pick_field(row, ("最新涨跌幅", "涨跌幅"))) or 0.0
+            pe = _safe_float(_pick_field(row, ("市盈率", "pe")))
+            etf = is_etf_code(code)
+            items.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "is_etf": etf,
+                    "price": round(price, 3 if etf else 2),
+                    "pct": round(pct, 2),
+                    "pe": round(pe, 2) if pe is not None else None,
+                    "pb": None,
+                    "turnover_rate": None,
+                    "amount": None,
+                    "min_lot_cost": calc_min_lot_cost(price, etf) if price > 0 else 0.0,
+                    "source": "同花顺问财",
+                }
+            )
+        return {
+            "ok": True,
+            "source": "iwencai",
+            "source_label": "同花顺问财全市场选股",
+            "keyword": kw,
+            "total": total or len(items),
+            "items": items,
+            "fetched_at": datetime.now().strftime("%H:%M:%S"),
+        }
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "source": "iwencai", "message": f"问财请求被拒绝或 Cookie 失效（HTTP {exc.code}），请重新复制 Cookie 或改用东财妙想。", "items": [], "total": 0}
+    except Exception as exc:
+        return {"ok": False, "source": "iwencai", "message": f"连接同花顺问财失败：{exc}", "items": [], "total": 0}

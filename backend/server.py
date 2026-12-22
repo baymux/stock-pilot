@@ -8,6 +8,7 @@ import mimetypes
 import re
 import traceback
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,12 @@ from .config import WEB_DIR, calc_fee, is_etf_code, normalize_code
 from .datasources import (
     fetch_enriched_stock_intel,
     get_masked_datasource_config,
+    search_eastmoney_smart_tag,
+    search_iwencai_screener,
     send_webhook_notification,
     test_datasource,
 )
-from .db import Database
+from .db import Database, today_str
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
 from .llm import (
@@ -47,6 +50,9 @@ from .news_review import (
     fetch_stock_news,
 )
 from .recommender import (
+    _detect_market_regime,
+    build_daily_capital_plan,
+    build_real_asset_trend_advice,
     evaluate_tracked_recommendations,
     run_historical_backtest,
     screen_recommendations,
@@ -420,20 +426,30 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "items": items})
                     return
 
+                if path == "/api/capital-plan":
+                    style = qs.get("style", ["etf_rotation"])[0]
+                    scr = screen_recommendations(ctx, style=style, asset_type="all", limit=12)
+                    self._send_json({"ok": True, "capital_plan": scr.get("capital_plan"), "market_regime": scr.get("market_regime")})
+                    return
+
                 if path == "/api/holdings":
                     risk_cfg = ctx.db.get_risk_config()
                     budget = float(risk_cfg.get("usable_budget", 0) or 0)
+                    real_acc = ctx.db.get_real_account()
                     real_rows = ctx.db.list_holdings(status="open")
                     paper_rows = ctx.db.list_positions()
                     merged: list[dict[str, Any]] = []
+                    real_holdings_mv = 0.0
                     for h in real_rows:
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
-                            coach = evaluate_holding_coach(h, ana, usable_budget=budget, risk_cfg=risk_cfg)
+                            coach = evaluate_holding_coach(h, ana, usable_budget=max(float(real_acc.get("cash") or 0), budget), risk_cfg=risk_cfg)
                             if coach["last_price"] > float(h.get("peak_price") or 0):
                                 ctx.db.update_holding_stop_loss(h["id"], float(h.get("stop_loss") or 0), peak_price=coach["last_price"])
                         except Exception:
                             coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": h["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": h["avg_cost"], "stop_loss": h["stop_loss"], "add_ref_price": h["avg_cost"], "trim_ref_price": h["avg_cost"], "suggest_raise_be": False}
+                        if h.get("account_type", "real") == "real":
+                            real_holdings_mv += float(h.get("qty") or 0) * float(coach.get("last_price") or h.get("avg_cost") or 0.0)
                         merged.append({**h, "source_kind": "user", "coach": coach})
                     for p in paper_rows:
                         ph = {
@@ -458,8 +474,43 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         except Exception:
                             coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": ph["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": ph["avg_cost"], "stop_loss": ph["stop_loss"], "add_ref_price": ph["avg_cost"], "trim_ref_price": ph["avg_cost"], "suggest_raise_be": False}
                         merged.append({**ph, "coach": coach})
+
+                    snap = ctx.db.upsert_real_equity_snapshot(
+                        today_str(),
+                        float(real_acc["deposited_capital"]),
+                        float(real_acc["cash"]),
+                        round(real_holdings_mv, 2),
+                    )
+                    equity_curve = ctx.db.list_real_equity_snapshots(limit=90)
+                    try:
+                        regime = _detect_market_regime(ctx.db)
+                    except Exception:
+                        regime = {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
+                    trend_advice = build_real_asset_trend_advice(
+                        total_assets=snap["total_assets"],
+                        deposited_capital=snap["deposited_capital"],
+                        total_pnl_pct=snap["total_pnl_pct"],
+                        position_ratio=snap["position_ratio"],
+                        real_cash=snap["cash"],
+                        regime=regime,
+                    )
+                    real_summary = {
+                        **snap,
+                        "market_regime": regime,
+                        "asset_trend_advice": trend_advice,
+                    }
                     logs = ctx.db.list_holding_logs(limit=40)
-                    self._send_json({"ok": True, "items": merged, "logs": logs, "usable_budget": budget})
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "items": merged,
+                            "logs": logs,
+                            "usable_budget": budget,
+                            "real_account": real_acc,
+                            "real_summary": real_summary,
+                            "equity_curve": equity_curve,
+                        }
+                    )
                     return
 
                 if path == "/api/holdings/logs":
@@ -891,6 +942,116 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/broker/reset":
                     ctx.db.reset_paper_account()
                     self._send_json({"ok": True, "message": "模拟账户已重置为 100,000.00 元，持仓与流水已清空。"})
+                    return
+
+                if path == "/api/real-account/adjust":
+                    mode = str(body.get("mode") or "deposit").lower()
+                    amount = float(body.get("amount") or 0.0)
+                    dep = body.get("deposited_capital")
+                    csh = body.get("cash")
+                    acc = ctx.db.adjust_real_account(
+                        mode=mode,
+                        amount=amount,
+                        deposited_capital=float(dep) if dep is not None and str(dep).strip() != "" else None,
+                        cash=float(csh) if csh is not None and str(csh).strip() != "" else None,
+                    )
+                    if mode in ("deposit", "withdraw"):
+                        ctx.db.save_risk_config({"usable_budget": acc["deposited_capital"]})
+                    # 顺便重算今日快照
+                    real_mv = 0.0
+                    for h in ctx.db.list_holdings(status="open"):
+                        if h.get("account_type", "real") != "real":
+                            continue
+                        try:
+                            ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                            real_mv += float(h["qty"]) * float(ana["decision"]["last_price"])
+                        except Exception:
+                            real_mv += float(h["qty"]) * float(h["avg_cost"])
+                    snap = ctx.db.upsert_real_equity_snapshot(today_str(), acc["deposited_capital"], acc["cash"], round(real_mv, 2))
+                    mode_cn = {"deposit": "存入", "withdraw": "取出", "set": "校准"}.get(mode, "调整")
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "real_account": acc,
+                            "snapshot": snap,
+                            "equity_curve": ctx.db.list_real_equity_snapshots(limit=90),
+                            "message": f"✅ 已{mode_cn}资金：累计本金 ¥{acc['deposited_capital']:,.2f} ｜ 可用现金 ¥{acc['cash']:,.2f}",
+                        }
+                    )
+                    return
+
+                if path == "/api/screener/nl":
+                    keyword = str(body.get("keyword") or "").strip()
+                    engine = str(body.get("engine") or "eastmoney").lower()
+                    only_aff = bool(body.get("only_affordable", True))
+                    run_check = bool(body.get("run_safety_check", True))
+                    limit = max(3, min(20, int(body.get("limit") or 12)))
+                    if not keyword:
+                        self._send_json({"ok": False, "error": "请输入自然语言选股条件"}, status=400)
+                        return
+
+                    if engine == "iwencai":
+                        raw = search_iwencai_screener(ctx.db, keyword, page_size=max(limit, 15))
+                    else:
+                        raw = search_eastmoney_smart_tag(ctx.db, keyword, page_size=max(limit, 18))
+
+                    if not raw.get("ok"):
+                        self._send_json(raw, status=200)
+                        return
+
+                    real_acc = ctx.db.get_real_account()
+                    real_cash = float(real_acc.get("cash") or ctx.db.get_risk_config().get("usable_budget") or 0.0)
+                    items = list(raw.get("items") or [])
+                    filtered_out = 0
+                    kept: list[dict[str, Any]] = []
+                    for it in items:
+                        lot = float(it.get("min_lot_cost") or 0.0)
+                        aff = (real_cash <= 0) or (lot > 0 and lot <= real_cash)
+                        it["affordable"] = aff
+                        it["affordable_lots"] = int(real_cash // lot) if (real_cash > 0 and lot > 0) else None
+                        if only_aff and not aff:
+                            filtered_out += 1
+                            continue
+                        kept.append(it)
+                    selected = kept[:limit]
+
+                    # 对前 6 只执行本机三关红绿灯排雷体检
+                    if run_check and selected:
+                        def _check_one(it: dict[str, Any]) -> None:
+                            try:
+                                ana = ctx.analyze_symbol(it["code"], period="1d", force_refresh=False)
+                                dec = ana["decision"]
+                                plan = dec.get("plan") or {}
+                                it["action"] = dec.get("action", "WAIT")
+                                it["badge"] = dec.get("badge", "🟡 观望")
+                                it["headline"] = dec.get("headline", "")
+                                it["stop_loss"] = float(plan.get("stop_loss") or 0.0)
+                                it["target_price"] = float(plan.get("target_price") or 0.0)
+                                if not it.get("price") or it["price"] <= 0:
+                                    it["price"] = float(dec.get("last_price") or 0.0)
+                                    it["min_lot_cost"] = calc_fee(it["price"] * 100.0, "BUY", it["is_etf"]) + it["price"] * 100.0
+                            except Exception:
+                                it["action"] = "WAIT"
+                                it["badge"] = "⚪ 待体检"
+                                it["headline"] = "暂未拉到日K，请点看图"
+
+                        with ThreadPoolExecutor(max_workers=4) as ex:
+                            list(ex.map(_check_one, selected[:6]))
+
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "source": raw.get("source"),
+                            "source_label": raw.get("source_label"),
+                            "keyword": keyword,
+                            "total": raw.get("total", len(items)),
+                            "real_cash": round(real_cash, 2),
+                            "filtered_out": filtered_out,
+                            "only_affordable": only_aff,
+                            "items": selected,
+                            "fetched_at": raw.get("fetched_at"),
+                        }
+                    )
                     return
 
                 if path == "/api/risk/config":

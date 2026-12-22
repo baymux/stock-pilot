@@ -238,6 +238,8 @@ DEFAULT_DATASOURCE_CONFIG: dict[str, Any] = {
     "tushare_token": "",
     "bocha_api_key": "",
     "tavily_api_key": "",
+    "eastmoney_qgqp_bid": "",
+    "iwencai_cookie": "",
     "notify_type": "feishu",         # feishu / wecom / dingtalk
     "notify_webhook_url": "",
     "notify_enabled": False,
@@ -277,6 +279,28 @@ DATASOURCE_GUIDE: list[dict[str, str]] = [
         "signup_url": "https://app.tavily.com/",
         "steps": "1. 打开 app.tavily.com 用邮箱/Google 登录；2. 在首页 API Keys 处复制 tvly- 开头的密钥粘贴到下方。",
         "placeholder": "粘贴 Tavily API Key（tvly-...）",
+    },
+    {
+        "id": "eastmoney_qgqp_bid",
+        "field": "eastmoney_qgqp_bid",
+        "name": "东方财富妙想 / 智能选股（QgqpBId）",
+        "badge": "选填 · 已默认直连",
+        "what_it_does": "解锁全市场 5,000+ A股/ETF 自然语言问句选股（如「股价<10 且 成交额>1亿」）。不填也能直接使用免登录直连；填入浏览器 QgqpBId 可提升稳定性与额度。",
+        "free_tier": "东方财富智能选股基础查询免费，免登录直连可用",
+        "signup_url": "https://ai.eastmoney.com/miaoxiang/",
+        "steps": "1. 浏览器打开 ai.eastmoney.com/miaoxiang/ 或 xuangu.eastmoney.com；2. 按 F12 → Application(应用) → Cookies 中复制 qgqp_b_id 的值粘贴到下方。",
+        "placeholder": "选填：粘贴东财唯一标识 qgqp_b_id（留空也可直连）",
+    },
+    {
+        "id": "iwencai_cookie",
+        "field": "iwencai_cookie",
+        "name": "同花顺问财选股（Cookie）",
+        "badge": "选填 · 备用问句引擎",
+        "what_it_does": "作为第二套全市场自然语言选股引擎，支持复杂基本面、技术形态与财务连续增长问句。",
+        "free_tier": "网页版免费查询（Cookie 失效后重新复制即可）",
+        "signup_url": "https://www.iwencai.com/screener",
+        "steps": "1. 浏览器打开 www.iwencai.com/screener 并登录；2. 按 F12 → Network(网络) 随便点一次查询请求 → 复制 Request Headers 中的 Cookie 粘贴到下方。",
+        "placeholder": "选填：粘贴同花顺问财完整 Cookie 字符串",
     },
 ]
 

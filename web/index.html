@@ -88,6 +88,9 @@
         <div id="budgetFilterBanner" class="budget-filter-banner hidden"></div>
       </div>
 
+      <!-- v0.7 核心：今日具体操作与真实资金分配方案 -->
+      <div id="capitalPlanCard" class="card capital-plan-card hidden"></div>
+
       <!-- 首屏黄金区：今日最稳 Top 3 大卡 -->
       <div class="top3-section">
         <div class="top3-head">
@@ -102,9 +105,10 @@
       <!-- 紧凑 AI 精选横幅（不挤占下方列表！） -->
       <div id="aiPickBox" class="card ai-pick-compact hidden"></div>
 
-      <!-- 3 个整洁子标签 -->
+      <!-- 4 个整洁子标签 -->
       <div class="subtab-bar" id="recSubtabs">
         <button class="subtab-btn active" data-rtab="list">📋 全部候选清单</button>
+        <button class="subtab-btn" data-rtab="nl_screen">🔍 全市场问句选股（东财妙想/问财）</button>
         <button class="subtab-btn" data-rtab="ai_history">📅 每日 AI 精选记录</button>
         <button class="subtab-btn" data-rtab="backtest">📊 120天回测与跟踪台账</button>
       </div>
@@ -131,6 +135,56 @@
             </thead>
             <tbody id="recBody">
               <tr><td colspan="8" class="center muted pad-lg">正在加载候选池…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 子页 B0：全市场自然语言问句选股（东财妙想 / 同花顺问财） -->
+      <div id="rtab-nl_screen" class="subtab-panel">
+        <div class="card pad-card">
+          <div class="card-head">
+            <div>
+              <h3>🔍 全市场问句选股（覆盖 5,000+ A股与 ETF · 自动叠加买得起 + 三关排雷）</h3>
+              <span class="muted small">东方财富妙想/智能选股<strong>免登录直连可用</strong>；如需更稳定额度或使用同花顺问财，可在「⚙ 配置中心 → ③ 增强数据源」选填 QgqpBId / Cookie。</span>
+            </div>
+            <div class="btn-group" id="nlEngineGroup">
+              <button class="chip active" data-engine="eastmoney">东财妙想（免登录）</button>
+              <button class="chip" data-engine="iwencai">同花顺问财</button>
+            </div>
+          </div>
+
+          <div class="nl-chips mt-8" id="nlPresetChips">
+            <button class="chip" data-q="股价小于10元 且 成交额大于1亿 且 市盈率大于0小于25">低价稳健（≤10元·PE<25）</button>
+            <button class="chip" data-q="股息率大于3% 且 股价小于10元 且 成交额大于5000万">高股息低价红利</button>
+            <button class="chip" data-q="场内ETF 且 成交额大于1亿 且 涨跌幅大于-2% 且 涨跌幅小于3%">温和成交活跃ETF</button>
+            <button class="chip" data-q="净利润同比增长大于10% 且 股价小于15元 且 市盈率大于0小于30">业绩增长低价股</button>
+          </div>
+
+          <div class="nl-search-row mt-8">
+            <input id="nlQueryInput" type="text" placeholder="用大白话输入选股条件，例如：股价小于10元 且 成交额大于1亿 且 市盈率大于0小于25" />
+            <label class="checkbox-row col-nowrap"><input id="nlOnlyAffordable" type="checkbox" checked /><span>只看当前剩余现金买得起</span></label>
+            <button id="btnRunNlScreen" class="btn btn-primary">🔍 全市场筛选</button>
+          </div>
+          <div id="nlScreenMeta" class="muted small mt-6">点上方快捷问句，或输入自己的大白话条件即可实时筛选全市场。</div>
+        </div>
+
+        <div class="card table-card mt-10">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>标的 / 类型</th>
+                <th class="num">现价 / 涨跌</th>
+                <th class="num">1手门槛 / 可买</th>
+                <th class="num">PE / PB</th>
+                <th>三关排雷灯</th>
+                <th>体检摘要</th>
+                <th class="num">参考止损 / 目标</th>
+                <th class="center">操作</th>
+              </tr>
+            </thead>
+            <tbody id="nlScreenBody">
+              <tr><td colspan="8" class="center muted pad-lg">尚未执行问句选股。点击上方快捷条件试试看！</td></tr>
             </tbody>
           </table>
         </div>
@@ -190,7 +244,7 @@
           <div id="trackedSummaryBar" class="tracked-summary-bar"></div>
           <table class="data-table">
             <thead>
-              <tr><th>记录日</th><th>标的</th><th>来源</th><th class="num">记录价 → 现价</th><th class="num">净收益</th><th class="num">vs沪深300</th><th>状态</th><th class="center">操作</th></tr>
+              <tr><th>记录日</th><th>标的</th><th>来源</th><th class="num">记录价 → 现价</th><th class="num">净收益</th><th class="num">vs沪深300</th><th>状态</th><th>推荐理由</th><th class="center">操作</th></tr>
             </thead>
             <tbody id="trackedBody"></tbody>
           </table>
@@ -214,6 +268,43 @@
       </div>
 
       <div id="checkupReportBox" class="card checkup-box hidden"></div>
+
+      <!-- v0.7 核心：我的实盘浮动总资产与金额趋势仪表盘 -->
+      <div id="realAssetDashboard" class="card real-asset-card">
+        <div class="card-head">
+          <div>
+            <h3>💰 我的实盘总资产与浮动趋势</h3>
+            <span class="muted small">自动记录每日浮动总资产、持仓市值、剩余现金与累计净盈亏，按真实资金给操作建议</span>
+          </div>
+          <div class="toolbar">
+            <button id="btnOpenRealAccModal" class="btn btn-secondary btn-sm">💳 存入 / 取出 / 校准资金</button>
+          </div>
+        </div>
+        <div class="kpi-grid mt-8">
+          <div class="card kpi-card"><div class="kpi-label">浮动总资产</div><div id="raTotalAssets" class="kpi-val">--</div><div id="raRegimeHint" class="kpi-sub">--</div></div>
+          <div class="card kpi-card"><div class="kpi-label">累计净盈亏</div><div id="raTotalPnl" class="kpi-val">--</div><div id="raTotalPnlPct" class="kpi-sub">--</div></div>
+          <div class="card kpi-card"><div class="kpi-label">实盘持仓市值</div><div id="raHoldingsMv" class="kpi-val">--</div><div id="raPosRatio" class="kpi-sub">仓位占比 --</div></div>
+          <div class="card kpi-card"><div class="kpi-label">真实剩余现金</div><div id="raCash" class="kpi-val">--</div><div class="kpi-sub">买完自动扣减 · 卖完自动回流</div></div>
+          <div class="card kpi-card"><div class="kpi-label">累计投入本金</div><div id="raDeposited" class="kpi-val">--</div><div class="kpi-sub">支持随时存入/取出/校准</div></div>
+        </div>
+        <div id="realAssetAdvice" class="ra-advice-bar mt-8">正在计算资金趋势建议…</div>
+        <div class="ra-chart-wrap mt-8">
+          <div class="ra-chart-head">
+            <span class="small"><strong>📈 浮动总资产趋势</strong>（实线：总资产 ｜ 虚线：投入本金基准）</span>
+            <span id="raChartNote" class="muted small"></span>
+          </div>
+          <div id="equityTrendChart" class="ra-chart-box"></div>
+        </div>
+        <details class="tech-details mt-8">
+          <summary>展开每日资产快照台账（总资产 / 现金 / 持仓 / 盈亏）</summary>
+          <div class="table-card mt-8">
+            <table class="data-table">
+              <thead><tr><th>日期</th><th class="num">投入本金</th><th class="num">剩余现金</th><th class="num">持仓市值</th><th class="num">浮动总资产</th><th class="num">净盈亏</th><th class="num">仓位</th></tr></thead>
+              <tbody id="raSnapshotsBody"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
 
       <div class="subtab-bar" id="holdSubtabs">
         <button class="subtab-btn active" data-htab="coach">💼 我的持仓与加减仓教练</button>
@@ -741,6 +832,32 @@
           <div class="toolbar" style="justify-content:flex-end; margin-top:8px">
             <button id="btnSavePrompts" class="btn btn-primary">保存提示词</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 实盘资金存入 / 取出 / 校准弹窗 -->
+  <div id="realAccountModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog modal-narrow">
+      <div class="modal-head"><h3>💳 存入 / 取出 / 校准实盘资金</h3><button id="btnCloseRealAccModal" class="btn btn-ghost btn-sm">关闭 ✕</button></div>
+      <div class="modal-body">
+        <div class="btn-group mb-8" id="raModeGroup">
+          <button class="chip active" data-mode="deposit">➕ 追加存入</button>
+          <button class="chip" data-mode="withdraw">➖ 取出资金</button>
+          <button class="chip" data-mode="set">🎯 直接校准余额</button>
+        </div>
+        <div id="raAmountWrap" class="form-grid">
+          <label class="full-span"><span id="raAmountLabel">本次追加存入金额（元）</span><input id="raAmountInput" type="number" step="100" min="0" placeholder="例如 500" /></label>
+        </div>
+        <div id="raSetWrap" class="form-grid hidden">
+          <label><span>累计净投入总本金（元）</span><input id="raSetDeposited" type="number" step="100" min="0" /></label>
+          <label><span>当前券商实际剩余现金（元）</span><input id="raSetCash" type="number" step="10" min="0" /></label>
+        </div>
+        <p class="muted small mt-8">提示：日常你在「② 我买了怎么管」记实盘买入/加仓/卖出时，系统会<strong>自动扣减/加回真实剩余现金</strong>；只有往券商转钱或取钱时才需要在这里点一下。</p>
+        <div class="toolbar mt-10" style="justify-content:flex-end">
+          <button id="btnSubmitRealAcc" class="btn btn-primary">💾 确认更新资金</button>
         </div>
       </div>
     </div>

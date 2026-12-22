@@ -1241,7 +1241,103 @@ async function loadScreenerAndBacktest() {
   }
 }
 
+function renderCapitalPlan(cp) {
+  const el = $("capitalPlanCard");
+  if (!el) return;
+  if (!cp) {
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+
+  const pnlCls = pctClass(cp.total_pnl);
+  const existing = cp.existing_holdings_actions || [];
+  const buys = cp.suggested_buys || [];
+  const watchNext = cp.watch_next || [];
+  const advice = cp.asset_trend_advice || {};
+
+  const existingHtml = existing.length
+    ? existing.map((h) => `
+        <div class="cp-hold-row">
+          <div>
+            <span class="pill ${escapeHtml(h.coach_pill || "pill-wait")}" style="font-size:11px;padding:1px 7px;margin-right:4px">${escapeHtml(h.coach_badge)}</span>
+            <span>${escapeHtml(h.one_line_action)}</span>
+            ${h.fee_warning ? `<div class="small" style="color:#b45309;margin-top:2px">${escapeHtml(h.fee_warning)}</div>` : ""}
+          </div>
+          <span class="col-nowrap small ${pctClass(h.net_pnl)}"><strong>${fmtSignedMoney(h.net_pnl)}</strong></span>
+        </div>
+      `).join("")
+    : '<div class="muted small">目前实盘空仓，没有昨天留下的旧持仓需要处理。</div>';
+
+  let buyPlanHtml = "";
+  if (buys.length) {
+    buyPlanHtml = buys.map((b, i) => {
+      const etf = Boolean(b.is_etf);
+      return `
+        <div class="cp-buy-card">
+          <div>
+            <div>
+              <span class="tag pill-buy">${escapeHtml(b.tag || "推荐")}</span>
+              <strong>${escapeHtml(b.name)}</strong> <span class="muted small">${escapeHtml(b.code)}</span>
+              · 买 <strong>${b.suggested_qty} 股（${b.lots} 手）</strong> ≈ <strong>¥${Number(b.est_cost).toFixed(0)}</strong>
+            </div>
+            <div class="muted small mt-4">现 ¥${fmtPrice(b.price, etf)} ｜ 止损 ¥${fmtPrice(b.stop_loss, etf)} ｜ 目标 ¥${fmtPrice(b.target_price, etf)} ｜ ${escapeHtml(b.fee_tip || "")}</div>
+          </div>
+          <button class="btn btn-primary btn-sm btn-cp-buy col-nowrap" data-idx="${i}">✅ 按方案记买入</button>
+        </div>
+      `;
+    }).join("");
+  } else {
+    const watchHtml = watchNext.length
+      ? `<div class="cp-watch-strip"><span class="small muted">先观察等绿灯：</span>${watchNext.map((w) => `<button class="chip btn-cp-watch" data-code="${escapeHtml(w.code)}">${escapeHtml(w.name)}（1手¥${Number(w.lot_cost).toFixed(0)}·${escapeHtml(w.badge)}）</button>`).join("")}</div>`
+      : "";
+    buyPlanHtml = `<div class="cp-hold-cash-box">${escapeHtml(cp.hold_cash_reason || "今天暂不买新票，耐心持有现金与现有持仓。")}${watchHtml}</div>`;
+  }
+
+  el.innerHTML = `
+    <div class="cp-head">
+      <h3>🧭 今日具体操作与资金分配方案</h3>
+      <div class="cp-metrics-strip">
+        <span>浮动总资产 <strong>¥${Number(cp.total_assets || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>（<strong class="${pnlCls}">${fmtSignedMoney(cp.total_pnl)} / ${fmtPct(cp.total_pnl_pct)}</strong>）</span>
+        <span>持仓 <strong>¥${Number(cp.holdings_mv || 0).toFixed(1)}</strong>（仓位 <strong>${Number(cp.position_ratio || 0).toFixed(1)}%</strong> / 上限 ${Number(cp.regime_max_pos_pct || 40).toFixed(0)}%）</span>
+        <span>可用现金 <strong>¥${Number(cp.real_cash || 0).toFixed(1)}</strong></span>
+        <span>今日可新增额度 <strong>¥${Number(cp.deployable_cash || 0).toFixed(0)}</strong></span>
+      </div>
+    </div>
+    <div class="cp-grid">
+      <div class="cp-box">
+        <div class="cp-box-title">
+          <span>① 昨天买的今天怎么办？</span>
+          <button class="btn btn-ghost btn-sm" id="btnCpGoHoldings" style="padding:2px 6px;font-size:11.5px">去持仓管理 ↗</button>
+        </div>
+        ${existingHtml}
+      </div>
+      <div class="cp-box">
+        <div class="cp-box-title"><span>② 今天买哪只、买几手？</span><span class="muted small">${buys.length ? `预计动用 ¥${Number(cp.planned_spend || 0).toFixed(0)}` : "管住手不乱买"}</span></div>
+        ${buyPlanHtml}
+      </div>
+    </div>
+    <div class="cp-foot-strip">
+      <div class="cp-foot-item"><strong>💵 剩下的 ¥${Number(cp.remaining_cash_after_plan || 0).toFixed(1)} 现金怎么放：</strong>${escapeHtml(cp.remaining_cash_advice || "")}</div>
+      <div class="cp-foot-item"><strong>📊 按总资金给你的建议：</strong>${escapeHtml(advice.title || "")} ${advice.detail ? `— ${escapeHtml(advice.detail)}` : ""}</div>
+    </div>
+  `;
+
+  const goBtn = $("btnCpGoHoldings");
+  if (goBtn) goBtn.addEventListener("click", () => switchTab("holdings"));
+  el.querySelectorAll(".btn-cp-buy").forEach((b) => b.addEventListener("click", () => {
+    const pick = buys[Number(b.dataset.idx)];
+    if (!pick) return;
+    openHoldingModal("BUY", { code: pick.code, name: pick.name, price: pick.price, stop_loss: pick.stop_loss, qty: pick.suggested_qty });
+  }));
+  el.querySelectorAll(".btn-cp-watch").forEach((b) => b.addEventListener("click", () => {
+    state.currentCode = b.dataset.code;
+    switchTab("chart");
+  }));
+}
+
 function renderScreener(d) {
+  renderCapitalPlan(d.capital_plan);
   $("recSourcePill").textContent = `来源：${d.source_label || ""}`;
   const bTxt = Number(d.usable_budget || 0) > 0 ? `预算 ¥${Number(d.usable_budget).toLocaleString("zh-CN")}` : "预算不限";
   $("recScreenMeta").textContent = `${d.style_label} ｜ ${bTxt} ｜ 扫描 ${d.scanned_count} 只 ｜ 更新 ${String(d.generated_at || "").slice(11, 16)}`;
@@ -1335,12 +1431,12 @@ function renderScreener(d) {
             ${extraTag} ${seqTags}
             <div class="muted small">${escapeHtml(it.code)} · RPS ${it.rps || "--"} · ${escapeHtml(it.bucket || "")}</div>
           </td>
-          <td class="num"><strong>¥${fmtPrice(it.last_price, etf)}</strong><div class="small ${pctClass(it.last_pct)}">${fmtPct(it.last_pct)}</div></td>
-          <td class="num small"><strong>¥${Number(it.lot_cost || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</strong><div class="muted">${escapeHtml(lotTxt)}</div></td>
-          <td><span class="pill ${actionPillClass(it.action)}">${escapeHtml(it.badge)}</span></td>
-          <td class="small" style="max-width:300px">${(it.reasons || []).slice(0, 2).map((r) => `• ${escapeHtml(r)}`).join("<br/>")}</td>
-          <td class="num small">止 ¥${fmtPrice(it.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(it.target_price, etf)}</div></td>
-          <td class="center" style="white-space:nowrap">
+          <td class="num col-nowrap"><strong>¥${fmtPrice(it.last_price, etf)}</strong><div class="small ${pctClass(it.last_pct)}">${fmtPct(it.last_pct)}</div></td>
+          <td class="num small col-nowrap"><strong>¥${Number(it.lot_cost || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</strong><div class="muted">${escapeHtml(lotTxt)}</div></td>
+          <td class="col-nowrap"><span class="pill ${actionPillClass(it.action)}">${escapeHtml(it.badge)}</span></td>
+          <td class="reason-wrap">${(it.reasons || []).slice(0, 2).map((r) => `• ${escapeHtml(r)}`).join("<br/>")}</td>
+          <td class="num small col-nowrap">止 ¥${fmtPrice(it.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(it.target_price, etf)}</div></td>
+          <td class="center action-cell">
             <button class="btn btn-primary btn-sm btn-rec-buy" data-idx="${idx}">记买入</button>
             <button class="btn btn-secondary btn-sm btn-rec-view" data-code="${escapeHtml(it.code)}">看图</button>
             <button class="btn btn-ghost btn-sm btn-rec-track" data-idx="${idx}">📌</button>
@@ -1454,13 +1550,113 @@ async function loadAiPickHistory() {
   }
 }
 
-/* ---------- ② 我买了怎么管：实盘/模拟统一持仓加减仓教练 ---------- */
+/* ---------- ② 我买了怎么管：实盘总资产趋势图 + 统一持仓加减仓教练 ---------- */
+let equityChartInstance = null;
+
+function renderRealAssetDashboard(summary, curve) {
+  if (!summary) return;
+  const totalEl = $("raTotalAssets");
+  if (!totalEl) return;
+  totalEl.textContent = `¥${Number(summary.total_assets || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  $("raRegimeHint").textContent = (summary.market_regime && summary.market_regime.label) ? `大盘：${summary.market_regime.label}（上限 ${summary.market_regime.max_pos_pct}%）` : "含可用现金 + 实盘持仓市值";
+  const pnlEl = $("raTotalPnl");
+  pnlEl.textContent = fmtSignedMoney(summary.total_pnl || 0);
+  pnlEl.className = "kpi-val " + pctClass(summary.total_pnl || 0);
+  $("raTotalPnlPct").textContent = `收益率：${fmtPct(summary.total_pnl_pct || 0)}`;
+  $("raHoldingsMv").textContent = `¥${Number(summary.holdings_mv || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  $("raPosRatio").textContent = `当前仓位：${Number(summary.position_ratio || 0).toFixed(1)}%`;
+  $("raCash").textContent = `¥${Number(summary.cash || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  $("raDeposited").textContent = `¥${Number(summary.deposited_capital || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  const adv = summary.asset_trend_advice || {};
+  const advEl = $("realAssetAdvice");
+  if (advEl) {
+    advEl.className = `ra-advice-bar mt-8 level-${escapeHtml(adv.level || "neutral")}`;
+    advEl.innerHTML = `<strong>${escapeHtml(adv.title || "")}</strong>${adv.detail ? ` — ${escapeHtml(adv.detail)}` : ""}`;
+  }
+
+  const snapBody = $("raSnapshotsBody");
+  const rows = curve || [];
+  if (snapBody) {
+    snapBody.innerHTML = rows.length
+      ? [...rows].reverse().map((r) => `
+          <tr>
+            <td class="small col-nowrap">${escapeHtml(r.snap_date)}</td>
+            <td class="num">¥${Number(r.deposited_capital).toFixed(2)}</td>
+            <td class="num">¥${Number(r.cash).toFixed(2)}</td>
+            <td class="num">¥${Number(r.holdings_mv).toFixed(2)}</td>
+            <td class="num"><strong>¥${Number(r.total_assets).toFixed(2)}</strong></td>
+            <td class="num ${pctClass(r.total_pnl)}">${fmtSignedMoney(r.total_pnl)} (${fmtPct(r.total_pnl_pct)})</td>
+            <td class="num">${Number(r.position_ratio).toFixed(1)}%</td>
+          </tr>
+        `).join("")
+      : '<tr><td colspan="7" class="center muted">暂无历史快照</td></tr>';
+  }
+
+  // 渲染 TradingView Lightweight Charts 浮动总资产趋势图
+  const chartBox = $("equityTrendChart");
+  const noteEl = $("raChartNote");
+  if (!chartBox || typeof LightweightCharts === "undefined") return;
+  if (equityChartInstance) {
+    try { equityChartInstance.remove(); } catch (e) { /* ignore */ }
+    equityChartInstance = null;
+  }
+  chartBox.innerHTML = "";
+  if (!rows.length) {
+    if (noteEl) noteEl.textContent = "暂无记录";
+    return;
+  }
+
+  // 若仅有 1 天快照，自动在左侧补一个「初始基准」点，保证曲线直观渲染且无单点异常
+  let pts = rows.map((r) => ({ time: r.snap_date, total: Number(r.total_assets), base: Number(r.deposited_capital) }));
+  if (pts.length === 1) {
+    const d0 = new Date(pts[0].time + "T00:00:00");
+    d0.setDate(d0.getDate() - 1);
+    const prevDate = d0.toISOString().slice(0, 10);
+    pts = [{ time: prevDate, total: pts[0].base, base: pts[0].base }, pts[0]];
+    if (noteEl) noteEl.textContent = "今天刚建立资金账本，每天自动记 1 笔形成你的专属趋势曲线";
+  } else if (noteEl) {
+    noteEl.textContent = `已记录 ${rows.length} 天真实浮动资产曲线`;
+  }
+
+  const ch = LightweightCharts.createChart(chartBox, {
+    width: chartBox.clientWidth || 720,
+    height: 220,
+    layout: { background: { type: "solid", color: "#ffffff" }, textColor: "#334155" },
+    grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#f1f5f9" } },
+    rightPriceScale: { borderColor: "#e2e8f0" },
+    timeScale: { borderColor: "#e2e8f0" },
+    crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  });
+  const isUp = pts[pts.length - 1].total >= pts[pts.length - 1].base;
+  const area = ch.addAreaSeries({
+    lineColor: isUp ? "#dc2626" : "#16a34a",
+    topColor: isUp ? "rgba(220,38,38,0.18)" : "rgba(22,163,74,0.18)",
+    bottomColor: isUp ? "rgba(220,38,38,0.01)" : "rgba(22,163,74,0.01)",
+    lineWidth: 2,
+    priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+  });
+  area.setData(pts.map((p) => ({ time: p.time, value: p.total })));
+  const baseLine = ch.addLineSeries({
+    color: "#94a3b8",
+    lineWidth: 1.5,
+    lineStyle: LightweightCharts.LineStyle.Dashed,
+    priceLineVisible: false,
+    lastValueVisible: false,
+  });
+  baseLine.setData(pts.map((p) => ({ time: p.time, value: p.base })));
+  ch.timeScale().fitContent();
+  equityChartInstance = ch;
+}
+
 async function loadHoldingsCoach() {
   const grid = $("holdingCoachCards");
   const logsBody = $("holdingLogsBody");
   if (!grid) return;
   try {
     const res = await apiGet("/api/holdings");
+    state.realAccount = res.real_account || null;
+    renderRealAssetDashboard(res.real_summary, res.equity_curve);
     const items = res.items || [];
     if (!items.length) {
       grid.innerHTML = '<div class="card pad-card muted center" style="grid-column:1/-1">还没有记录任何持仓。点击右上角「<strong>➕ 记一笔我买的票</strong>」，立刻获得加仓 / 减仓 / 卖出 / 止损教练提醒！</div>';
@@ -1624,8 +1820,8 @@ async function loadTrackedRecommendations() {
             <td class="num ${pctClass(r.net_return_pct)}"><strong>${fmtPct(r.net_return_pct)}</strong></td>
             <td class="num ${pctClass(r.excess_pct)}">${fmtPct(r.excess_pct)}</td>
             <td><span class="tag tag-neutral">${escapeHtml(r.status_label)}</span></td>
-            <td class="small" style="max-width:260px">${escapeHtml(r.reason)}</td>
-            <td class="center">
+            <td class="reason-wrap">${escapeHtml(r.reason)}</td>
+            <td class="center action-cell">
               <button class="btn btn-secondary btn-sm btn-trk-view" data-code="${escapeHtml(r.code)}">看盘</button>
               <button class="btn btn-ghost btn-sm btn-trk-del" data-id="${r.id}">删</button>
             </td>
@@ -1949,6 +2145,8 @@ function renderDatasourceCards(ds) {
     tushare: { has: ds.has_tushare, masked: ds.tushare_token_masked },
     bocha: { has: ds.has_bocha, masked: ds.bocha_api_key_masked },
     tavily: { has: ds.has_tavily, masked: ds.tavily_api_key_masked },
+    eastmoney_qgqp_bid: { has: ds.has_eastmoney_qgqp_bid, masked: ds.eastmoney_qgqp_bid_masked },
+    iwencai_cookie: { has: ds.has_iwencai_cookie, masked: ds.iwencai_cookie_masked },
   };
   container.innerHTML = guide.map((g) => {
     const st = stateMap[g.id] || { has: false, masked: "" };
@@ -2369,8 +2567,118 @@ function bindEvents() {
     if (r.ok) {
       $("holdingModal").classList.add("hidden");
       if (state.activeTab === "holdings") loadHoldingsCoach();
+      if (state.activeTab === "recommend") loadScreenerAndBacktest();
     }
   });
+
+  // 全市场自然语言问句选股（东财妙想 / 同花顺问财）
+  let nlEngine = "eastmoney";
+  const runNlScreen = async () => {
+    const kw = ($("nlQueryInput") ? $("nlQueryInput").value.trim() : "");
+    if (!kw) { showToast("请先输入或点击一个选股问句", "error"); return; }
+    const body = $("nlScreenBody");
+    const meta = $("nlScreenMeta");
+    if (body) body.innerHTML = '<tr><td colspan="8" class="center muted pad-lg">🔍 正在检索全市场 5,000+ 标的并执行三关排雷体检…</td></tr>';
+    if (meta) meta.textContent = "查询中…";
+    try {
+      const r = await apiPost("/api/screener/nl", {
+        keyword: kw,
+        engine: nlEngine,
+        only_affordable: $("nlOnlyAffordable") ? $("nlOnlyAffordable").checked : true,
+        run_safety_check: true,
+        limit: 12,
+      });
+      if (!r.ok) {
+        if (body) body.innerHTML = `<tr><td colspan="8" class="center pad-lg" style="color:#b45309">${escapeHtml(r.message || "查询失败")}</td></tr>`;
+        if (meta) meta.textContent = r.message || "查询未返回结果";
+        if (r.need_cookie) openConfigCenter("sources");
+        return;
+      }
+      const items = r.items || [];
+      if (meta) {
+        meta.innerHTML = `来源：<strong>${escapeHtml(r.source_label || r.source)}</strong> ｜ 全市场匹配 <strong>${r.total || 0}</strong> 只 ｜ 当前可用现金 <strong>¥${Number(r.real_cash || 0).toFixed(0)}</strong>${r.filtered_out ? `（已自动过滤 ${r.filtered_out} 只买不起的）` : ""} ｜ 更新 ${escapeHtml(r.fetched_at || "")}`;
+      }
+      if (!items.length) {
+        body.innerHTML = '<tr><td colspan="8" class="center muted pad-lg">没有同时满足条件且当前现金买得起的标的，可以取消勾选「只看买得起」或放宽价格条件。</td></tr>';
+        return;
+      }
+      body.innerHTML = items.map((it, idx) => {
+        const etf = Boolean(it.is_etf);
+        const peStr = it.pe != null ? Number(it.pe).toFixed(1) : "--";
+        const pbStr = it.pb != null ? Number(it.pb).toFixed(2) : "--";
+        const slStr = it.stop_loss ? `止 ¥${fmtPrice(it.stop_loss, etf)}` : "点看图";
+        const tpStr = it.target_price ? `标 ¥${fmtPrice(it.target_price, etf)}` : "";
+        return `
+          <tr>
+            <td><strong>${escapeHtml(it.name)}</strong> <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span><div class="muted small">${escapeHtml(it.code)}</div></td>
+            <td class="num col-nowrap"><strong>¥${fmtPrice(it.price, etf)}</strong><div class="small ${pctClass(it.pct)}">${fmtPct(it.pct)}</div></td>
+            <td class="num small col-nowrap"><strong>¥${Number(it.min_lot_cost || 0).toFixed(0)}</strong><div class="muted">${it.affordable_lots != null ? `可买 ${it.affordable_lots} 手` : (it.affordable ? "买得起" : "超预算")}</div></td>
+            <td class="num small col-nowrap">PE ${peStr}<div class="muted">PB ${pbStr}</div></td>
+            <td class="col-nowrap">${it.badge ? `<span class="pill ${actionPillClass(it.action)}">${escapeHtml(it.badge)}</span>` : '<span class="tag tag-neutral">待体检</span>'}</td>
+            <td class="reason-wrap">${escapeHtml(it.headline || "前 6 只已自动体检，其余可点看图查看详情")}</td>
+            <td class="num small col-nowrap">${slStr}<div class="muted">${tpStr}</div></td>
+            <td class="center action-cell">
+              <button class="btn btn-primary btn-sm btn-nl-buy" data-idx="${idx}">记买入</button>
+              <button class="btn btn-secondary btn-sm btn-nl-view" data-code="${escapeHtml(it.code)}">看图</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      body.querySelectorAll(".btn-nl-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+      body.querySelectorAll(".btn-nl-buy").forEach((b) => b.addEventListener("click", () => {
+        const it = items[Number(b.dataset.idx)];
+        openHoldingModal("BUY", { code: it.code, name: it.name, price: it.price, stop_loss: it.stop_loss || 0, qty: 100 });
+      }));
+    } catch (err) {
+      if (body) body.innerHTML = `<tr><td colspan="8" class="center price-up pad-lg">查询出错：${escapeHtml(err.message)}</td></tr>`;
+    }
+  };
+  document.querySelectorAll("#nlEngineGroup .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#nlEngineGroup .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    nlEngine = c.dataset.engine;
+  }));
+  document.querySelectorAll("#nlPresetChips .chip").forEach((c) => c.addEventListener("click", () => {
+    if ($("nlQueryInput")) $("nlQueryInput").value = c.dataset.q;
+    runNlScreen();
+  }));
+  if ($("btnRunNlScreen")) $("btnRunNlScreen").addEventListener("click", runNlScreen);
+  if ($("nlQueryInput")) $("nlQueryInput").addEventListener("keydown", (e) => { if (e.key === "Enter") runNlScreen(); });
+
+  // 实盘资金存入 / 取出 / 校准弹窗
+  let raMode = "deposit";
+  const openRaModal = () => {
+    const acc = state.realAccount || {};
+    if ($("raSetDeposited")) $("raSetDeposited").value = Number(acc.deposited_capital || state.usableBudget || 0);
+    if ($("raSetCash")) $("raSetCash").value = Number(acc.cash || 0);
+    if ($("raAmountInput")) $("raAmountInput").value = "";
+    $("realAccountModal").classList.remove("hidden");
+  };
+  if ($("btnOpenRealAccModal")) $("btnOpenRealAccModal").addEventListener("click", openRaModal);
+  if ($("btnCloseRealAccModal")) $("btnCloseRealAccModal").addEventListener("click", () => $("realAccountModal").classList.add("hidden"));
+  if ($("realAccountModal")) $("realAccountModal").querySelector(".modal-backdrop").addEventListener("click", () => $("realAccountModal").classList.add("hidden"));
+  document.querySelectorAll("#raModeGroup .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#raModeGroup .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    raMode = c.dataset.mode;
+    $("raAmountWrap").classList.toggle("hidden", raMode === "set");
+    $("raSetWrap").classList.toggle("hidden", raMode !== "set");
+    $("raAmountLabel").textContent = raMode === "withdraw" ? "本次取出金额（元）" : "本次追加存入金额（元）";
+  }));
+  if ($("btnSubmitRealAcc")) {
+    $("btnSubmitRealAcc").addEventListener("click", async () => {
+      const payload = raMode === "set"
+        ? { mode: "set", deposited_capital: Number($("raSetDeposited").value || 0), cash: Number($("raSetCash").value || 0) }
+        : { mode: raMode, amount: Number($("raAmountInput").value || 0) };
+      const r = await apiPost("/api/real-account/adjust", payload);
+      showToast(r.ok ? r.message : (r.error || "调整失败"), r.ok ? "ok" : "error");
+      if (r.ok) {
+        $("realAccountModal").classList.add("hidden");
+        loadHoldingsCoach();
+        if (state.activeTab === "recommend") loadScreenerAndBacktest();
+      }
+    });
+  }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
     if (k === "ai_history") loadAiPickHistory();
@@ -2648,6 +2956,9 @@ function bindEvents() {
   window.addEventListener("resize", () => {
     if (state.mainChart && $("mainChart").clientWidth > 0) state.mainChart.applyOptions({ width: $("mainChart").clientWidth });
     if (state.macdChart && $("macdChart").clientWidth > 0) state.macdChart.applyOptions({ width: $("macdChart").clientWidth });
+    if (equityChartInstance && $("equityTrendChart") && $("equityTrendChart").clientWidth > 0) {
+      equityChartInstance.applyOptions({ width: $("equityTrendChart").clientWidth });
+    }
   });
 }
 

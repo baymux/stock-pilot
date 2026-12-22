@@ -15,7 +15,7 @@ from backend.chanlun import (
     standardize_klines,
 )
 from backend.config import calc_fee, calc_min_lot_cost
-from backend.datasources import get_masked_datasource_config
+from backend.datasources import _parse_eastmoney_smart_tag_rows, get_masked_datasource_config
 from backend.db import Database
 from backend.indicators import (
     calc_quality_momentum,
@@ -34,7 +34,11 @@ from backend.llm import (
 from backend.monitor import is_cn_trading_time
 from backend.news_analyzer import aggregate_news_opportunities, analyze_news_item
 from backend.news_review import classify_news_tags
-from backend.recommender import _simulate_symbol_backtest, apply_budget_and_dedupe
+from backend.recommender import (
+    _simulate_symbol_backtest,
+    apply_budget_and_dedupe,
+    build_daily_capital_plan,
+)
 from backend.strategy import (
     evaluate_holding_coach,
     evaluate_intraday,
@@ -721,6 +725,103 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(s_block["consensus_action"], "AVOID")
         s_veto = synthesize_dual_consensus("【正方表态：看多】", "【反方表态：放行】", hard_veto=True, veto_reasons=["立案"])
         self.assertEqual(s_veto["consensus_action"], "REJECT")
+
+    def test_v07_real_account_snapshots_capital_plan_and_em_parser(self):
+        # 1. 初始化：usable_budget=1000，已有 100 股 159928 @ 0.733（含 ¥0.5 佣金 = ¥73.8）
+        self.db.save_risk_config({"usable_budget": 1000})
+        with self.db._lock:
+            self.db._conn.execute(
+                """
+                INSERT INTO user_holdings(code, name, is_etf, account_type, qty, avg_cost, stop_loss, peak_price, bought_date, note, status, created_at, updated_at)
+                VALUES ('159928', '消费ETF', 1, 'real', 100, 0.733, 0.71, 0.733, '2026-12-21', '昨买', 'open', '2026-12-21 10:00:00', '2026-12-21 10:00:00')
+                """
+            )
+            self.db._conn.commit()
+        acc = self.db.get_real_account()
+        self.assertEqual(acc["deposited_capital"], 1000.0)
+        self.assertAlmostEqual(acc["cash"], 926.2, places=2)
+
+        # 2. 存入 / 取出 / 校准资金 + 实盘加仓扣现、卖出回流
+        acc_dep = self.db.adjust_real_account("deposit", amount=500)
+        self.assertEqual(acc_dep["deposited_capital"], 1500.0)
+        self.assertAlmostEqual(acc_dep["cash"], 1426.2, places=2)
+        acc_wd = self.db.adjust_real_account("withdraw", amount=200)
+        self.assertEqual(acc_wd["deposited_capital"], 1300.0)
+        self.assertAlmostEqual(acc_wd["cash"], 1226.2, places=2)
+        self.db.adjust_real_account("set", deposited_capital=1000.0, cash=926.2)
+
+        h = self.db.list_holdings(status="open")[0]
+        self.db.record_holding_trade(h["id"], "ADD", 100, 0.74, "顺势加仓")
+        self.assertAlmostEqual(self.db.get_real_account()["cash"], 926.2 - 74.5, places=2)
+        self.db.record_holding_trade(h["id"], "TRIM", 100, 0.76, "减仓一半")
+        self.assertAlmostEqual(self.db.get_real_account()["cash"], 926.2 - 74.5 + 75.5, places=2)
+
+        # 3. 每日资产快照 upsert 与曲线查询
+        self.db.upsert_real_equity_snapshot("2026-12-21", 1000.0, 926.2, 73.3)
+        self.db.upsert_real_equity_snapshot("2026-12-22", 1000.0, 927.2, 76.0)
+        curve = self.db.list_real_equity_snapshots(limit=30)
+        self.assertEqual(len(curve), 2)
+        self.assertEqual(curve[-1]["total_assets"], 1003.2)
+        self.assertEqual(curve[-1]["total_pnl"], 3.2)
+
+        # 4. 今日资金分配计划：仓位上限 ¥400，扣除持仓后买不起 ¥653 绿灯 → 明确提示不买新票；有便宜绿灯时算出精确手数
+        class _DummyCtx:
+            def __init__(self, db):
+                self.db = db
+
+        dctx = _DummyCtx(self.db)
+        eval_rows = [{
+            "id": h["id"], "code": "159928", "name": "消费ETF", "is_etf": True, "account_type": "real",
+            "qty": 100, "avg_cost": 0.733, "stop_loss": 0.71,
+            "coach": {"coach_action": "HOLD", "coach_badge": "🟡 安心持有", "coach_pill": "pill-wait", "last_price": 0.733, "net_pnl": -1.0, "net_pnl_pct": -1.36, "stop_loss": 0.71, "breakeven_price": 0.743, "fee_warning": ""},
+        }]
+        regime = {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
+        plan_wait = build_daily_capital_plan(
+            dctx,
+            [{"code": "510500", "name": "中证500ETF", "is_etf": True, "action": "BUY", "score": 85, "last_price": 6.52, "lot_cost": 653.0, "stop_loss": 6.32, "target_price": 6.65, "bucket": "宽基"}],
+            market_regime=regime,
+            real_holdings_evaluated=eval_rows,
+        )
+        self.assertEqual(plan_wait["suggested_buys"], [])
+        self.assertIn("中证500ETF", plan_wait["hold_cash_reason"])
+        self.assertTrue(plan_wait["remaining_cash_advice"])
+        self.assertEqual(len(plan_wait["existing_holdings_actions"]), 1)
+
+        plan_buy = build_daily_capital_plan(
+            dctx,
+            [{"code": "512010", "name": "医药ETF", "is_etf": True, "action": "BUY", "score": 82, "last_price": 0.39, "lot_cost": 39.5, "stop_loss": 0.378, "target_price": 0.40, "bucket": "医药", "reasons": ["温和放量"]}],
+            market_regime=regime,
+            real_holdings_evaluated=eval_rows,
+        )
+        self.assertEqual(len(plan_buy["suggested_buys"]), 1)
+        self.assertEqual(plan_buy["suggested_buys"][0]["code"], "512010")
+        self.assertEqual(plan_buy["suggested_buys"][0]["suggested_qty"] % 100, 0)
+        self.assertLessEqual(plan_buy["planned_spend"], plan_buy["deployable_cash"])
+
+        # 5. 东财 smart-tag 字段解析（兼容 <140> 动态后缀）
+        parsed = _parse_eastmoney_smart_tag_rows([
+            {
+                "SECURITY_CODE": "601398.SH",
+                "SECURITY_SHORT_NAME": "工商银行",
+                "NEWEST_PRICE": "6.50",
+                "CHG": "1.25%",
+                "PE_DYNAMIC": "5.6",
+                "PB": "0.62",
+                "CIRCULATION_MARKET_VALUE<140>": "1500000000000",
+            },
+            {
+                "SECURITY_CODE": "510300",
+                "SECURITY_SHORT_NAME": "沪深300ETF",
+                "NEWEST_PRICE": 4.03,
+                "CHG": -0.35,
+            },
+        ])
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["code"], "601398")
+        self.assertFalse(parsed[0]["is_etf"])
+        self.assertEqual(parsed[0]["pe"], 5.6)
+        self.assertEqual(parsed[1]["code"], "510300")
+        self.assertTrue(parsed[1]["is_etf"])
 
 
 if __name__ == "__main__":
