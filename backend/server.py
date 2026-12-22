@@ -15,12 +15,19 @@ from typing import Any
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
 from .chanlun import analyze_chanlun
 from .config import WEB_DIR, calc_fee, is_etf_code, normalize_code
+from .datasources import (
+    fetch_enriched_stock_intel,
+    get_masked_datasource_config,
+    send_webhook_notification,
+    test_datasource,
+)
 from .db import Database
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
 from .llm import (
     DEFAULT_PROMPTS,
     ai_analyze_news,
+    ai_debate_stock,
     ai_diagnose_stock,
     ai_pick_recommendations,
     ai_post_close_review,
@@ -39,7 +46,13 @@ from .recommender import (
     run_historical_backtest,
     screen_recommendations,
 )
-from .strategy import GLOSSARY, evaluate_intraday, evaluate_stock
+from .strategy import (
+    GLOSSARY,
+    evaluate_intraday,
+    evaluate_plan_live_status,
+    evaluate_stock,
+    generate_operation_plan,
+)
 
 
 class AppContext:
@@ -95,6 +108,7 @@ class AppContext:
             },
             "kline_patterns": kline_patterns,
             "decision": decision,
+            "active_plan": self.db.get_active_plan_for_code(norm),
             "risk_config": risk_cfg,
         }
 
@@ -260,7 +274,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.3.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.4.0"})
                     return
 
                 if path == "/api/watchlist":
@@ -322,14 +336,16 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/recommend/screen":
-                    style = qs.get("style", ["short"])[0]
+                    style = qs.get("style", ["etf_rotation"])[0]
                     asset_type = qs.get("asset_type", ["all"])[0]
-                    data = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12)
+                    b_raw = qs.get("budget", [None])[0]
+                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    data = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget)
                     self._send_json({"ok": True, "data": data})
                     return
 
                 if path == "/api/recommend/backtest":
-                    style = qs.get("style", ["short"])[0]
+                    style = qs.get("style", ["etf_rotation"])[0]
                     asset_type = qs.get("asset_type", ["all"])[0]
                     data = run_historical_backtest(ctx, style=style, asset_type=asset_type)
                     self._send_json({"ok": True, "data": data})
@@ -338,6 +354,42 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/recommend/tracked":
                     data = evaluate_tracked_recommendations(ctx)
                     self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/datasources/config":
+                    self._send_json({"ok": True, "data": get_masked_datasource_config(ctx.db)})
+                    return
+
+                m_intel = re.fullmatch(r"/api/intel/([0-9a-zA-Z]{6})", path)
+                if m_intel:
+                    code = normalize_code(m_intel.group(1))
+                    wl = ctx.db.get_watchlist_item(code)
+                    name = qs.get("name", [""])[0] or (wl["name"] if wl else code)
+                    data = fetch_enriched_stock_intel(ctx.db, code, name, limit=6)
+                    self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/plans":
+                    status_f = qs.get("status", [None])[0]
+                    plans = ctx.db.list_operation_plans(status=status_f or None, limit=50)
+                    # 附带实时触发状态
+                    if plans:
+                        secids = []
+                        for p in plans:
+                            c = normalize_code(p["code"])
+                            sid = f"{'1' if c.startswith(('5', '6', '9')) else '0'}.{c}"
+                            if sid not in secids:
+                                secids.append(sid)
+                        qmap = {}
+                        try:
+                            qmap = fetch_batch_quotes(secids, timeout=6)
+                        except Exception:
+                            pass
+                        for p in plans:
+                            cur_p = float((qmap.get(p["code"]) or {}).get("price") or p.get("current_price") or 0.0)
+                            p["live_price"] = round(cur_p, 3 if p["is_etf"] else 2)
+                            p["live_status"] = evaluate_plan_live_status(p, cur_p)
+                    self._send_json({"ok": True, "items": plans})
                     return
 
                 if path == "/api/llm/config":
@@ -447,6 +499,81 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "id": rec_id, "message": f"已将 {name} ({code}) 加入推荐收益跟踪台账！"})
                     return
 
+                if path == "/api/datasources/config":
+                    ctx.db.save_datasource_config(body)
+                    self._send_json({"ok": True, "data": get_masked_datasource_config(ctx.db), "message": "增强数据源与推送配置已保存（仅存本机 SQLite）"})
+                    return
+
+                if path == "/api/datasources/test":
+                    res = test_datasource(ctx.db, str(body.get("source_id") or ""))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/plans/generate":
+                    code = normalize_code(body.get("code", ""))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "无效的 6 位股票/ETF 代码"}, status=400)
+                        return
+                    ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+                    if not ana.get("name") or ana["name"] == code:
+                        from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, LOW_PRICE_BLUECHIP_POOL
+                        wl_it = ctx.db.get_watchlist_item(code)
+                        known = {x["code"]: x["name"] for x in (*CORE_ETF_POOL, *LOW_PRICE_BLUECHIP_POOL, *DEFAULT_WATCHLIST)}
+                        ana["name"] = (wl_it["name"] if (wl_it and wl_it["name"] != code) else None) or known.get(code) or str(body.get("name") or code)
+                    risk_cfg = ctx.db.get_risk_config()
+                    budget = float(body["budget"]) if ("budget" in body and body["budget"] is not None) else float(risk_cfg.get("usable_budget", 0) or 0)
+                    plan = generate_operation_plan(ana, usable_budget=budget, risk_cfg=risk_cfg)
+                    saved_plan = plan
+                    if body.get("save", True):
+                        saved_plan = ctx.db.save_operation_plan(plan)
+                        saved_plan["lot_cost"] = plan["lot_cost"]
+                        saved_plan["affordable_lots"] = plan["affordable_lots"]
+                        saved_plan["budget_warning"] = plan["budget_warning"]
+                        saved_plan["daily_action"] = plan["daily_action"]
+                        saved_plan["daily_badge"] = plan["daily_badge"]
+                    saved_plan["live_price"] = plan["current_price"]
+                    saved_plan["live_status"] = evaluate_plan_live_status(saved_plan, plan["current_price"])
+                    self._send_json({"ok": True, "plan": saved_plan, "message": f"已生成 {plan['name']} 盘前作战计划卡！"})
+                    return
+
+                if path == "/api/plans":
+                    code = normalize_code(body.get("code", ""))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "无效的 6 位股票/ETF 代码"}, status=400)
+                        return
+                    saved = ctx.db.save_operation_plan({**body, "code": code})
+                    self._send_json({"ok": True, "plan": saved, "message": f"已保存 {saved['name']} 作战计划"})
+                    return
+
+                m_plan_st = re.fullmatch(r"/api/plans/(\d+)/status", path)
+                if m_plan_st:
+                    ok = ctx.db.update_operation_plan_status(int(m_plan_st.group(1)), str(body.get("status") or "done"))
+                    self._send_json({"ok": ok, "message": "已更新计划状态" if ok else "未找到该计划"})
+                    return
+
+                if path == "/api/notify/plan":
+                    plan_id = body.get("plan_id")
+                    if plan_id:
+                        p = ctx.db.get_operation_plan_by_id(int(plan_id))
+                        if not p:
+                            self._send_json({"ok": False, "error": "未找到该作战计划"}, status=404)
+                            return
+                        title = f"作战计划 · {p['name']}({p['code']})"
+                        txt = (
+                            f"现价：¥{p['current_price']}\n"
+                            f"买价区间：¥{p['buy_low']} ~ ¥{p['buy_high']}\n"
+                            f"硬止损：¥{p['stop_loss']}\n"
+                            f"小目标止盈：¥{p['take_profit_1']}（保本线 ¥{p['breakeven_trigger']}）\n"
+                            f"建议手数：{p['suggested_qty']} 股\n"
+                            f"平开预案：{p['scenario_flat']}"
+                        )
+                    else:
+                        title = str(body.get("title") or "消息提醒")
+                        txt = str(body.get("content") or "")
+                    res = send_webhook_notification(ctx.db, title, txt)
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
                 if path == "/api/llm/config":
                     if body.get("reset_prompts"):
                         updates = dict(body)
@@ -468,6 +595,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
+                m_deb = re.fullmatch(r"/api/llm/debate/([0-9a-zA-Z]{6})", path)
+                if m_deb:
+                    res = ai_debate_stock(ctx, m_deb.group(1))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
                 if path == "/api/llm/analyze-news":
                     res = ai_analyze_news(ctx, str(body.get("title") or ""), str(body.get("summary") or ""))
                     self._send_json(res, status=200 if res.get("ok") else 400)
@@ -479,7 +612,9 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/llm/pick":
-                    res = ai_pick_recommendations(ctx, str(body.get("style") or "short"), str(body.get("asset_type") or "all"))
+                    b_raw = body.get("budget")
+                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    res = ai_pick_recommendations(ctx, str(body.get("style") or "etf_rotation"), str(body.get("asset_type") or "all"), max_budget=max_budget)
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
@@ -565,6 +700,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         "min_take_profit_pct",
                         "trail_drawdown_pct",
                         "default_stop_loss_pct",
+                        "usable_budget",
+                        "breakeven_trigger_pct",
                         "broker_mode",
                         "qmt_bridge_url",
                         "qmt_bridge_token",
@@ -600,6 +737,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            m_plan = re.fullmatch(r"/api/plans/(\d+)", path)
+            if m_plan:
+                removed = ctx.db.delete_operation_plan(int(m_plan.group(1)))
+                self._send_json({"ok": True, "removed": removed, "message": "已删除该条作战计划"})
+                return
             m_rec = re.fullmatch(r"/api/recommend/track/(\d+)", path)
             if m_rec:
                 removed = ctx.db.delete_recommendation(int(m_rec.group(1)))

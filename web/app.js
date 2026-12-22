@@ -1,25 +1,29 @@
-/* Stock Pilot v0.3 前端逻辑 */
+/* Stock Pilot v0.4 前端逻辑 */
 
 const state = {
-  activeTab: "watchlist",
-  currentCode: "600519",
+  activeTab: "recommend",
+  currentCode: "510300",
   currentPeriod: "1d",
   currentAnalysis: null,
   currentIntraday: null,
   hotMode: "rank",
   newsFilter: "all",
-  recStyle: "short",
+  recStyle: "etf_rotation",
   recAsset: "all",
+  usableBudget: 10000,
   marketNews: [],
   watchlist: [],
   brokerState: null,
   glossary: [],
   riskConfig: {},
   llmConfig: null,
+  dsConfig: null,
   activePromptKey: "stock_diagnosis",
+  activeCfgTab: "budget",
   mainChart: null,
   macdChart: null,
   candleSeries: null,
+  planPriceLines: [],
   boxPrimitive: null,
   syncingRange: false,
 };
@@ -116,6 +120,88 @@ function applyEmergencyUI(cfg) {
   btn.textContent = on ? "🛑 急停中（点解除）" : "🛑 急停：关";
   btn.classList.toggle("active", on);
   $("emergencyBanner").classList.toggle("hidden", !on);
+  if (state.riskConfig.usable_budget !== undefined) {
+    state.usableBudget = Number(state.riskConfig.usable_budget || 0);
+    updateBudgetUI();
+  }
+}
+
+function updateBudgetUI() {
+  const b = Number(state.usableBudget || 0);
+  const pill = $("btnBudgetPill");
+  if (pill) pill.textContent = b > 0 ? `💰 预算：¥${b.toLocaleString("zh-CN")}` : "💰 预算：不限";
+  const inp = $("budgetCustomInput");
+  if (inp && document.activeElement !== inp) inp.value = b;
+  const ovB = $("ovBudgetText");
+  if (ovB) {
+    ovB.textContent = b > 0 ? `¥${b.toLocaleString("zh-CN")}` : "不限金额";
+    ovB.className = "cfg-ov-status ok";
+  }
+  document.querySelectorAll("#budgetPresetGroup .chip").forEach((c) => {
+    c.classList.toggle("active", Number(c.dataset.budget) === b);
+  });
+}
+
+async function saveBudgetQuick(val) {
+  const num = Math.max(0, Math.round(Number(val || 0)));
+  state.usableBudget = num;
+  updateBudgetUI();
+  const res = await apiPost("/api/risk/config", { usable_budget: num });
+  if (res.ok) {
+    state.riskConfig = res.risk_config;
+    showToast(num > 0 ? `已将入场预算设为 ¥${num.toLocaleString("zh-CN")}，自动淘汰买不起的高价股` : "已取消资金预算限制", "ok");
+    if (state.activeTab === "recommend") loadScreenerAndBacktest();
+    else if (state.activeTab === "chart" && state.currentAnalysis) renderOrderCard(state.currentAnalysis);
+  }
+}
+
+async function refreshConfigBadge() {
+  try {
+    const [llmR, dsR] = await Promise.all([apiGet("/api/llm/config"), apiGet("/api/datasources/config")]);
+    state.llmConfig = llmR.data;
+    state.dsConfig = dsR.data;
+    const llmOk = Boolean(llmR.data.has_api_key || llmR.data.provider === "ollama");
+    const dsCnt = Number(dsR.data.enabled_count || 0);
+    const badge = $("configStatusBadge");
+    if (badge) {
+      const totalOk = (llmOk ? 1 : 0) + dsCnt + (dsR.data.has_notify ? 1 : 0);
+      badge.textContent = totalOk > 0 ? `已配${totalOk}` : "选填";
+      badge.className = "cfg-dot-badge" + (totalOk > 0 ? " ok" : "");
+    }
+    if ($("ovLlmText")) {
+      $("ovLlmText").textContent = llmOk ? `✅ ${llmR.data.model}` : "未配置（点此填写）";
+      $("ovLlmText").className = "cfg-ov-status" + (llmOk ? " ok" : "");
+    }
+    if ($("ovSourcesText")) {
+      $("ovSourcesText").textContent = `${dsCnt} / 3 已开启`;
+      $("ovSourcesText").className = "cfg-ov-status" + (dsCnt > 0 ? " ok" : "");
+    }
+    if ($("ovNotifyText")) {
+      $("ovNotifyText").textContent = dsR.data.has_notify ? `✅ 已配推送` : "未配置（选填）";
+      $("ovNotifyText").className = "cfg-ov-status" + (dsR.data.has_notify ? " ok" : "");
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function renderAiDecisionBox(boxEl, res, titlePrefix = "") {
+  if (!res || !res.ok) {
+    boxEl.innerHTML = `❌ ${escapeHtml((res && res.error) || "调用失败")}`;
+    return;
+  }
+  const v = res.verdict || "";
+  const vPill = res.verdict_pill || "pill-wait";
+  const conf = res.confidence !== null && res.confidence !== undefined ? `${res.confidence}/100` : "--";
+  const headHtml = v
+    ? `<div class="ai-verdict-head">
+         <span class="pill ${escapeHtml(vPill)}">模拟结论：${escapeHtml(v)}</span>
+         <span class="tag tag-neutral">信心分：${escapeHtml(conf)}</span>
+         ${titlePrefix ? `<span class="small muted">${escapeHtml(titlePrefix)}</span>` : ""}
+         ${(res.sources_used || []).length ? `<span class="small muted">依据：${escapeHtml(res.sources_used.join(" + "))}</span>` : ""}
+       </div>`
+    : "";
+  const overHtml = res.override_badge ? `<div class="ai-override-box">${escapeHtml(res.override_badge)}</div>` : "";
+  const fbHtml = res.fallback_notice ? `<div class="small muted mb-8">ℹ ${escapeHtml(res.fallback_notice)}</div>` : "";
+  boxEl.innerHTML = `${headHtml}${overHtml}${fbHtml}<div>${escapeHtml(res.content || "").replace(/\n/g, "<br/>")}</div>`;
 }
 
 function switchTab(tab) {
@@ -459,34 +545,127 @@ function renderAnalysisHeaderAndSide(data) {
   checksEl.querySelectorAll(".help-dot").forEach((b) => b.addEventListener("click", () => openGlossary(b.dataset.key)));
 
   renderOrderCard(data);
+  renderOperationPlanBox(data.active_plan || null, data);
+}
+
+function renderOperationPlanBox(plan, data) {
+  const box = $("opPlanBox");
+  if (!box) return;
+  const etf = Boolean((plan && plan.is_etf) ?? (data && data.is_etf));
+  if (!plan) {
+    box.innerHTML = '<div class="muted small">盘中不临时拍脑袋！点击上方「✨ 一键生成作战卡」，自动算出买价区间、硬止损、赚小钱止盈线与低/平/高开 3 种应对。</div>';
+    return;
+  }
+  const budgetTxt = Number(plan.budget_yuan || 0) > 0 ? `预算 ¥${Number(plan.budget_yuan).toLocaleString("zh-CN")}` : "预算不限";
+  const qtyTxt = Number(plan.suggested_qty || 0) > 0 ? `建议 ${plan.suggested_qty} 股` : "⚠ 超预算买不起1手";
+  const warnHtml = plan.budget_warning ? `<div class="risk-alert-box">${escapeHtml(plan.budget_warning)}</div>` : "";
+  const pushBtn = plan.id ? `<button class="btn btn-secondary btn-sm btn-push-plan" data-id="${plan.id}">📤 推到手机</button>` : "";
+  box.innerHTML = `
+    ${warnHtml}
+    <div class="plan-grid">
+      <div class="plan-kv buy"><div class="pk">参考买价区间（不追高）</div><div class="pv">¥${fmtPrice(plan.buy_low, etf)} ~ ${fmtPrice(plan.buy_high, etf)}</div></div>
+      <div class="plan-kv sl"><div class="pk">硬止损（破线无条件走）</div><div class="pv">¥${fmtPrice(plan.stop_loss, etf)}</div></div>
+      <div class="plan-kv tp"><div class="pk">小目标止盈（减半落袋）</div><div class="pv">¥${fmtPrice(plan.take_profit_1, etf)}</div></div>
+      <div class="plan-kv"><div class="pk">浮盈保本线（${escapeHtml(budgetTxt)}）</div><div class="pv">¥${fmtPrice(plan.breakeven_trigger, etf)} · ${escapeHtml(qtyTxt)}</div></div>
+    </div>
+    <div class="plan-scenarios">
+      <div><strong>低开：</strong>${escapeHtml(plan.scenario_low || "")}</div>
+      <div><strong>平开：</strong>${escapeHtml(plan.scenario_flat || "")}</div>
+      <div><strong>高开：</strong>${escapeHtml(plan.scenario_high || "")}</div>
+    </div>
+    <div class="toolbar" style="justify-content:space-between">
+      <span class="small muted">计划日：${escapeHtml(plan.plan_date || "--")}（虚线已画在 K 线图上）</span>
+      ${pushBtn}
+    </div>
+  `;
+  const pb = box.querySelector(".btn-push-plan");
+  if (pb) {
+    pb.addEventListener("click", async () => {
+      const r = await apiPost("/api/notify/plan", { plan_id: Number(pb.dataset.id) });
+      showToast(r.ok ? r.message : (r.error || "推送失败"), r.ok ? "ok" : "error");
+    });
+  }
+}
+
+async function generateAndShowPlan(code, jumpToChart = false) {
+  const res = await apiPost("/api/plans/generate", { code, budget: state.usableBudget, save: true });
+  if (!res.ok) {
+    showToast(res.error || "生成作战卡失败", "error");
+    return;
+  }
+  showToast(res.message, "ok");
+  if (jumpToChart) {
+    state.currentCode = code;
+    switchTab("chart");
+  } else if (state.currentAnalysis && state.currentAnalysis.code === code) {
+    state.currentAnalysis.active_plan = res.plan;
+    renderOperationPlanBox(res.plan, state.currentAnalysis);
+    if (state.currentPeriod !== "intraday") drawPlanPriceLines(state.currentAnalysis);
+  }
 }
 
 async function loadStockNews(code, name, forceRefresh = false) {
   const listEl = $("stockNewsList");
   const riskBadge = $("stockRiskBadge");
   const riskBanner = $("stockRiskBanner");
+  const srcLine = $("intelSourcesLine");
+  const fundaBox = $("intelFundamentalsBox");
   try {
-    const res = await apiGet(`/api/news/stock/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
+    const res = await apiGet(`/api/intel/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
     const d = res.data || {};
-    const items = d.items || [];
-    if (d.risk_count > 0) {
-      riskBadge.textContent = `⚠ 发现 ${d.risk_count} 条风险词`;
+    const baseItems = d.base_news || [];
+    const extraItems = d.extra_news || [];
+    if (srcLine) srcLine.textContent = `本次来源：${(d.sources_used || ["东方财富个股资讯"]).join(" + ")}`;
+
+    const funda = d.fundamentals;
+    if (fundaBox) {
+      if (funda) {
+        fundaBox.classList.remove("hidden");
+        fundaBox.innerHTML = `
+          <span><strong>PE:</strong> ${funda.pe_ttm ?? "--"}</span>
+          <span><strong>PB:</strong> ${funda.pb ?? "--"}</span>
+          <span><strong>股息率:</strong> ${funda.dv_ttm != null ? funda.dv_ttm + "%" : "--"}</span>
+          <span><strong>总市值:</strong> ${funda.total_mv_yi != null ? funda.total_mv_yi + "亿" : "--"}</span>
+          ${(funda.tags || []).map((t) => `<span class="tag ${t.includes("亏损") ? "pill-forbid" : "pill-buy"}">${escapeHtml(t)}</span>`).join("")}
+        `;
+      } else {
+        fundaBox.classList.add("hidden");
+      }
+    }
+
+    const hardHits = d.hard_risk_hits || [];
+    const softHits = d.risk_alerts || [];
+    if (hardHits.length) {
+      riskBadge.textContent = `⛔ 硬排雷命中`;
       riskBadge.className = "tag pill-forbid";
       riskBanner.classList.remove("hidden");
-      riskBanner.textContent = `排雷提示：命中【${(d.risk_alerts || []).join("、")}】，买入前请核实！`;
+      riskBanner.textContent = `⛔ 重大风险关键词：【${hardHits.join("、")}】，建议回避！`;
+    } else if (softHits.length) {
+      riskBadge.textContent = `⚠ 发现风险词`;
+      riskBadge.className = "tag pill-sell";
+      riskBanner.classList.remove("hidden");
+      riskBanner.textContent = `排雷提示：命中【${softHits.join("、")}】，买入前请核实。`;
     } else {
       riskBadge.textContent = "✅ 暂未扫到雷词";
       riskBadge.className = "tag pill-buy";
       riskBanner.classList.add("hidden");
     }
-    listEl.innerHTML = items.length
-      ? items.map((n) => `
-          <div class="news-mini-item ${n.sentiment}">
-            <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
-            <div class="news-meta"><span class="sent-tag sent-${n.sentiment}">${escapeHtml(n.sentiment_label)}</span><span>${escapeHtml(n.media)}</span><span>${escapeHtml((n.date || "").slice(5, 16))}</span></div>
-          </div>
-        `).join("")
-      : '<div class="muted small">暂无相关新闻。</div>';
+
+    const combinedHtml = [
+      ...baseItems.map((n) => `
+        <div class="news-mini-item ${n.sentiment || "neutral"}">
+          <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+          <div class="news-meta"><span class="sent-tag sent-${n.sentiment || "neutral"}">${escapeHtml(n.sentiment_label || "中性")}</span><span>${escapeHtml(n.media || "东财")}</span><span>${escapeHtml((n.date || "").slice(5, 16))}</span></div>
+        </div>
+      `),
+      ...extraItems.map((n) => `
+        <div class="news-mini-item neutral">
+          <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+          <div class="news-meta"><span class="sent-tag sent-neutral">${escapeHtml(n.source || "扩展搜索")}</span><span>${escapeHtml(n.site || "")}</span><span>${escapeHtml(n.published_at || "")}</span></div>
+        </div>
+      `),
+    ];
+    listEl.innerHTML = combinedHtml.length ? combinedHtml.join("") : '<div class="muted small">暂无相关新闻。</div>';
   } catch (err) {
     riskBadge.textContent = "暂不可用";
     listEl.innerHTML = `<div class="muted small">加载失败：${escapeHtml(err.message)}</div>`;
@@ -527,7 +706,21 @@ function renderOrderCard(data) {
   }
 
   const price = Number(dec.last_price || 0);
-  const suggestedYuan = Math.min(Number(data.risk_config.max_single_order_yuan || 20000), 100000 * Number(plan.suggested_pos_pct || 0.1));
+  const lotCost = Number(dec.lot_cost || (price * 100));
+  const budget = Number(state.usableBudget || 0);
+  const bWarn = $("budgetWarnOnChart");
+  if (bWarn) {
+    if (budget > 0 && lotCost > budget) {
+      bWarn.classList.remove("hidden");
+      bWarn.textContent = `💰 超预算提醒：买 1 手约需 ¥${lotCost.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}，超过你设定的预算 ¥${budget.toLocaleString("zh-CN")}（点右上角可改预算）。`;
+    } else {
+      bWarn.classList.add("hidden");
+    }
+  }
+  const suggestedYuan = Math.min(
+    Number(data.risk_config.max_single_order_yuan || 20000),
+    budget > 0 ? budget * 0.5 : 100000 * Number(plan.suggested_pos_pct || 0.1),
+  );
   $("buyQty").value = price > 0 ? Math.max(100, Math.floor(suggestedYuan / (price * 100)) * 100) : 100;
   $("buyStopLoss").step = etf ? "0.001" : "0.01";
   $("buyStopLoss").value = fmtPrice(plan.stop_loss, etf);
@@ -561,7 +754,35 @@ function disposeCharts() {
   if (state.mainChart) { state.mainChart.remove(); state.mainChart = null; }
   if (state.macdChart) { state.macdChart.remove(); state.macdChart = null; }
   state.candleSeries = null;
+  state.planPriceLines = [];
   state.boxPrimitive = null;
+}
+
+function drawPlanPriceLines(data) {
+  if (!state.candleSeries) return;
+  (state.planPriceLines || []).forEach((ln) => {
+    try { state.candleSeries.removePriceLine(ln); } catch (e) { /* ignore */ }
+  });
+  state.planPriceLines = [];
+  const plan = data && data.active_plan;
+  if (!plan) return;
+  const addLine = (price, color, title) => {
+    if (!price || Number(price) <= 0) return;
+    try {
+      const ln = state.candleSeries.createPriceLine({
+        price: Number(price),
+        color,
+        lineWidth: 1,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        axisLabelVisible: true,
+        title,
+      });
+      state.planPriceLines.push(ln);
+    } catch (e) { /* ignore */ }
+  };
+  addLine(plan.buy_low, "#2563eb", "买价");
+  addLine(plan.stop_loss, "#dc2626", "止损");
+  addLine(plan.take_profit_1, "#16a34a", "小目标");
 }
 
 function renderIntradayChart(intra) {
@@ -689,6 +910,7 @@ function renderKlineCharts(data) {
 
   const times = bars.map((b) => toChartTime(b.time, period));
   candleSeries.setData(bars.map((b, i) => ({ time: times[i], open: Number(b.open), high: Number(b.high), low: Number(b.low), close: Number(b.close) })));
+  drawPlanPriceLines(data);
 
   const volSeries = mainChart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "" });
   volSeries.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
@@ -942,22 +1164,43 @@ async function loadRecommendAll() {
 }
 
 async function loadScreenerAndBacktest() {
-  $("recBody").innerHTML = '<tr><td colspan="7" class="center muted pad-lg">正在结合新闻与技术指标筛选候选池，约需 2~5 秒…</td></tr>';
+  $("recBody").innerHTML = '<tr><td colspan="8" class="center muted pad-lg">正在按你的资金预算筛选、排雷并运行 120 天回测，约需 2~5 秒…</td></tr>';
   try {
     const [scrRes, btRes] = await Promise.all([
-      apiGet(`/api/recommend/screen?style=${state.recStyle}&asset_type=${state.recAsset}`),
+      apiGet(`/api/recommend/screen?style=${state.recStyle}&asset_type=${state.recAsset}&budget=${state.usableBudget}`),
       apiGet(`/api/recommend/backtest?style=${state.recStyle}&asset_type=${state.recAsset}`),
     ]);
     renderScreener(scrRes.data);
     renderBacktest(btRes.data);
   } catch (err) {
-    $("recBody").innerHTML = `<tr><td colspan="7" class="center price-up pad-lg">筛选失败：${escapeHtml(err.message)}</td></tr>`;
+    $("recBody").innerHTML = `<tr><td colspan="8" class="center price-up pad-lg">筛选失败：${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
 function renderScreener(d) {
   $("recSourcePill").textContent = `来源：${d.source_label || ""}`;
-  $("recScreenMeta").textContent = `当前风格：${d.style_label} ｜ 共评估 ${d.scanned_count} 只候选 ｜ 更新：${d.generated_at}`;
+  const bTxt = Number(d.usable_budget || 0) > 0 ? `预算 ¥${Number(d.usable_budget).toLocaleString("zh-CN")}` : "预算不限";
+  $("recScreenMeta").textContent = `${d.style_label} ｜ ${bTxt} ｜ 扫描 ${d.scanned_count} 只 ｜ 同行业去重 ${d.deduped_count || 0} 只 ｜ 更新：${d.generated_at}`;
+
+  // 大盘防守开关提示条
+  const regEl = $("regimeBanner");
+  const reg = d.market_regime;
+  if (regEl && reg) {
+    regEl.className = `regime-banner mode-${reg.mode || "caution"}`;
+    regEl.innerHTML = `<strong>${escapeHtml(reg.label)}</strong>：${escapeHtml(reg.detail)}`;
+  }
+
+  // 预算过滤提示条
+  const bfEl = $("budgetFilterBanner");
+  if (bfEl) {
+    if (Number(d.filtered_out_count || 0) > 0) {
+      bfEl.classList.remove("hidden");
+      const ex = (d.filtered_out_samples || []).join("、");
+      bfEl.innerHTML = `💰 已按你的预算 <strong>¥${Number(d.usable_budget).toLocaleString("zh-CN")}</strong> 自动淘汰掉 <strong>${d.filtered_out_count}</strong> 只买不起 1 手的高价标的${ex ? `（例如：${escapeHtml(ex)}）` : ""}，下方列表<strong>全部买得起</strong>！`;
+    } else {
+      bfEl.classList.add("hidden");
+    }
+  }
 
   const secStrip = $("hotNewsSectorStrip");
   const secs = d.hot_news_sectors || [];
@@ -970,24 +1213,37 @@ function renderScreener(d) {
   const tbody = $("recBody");
   const items = d.items || [];
   if (!items.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="center muted pad-lg">当前筛选条件下暂无符合标的。</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" class="center muted pad-lg">当前预算或条件下暂无标的。可以把「范围」切到「全部/仅ETF」或调高预算试试！</td></tr>';
     return;
   }
   tbody.innerHTML = items
-    .map((it) => {
+    .map((it, idx) => {
       const etf = Boolean(it.is_etf);
-      const sCls = it.score >= 72 ? "score-high" : it.score >= 52 ? "score-mid" : "score-low";
+      const sCls = it.hard_veto ? "score-low" : (it.score >= 72 ? "score-high" : it.score >= 52 ? "score-mid" : "score-low");
+      const lotTxt = it.affordable_lots != null ? `可买 ${it.affordable_lots} 手` : "买得起";
+      const extraTag = it.hard_veto
+        ? '<span class="tag pill-forbid">⛔ 硬排雷</span>'
+        : it.is_vcp
+          ? '<span class="tag pill-buy">VCP缩量</span>'
+          : (it.role === "defense" ? '<span class="tag tag-etf">防守</span>' : "");
       return `
         <tr>
           <td class="center"><span class="score-badge ${sCls}">${it.score}</span></td>
-          <td><strong>${escapeHtml(it.name)}</strong> <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span><div class="muted small">${escapeHtml(it.code)}</div></td>
+          <td>
+            <strong>${escapeHtml(it.name)}</strong>
+            <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span>
+            ${extraTag}
+            <div class="muted small">${escapeHtml(it.code)} · ${escapeHtml(it.bucket || "")}</div>
+          </td>
           <td class="num"><strong>¥${fmtPrice(it.last_price, etf)}</strong><div class="small ${pctClass(it.last_pct)}">${fmtPct(it.last_pct)}</div></td>
+          <td class="num small"><strong>¥${Number(it.lot_cost || 0).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</strong><div class="muted">${escapeHtml(lotTxt)}</div></td>
           <td><span class="pill ${actionPillClass(it.action)}">${escapeHtml(it.badge)}</span></td>
           <td class="small" style="max-width:340px">${(it.reasons || []).map((r) => `• ${escapeHtml(r)}`).join("<br/>")}</td>
           <td class="num small">止 ¥${fmtPrice(it.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(it.target_price, etf)}</div></td>
-          <td class="center">
+          <td class="center" style="white-space:nowrap">
             <button class="btn btn-secondary btn-sm btn-rec-view" data-code="${escapeHtml(it.code)}">看盘</button>
-            <button class="btn btn-primary btn-sm btn-rec-track" data-idx="${items.indexOf(it)}">📌 跟踪</button>
+            <button class="btn btn-primary btn-sm btn-rec-plan" data-code="${escapeHtml(it.code)}">📋 作战卡</button>
+            <button class="btn btn-ghost btn-sm btn-rec-track" data-idx="${idx}">📌</button>
           </td>
         </tr>
       `;
@@ -995,12 +1251,13 @@ function renderScreener(d) {
     .join("");
 
   tbody.querySelectorAll(".btn-rec-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+  tbody.querySelectorAll(".btn-rec-plan").forEach((b) => b.addEventListener("click", () => generateAndShowPlan(b.dataset.code, true)));
   tbody.querySelectorAll(".btn-rec-track").forEach((b) => {
     b.addEventListener("click", () => {
       const it = items[Number(b.dataset.idx)];
       trackRecommendation({
         code: it.code, name: it.name, is_etf: it.is_etf,
-        style: state.recStyle, source: state.recStyle === "news" ? "news_driven" : "screener",
+        style: state.recStyle, source: state.recStyle === "news" ? "news_driven" : state.recStyle,
         entry_price: it.last_price, stop_loss: it.stop_loss, target_price: it.target_price,
         reason: (it.reasons || []).join("；"), news_summary: it.news_summary || "",
       });
@@ -1221,8 +1478,57 @@ function renderMarketNews() {
   }));
 }
 
+async function loadOperationPlans() {
+  const tbody = $("plansBody");
+  if (!tbody) return;
+  try {
+    const res = await apiGet("/api/plans");
+    const items = res.items || [];
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="center muted pad-lg">还没有保存的作战计划卡。在 Tab 1 或 Tab 2 点「📋 作战卡」即可生成！</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.map((p) => {
+      const etf = Boolean(p.is_etf);
+      const st = p.live_status || { label: "待触发", pill: "pill-wait" };
+      const doneTag = p.status === "done" ? '<span class="tag tag-neutral">已完成</span>' : '';
+      return `
+        <tr>
+          <td><strong>${escapeHtml(p.name)}</strong> <span class="muted small">${escapeHtml(p.code)}</span> ${doneTag}<div class="muted small">${escapeHtml(p.plan_date)}</div></td>
+          <td class="num small">现 <strong>¥${fmtPrice(p.live_price || p.current_price, etf)}</strong><div class="muted">买 ¥${fmtPrice(p.buy_low, etf)}~${fmtPrice(p.buy_high, etf)}</div></td>
+          <td class="num small">止 ¥${fmtPrice(p.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(p.take_profit_1, etf)}</div></td>
+          <td class="num small">¥${Number(p.budget_yuan || 0).toLocaleString("zh-CN")}<div class="muted">${p.suggested_qty} 股</div></td>
+          <td><span class="pill ${escapeHtml(st.pill)}">${escapeHtml(st.label)}</span></td>
+          <td class="center" style="white-space:nowrap">
+            <button class="btn btn-secondary btn-sm btn-plan-view" data-code="${escapeHtml(p.code)}">看盘</button>
+            <button class="btn btn-ghost btn-sm btn-plan-push" data-id="${p.id}" title="推送到手机">📤</button>
+            <button class="btn btn-ghost btn-sm btn-plan-done" data-id="${p.id}">完成</button>
+            <button class="btn btn-ghost btn-sm btn-plan-del" data-id="${p.id}">删</button>
+          </td>
+        </tr>
+      `;
+    }).join("");
+    tbody.querySelectorAll(".btn-plan-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+    tbody.querySelectorAll(".btn-plan-push").forEach((b) => b.addEventListener("click", async () => {
+      const r = await apiPost("/api/notify/plan", { plan_id: Number(b.dataset.id) });
+      showToast(r.ok ? r.message : (r.error || "推送失败"), r.ok ? "ok" : "error");
+    }));
+    tbody.querySelectorAll(".btn-plan-done").forEach((b) => b.addEventListener("click", async () => {
+      const r = await apiPost(`/api/plans/${b.dataset.id}/status`, { status: "done" });
+      if (r.ok) { showToast("已标记完成", "ok"); loadOperationPlans(); }
+    }));
+    tbody.querySelectorAll(".btn-plan-del").forEach((b) => b.addEventListener("click", async () => {
+      const r = await apiDelete(`/api/plans/${b.dataset.id}`);
+      if (r.ok) { showToast("已删除计划", "ok"); loadOperationPlans(); }
+    }));
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="6" class="center price-up pad-lg">加载失败：${escapeHtml(err.message)}</td></tr>`;
+  }
+}
+
 /* ---------- Tab 5: 模拟账本 ---------- */
 async function loadBrokerState() {
+  loadOperationPlans();
   try {
     const res = await apiGet("/api/broker/state");
     state.brokerState = res.data;
@@ -1300,12 +1606,126 @@ function renderBrokerState(bs) {
   $("cfgQmtToken").value = cfg.qmt_bridge_token || "";
 }
 
-/* ---------- 大模型配置与提示词弹窗 ---------- */
-async function openLlmModal() {
+/* ---------- 一站式配置中心弹窗（4 子页） ---------- */
+function switchConfigSubtab(ctab) {
+  state.activeCfgTab = ctab;
+  document.querySelectorAll("#cfgSubtabs .cfg-subtab").forEach((b) => b.classList.toggle("active", b.dataset.ctab === ctab));
+  document.querySelectorAll(".cfg-panel").forEach((p) => p.classList.toggle("active", p.id === "ctab-" + ctab));
+}
+
+function renderLlmGuideCard() {
+  const box = $("llmGuideCard");
+  if (!box || !state.llmConfig) return;
+  const pid = $("llmProvider").value;
+  const preset = (state.llmConfig.presets || []).find((p) => p.id === pid);
+  if (!preset) return;
+  const linkHtml = preset.signup_url
+    ? `<a class="guide-link" href="${escapeHtml(preset.signup_url)}" target="_blank" rel="noopener noreferrer">↗ 前往官网获取 Key</a>`
+    : "";
+  box.innerHTML = `
+    <div class="guide-card-head">
+      <strong>💡 获取指引：${escapeHtml(preset.name)}</strong>
+      ${linkHtml}
+    </div>
+    <div class="small mt-6"><strong>费用说明：</strong>${escapeHtml(preset.price_tip || "")}</div>
+    <div class="small muted mt-6"><strong>操作步骤：</strong>${escapeHtml(preset.steps || "")}</div>
+  `;
+}
+
+function renderDatasourceCards(ds) {
+  const container = $("dsGuideCards");
+  if (!container) return;
+  const guide = ds.guide || [];
+  const stateMap = {
+    tushare: { has: ds.has_tushare, masked: ds.tushare_token_masked },
+    bocha: { has: ds.has_bocha, masked: ds.bocha_api_key_masked },
+    tavily: { has: ds.has_tavily, masked: ds.tavily_api_key_masked },
+  };
+  container.innerHTML = guide.map((g) => {
+    const st = stateMap[g.id] || { has: false, masked: "" };
+    return `
+      <div class="guide-card">
+        <div class="guide-card-head">
+          <div>
+            <strong>${escapeHtml(g.name)}</strong>
+            <span class="tag ${st.has ? "pill-buy" : "tag-neutral"}">${st.has ? "✅ 已配置" : escapeHtml(g.badge)}</span>
+          </div>
+          <a class="guide-link" href="${escapeHtml(g.signup_url)}" target="_blank" rel="noopener noreferrer">↗ 去哪里获取？</a>
+        </div>
+        <div class="small mt-6"><strong>填了有什么用：</strong>${escapeHtml(g.what_it_does)}</div>
+        <div class="small muted mt-6"><strong>免费额度：</strong>${escapeHtml(g.free_tier)}</div>
+        <div class="small muted mt-6"><strong>获取步骤：</strong>${escapeHtml(g.steps)}</div>
+        <div class="ds-input-row">
+          <input type="password" data-dsfield="${escapeHtml(g.field)}" placeholder="${st.has ? `已保存：${escapeHtml(st.masked)}（留空保持不变）` : escapeHtml(g.placeholder)}" />
+          <button class="btn btn-secondary btn-sm btn-test-ds" data-source="${escapeHtml(g.id)}">测试连通</button>
+        </div>
+        <div class="small muted mt-6" id="dsTestMsg-${escapeHtml(g.id)}"></div>
+      </div>
+    `;
+  }).join("");
+  container.querySelectorAll(".btn-test-ds").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sid = btn.dataset.source;
+      const msgEl = $(`dsTestMsg-${sid}`);
+      await saveDatasourcesFromInputs();
+      if (msgEl) msgEl.textContent = "正在测试连通性…";
+      const r = await apiPost("/api/datasources/test", { source_id: sid });
+      if (msgEl) {
+        msgEl.textContent = r.ok ? r.message : ("❌ " + (r.error || "连接失败"));
+        msgEl.className = "small mt-6 " + (r.ok ? "price-down" : "price-up");
+      }
+      refreshConfigBadge();
+    });
+  });
+}
+
+async function saveDatasourcesFromInputs() {
+  const payload = {};
+  document.querySelectorAll("#dsGuideCards input[data-dsfield]").forEach((inp) => {
+    const val = inp.value.trim();
+    if (val) payload[inp.dataset.dsfield] = val;
+  });
+  if (Object.keys(payload).length) {
+    const r = await apiPost("/api/datasources/config", payload);
+    if (r.ok) {
+      state.dsConfig = r.data;
+      renderDatasourceCards(r.data);
+    }
+    return r;
+  }
+  return { ok: true, message: "未修改密钥（已保留原有配置）" };
+}
+
+function renderNotifyGuideSteps() {
+  const el = $("notifyGuideSteps");
+  if (!el || !state.dsConfig) return;
+  const g = (state.dsConfig.notify_guide || {})[$("dsNotifyType").value];
+  el.textContent = g ? `获取步骤：${g.steps}` : "";
+  const inp = $("dsNotifyWebhook");
+  if (inp && g && !state.dsConfig.has_notify) inp.placeholder = g.placeholder;
+}
+
+async function openConfigCenter(defaultTab = "budget") {
   try {
-    const res = await apiGet("/api/llm/config");
-    state.llmConfig = res.data;
-    const cfg = res.data;
+    const [llmR, dsR, bsR] = await Promise.all([
+      apiGet("/api/llm/config"),
+      apiGet("/api/datasources/config"),
+      apiGet("/api/broker/state"),
+    ]);
+    state.llmConfig = llmR.data;
+    state.dsConfig = dsR.data;
+    state.riskConfig = bsR.data.risk_config || {};
+    state.usableBudget = Number(state.riskConfig.usable_budget || 0);
+    updateBudgetUI();
+
+    // 子页 1: 资金与纪律
+    $("ccBudget").value = state.usableBudget;
+    $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct || 3.0);
+    $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct || 1.2);
+    $("ccMinTp").value = Number(state.riskConfig.min_take_profit_pct || 1.0);
+
+    // 子页 2: AI 大模型
+    const cfg = llmR.data;
     const sel = $("llmProvider");
     sel.innerHTML = (cfg.presets || []).map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("");
     sel.value = cfg.provider || "deepseek";
@@ -1313,7 +1733,24 @@ async function openLlmModal() {
     $("llmModel").value = cfg.model || "";
     $("llmApiKey").value = "";
     $("llmApiKey").placeholder = cfg.has_api_key ? `已保存密钥：${cfg.api_key_masked}（留空保持不变）` : "粘贴你的 API Key（Ollama 本地免填）";
-    $("llmTestStatus").textContent = cfg.has_api_key ? "当前已配置密钥" : "尚未配置 API Key";
+    $("llmTestStatus").textContent = cfg.has_api_key ? "✅ 已保存密钥，可直接测试连接" : "尚未配置（选填）";
+    renderLlmGuideCard();
+
+    // 子页 3: 增强数据源
+    renderDatasourceCards(dsR.data);
+
+    // 子页 4: 手机推送 + 5 套提示词
+    $("dsNotifyType").value = dsR.data.notify_type || "feishu";
+    $("dsNotifyWebhook").value = "";
+    if (dsR.data.has_notify) {
+      $("dsNotifyWebhook").placeholder = `已保存：${dsR.data.notify_webhook_url_masked}（留空保持不变）`;
+      $("notifyStatusTag").textContent = "✅ 已配置";
+      $("notifyStatusTag").className = "tag pill-buy";
+    } else {
+      $("notifyStatusTag").textContent = "未配置";
+      $("notifyStatusTag").className = "tag tag-neutral";
+    }
+    renderNotifyGuideSteps();
 
     const pTabs = $("promptTabs");
     const metas = cfg.prompt_meta || [];
@@ -1327,15 +1764,17 @@ async function openLlmModal() {
     };
     pTabs.querySelectorAll(".chip").forEach((c) => {
       c.addEventListener("click", () => {
-        // 先暂存当前编辑内容
         state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
         loadPromptTab(c.dataset.pkey);
       });
     });
     loadPromptTab(state.activePromptKey);
-    $("llmModal").classList.remove("hidden");
+
+    refreshConfigBadge();
+    switchConfigSubtab(defaultTab);
+    $("configModal").classList.remove("hidden");
   } catch (err) {
-    showToast("加载 AI 配置失败：" + err.message, "error");
+    showToast("加载配置中心失败：" + err.message, "error");
   }
 }
 
@@ -1391,17 +1830,36 @@ function bindEvents() {
   $("btnKlineHelp").addEventListener("click", () => openGlossary("kline_basic"));
   $("buyQty").addEventListener("input", updateOrderEstimate);
 
-  // AI 诊断单股
+  // 盘前作战计划卡 + AI 体检 / 多空辩论
+  $("btnGenPlan").addEventListener("click", () => generateAndShowPlan(state.currentCode, false));
   $("btnAiDiagnose").addEventListener("click", async () => {
     const box = $("aiDiagBox");
     box.classList.remove("hidden");
-    box.textContent = "🤖 正在请大模型体检当前标的，请稍候…";
+    box.textContent = "🤖 正在结合多源情报与你的预算进行模拟体检，请稍候…";
     const res = await apiPost(`/api/llm/diagnose/${state.currentCode}`, {});
-    if (res.ok) box.textContent = res.content;
-    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+    if (res.ok) renderAiDecisionBox(box, res, "AI模拟体检");
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
+  });
+  $("btnAiDebate").addEventListener("click", async () => {
+    const box = $("aiDiagBox");
+    box.classList.remove("hidden");
+    box.textContent = "⚔️ 正在召集正方（多头）与反方（排雷官）辩论裁决，请稍候…";
+    const res = await apiPost(`/api/llm/debate/${state.currentCode}`, {});
+    if (res.ok) renderAiDecisionBox(box, res, "多空辩论裁决");
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
   });
 
-  // Tab 3 筛选推荐与回测
+  // 预算预设与自定义输入
+  document.querySelectorAll("#budgetPresetGroup .chip").forEach((c) => c.addEventListener("click", () => saveBudgetQuick(c.dataset.budget)));
+  $("btnApplyBudget").addEventListener("click", () => saveBudgetQuick($("budgetCustomInput").value));
+  $("btnBudgetPill").addEventListener("click", () => openConfigCenter("budget"));
+  $("btnRefreshPlans").addEventListener("click", () => loadOperationPlans());
+  $("btnHideOnboard").addEventListener("click", () => {
+    $("onboardingStrip").classList.add("hidden");
+    try { localStorage.setItem("sp_hide_onboard", "1"); } catch (e) { /* ignore */ }
+  });
+
+  // Tab 1 筛选推荐与回测
   document.querySelectorAll("#recStyleGroup .chip").forEach((c) => c.addEventListener("click", () => {
     document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.remove("active"));
     c.classList.add("active");
@@ -1412,6 +1870,11 @@ function bindEvents() {
     document.querySelectorAll("#recAssetGroup .chip").forEach((x) => x.classList.remove("active"));
     c.classList.add("active");
     state.recAsset = c.dataset.asset;
+    if (state.recAsset === "stock" && state.recStyle === "etf_rotation") {
+      state.recStyle = "short";
+      document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.style === "short"));
+      showToast("已为你切换到「短线赚小钱」模式以筛选 A 股", "ok");
+    }
     loadScreenerAndBacktest();
   }));
   $("btnRunScreen").addEventListener("click", () => loadScreenerAndBacktest());
@@ -1419,10 +1882,10 @@ function bindEvents() {
   $("btnAiPick").addEventListener("click", async () => {
     const box = $("aiPickBox");
     box.classList.remove("hidden");
-    box.textContent = "🤖 正在请大模型结合今日快讯与技术指标精选，请稍候…";
-    const res = await apiPost("/api/llm/pick", { style: state.recStyle, asset_type: state.recAsset });
-    if (res.ok) box.textContent = res.content;
-    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+    box.textContent = "🤖 正在只从你买得起的候选池里精选（拒绝打太极），请稍候…";
+    const res = await apiPost("/api/llm/pick", { style: state.recStyle, asset_type: state.recAsset, budget: state.usableBudget });
+    if (res.ok) box.innerHTML = escapeHtml(res.content || "").replace(/\n/g, "<br/>");
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
   });
 
   // Tab 4 复盘与新闻
@@ -1433,7 +1896,7 @@ function bindEvents() {
     box.textContent = "🤖 正在生成今日休市 AI 复盘总结，请稍候…";
     const res = await apiPost("/api/llm/review", {});
     if (res.ok) box.textContent = res.content;
-    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openLlmModal(); }
+    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
   });
   document.querySelectorAll("#newsFilterGroup .chip").forEach((chip) => chip.addEventListener("click", () => {
     document.querySelectorAll("#newsFilterGroup .chip").forEach((c) => c.classList.remove("active"));
@@ -1526,10 +1989,27 @@ function bindEvents() {
     $("qmtTestMsg").className = "small " + (res.ok ? "price-down" : "price-up");
   });
 
-  // 大模型配置弹窗事件
-  $("btnLlmConfig").addEventListener("click", openLlmModal);
-  $("btnCloseLlm").addEventListener("click", () => $("llmModal").classList.add("hidden"));
-  $("llmModal").querySelector(".modal-backdrop").addEventListener("click", () => $("llmModal").classList.add("hidden"));
+  // 一站式配置中心弹窗事件
+  $("btnConfigCenter").addEventListener("click", () => openConfigCenter(state.activeCfgTab || "budget"));
+  $("btnCloseConfig").addEventListener("click", () => $("configModal").classList.add("hidden"));
+  $("configModal").querySelector(".modal-backdrop").addEventListener("click", () => $("configModal").classList.add("hidden"));
+  document.querySelectorAll("#cfgSubtabs .cfg-subtab").forEach((b) => b.addEventListener("click", () => switchConfigSubtab(b.dataset.ctab)));
+  document.querySelectorAll(".cfg-ov-card").forEach((c) => c.addEventListener("click", () => switchConfigSubtab(c.dataset.jump)));
+
+  $("btnSaveBudgetCenter").addEventListener("click", async () => {
+    const res = await apiPost("/api/risk/config", {
+      usable_budget: Math.max(0, Number($("ccBudget").value || 0)),
+      default_stop_loss_pct: Number($("ccStopLoss").value || 3.0),
+      breakeven_trigger_pct: Number($("ccBeTrigger").value || 1.2),
+      min_take_profit_pct: Number($("ccMinTp").value || 1.0),
+    });
+    if (res.ok) {
+      applyEmergencyUI(res.risk_config);
+      showToast("资金与纪律设置已保存", "ok");
+      if (state.activeTab === "recommend") loadScreenerAndBacktest();
+    }
+  });
+
   $("llmProvider").addEventListener("change", () => {
     const pid = $("llmProvider").value;
     const preset = ((state.llmConfig && state.llmConfig.presets) || []).find((p) => p.id === pid);
@@ -1537,34 +2017,24 @@ function bindEvents() {
       $("llmBaseUrl").value = preset.base_url;
       $("llmModel").value = preset.model;
     }
+    renderLlmGuideCard();
   });
   $("btnSaveLlm").addEventListener("click", async () => {
-    if (state.llmConfig) state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
     const res = await apiPost("/api/llm/config", {
       provider: $("llmProvider").value,
       base_url: $("llmBaseUrl").value.trim(),
       model: $("llmModel").value.trim(),
       api_key: $("llmApiKey").value.trim(),
-      prompts: (state.llmConfig && state.llmConfig.prompts) || {},
     });
     if (res.ok) {
       state.llmConfig = res.data;
       $("llmApiKey").value = "";
       $("llmApiKey").placeholder = res.data.has_api_key ? `已保存密钥：${res.data.api_key_masked}（留空保持不变）` : "粘贴你的 API Key";
+      refreshConfigBadge();
       showToast(res.message, "ok");
     }
   });
-  $("btnResetPrompts").addEventListener("click", async () => {
-    const res = await apiPost("/api/llm/config", { reset_prompts: true });
-    if (res.ok) {
-      state.llmConfig = res.data;
-      $("promptEditor").value = (res.data.prompts || {})[state.activePromptKey] || "";
-      showToast("已恢复全部默认提示词", "ok");
-    }
-  });
   $("btnTestLlm").addEventListener("click", async () => {
-    // 先保存再测
-    if (state.llmConfig) state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
     await apiPost("/api/llm/config", {
       provider: $("llmProvider").value, base_url: $("llmBaseUrl").value.trim(),
       model: $("llmModel").value.trim(), api_key: $("llmApiKey").value.trim(),
@@ -1573,6 +2043,57 @@ function bindEvents() {
     const res = await apiPost("/api/llm/test", {});
     $("llmTestStatus").textContent = res.ok ? res.message : ("❌ " + (res.error || "连接失败"));
     $("llmTestStatus").className = "small " + (res.ok ? "price-down" : "price-up");
+    refreshConfigBadge();
+  });
+
+  $("btnSaveSources").addEventListener("click", async () => {
+    const r = await saveDatasourcesFromInputs();
+    showToast(r.message || "已保存", r.ok ? "ok" : "error");
+    refreshConfigBadge();
+  });
+
+  $("dsNotifyType").addEventListener("change", renderNotifyGuideSteps);
+  $("btnSaveNotify").addEventListener("click", async () => {
+    const payload = { notify_type: $("dsNotifyType").value };
+    const wh = $("dsNotifyWebhook").value.trim();
+    if (wh) payload.notify_webhook_url = wh;
+    const r = await apiPost("/api/datasources/config", payload);
+    if (r.ok) {
+      state.dsConfig = r.data;
+      $("dsNotifyWebhook").value = "";
+      if (r.data.has_notify) {
+        $("dsNotifyWebhook").placeholder = `已保存：${r.data.notify_webhook_url_masked}（留空保持不变）`;
+        $("notifyStatusTag").textContent = "✅ 已配置";
+        $("notifyStatusTag").className = "tag pill-buy";
+      }
+      refreshConfigBadge();
+      showToast("推送配置已保存", "ok");
+    }
+  });
+  $("btnTestNotify").addEventListener("click", async () => {
+    const wh = $("dsNotifyWebhook").value.trim();
+    const payload = { notify_type: $("dsNotifyType").value };
+    if (wh) payload.notify_webhook_url = wh;
+    await apiPost("/api/datasources/config", payload);
+    $("notifyTestStatus").textContent = "正在发送测试消息…";
+    const r = await apiPost("/api/datasources/test", { source_id: "notify" });
+    $("notifyTestStatus").textContent = r.ok ? r.message : ("❌ " + (r.error || "推送失败"));
+    $("notifyTestStatus").className = "small " + (r.ok ? "price-down" : "price-up");
+    refreshConfigBadge();
+  });
+
+  $("btnSavePrompts").addEventListener("click", async () => {
+    if (state.llmConfig) state.llmConfig.prompts[state.activePromptKey] = $("promptEditor").value;
+    const res = await apiPost("/api/llm/config", { prompts: (state.llmConfig && state.llmConfig.prompts) || {} });
+    if (res.ok) { state.llmConfig = res.data; showToast("5 套提示词已保存", "ok"); }
+  });
+  $("btnResetPrompts").addEventListener("click", async () => {
+    const res = await apiPost("/api/llm/config", { reset_prompts: true });
+    if (res.ok) {
+      state.llmConfig = res.data;
+      $("promptEditor").value = (res.data.prompts || {})[state.activePromptKey] || "";
+      showToast("已恢复全部默认提示词", "ok");
+    }
   });
 
   // 其他弹窗
@@ -1589,8 +2110,14 @@ function bindEvents() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  try {
+    if (localStorage.getItem("sp_hide_onboard") === "1") $("onboardingStrip").classList.add("hidden");
+  } catch (e) { /* ignore */ }
   initSearch();
   bindEvents();
-  loadWatchlist(false);
-  loadHotStocks("rank", false);
+  apiGet("/api/broker/state").then((r) => {
+    if (r.ok && r.data && r.data.risk_config) applyEmergencyUI(r.data.risk_config);
+    loadRecommendAll();
+  }).catch(() => loadRecommendAll());
+  refreshConfigBadge();
 });

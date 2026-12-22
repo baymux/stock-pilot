@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import DEFAULT_RISK_CONFIG, calc_fee
+from .config import DEFAULT_RISK_CONFIG, calc_fee, calc_min_lot_cost
+from .indicators import detect_vcp_contraction
 
 GLOSSARY: list[dict[str, str]] = [
     {
@@ -938,6 +939,9 @@ def evaluate_stock(
         p_part = f"虽然{'、'.join(passes)}，" if passes else ""
         verdict_because = f"{p_part}但{'、'.join(waits)}，条件没凑齐，所以先观望最稳！"
 
+    vcp_info = detect_vcp_contraction(bars, ind)
+    lot_cost = calc_min_lot_cost(close, is_etf)
+
     return {
         "action": action,
         "badge": badge,
@@ -949,6 +953,8 @@ def evaluate_stock(
         "pct_5d": pct_5d,
         "bias20": bias20,
         "vol_ratio": vol_ratio,
+        "lot_cost": lot_cost,
+        "vcp": vcp_info,
         "simple_gates": simple_gates,
         "verdict_because": verdict_because,
         "checks": checks,
@@ -1134,3 +1140,138 @@ def evaluate_intraday(
             "daily_forbid": daily_forbid,
         },
     }
+
+
+def generate_operation_plan(
+    ana: dict[str, Any],
+    usable_budget: float = 0.0,
+    risk_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据当前分析结果与用户预算生成极简「盘前作战计划卡」（仿 go-stock 每日操作计划）。"""
+    from datetime import datetime
+
+    cfg = {**DEFAULT_RISK_CONFIG, **(risk_cfg or {})}
+    dec = ana["decision"]
+    ind = ana.get("indicators") or {}
+    is_etf = bool(ana.get("is_etf"))
+    prec = 3 if is_etf else 2
+    close = float(dec["last_price"])
+    ma5 = ind["ma5"][-1] if ind.get("ma5") else None
+    ma20 = ind["ma20"][-1] if ind.get("ma20") else None
+    support20 = ind.get("support20")
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
+    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 1.2)) / 100.0
+    min_tp_pct = max(0.012, float(cfg.get("min_take_profit_pct", 1.0)) / 100.0 + 0.005)
+
+    # 低吸区间（绝不鼓励追高）
+    anchor = close
+    if ma5 and ma5 < close and (close - ma5) / close <= 0.025:
+        anchor = (close + ma5) / 2.0
+    elif ma20 and ma20 < close and (close - ma20) / close <= 0.035:
+        anchor = max(ma20, close * 0.985)
+
+    buy_low = round(anchor * 0.992, prec)
+    buy_high = round(min(close * 1.008, anchor * 1.012), prec)
+    if buy_high < buy_low:
+        buy_high = round(buy_low * 1.01, prec)
+
+    # 硬止损：基于默认 -3% 与 20 日支撑位取较稳妥保护
+    raw_sl = close * (1.0 - default_sl_pct)
+    if support20 and support20 < buy_low and (buy_low - support20) / buy_low <= 0.045:
+        stop_loss = max(close * 0.955, min(raw_sl, support20 * 0.995))
+    else:
+        stop_loss = raw_sl
+    stop_loss = round(stop_loss, prec)
+
+    tp1_pct = min(0.022, min_tp_pct) if is_etf else max(0.018, min_tp_pct)
+    take_profit_1 = round(close * (1.0 + tp1_pct), prec)
+    take_profit_2 = round(close * (1.0 + (0.035 if is_etf else 0.045)), prec)
+    breakeven_trigger = round(close * (1.0 + be_trigger_pct), prec)
+
+    lot_cost = calc_min_lot_cost(close, is_etf)
+    budget = float(usable_budget if usable_budget is not None else cfg.get("usable_budget", 0))
+    if budget > 0:
+        affordable_lots = int(budget // lot_cost) if lot_cost > 0 else 0
+        # 单只建议轻仓：如果预算够买多手，最多给建议仓位 50%（小资金如 1000 元允许买 1 手练手）
+        if affordable_lots >= 3:
+            target_lots = max(1, int(affordable_lots * 0.5))
+        elif affordable_lots >= 1:
+            target_lots = 1
+        else:
+            target_lots = 0
+        suggested_qty = target_lots * 100
+        budget_warning = (
+            f"买 1 手（100股）约需 ¥{lot_cost:.2f}，超出当前预算 ¥{budget:.0f}，建议换低价 ETF 或蓝筹。"
+            if affordable_lots < 1
+            else ""
+        )
+    else:
+        affordable_lots = 0
+        suggested_qty = 100
+        budget_warning = ""
+
+    def _p(v: float) -> str:
+        return f"{v:.3f}" if is_etf else f"{v:.2f}"
+
+    if dec["action"] == "FORBID":
+        scenario_low = f"当前日线亮红灯（禁止买入），即使低开回踩 ¥{_p(buy_low)} 附近也先观望，等均线走平企稳再说。"
+        scenario_flat = f"红灯未解除前不新开仓；如果只是围观学习，先盯 ¥{_p(stop_loss)} 支撑是否守得住。"
+        scenario_high = f"高开更不能追！宁可错过 10 次涨停，也不高位接盘一次。"
+    else:
+        scenario_low = f"低开回踩 ¥{_p(buy_low)} 附近且缩量止跌：可按计划轻仓试探；若直接跌破 ¥{_p(stop_loss)} 立刻放弃。"
+        scenario_flat = f"平开在 ¥{_p(buy_low)} ~ ¥{_p(buy_high)} 且分时站稳黄线：按纪律买 {suggested_qty or 100} 股，买完立刻挂止损 ¥{_p(stop_loss)}。"
+        scenario_high = f"高开超过 +2.5%（高于 ¥{_p(close * 1.025)}）：坚决不追高！等盘中回落到均价线或明日再看。"
+
+    checklist = [
+        f"确认 1 手约 ¥{lot_cost:.0f} 在我的预算范围内（{('可买' if not budget_warning else '超预算！')}）",
+        f"买入前先接受最坏亏损：跌破 ¥{_p(stop_loss)}（约 -{(close - stop_loss) / close * 100:.1f}%）无条件离场",
+        f"浮盈到 ¥{_p(breakeven_trigger)} 以上立刻把止损抬到成本价，到 ¥{_p(take_profit_1)} 可落袋一半",
+    ]
+
+    return {
+        "plan_date": datetime.now().strftime("%Y-%m-%d"),
+        "code": ana["code"],
+        "name": ana["name"],
+        "is_etf": is_etf,
+        "current_price": round(close, prec),
+        "buy_low": buy_low,
+        "buy_high": buy_high,
+        "stop_loss": stop_loss,
+        "take_profit_1": take_profit_1,
+        "take_profit_2": take_profit_2,
+        "breakeven_trigger": breakeven_trigger,
+        "budget_yuan": round(budget, 2),
+        "lot_cost": lot_cost,
+        "affordable_lots": affordable_lots,
+        "suggested_qty": suggested_qty,
+        "budget_warning": budget_warning,
+        "scenario_low": scenario_low,
+        "scenario_flat": scenario_flat,
+        "scenario_high": scenario_high,
+        "checklist": checklist,
+        "daily_action": dec["action"],
+        "daily_badge": dec["badge"],
+    }
+
+
+def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dict[str, Any]:
+    """根据当前现价实时对照作战计划卡触发状态。"""
+    p = float(current_price or 0.0)
+    if p <= 0:
+        return {"code": "UNKNOWN", "label": "待获取现价", "pill": "pill-wait"}
+    sl = float(plan.get("stop_loss") or 0.0)
+    tp1 = float(plan.get("take_profit_1") or 0.0)
+    tp2 = float(plan.get("take_profit_2") or 0.0)
+    bl = float(plan.get("buy_low") or 0.0)
+    bh = float(plan.get("buy_high") or 0.0)
+    if sl > 0 and p <= sl:
+        return {"code": "STOP_LOSS", "label": "⛔ 跌破止损·离场", "pill": "pill-forbid"}
+    if tp2 > 0 and p >= tp2:
+        return {"code": "TP2", "label": "🏆 达第二目标·落袋", "pill": "pill-buy"}
+    if tp1 > 0 and p >= tp1:
+        return {"code": "TP1", "label": "💰 达小目标·可减半", "pill": "pill-buy"}
+    if bl > 0 and bh > 0 and bl <= p <= bh:
+        return {"code": "IN_BUY_ZONE", "label": "🟢 进入买价区间", "pill": "pill-buy"}
+    if bh > 0 and p > bh * 1.02:
+        return {"code": "TOO_HIGH", "label": "⚠ 偏高·勿追涨", "pill": "pill-sell"}
+    return {"code": "WAITING", "label": "🟡 等待触发价位", "pill": "pill-wait"}

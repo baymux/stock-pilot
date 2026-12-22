@@ -3,6 +3,7 @@ from __future__ import annotations
 
 """常用技术指标计算：MA、量比、BIAS20、MACD(12,26,9)、支撑/压力位。"""
 
+import math
 from typing import Any
 
 
@@ -107,4 +108,106 @@ def compute_indicators(bars: list[dict[str, Any]]) -> dict[str, Any]:
         "support60": round(min(prev60_lows), 4) if prev60_lows else None,
         "resist60": round(max(prev60_highs), 4) if prev60_highs else None,
         "pct_5d": pct_5d,
+    }
+
+
+def calc_quality_momentum(closes: list[float], window: int = 20) -> dict[str, Any]:
+    """计算质量动量 = 对数价格年化回归斜率 × 平滑度 R²。
+
+    暴涨暴跌的妖股 R² 低，稳步缓涨的优质 ETF/蓝筹 R² 高，得分更稳健。
+    """
+    valid = [float(c) for c in closes if c is not None and float(c) > 0]
+    if len(valid) < max(8, window // 2):
+        return {
+            "score": 0.0,
+            "annualized_slope": 0.0,
+            "r2": 0.0,
+            "ret_window_pct": 0.0,
+            "smooth_label": "数据不足",
+        }
+    seg = valid[-window:] if len(valid) >= window else valid
+    m = len(seg)
+    xs = list(range(m))
+    ys = [math.log(p) for p in seg]
+    x_mean = sum(xs) / m
+    y_mean = sum(ys) / m
+    sxx = sum((x - x_mean) ** 2 for x in xs)
+    if sxx <= 1e-12:
+        return {"score": 0.0, "annualized_slope": 0.0, "r2": 0.0, "ret_window_pct": 0.0, "smooth_label": "横盘震荡"}
+    sxy = sum((xs[i] - x_mean) * (ys[i] - y_mean) for i in range(m))
+    slope = sxy / sxx
+    intercept = y_mean - slope * x_mean
+    ss_tot = sum((y - y_mean) ** 2 for y in ys)
+    ss_res = sum((ys[i] - (slope * xs[i] + intercept)) ** 2 for i in range(m))
+    r2 = 0.0 if ss_tot <= 1e-12 else max(0.0, min(1.0, 1.0 - ss_res / ss_tot))
+    annualized_slope = (math.exp(slope * 250.0) - 1.0) * 100.0
+    # 限制极值避免个别跳涨拉爆分数
+    annualized_slope = max(-150.0, min(250.0, annualized_slope))
+    score = round(annualized_slope * r2, 2)
+    ret_pct = round((seg[-1] - seg[0]) / seg[0] * 100.0, 2)
+    if score > 15 and r2 >= 0.55:
+        smooth_label = "稳步上行（高质量）"
+    elif score > 0 and r2 >= 0.30:
+        smooth_label = "温和偏多"
+    elif score < -10 and r2 >= 0.45:
+        smooth_label = "持续走弱"
+    else:
+        smooth_label = "震荡拉锯"
+    return {
+        "score": score,
+        "annualized_slope": round(annualized_slope, 2),
+        "r2": round(r2, 3),
+        "ret_window_pct": ret_pct,
+        "smooth_label": smooth_label,
+    }
+
+
+def detect_vcp_contraction(bars: list[dict[str, Any]], ind: dict[str, Any] | None = None) -> dict[str, Any]:
+    """简化版 VCP（波动收缩形态）识别：右侧趋势 + 振幅收窄 + 成交量萎缩 + 未追高。"""
+    n = len(bars)
+    if n < 25:
+        return {"is_vcp": False, "label": "数据不足", "detail": "K线不足25根", "amp_ratio": 1.0, "vol_ratio_3_20": 1.0}
+    ind_d = ind or compute_indicators(bars)
+    close = float(bars[-1]["close"])
+    ma20 = ind_d["ma20"][-1] if ind_d.get("ma20") else None
+    ma20_prev = ind_d["ma20"][-6] if (ind_d.get("ma20") and n >= 6) else None
+    pct_5d = float(ind_d.get("pct_5d") or 0.0)
+
+    def _avg_amp(sub: list[dict[str, Any]]) -> float:
+        vals = []
+        for b in sub:
+            lo = float(b["low"])
+            if lo > 0:
+                vals.append((float(b["high"]) - lo) / lo)
+        return sum(vals) / len(vals) if vals else 0.0
+
+    amp_recent = _avg_amp(bars[-5:])
+    amp_prev = _avg_amp(bars[-10:-5])
+    amp_ratio = round(amp_recent / amp_prev, 2) if amp_prev > 1e-6 else 1.0
+
+    vols = [float(b.get("volume") or 0.0) for b in bars]
+    vol_3 = sum(vols[-3:]) / 3.0
+    vol_20 = sum(vols[-20:]) / 20.0
+    vol_ratio_3_20 = round(vol_3 / vol_20, 2) if vol_20 > 1e-6 else 1.0
+
+    trend_ok = ma20 is not None and close >= ma20 * 0.99 and (ma20_prev is None or ma20 >= ma20_prev * 0.992)
+    amp_ok = amp_ratio <= 0.88
+    vol_ok = vol_ratio_3_20 <= 0.88
+    not_chase = pct_5d <= 4.5
+    is_vcp = bool(trend_ok and amp_ok and vol_ok and not_chase)
+
+    if is_vcp:
+        return {
+            "is_vcp": True,
+            "label": "🎯 缩量企稳（VCP）",
+            "detail": f"站在20日线上方，近5日振幅收窄至前期的 {int(amp_ratio * 100)}%，成交量缩至20日均量的 {int(vol_ratio_3_20 * 100)}%，抛压轻且不追高。",
+            "amp_ratio": amp_ratio,
+            "vol_ratio_3_20": vol_ratio_3_20,
+        }
+    return {
+        "is_vcp": False,
+        "label": "常规波动",
+        "detail": f"振幅比 {amp_ratio:.2f} / 3日量比 {vol_ratio_3_20:.2f}",
+        "amp_ratio": amp_ratio,
+        "vol_ratio_3_20": vol_ratio_3_20,
     }

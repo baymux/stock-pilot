@@ -13,6 +13,7 @@ from typing import Any
 
 from .config import (
     DB_PATH,
+    DEFAULT_DATASOURCE_CONFIG,
     DEFAULT_INITIAL_CASH,
     DEFAULT_LLM_CONFIG,
     DEFAULT_RISK_CONFIG,
@@ -150,6 +151,33 @@ class Database:
                     reason TEXT NOT NULL DEFAULT '',
                     news_summary TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'tracking'
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS operation_plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    plan_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    current_price REAL NOT NULL,
+                    buy_low REAL NOT NULL,
+                    buy_high REAL NOT NULL,
+                    stop_loss REAL NOT NULL,
+                    take_profit_1 REAL NOT NULL,
+                    take_profit_2 REAL NOT NULL,
+                    breakeven_trigger REAL NOT NULL,
+                    budget_yuan REAL NOT NULL DEFAULT 0,
+                    suggested_qty INTEGER NOT NULL DEFAULT 0,
+                    scenario_low TEXT NOT NULL DEFAULT '',
+                    scenario_flat TEXT NOT NULL DEFAULT '',
+                    scenario_high TEXT NOT NULL DEFAULT '',
+                    checklist_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    note TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -591,3 +619,164 @@ class Database:
             )
             self._conn.commit()
             return cfg
+
+    # ---------- 增强数据源与通知推送配置 ----------
+    def get_datasource_config(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'datasource_config'").fetchone()
+            cfg = dict(DEFAULT_DATASOURCE_CONFIG)
+            if row:
+                try:
+                    loaded = json.loads(row["value"])
+                    if isinstance(loaded, dict):
+                        for k, v in loaded.items():
+                            if k in cfg:
+                                cfg[k] = v
+                except Exception:
+                    pass
+            return cfg
+
+    def save_datasource_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cfg = self.get_datasource_config()
+            secret_fields = ("tushare_token", "bocha_api_key", "tavily_api_key", "notify_webhook_url")
+            for field in secret_fields:
+                if field in updates:
+                    val = str(updates.get(field) or "").strip()
+                    if val and "***" not in val:
+                        cfg[field] = val
+                if updates.get(f"clear_{field}"):
+                    cfg[field] = ""
+            if "notify_type" in updates and updates["notify_type"] in ("feishu", "wecom", "dingtalk"):
+                cfg["notify_type"] = str(updates["notify_type"])
+            if "notify_enabled" in updates:
+                cfg["notify_enabled"] = bool(updates["notify_enabled"])
+            self._conn.execute(
+                """
+                INSERT INTO kv_settings(key, value) VALUES ('datasource_config', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (json.dumps(cfg, ensure_ascii=False),),
+            )
+            self._conn.commit()
+            return cfg
+
+    # ---------- 盘前作战计划卡 ----------
+    def _row_to_plan(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_etf"] = bool(d.get("is_etf"))
+        try:
+            d["checklist"] = json.loads(d.get("checklist_json") or "[]")
+        except Exception:
+            d["checklist"] = []
+        return d
+
+    def save_operation_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            code = str(plan["code"])
+            plan_date = str(plan.get("plan_date") or today_str())
+            checklist_json = json.dumps(plan.get("checklist") or [], ensure_ascii=False)
+            ts = now_str()
+            existing = self._conn.execute(
+                "SELECT id FROM operation_plans WHERE code = ? AND plan_date = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+                (code, plan_date),
+            ).fetchone()
+            vals = (
+                ts,
+                plan_date,
+                code,
+                str(plan.get("name") or code),
+                int(bool(plan.get("is_etf", 0))),
+                round(float(plan.get("current_price") or 0.0), 4),
+                round(float(plan.get("buy_low") or 0.0), 4),
+                round(float(plan.get("buy_high") or 0.0), 4),
+                round(float(plan.get("stop_loss") or 0.0), 4),
+                round(float(plan.get("take_profit_1") or 0.0), 4),
+                round(float(plan.get("take_profit_2") or 0.0), 4),
+                round(float(plan.get("breakeven_trigger") or 0.0), 4),
+                round(float(plan.get("budget_yuan") or 0.0), 2),
+                int(plan.get("suggested_qty") or 0),
+                str(plan.get("scenario_low") or ""),
+                str(plan.get("scenario_flat") or ""),
+                str(plan.get("scenario_high") or ""),
+                checklist_json,
+                str(plan.get("status") or "active"),
+                str(plan.get("note") or ""),
+            )
+            if existing:
+                plan_id = int(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE operation_plans SET
+                        created_at=?, plan_date=?, code=?, name=?, is_etf=?,
+                        current_price=?, buy_low=?, buy_high=?, stop_loss=?,
+                        take_profit_1=?, take_profit_2=?, breakeven_trigger=?,
+                        budget_yuan=?, suggested_qty=?,
+                        scenario_low=?, scenario_flat=?, scenario_high=?,
+                        checklist_json=?, status=?, note=?
+                    WHERE id=?
+                    """,
+                    (*vals, plan_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO operation_plans(
+                        created_at, plan_date, code, name, is_etf,
+                        current_price, buy_low, buy_high, stop_loss,
+                        take_profit_1, take_profit_2, breakeven_trigger,
+                        budget_yuan, suggested_qty,
+                        scenario_low, scenario_flat, scenario_high,
+                        checklist_json, status, note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    vals,
+                )
+                plan_id = int(cur.lastrowid)
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM operation_plans WHERE id = ?", (plan_id,)).fetchone()
+            return self._row_to_plan(row)
+
+    def list_operation_plans(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM operation_plans WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM operation_plans ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [self._row_to_plan(r) for r in rows]
+
+    def get_active_plan_for_code(self, code: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM operation_plans WHERE code = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
+                (str(code),),
+            ).fetchone()
+            return self._row_to_plan(row) if row else None
+
+    def get_operation_plan_by_id(self, plan_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM operation_plans WHERE id = ?", (int(plan_id),)).fetchone()
+            return self._row_to_plan(row) if row else None
+
+    def update_operation_plan_status(self, plan_id: int, status: str) -> bool:
+        if status not in ("active", "done", "cancelled"):
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE operation_plans SET status = ? WHERE id = ?",
+                (status, int(plan_id)),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_operation_plan(self, plan_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM operation_plans WHERE id = ?", (int(plan_id),))
+            self._conn.commit()
+            return cur.rowcount > 0

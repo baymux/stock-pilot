@@ -14,15 +14,21 @@ from backend.chanlun import (
     find_fractals,
     standardize_klines,
 )
-from backend.config import calc_fee
+from backend.config import calc_fee, calc_min_lot_cost
+from backend.datasources import get_masked_datasource_config
 from backend.db import Database
-from backend.indicators import compute_indicators
+from backend.indicators import calc_quality_momentum, compute_indicators, detect_vcp_contraction
 from backend.kline_patterns import detect_kline_patterns, explain_single_bar
-from backend.llm import get_masked_llm_config
+from backend.llm import _postprocess_ai_decision, get_masked_llm_config
 from backend.news_analyzer import aggregate_news_opportunities, analyze_news_item
 from backend.news_review import classify_news_tags
-from backend.recommender import _simulate_symbol_backtest
-from backend.strategy import evaluate_intraday, evaluate_stock
+from backend.recommender import _simulate_symbol_backtest, apply_budget_and_dedupe
+from backend.strategy import (
+    evaluate_intraday,
+    evaluate_plan_live_status,
+    evaluate_stock,
+    generate_operation_plan,
+)
 
 
 def _make_bars_from_closes(closes: list[float], spread: float = 0.015, vol: float = 100000.0) -> list[dict]:
@@ -498,6 +504,91 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(self.db.get_llm_config()["api_key"], "sk-1234567890abcdef")
         self.db.save_llm_config({"api_key": "sk-1***cdef"})
         self.assertEqual(self.db.get_llm_config()["api_key"], "sk-1234567890abcdef")
+
+    def test_v04_budget_filter_and_sector_dedupe(self):
+        self.assertGreater(calc_min_lot_cost(1400.0, False), 140000.0)
+        self.assertLess(calc_min_lot_cost(4.0, True), 405.0)
+        sample = [
+            {"code": "600519", "name": "贵州茅台", "is_etf": False, "last_price": 1400.0, "score": 90, "action": "BUY", "bucket": "消费"},
+            {"code": "601398", "name": "工商银行", "is_etf": False, "last_price": 6.5, "score": 78, "action": "BUY", "bucket": "银行"},
+            {"code": "601288", "name": "农业银行", "is_etf": False, "last_price": 5.2, "score": 75, "action": "BUY", "bucket": "银行"},
+            {"code": "510300", "name": "沪深300ETF", "is_etf": True, "last_price": 4.1, "score": 82, "action": "BUY", "bucket": "宽基核心"},
+        ]
+        out, meta = apply_budget_and_dedupe(sample, max_budget=1000.0, limit=10, dedupe_sector=True)
+        codes = [x["code"] for x in out]
+        self.assertNotIn("600519", codes)  # 茅台被 ¥1,000 预算淘汰
+        self.assertIn("510300", codes)
+        self.assertIn("601398", codes)
+        self.assertNotIn("601288", codes)  # 同行业银行桶去重
+        self.assertEqual(meta["filtered_out_count"], 1)
+        self.assertEqual(meta["deduped_count"], 1)
+
+    def test_v04_quality_momentum_and_vcp(self):
+        smooth_up = [4.0 + i * 0.04 for i in range(30)]
+        choppy = [4.0 + (0.25 if i % 2 == 0 else -0.25) + i * 0.01 for i in range(30)]
+        qm_smooth = calc_quality_momentum(smooth_up, window=20)
+        qm_choppy = calc_quality_momentum(choppy, window=20)
+        self.assertGreater(qm_smooth["r2"], 0.9)
+        self.assertGreater(qm_smooth["score"], qm_choppy["score"])
+
+        # 构造右侧波动收缩 + 缩量 K 线
+        bars = _make_bars_from_closes([10.0 + i * 0.05 for i in range(30)], spread=0.05, vol=200000.0)
+        for i in range(25, 30):
+            c = bars[i]["close"]
+            bars[i]["high"] = round(c * 1.006, 3)
+            bars[i]["low"] = round(c * 0.994, 3)
+            bars[i]["open"] = round(c * 0.999, 3)
+            bars[i]["pct"] = 0.2
+            bars[i]["volume"] = 80000.0
+        vcp = detect_vcp_contraction(bars)
+        self.assertTrue(vcp["is_vcp"])
+
+    def test_v04_operation_plan_crud_and_live_status(self):
+        bars = _make_bars_from_closes([4.0 + i * 0.02 for i in range(40)], spread=0.012)
+        ind = compute_indicators(bars)
+        chan = analyze_chanlun(bars, ind)
+        dec = evaluate_stock(bars=bars, ind=ind, chan=chan, position=None, risk_cfg={"usable_budget": 1000}, is_etf=True)
+        ana = {"code": "510300", "name": "沪深300ETF", "is_etf": True, "bars": bars, "indicators": ind, "decision": dec}
+        plan = generate_operation_plan(ana, usable_budget=1000.0)
+        self.assertGreaterEqual(plan["suggested_qty"], 100)
+        self.assertLess(plan["stop_loss"], plan["current_price"])
+        self.assertGreater(plan["take_profit_1"], plan["current_price"])
+
+        saved = self.db.save_operation_plan(plan)
+        self.assertIsNotNone(saved["id"])
+        self.assertEqual(len(self.db.list_operation_plans()), 1)
+        self.assertEqual(evaluate_plan_live_status(saved, saved["stop_loss"] * 0.98)["code"], "STOP_LOSS")
+        self.assertEqual(evaluate_plan_live_status(saved, saved["take_profit_1"] * 1.01)["code"], "TP1")
+        self.assertTrue(self.db.update_operation_plan_status(saved["id"], "done"))
+        self.assertTrue(self.db.delete_operation_plan(saved["id"]))
+
+    def test_v04_datasource_config_mask_and_ai_guardrail(self):
+        self.db.save_datasource_config({"tushare_token": "ts_abcdefgh123456", "bocha_api_key": "sk-bocha987654321"})
+        masked = get_masked_datasource_config(self.db)
+        self.assertTrue(masked["has_tushare"])
+        self.assertTrue(masked["has_bocha"])
+        self.assertEqual(masked["enabled_count"], 2)
+        self.assertNotIn("abcdefgh", masked["tushare_token_masked"])
+        # 空值/脱敏值不覆盖
+        self.db.save_datasource_config({"tushare_token": "", "bocha_api_key": "sk-b***4321"})
+        raw_cfg = self.db.get_datasource_config()
+        self.assertEqual(raw_cfg["tushare_token"], "ts_abcdefgh123456")
+        self.assertEqual(raw_cfg["bocha_api_key"], "sk-bocha987654321")
+
+        # AI 硬排雷护栏：即使模型吹「试仓买入 + 92分」，命中硬排雷强制封顶 35 分并改判放弃
+        res = _postprocess_ai_decision(
+            "【模拟结论：试仓买入】\n【模拟信心分：92/100】\n看好反弹。",
+            hard_veto=True,
+            veto_reasons=["新闻命中高危词「立案」"],
+        )
+        self.assertEqual(res["verdict"], "坚决放弃")
+        self.assertLessEqual(res["confidence"], 35)
+        self.assertIn("立案", res["override_badge"])
+
+        # 保守拒答自动兜底给出明确结论
+        fb = _postprocess_ai_decision("作为AI，我无法提供投资建议，建议自行研究。", hard_veto=False, fallback_plan={"daily_action": "BUY"})
+        self.assertEqual(fb["verdict"], "试仓买入")
+        self.assertTrue(bool(fb["fallback_notice"]))
 
 
 if __name__ == "__main__":

@@ -1,33 +1,93 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""A 股 & ETF 智能筛选推荐、历史无未来数据回测与推荐收益追踪台账（仿 go-stock）。"""
+"""A 股 & ETF 智能筛选推荐（含资金预算过滤、稳健 ETF 动量轮动、代码硬排雷与行业桶去重）。"""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
-from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, calc_fee, is_etf_code, normalize_code
+from .config import (
+    CORE_ETF_POOL,
+    DEFAULT_WATCHLIST,
+    LOW_PRICE_BLUECHIP_POOL,
+    calc_fee,
+    calc_min_lot_cost,
+    is_etf_code,
+    normalize_code,
+)
+from .datasources import HARD_RISK_TERMS, fetch_tushare_basic
 from .db import Database
-from .indicators import compute_indicators
+from .indicators import calc_quality_momentum, compute_indicators
 from .market import fetch_batch_quotes, fetch_klines
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
 
 STYLE_LABELS: dict[str, str] = {
+    "etf_rotation": "🏆 稳健ETF轮动（小白首选）",
     "short": "短线赚小钱（1~8天）",
     "mid": "中线波段（1~5周）",
     "long": "长线稳健（1~3月+）",
     "news": "新闻利好驱动",
 }
 
+_ETF_META: dict[str, dict[str, Any]] = {x["code"]: x for x in CORE_ETF_POOL}
+_BLUECHIP_META: dict[str, dict[str, Any]] = {x["code"]: x for x in LOW_PRICE_BLUECHIP_POOL}
+_DEFENSE_ETF_CODES = {"518880", "511260", "510880", "512890", "512800"}
 
-def _collect_candidates(ctx: Any, style: str, asset_type: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """汇聚候选池：CORE_ETF_POOL + 指数权重 + 自选池 + 热门榜前6 + 快讯利好关联标的。"""
+
+def _detect_market_regime(db: Database) -> dict[str, Any]:
+    """根据沪深300ETF(510300) 与 60 日/20 日均线判断当前大盘环境（进攻轮动 vs 防守避险）。"""
+    try:
+        hs = fetch_klines(db, "510300", period="1d", limit=120, force_refresh=False)["bars"]
+        if len(hs) >= 62:
+            ind = compute_indicators(hs)
+            close = float(hs[-1]["close"])
+            ma20 = ind["ma20"][-1]
+            ma20_prev = ind["ma20"][-6]
+            ma60 = ind["ma60"][-1]
+            if ma60 and ma20 and ma20_prev:
+                if close < ma60 and ma20 < ma20_prev:
+                    return {
+                        "mode": "defense",
+                        "label": "🛡️ 防守模式（大盘偏弱）",
+                        "max_pos_pct": 20,
+                        "detail": f"沪深300ETF（¥{close:.3f}）跌破60日线（¥{ma60:.3f}）且20日线向下，优先黄金/国债/红利ETF或空仓防守，总仓位建议 ≤ 20%。",
+                    }
+                if close >= ma60 and ma20 >= ma20_prev:
+                    return {
+                        "mode": "normal",
+                        "label": "🟢 正常轮动（大盘稳健）",
+                        "max_pos_pct": 60,
+                        "detail": f"沪深300ETF（¥{close:.3f}）站在60日线（¥{ma60:.3f}）上方且趋势向上，可正常按质量动量轮动，总仓位建议 ≤ 60%。",
+                    }
+                return {
+                    "mode": "caution",
+                    "label": "🟡 震荡轻仓（结构分化）",
+                    "max_pos_pct": 40,
+                    "detail": f"沪深300ETF（¥{close:.3f}）在60日线（¥{ma60:.3f}）附近震荡，只选不追高的稳健标的，总仓位建议 ≤ 40%。",
+                }
+    except Exception:
+        pass
+    return {
+        "mode": "caution",
+        "label": "🟡 震荡轻仓（参考）",
+        "max_pos_pct": 40,
+        "detail": "未能拉取沪深300基准均线，默认按震荡轻仓处理（总仓位建议 ≤ 40%）。",
+    }
+
+
+def _collect_candidates(
+    ctx: Any,
+    style: str,
+    asset_type: str,
+    max_budget: float = 0.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """汇聚候选池：CORE_ETF_POOL + 低价蓝筹池 + 指数权重 + 自选池 + 热门榜 + 快讯利好标的。"""
     db: Database = ctx.db
     pool_map: dict[str, dict[str, Any]] = {}
 
-    def _add(code: str, name: str, is_etf: bool | int, tag: str) -> None:
+    def _add(code: str, name: str, is_etf: bool | int, tag: str, bucket: str = "", role: str = "offense") -> None:
         c = normalize_code(code)
         if len(c) != 6 or not c.isdigit():
             return
@@ -36,12 +96,13 @@ def _collect_candidates(ctx: Any, style: str, asset_type: str) -> tuple[list[dic
             return
         if asset_type == "stock" and etf:
             return
+        bkt = bucket or (_ETF_META.get(c, {}).get("bucket")) or (_BLUECHIP_META.get(c, {}).get("bucket")) or tag
+        rl = role or _ETF_META.get(c, {}).get("role", "offense")
         if c not in pool_map:
-            pool_map[c] = {"code": c, "name": name or c, "is_etf": etf, "tags": [tag]}
+            pool_map[c] = {"code": c, "name": name or c, "is_etf": etf, "tags": [tag], "bucket": bkt, "role": rl}
         elif tag not in pool_map[c]["tags"]:
             pool_map[c]["tags"].append(tag)
 
-    # 先获取快讯利好汇总
     news_items: list[dict[str, Any]] = []
     try:
         news_items = fetch_market_news(db, limit=25, force_refresh=False)
@@ -50,15 +111,32 @@ def _collect_candidates(ctx: Any, style: str, asset_type: str) -> tuple[list[dic
     news_opp = aggregate_news_opportunities(news_items)
     code_boost = news_opp.get("code_boost") or {}
 
+    if style == "etf_rotation":
+        for item in CORE_ETF_POOL:
+            _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
+        return list(pool_map.values())[:19], news_opp
+
     if style == "news":
         for info in sorted(code_boost.values(), key=lambda x: x["score"], reverse=True)[:10]:
             if info["score"] > 0:
-                _add(info["code"], info["name"], info["is_etf"], f"利好:{info['sector']}")
+                _add(info["code"], info["name"], info["is_etf"], f"利好:{info['sector']}", info["sector"])
 
-    for item in CORE_ETF_POOL:
-        _add(item["code"], item["name"], True, item.get("sector", "ETF"))
-    for item in DEFAULT_WATCHLIST:
-        _add(item["code"], item["name"], False, "指数权重")
+    # 小资金预算时优先把低门槛 ETF 与低价蓝筹排到最前面，确保筛选不空手
+    if 0 < max_budget <= 3000:
+        for item in CORE_ETF_POOL:
+            _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
+        for item in LOW_PRICE_BLUECHIP_POOL:
+            _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
+        for item in DEFAULT_WATCHLIST:
+            _add(item["code"], item["name"], False, "指数权重", "权重龙头")
+    else:
+        for item in CORE_ETF_POOL[:14]:
+            _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
+        for item in LOW_PRICE_BLUECHIP_POOL[:6]:
+            _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
+        for item in DEFAULT_WATCHLIST:
+            _add(item["code"], item["name"], False, "指数权重", "权重龙头")
+
     for w in db.list_watchlist():
         _add(w["code"], w["name"], w["is_etf"], "我的自选")
 
@@ -66,21 +144,44 @@ def _collect_candidates(ctx: Any, style: str, asset_type: str) -> tuple[list[dic
         try:
             hot = fetch_hot_stocks(db, mode="rank", force_refresh=False)
             for h in (hot.get("items") or [])[:6]:
-                _add(h["code"], h["name"], h["is_etf"], "人气热议")
+                _add(h["code"], h["name"], h["is_etf"], "人气热议", "热门题材")
         except Exception:
             pass
 
-    # 控制单次候选数量 ≤ 18 只，避免高频并发请求导致东财限流
     cands = list(pool_map.values())
     if style == "news":
         cands.sort(key=lambda x: (code_boost.get(x["code"], {}).get("score", 0)), reverse=True)
-    return cands[:18], news_opp
+    return cands[:26], news_opp
+
+
+def _check_hard_veto(
+    name: str,
+    boost_info: dict[str, Any] | None,
+    ts_basic: dict[str, Any] | None,
+) -> tuple[bool, list[str]]:
+    """代码级硬排雷（仿 AlphaSift：命中重大利空直接封顶 ≤ 35 分，不给 AI 吹票机会）。"""
+    reasons: list[str] = []
+    nm = str(name or "")
+    if "ST" in nm.upper() or "退" in nm:
+        reasons.append("ST/退市风险股")
+    if boost_info:
+        ntitle = str(boost_info.get("news_title") or "")
+        for kw in HARD_RISK_TERMS:
+            if kw in ntitle:
+                reasons.append(f"新闻命中高危词「{kw}」")
+                break
+    if ts_basic and ts_basic.get("risk_flag"):
+        reasons.append(f"亏损股警示(PE={ts_basic.get('pe_ttm')})")
+    return bool(reasons), reasons
 
 
 def _score_candidate(
     ana: dict[str, Any],
     style: str,
     boost_info: dict[str, Any] | None,
+    cand_meta: dict[str, Any],
+    regime: dict[str, Any],
+    ts_basic: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     dec = ana["decision"]
     ind = ana["indicators"]
@@ -95,88 +196,135 @@ def _score_candidate(
     dif = ind["macd"]["dif"][-1] if ind["macd"]["dif"] else 0.0
     dea = ind["macd"]["dea"][-1] if ind["macd"]["dea"] else 0.0
     recent_chan = dec.get("recent_chan_signal")
+    vcp = dec.get("vcp") or {}
+    closes = [float(b["close"]) for b in bars]
+    qm = calc_quality_momentum(closes, window=20)
+    lot_cost = calc_min_lot_cost(close, is_etf)
 
-    score = 50
+    score = 50.0
     reasons: list[str] = []
 
-    # 通用红绿灯加减分
-    if dec["action"] == "BUY":
-        score += 24
-        reasons.append("已通过 3 关安检并触发右侧买点")
-    elif dec["action"] == "WAIT":
-        score += 5
-    elif dec["action"] == "SELL":
-        score -= 22
-        reasons.append("近期出现卖出/走弱信号")
-    elif dec["action"] == "FORBID":
-        score -= 30
-        reasons.append("触发不抄底/不追高红线，暂不建议买")
-
-    if style == "short":
-        if -1.5 <= bias20 <= 3.0:
-            score += 12
-            reasons.append(f"离 20 日线很近（{bias20:+.1f}%），位置舒服不追高")
-        if is_etf:
-            score += 8
-            reasons.append("场内 ETF 免印花税，更适合赚小钱快进快出")
-        if recent_chan and recent_chan.get("action") == "BUY":
-            score += 10
-            reasons.append(f"触发{recent_chan['plain_title'].split('（')[0]}")
-        if 0.7 <= vol_ratio <= 1.8:
-            score += 4
-        if boost_info and boost_info["score"] > 0:
-            score += min(12, boost_info["score"] * 4)
-            reasons.append(f"快讯利好【{boost_info['sector']}】")
-
-    elif style == "mid":
-        if ma20 and ma60 and ma20 >= ma60:
-            score += 18
-            reasons.append("20 日线站在 60 日线上方，中期趋势偏多")
-        elif ma60 and close < ma60:
-            score -= 14
-            reasons.append("仍在 60 日中期均线下方")
-        if dif > dea:
-            score += 8
-            reasons.append("MACD 金叉多头区间，动能偏强")
-        if -2.0 <= bias20 <= 4.0:
-            score += 8
-            reasons.append("回踩不追高，适合中线波段布局")
-        if boost_info and boost_info["score"] > 0:
-            score += min(10, boost_info["score"] * 3)
-
-    elif style == "long":
-        if is_etf:
-            score += 14
-            reasons.append("宽基/行业 ETF 分散风险，不易踩个股雷")
-        if ma60 and close >= ma60 * 0.98:
-            score += 14
-            reasons.append("价格站在 60 日长期均线附近或上方，趋势稳健")
-        if abs(pct_5d) <= 4.5:
-            score += 8
-            reasons.append("近期波动温和，适合分批慢布局")
+    if style == "etf_rotation":
+        # 质量动量分：-50~+100 映射加减分
+        mom_contrib = max(-22.0, min(32.0, qm["score"] * 0.45))
+        score += mom_contrib
+        reasons.append(f"20日质量动量 {qm['score']:+.1f}（平滑度 R²={qm['r2']:.2f}，{qm['smooth_label']}）")
         if bias20 > 6.0:
-            score -= 18
-            reasons.append("短期偏离均线太大，等回调再看")
-
-    elif style == "news":
-        if boost_info and boost_info["score"] > 0:
-            score += min(32, 14 + boost_info["score"] * 6)
-            reasons.insert(0, f"新闻催化【{boost_info['sector']}】：{boost_info['news_why']}")
-        elif boost_info and boost_info["score"] < 0:
-            score -= 22
-            reasons.insert(0, f"新闻偏利空【{boost_info['sector']}】：注意规避")
+            score -= 26
+            reasons.append(f"偏离20日线 +{bias20:.1f}% 过热，触发不追高红线")
+        elif -1.5 <= bias20 <= 3.5:
+            score += 8
+            reasons.append(f"离20日线 {bias20:+.1f}%，位置温和不追高")
+        if vcp.get("is_vcp"):
+            score += 8
+            reasons.append("缩量企稳（VCP），抛压较轻")
+        role = cand_meta.get("role", "offense")
+        if regime.get("mode") == "defense":
+            if role == "defense":
+                score += 22
+                reasons.insert(0, "🛡️ 当前大盘防守模式，防守资产加权优先")
+            else:
+                score -= 14
+                reasons.append("当前大盘偏弱，进攻型ETF建议轻仓或等企稳")
         if dec["action"] == "FORBID":
-            reasons.append("虽有消息驱动但位置触发红线，等回踩再考虑")
+            score -= 18
+        elif dec["action"] == "BUY":
+            score += 10
+        if boost_info and boost_info["score"] > 0:
+            score += min(8, boost_info["score"] * 3)
+            reasons.append(f"快讯利好【{boost_info['sector']}】")
+    else:
+        if dec["action"] == "BUY":
+            score += 24
+            reasons.append("已通过 3 关安检并触发右侧买点")
+        elif dec["action"] == "WAIT":
+            score += 5
+        elif dec["action"] == "SELL":
+            score -= 22
+            reasons.append("近期出现卖出/走弱信号")
+        elif dec["action"] == "FORBID":
+            score -= 28
+            reasons.append("触发不抄底/不追高红线，暂不建议买")
 
-    # 极端风险扣除
-    if boost_info and boost_info["score"] < 0 and style != "news":
-        score -= 12
-        reasons.append(f"相关行业【{boost_info['sector']}】有偏空消息")
+        if vcp.get("is_vcp") and style in ("short", "mid"):
+            score += 10
+            reasons.append("🎯 缩量企稳（VCP），右侧低吸形态")
 
-    score = max(0, min(99, int(round(score))))
+        if style == "short":
+            if -1.5 <= bias20 <= 3.0:
+                score += 12
+                reasons.append(f"离 20 日线很近（{bias20:+.1f}%），位置舒服不追高")
+            if is_etf:
+                score += 8
+                reasons.append("场内 ETF 免印花税，更适合赚小钱快进快出")
+            if recent_chan and recent_chan.get("action") == "BUY":
+                score += 10
+                reasons.append(f"触发{recent_chan['plain_title'].split('（')[0]}")
+            if 0.7 <= vol_ratio <= 1.8:
+                score += 4
+            if boost_info and boost_info["score"] > 0:
+                score += min(12, boost_info["score"] * 4)
+                reasons.append(f"快讯利好【{boost_info['sector']}】")
+
+        elif style == "mid":
+            if ma20 and ma60 and ma20 >= ma60:
+                score += 18
+                reasons.append("20 日线站在 60 日线上方，中期趋势偏多")
+            elif ma60 and close < ma60:
+                score -= 14
+                reasons.append("仍在 60 日中期均线下方")
+            if dif > dea:
+                score += 8
+                reasons.append("MACD 金叉多头区间，动能偏强")
+            if -2.0 <= bias20 <= 4.0:
+                score += 8
+                reasons.append("回踩不追高，适合中线波段布局")
+            if boost_info and boost_info["score"] > 0:
+                score += min(10, boost_info["score"] * 3)
+
+        elif style == "long":
+            if is_etf:
+                score += 14
+                reasons.append("宽基/行业 ETF 分散风险，不易踩个股雷")
+            if ma60 and close >= ma60 * 0.98:
+                score += 14
+                reasons.append("价格站在 60 日长期均线附近或上方，趋势稳健")
+            if abs(pct_5d) <= 4.5:
+                score += 8
+                reasons.append("近期波动温和，适合分批慢布局")
+            if bias20 > 6.0:
+                score -= 18
+                reasons.append("短期偏离均线太大，等回调再看")
+
+        elif style == "news":
+            if boost_info and boost_info["score"] > 0:
+                score += min(32, 14 + boost_info["score"] * 6)
+                reasons.insert(0, f"新闻催化【{boost_info['sector']}】：{boost_info['news_why']}")
+            elif boost_info and boost_info["score"] < 0:
+                score -= 22
+                reasons.insert(0, f"新闻偏利空【{boost_info['sector']}】：注意规避")
+            if dec["action"] == "FORBID":
+                reasons.append("虽有消息驱动但位置触发红线，等回踩再考虑")
+
+        if boost_info and boost_info["score"] < 0 and style != "news":
+            score -= 12
+            reasons.append(f"相关行业【{boost_info['sector']}】有偏空消息")
+
+    # Tushare 高股息小幅加分
+    if ts_basic and ts_basic.get("dv_ttm") and float(ts_basic["dv_ttm"]) >= 4.0:
+        score += 6
+        reasons.append(f"高股息 {ts_basic['dv_ttm']}%（Tushare）")
+
+    # 代码级硬排雷封顶 ≤ 35
+    hard_veto, veto_reasons = _check_hard_veto(ana["name"], boost_info, ts_basic)
+    score_int = max(0, min(99, int(round(score))))
+    if hard_veto:
+        score_int = min(score_int, 35)
+        reasons.insert(0, f"⛔ 代码硬排雷封顶：{ '、'.join(veto_reasons) }")
+
     plan = dec.get("plan") or {}
     sl_price = float(plan.get("stop_loss") or round(close * 0.97, 3 if is_etf else 2))
-    tp_mult = 1.02 if style == "short" else (1.06 if style == "mid" else (1.12 if style == "long" else 1.03))
+    tp_mult = 1.02 if style in ("short", "etf_rotation") else (1.06 if style == "mid" else (1.12 if style == "long" else 1.03))
     target_price = round(close * tp_mult, 3 if is_etf else 2)
 
     return {
@@ -185,11 +333,24 @@ def _score_candidate(
         "is_etf": is_etf,
         "style": style,
         "style_label": STYLE_LABELS.get(style, style),
-        "score": score,
+        "score": score_int,
         "last_price": close,
         "last_pct": dec["last_pct"],
         "pct_5d": dec["pct_5d"],
         "bias20": dec["bias20"],
+        "lot_cost": lot_cost,
+        "bucket": cand_meta.get("bucket", ""),
+        "role": cand_meta.get("role", "offense"),
+        "momentum_score": qm["score"],
+        "r2": qm["r2"],
+        "ret_20d_pct": qm["ret_window_pct"],
+        "smooth_label": qm["smooth_label"],
+        "is_vcp": bool(vcp.get("is_vcp")),
+        "vcp_label": vcp.get("label", ""),
+        "hard_veto": hard_veto,
+        "veto_reasons": veto_reasons,
+        "pe_ttm": ts_basic.get("pe_ttm") if ts_basic else None,
+        "dv_ttm": ts_basic.get("dv_ttm") if ts_basic else None,
         "action": dec["action"],
         "badge": dec["badge"],
         "headline": dec["headline"],
@@ -203,47 +364,123 @@ def _score_candidate(
     }
 
 
+def apply_budget_and_dedupe(
+    items: list[dict[str, Any]],
+    max_budget: float,
+    limit: int = 12,
+    dedupe_sector: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """纯函数：按资金预算硬过滤 1 手门槛，并执行行业桶正交去重（同桶最多 1 只）。"""
+    budget = float(max_budget or 0.0)
+    affordable: list[dict[str, Any]] = []
+    filtered_out: list[str] = []
+
+    for it in items:
+        lot_cost = float(it.get("lot_cost") or calc_min_lot_cost(float(it.get("last_price") or 0.0), bool(it.get("is_etf"))))
+        it["lot_cost"] = round(lot_cost, 2)
+        if budget > 0:
+            if lot_cost > budget:
+                filtered_out.append(f"{it.get('name', it['code'])}(1手约¥{int(round(lot_cost))})")
+                continue
+            it["affordable_lots"] = int(budget // lot_cost) if lot_cost > 0 else 0
+        else:
+            it["affordable_lots"] = None
+        affordable.append(it)
+
+    affordable.sort(key=lambda x: (x["score"], 1 if x["action"] == "BUY" else 0, x.get("momentum_score", 0.0)), reverse=True)
+
+    deduped_count = 0
+    if dedupe_sector:
+        seen_buckets: set[str] = set()
+        primary: list[dict[str, Any]] = []
+        overflow: list[dict[str, Any]] = []
+        for it in affordable:
+            bkt = str(it.get("bucket") or "").strip()
+            if bkt and bkt in seen_buckets:
+                deduped_count += 1
+                overflow.append(it)
+            else:
+                if bkt:
+                    seen_buckets.add(bkt)
+                primary.append(it)
+        final_list = primary[:limit]
+    else:
+        final_list = affordable[:limit]
+
+    return final_list, {
+        "filtered_out_count": len(filtered_out),
+        "filtered_out_samples": filtered_out[:4],
+        "deduped_count": deduped_count,
+    }
+
+
 def screen_recommendations(
     ctx: Any,
-    style: str = "short",
+    style: str = "etf_rotation",
     asset_type: str = "all",
     limit: int = 12,
+    max_budget: float | None = None,
+    dedupe_sector: bool = True,
 ) -> dict[str, Any]:
-    """根据风格（短线/中线/长线/新闻）与标的范围并发筛选推荐 A 股与 ETF。"""
-    st = style if style in STYLE_LABELS else "short"
-    at = asset_type if asset_type in ("all", "etf", "stock") else "all"
-    candidates, news_opp = _collect_candidates(ctx, st, at)
+    """按风格、资产类型与用户可用资金预算筛选推荐 A 股与 ETF。"""
+    st = style if style in STYLE_LABELS else "etf_rotation"
+    at = "etf" if st == "etf_rotation" else (asset_type if asset_type in ("all", "etf", "stock") else "all")
 
+    if max_budget is None:
+        budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or 0)
+    else:
+        budget = float(max_budget or 0)
+
+    regime = _detect_market_regime(ctx.db)
+    candidates, news_opp = _collect_candidates(ctx, st, at, max_budget=budget)
     boost_map = news_opp.get("code_boost") or {}
-    items: list[dict[str, Any]] = []
+    has_tushare = bool(str(ctx.db.get_datasource_config().get("tushare_token") or "").strip())
+
+    raw_items: list[dict[str, Any]] = []
 
     def _worker(c: dict[str, Any]) -> dict[str, Any] | None:
         try:
             ana = ctx.analyze_symbol(c["code"], period="1d", force_refresh=False)
             if not ana.get("name") or ana["name"] == c["code"]:
                 ana["name"] = c["name"]
-            scored = _score_candidate(ana, st, boost_map.get(c["code"]))
+            ts_basic = fetch_tushare_basic(ctx.db, c["code"]) if (has_tushare and not ana.get("is_etf")) else None
+            scored = _score_candidate(ana, st, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
             scored["pool_tags"] = c.get("tags", [])
             return scored
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         futs = [ex.submit(_worker, c) for c in candidates]
         for f in as_completed(futs):
             r = f.result()
             if r is not None:
-                items.append(r)
+                raw_items.append(r)
 
-    items.sort(key=lambda x: (x["score"], 1 if x["action"] == "BUY" else 0), reverse=True)
+    final_items, filter_meta = apply_budget_and_dedupe(
+        raw_items,
+        max_budget=budget,
+        limit=limit,
+        dedupe_sector=dedupe_sector,
+    )
+
     return {
         "style": st,
         "style_label": STYLE_LABELS[st],
         "asset_type": at,
-        "scanned_count": len(items),
+        "usable_budget": budget,
+        "market_regime": regime,
+        "scanned_count": len(raw_items),
+        "filtered_out_count": filter_meta["filtered_out_count"],
+        "filtered_out_samples": filter_meta["filtered_out_samples"],
+        "deduped_count": filter_meta["deduped_count"],
         "hot_news_sectors": (news_opp.get("sectors") or [])[:5],
-        "items": items[:limit],
-        "source_label": "东方财富实时日K/热门榜 + 7×24财经快讯 + 本机三关策略引擎",
+        "items": final_items,
+        "source_label": (
+            "东方财富实时日K/7×24快讯 + Tushare Pro 基本面 + 质量动量/硬排雷引擎"
+            if has_tushare
+            else "东方财富实时日K/热门榜/7×24快讯 + 质量动量/硬排雷引擎（可配 Tushare 增强估值排雷）"
+        ),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -270,7 +507,6 @@ def _simulate_symbol_backtest(
     elif style == "long":
         tp_pct, sl_pct, max_days = 0.12, 0.07, 60
     else:
-        # short / news 默认按赚小钱节奏回测
         tp_pct, sl_pct, max_days = 0.02, 0.03, 8
 
     start = max(60, n - 120)
@@ -304,7 +540,6 @@ def _simulate_symbol_backtest(
                 entry_idx = i
                 entry_price = close
         else:
-            # 严格 T+1
             hold_days = i - entry_idx
             if hold_days < 1:
                 continue
@@ -347,13 +582,163 @@ def _simulate_symbol_backtest(
     return trades
 
 
+def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
+    """近 120 交易日 ETF 质量动量轮动回测（每 5 个交易日调仓，含大盘防守开关与真实 ETF 费率）。"""
+    sample_codes = ["510300", "159915", "510880", "518880", "511260", "512480", "512880", "159928", "512010", "516160"]
+    series_map: dict[str, dict[str, Any]] = {}
+
+    def _load(c: str) -> tuple[str, dict[str, Any] | None]:
+        try:
+            m = fetch_klines(ctx.db, c, period="1d", limit=220, force_refresh=False)
+            if len(m["bars"]) >= 80:
+                return c, m
+        except Exception:
+            pass
+        return c, None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        for c, m in ex.map(_load, sample_codes):
+            if m:
+                series_map[c] = m
+
+    if "510300" not in series_map or len(series_map) < 3:
+        return {
+            "style": "etf_rotation",
+            "style_label": STYLE_LABELS["etf_rotation"],
+            "asset_type": "etf",
+            "sample_count": len(series_map),
+            "trade_count": 0,
+            "win_count": 0,
+            "win_rate": 0.0,
+            "avg_return_pct": 0.0,
+            "total_return_pct": 0.0,
+            "max_drawdown_pct": 0.0,
+            "hs300_return_pct": 0.0,
+            "excess_return_pct": 0.0,
+            "recent_trades": [],
+            "source_label": "ETF 质量动量轮动回测（行情样本不足，请稍后重试）",
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+    # 按日期对齐
+    date_sets = [{str(b["time"]) for b in m["bars"]} for m in series_map.values()]
+    common_dates = sorted(set.intersection(*date_sets))
+    if len(common_dates) < 70:
+        common_dates = sorted({str(b["time"]) for b in series_map["510300"]["bars"]})
+
+    close_by_code: dict[str, dict[str, float]] = {
+        c: {str(b["time"]): float(b["close"]) for b in m["bars"]} for c, m in series_map.items()
+    }
+    name_by_code = {c: (m["name"] if m.get("name") else _ETF_META.get(c, {}).get("name", c)) for c, m in series_map.items()}
+    hs_closes_full = [close_by_code["510300"].get(d, 0.0) for d in common_dates]
+
+    start_idx = max(60, len(common_dates) - 120)
+    rebalance_step = 5
+    trades: list[dict[str, Any]] = []
+    equity = 1.0
+    peak = 1.0
+    max_dd = 0.0
+
+    for i in range(start_idx, len(common_dates) - 1, rebalance_step):
+        exit_i = min(len(common_dates) - 1, i + rebalance_step)
+        d_in = common_dates[i]
+        d_out = common_dates[exit_i]
+
+        # 大盘择时开关（仅使用截至 d_in 的历史数据）
+        hs_hist = [x for x in hs_closes_full[: i + 1] if x > 0]
+        hs_ma60 = sum(hs_hist[-60:]) / 60.0 if len(hs_hist) >= 60 else hs_hist[-1]
+        hs_ma20_now = sum(hs_hist[-20:]) / 20.0 if len(hs_hist) >= 20 else hs_hist[-1]
+        hs_ma20_prev = sum(hs_hist[-25:-5]) / 20.0 if len(hs_hist) >= 25 else hs_ma20_now
+        defense_mode = hs_hist[-1] < hs_ma60 and hs_ma20_now < hs_ma20_prev
+
+        best_code = None
+        best_score = -9999.0
+        for c in series_map:
+            if defense_mode and c not in _DEFENSE_ETF_CODES:
+                continue
+            hist = [close_by_code[c].get(d, 0.0) for d in common_dates[: i + 1]]
+            hist = [x for x in hist if x > 0]
+            if len(hist) < 25:
+                continue
+            ma20 = sum(hist[-20:]) / 20.0
+            bias20 = (hist[-1] - ma20) / ma20 * 100.0
+            if bias20 > 6.0:
+                continue
+            qm = calc_quality_momentum(hist, window=20)
+            sc = qm["score"] + (12.0 if (defense_mode and c in _DEFENSE_ETF_CODES) else 0.0)
+            if sc > best_score:
+                best_score = sc
+                best_code = c
+
+        if not best_code:
+            continue
+        p_in = close_by_code[best_code].get(d_in, 0.0)
+        p_out = close_by_code[best_code].get(d_out, 0.0)
+        if p_in <= 0 or p_out <= 0:
+            continue
+        gross = (p_out - p_in) / p_in
+        amt_b = 10000.0
+        amt_s = amt_b * (1.0 + gross)
+        fee = calc_fee(amt_b, "BUY", True) + calc_fee(amt_s, "SELL", True)
+        net_ret_pct = (amt_s - fee - amt_b) / amt_b * 100.0
+        equity *= 1.0 + (net_ret_pct / 100.0) * 0.50  # 防守仓位假设 50% 滚动
+        peak = max(peak, equity)
+        max_dd = max(max_dd, (peak - equity) / peak * 100.0)
+
+        trades.append(
+            {
+                "code": best_code,
+                "name": name_by_code.get(best_code, best_code),
+                "is_etf": True,
+                "entry_date": d_in,
+                "exit_date": d_out,
+                "entry_price": round(p_in, 3),
+                "exit_price": round(p_out, 3),
+                "hold_days": exit_i - i,
+                "net_return_pct": round(net_ret_pct, 2),
+                "exit_reason": "🛡️防守轮动" if defense_mode else "5日动量轮动",
+            }
+        )
+
+    total = len(trades)
+    wins = sum(1 for t in trades if t["net_return_pct"] > 0)
+    win_rate = round(wins / total * 100.0, 1) if total else 0.0
+    avg_ret = round(sum(t["net_return_pct"] for t in trades) / total, 2) if total else 0.0
+    total_ret = round((equity - 1.0) * 100.0, 2)
+
+    p0 = close_by_code["510300"].get(common_dates[start_idx], 0.0)
+    p1 = close_by_code["510300"].get(common_dates[-1], 0.0)
+    hs_ret = round((p1 - p0) / p0 * 100.0, 2) if p0 > 0 else 0.0
+
+    return {
+        "style": "etf_rotation",
+        "style_label": STYLE_LABELS["etf_rotation"],
+        "asset_type": "etf",
+        "sample_count": len(series_map),
+        "trade_count": total,
+        "win_count": wins,
+        "win_rate": win_rate,
+        "avg_return_pct": avg_ret,
+        "total_return_pct": total_ret,
+        "max_drawdown_pct": round(max_dd, 2),
+        "hs300_return_pct": hs_ret,
+        "excess_return_pct": round(total_ret - hs_ret, 2),
+        "recent_trades": list(reversed(trades[-15:])),
+        "source_label": "ETF 质量动量轮动回测（近120日 · 每5日调仓 · 含大盘防守开关与ETF真实费率）",
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
 def run_historical_backtest(
     ctx: Any,
-    style: str = "short",
+    style: str = "etf_rotation",
     asset_type: str = "all",
 ) -> dict[str, Any]:
-    """对候选池前 10 只代表标的执行近 120 个交易日的无未来数据历史回归回测。"""
-    st = style if style in STYLE_LABELS else "short"
+    """根据策略风格执行近 120 交易日无未来数据历史回归回测。"""
+    st = style if style in STYLE_LABELS else "etf_rotation"
+    if st == "etf_rotation":
+        return _run_etf_rotation_backtest(ctx)
+
     at = asset_type if asset_type in ("all", "etf", "stock") else "all"
     candidates, _ = _collect_candidates(ctx, st, at)
     sample = candidates[:10]
@@ -378,18 +763,15 @@ def run_historical_backtest(
     win_rate = round(wins / total * 100.0, 1) if total else 0.0
     avg_ret = round(sum(t["net_return_pct"] for t in all_trades) / total, 2) if total else 0.0
 
-    # 简单等权累计曲线与最大回撤（假设每笔用 20% 仓位）
     equity = 1.0
     peak = 1.0
     max_dd = 0.0
     for t in all_trades:
         equity *= 1.0 + (t["net_return_pct"] / 100.0) * 0.20
         peak = max(peak, equity)
-        dd = (peak - equity) / peak * 100.0
-        max_dd = max(max_dd, dd)
+        max_dd = max(max_dd, (peak - equity) / peak * 100.0)
     total_ret = round((equity - 1.0) * 100.0, 2)
 
-    # 同期沪深 300 基准涨跌（用 510300 近似代表）
     hs300_ret = 0.0
     try:
         hs = fetch_klines(ctx.db, "510300", period="1d", limit=130, force_refresh=False)["bars"]
