@@ -655,15 +655,41 @@ async function loadStockNews(code, name, forceRefresh = false) {
     if (fundaBox) {
       if (funda) {
         fundaBox.classList.remove("hidden");
+        const finaTxt = d.fina_info ? `<span><strong>ROE:</strong> ${d.fina_info.roe ?? "--"}%</span>` : "";
+        const mfTxt = d.moneyflow_info ? `<span><strong>5日主力:</strong> ${d.moneyflow_info.net_5d_wan ?? "--"}万</span>` : "";
         fundaBox.innerHTML = `
           <span><strong>PE:</strong> ${funda.pe_ttm ?? "--"}</span>
           <span><strong>PB:</strong> ${funda.pb ?? "--"}</span>
           <span><strong>股息率:</strong> ${funda.dv_ttm != null ? funda.dv_ttm + "%" : "--"}</span>
           <span><strong>总市值:</strong> ${funda.total_mv_yi != null ? funda.total_mv_yi + "亿" : "--"}</span>
+          ${finaTxt}${mfTxt}
           ${(funda.tags || []).map((t) => `<span class="tag ${t.includes("亏损") ? "pill-forbid" : "pill-buy"}">${escapeHtml(t)}</span>`).join("")}
         `;
       } else {
         fundaBox.classList.add("hidden");
+      }
+    }
+
+    const floatEl = $("intelFloatWarn");
+    if (floatEl) {
+      const fl = d.float_info;
+      if (fl && fl.count > 0) {
+        floatEl.classList.remove("hidden");
+        const first = (fl.upcoming_floats || [])[0] || {};
+        floatEl.textContent = `⚠ 限售解禁预警：未来 60 天有 ${fl.count} 笔解禁（最近 ${first.date || ""}，占比 ${first.ratio_pct || 0}%）`;
+      } else {
+        floatEl.classList.add("hidden");
+      }
+    }
+
+    const annEl = $("intelAnnBox");
+    if (annEl) {
+      const anns = d.announcements || [];
+      if (anns.length) {
+        annEl.classList.remove("hidden");
+        annEl.innerHTML = `<strong>📢 官方公告（东财直连）</strong>` + anns.slice(0, 4).map((a) => `<a href="${escapeHtml(a.url || "#")}" target="_blank" rel="noopener noreferrer">${a.risk_hits && a.risk_hits.length ? "⚠ " : ""}[${escapeHtml((a.date || "").slice(5))}] ${escapeHtml(a.title)}</a>`).join("");
+      } else {
+        annEl.classList.add("hidden");
       }
     }
 
@@ -1473,6 +1499,7 @@ async function loadHoldingsCoach() {
               <div><div class="lbl">止损 / 保本</div><div class="val">¥${fmtPrice(c.stop_loss, etf)} / ¥${fmtPrice(c.breakeven_price, etf)}</div></div>
             </div>
             <div class="coach-advice"><strong>${escapeHtml(c.coach_headline || "")}</strong><div class="muted small mt-4">${escapeHtml(c.coach_detail || "")}</div></div>
+            ${c.fee_warning ? `<div class="fee-warn-bar">${escapeHtml(c.fee_warning)}</div>` : ""}
             <div class="coach-actions">
               ${userBtns}
               <button class="btn btn-ghost btn-sm btn-hc-view" data-code="${escapeHtml(h.code)}">看图</button>
@@ -1953,7 +1980,11 @@ function renderDatasourceCards(ds) {
       if (msgEl) msgEl.textContent = "正在测试连通性…";
       const r = await apiPost("/api/datasources/test", { source_id: sid });
       if (msgEl) {
-        msgEl.textContent = r.ok ? r.message : ("❌ " + (r.error || "连接失败"));
+        const caps = r.capabilities || [];
+        const capHtml = caps.length
+          ? `<div class="cap-matrix">${caps.map((c) => `<span class="cap-chip ${c.ok ? "ok" : ""}">${escapeHtml(c.status)} ${escapeHtml(c.label)}</span>`).join("")}</div>`
+          : "";
+        msgEl.innerHTML = `${r.ok ? escapeHtml(r.message) : ("❌ " + escapeHtml(r.error || "连接失败"))}${capHtml}`;
         msgEl.className = "small mt-6 " + (r.ok ? "price-down" : "price-up");
       }
       refreshConfigBadge();
@@ -1987,7 +2018,19 @@ function renderNotifyGuideSteps() {
   if (inp && g && !state.dsConfig.has_notify) inp.placeholder = g.placeholder;
 }
 
+function renderRoleRoutingSelects(cfg) {
+  const models = (cfg && cfg.models) || [];
+  const rr = (cfg && cfg.role_routing) || {};
+  const opts = (selectedId) =>
+    `<option value="">跟随默认模型</option>` +
+    models.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? "selected" : ""}>${escapeHtml(m.alias || m.model)}</option>`).join("");
+  if ($("roleFastSelect")) $("roleFastSelect").innerHTML = opts(rr.fast_model_id || "");
+  if ($("roleDeepSelect")) $("roleDeepSelect").innerHTML = opts(rr.deep_model_id || "");
+  if ($("roleBearSelect")) $("roleBearSelect").innerHTML = opts(rr.bear_model_id || "");
+}
+
 function renderLlmModelsList(cfg) {
+  renderRoleRoutingSelects(cfg);
   const el = $("llmModelsList");
   if (!el) return;
   const models = (cfg && cfg.models) || [];
@@ -2183,11 +2226,114 @@ function bindEvents() {
   $("btnAiDebate").addEventListener("click", async () => {
     const box = $("aiDiagBox");
     box.classList.remove("hidden");
-    box.textContent = "⚔️ 正在召集正方（多头）与反方（排雷官）辩论裁决，请稍候…";
-    const res = await apiPost(`/api/llm/debate/${state.currentCode}`, { model_id: getSelectedModelId("quickModelChart") });
-    if (res.ok) renderAiDecisionBox(box, res, res.model_alias || "多空辩论裁决");
-    else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
+    box.textContent = "🔴🔵 正在并发召集「正方多头」与「反方毒舌排雷官」双模型背靠背投票…";
+    const res = await apiPost(`/api/llm/dual-debate/${state.currentCode}`, {});
+    if (res.ok) {
+      box.innerHTML = `
+        <div class="ai-verdict-head">
+          <span class="pill ${escapeHtml(res.consensus_pill || "pill-wait")}">${escapeHtml(res.consensus_badge || "")}</span>
+          <span class="small muted">${escapeHtml(res.consensus_note || "")}</span>
+        </div>
+        <div class="dual-debate-grid">
+          <div class="debate-side debate-bull"><strong>🟢 正方（${escapeHtml((res.bull && res.bull.model_alias) || "多头")}）</strong>\n${escapeHtml((res.bull && res.bull.content) || "")}</div>
+          <div class="debate-side debate-bear"><strong>🔴 反方（${escapeHtml((res.bear && res.bear.model_alias) || "排雷官")}）</strong>\n${escapeHtml((res.bear && res.bear.content) || "")}</div>
+        </div>
+      `;
+    } else {
+      box.textContent = "❌ " + (res.error || "调用失败");
+      if (res.need_config) openConfigCenter("llm");
+    }
   });
+
+  // 全持仓体检简报 + 后台静默监控状态
+  const btnChk = $("btnRunCheckup");
+  if (btnChk) {
+    btnChk.addEventListener("click", async () => {
+      const box = $("checkupReportBox");
+      box.classList.remove("hidden");
+      box.innerHTML = "🩺 正在扫描全部实盘与模拟持仓（0 Token 纯规则体检）…";
+      const r = await apiPost("/api/monitor/run-now", { push: false });
+      if (r.ok && r.data) {
+        const d = r.data;
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <strong>🩺 持仓体检简报（共 ${d.total_holdings} 只 · 异常/提醒 ${d.alert_count} 条）</strong>
+            <div class="toolbar">
+              <button class="btn btn-secondary btn-sm" id="btnPushCheckup">📤 推送到手机</button>
+              <button class="btn btn-ghost btn-sm" id="btnCloseCheckup">收起 ✕</button>
+            </div>
+          </div>
+          <pre>${escapeHtml(d.summary_text || "")}</pre>
+        `;
+        const pBtn = $("btnPushCheckup");
+        if (pBtn) pBtn.addEventListener("click", async () => {
+          const pr = await apiPost("/api/monitor/run-now", { push: true });
+          showToast(pr.message || (pr.data && pr.data.push_msg) || "已完成", pr.data && pr.data.pushed ? "ok" : "error");
+        });
+        const cBtn = $("btnCloseCheckup");
+        if (cBtn) cBtn.addEventListener("click", () => box.classList.add("hidden"));
+      } else {
+        box.textContent = "体检失败：" + (r.error || "未知错误");
+      }
+    });
+  }
+
+  // 7×24 快讯全自动深挖真机会
+  const btnDS = $("btnDeepScanNews");
+  if (btnDS) {
+    btnDS.addEventListener("click", async () => {
+      const box = $("newsDeepScanBox");
+      box.classList.remove("hidden");
+      box.innerHTML = "🔬 正在自动对快讯关联标的跑「预算过滤 + 三关红绿灯体检」，约需 3~5 秒…";
+      try {
+        const r = await apiGet(`/api/news/deep-scan?budget=${state.usableBudget}`);
+        const d = r.data || {};
+        const opps = d.top_actionable || [];
+        const cards = opps.length
+          ? opps.map((o) => `
+              <div class="ds-opp-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+                  <strong>${escapeHtml(o.name)} (${escapeHtml(o.code)})</strong>
+                  <span class="pill ${escapeHtml(o.verdict_pill)}">${escapeHtml(o.verdict_tag)}</span>
+                </div>
+                <div class="muted small mt-4">行业：${escapeHtml(o.sector)} · 1手¥${Math.round(o.lot_cost || 0)} · 止¥${fmtPrice(o.stop_loss, o.is_etf)}</div>
+                <div class="small mt-4">${escapeHtml((o.news_title || "").slice(0, 38))}…</div>
+                <div class="toolbar mt-6">
+                  <button class="btn btn-secondary btn-sm btn-ds-view" data-code="${escapeHtml(o.code)}">看图</button>
+                  <button class="btn btn-primary btn-sm btn-ds-buy" data-code="${escapeHtml(o.code)}" data-name="${escapeHtml(o.name)}" data-price="${o.last_price}" data-sl="${o.stop_loss}">记买入</button>
+                </div>
+              </div>
+            `).join("")
+          : '<div class="muted small">当前预算下暂无三关全过的快讯机会，空仓观望最稳。</div>';
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+            <strong>🔬 快讯自动深挖完成（已体检 ${d.scanned_symbols || 0} 只关联标的 · 预算 ¥${Number(d.usable_budget || 0).toLocaleString("zh-CN")}）</strong>
+            <button class="btn btn-ghost btn-sm" id="btnCloseDeepScan">收起 ✕</button>
+          </div>
+          <div class="deep-scan-grid">${cards}</div>
+        `;
+        box.querySelectorAll(".btn-ds-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+        box.querySelectorAll(".btn-ds-buy").forEach((b) => b.addEventListener("click", () => openHoldingModal("BUY", { code: b.dataset.code, name: b.dataset.name, price: Number(b.dataset.price), stop_loss: Number(b.dataset.sl), qty: 100 })));
+        const cb = $("btnCloseDeepScan");
+        if (cb) cb.addEventListener("click", () => box.classList.add("hidden"));
+      } catch (err) {
+        box.textContent = "深挖失败：" + err.message;
+      }
+    });
+  }
+
+  // 保存多模型场景分工
+  const btnRoles = $("btnSaveRoles");
+  if (btnRoles) {
+    btnRoles.addEventListener("click", async () => {
+      const r = await apiPost("/api/llm/roles", {
+        fast_model_id: $("roleFastSelect").value,
+        deep_model_id: $("roleDeepSelect").value,
+        bear_model_id: $("roleBearSelect").value,
+      });
+      if (r.ok) { state.llmConfig = r.data; showToast(r.message, "ok"); }
+    });
+  }
 
   // 预算预设与自定义输入 + 子标签绑定
   document.querySelectorAll("#budgetPresetGroup .chip").forEach((c) => c.addEventListener("click", () => saveBudgetQuick(c.dataset.budget)));

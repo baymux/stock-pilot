@@ -1312,6 +1312,15 @@ def evaluate_holding_coach(
     net_pnl = round(mv - sell_fee - cost_total, 2)
     net_pnl_pct = round(net_pnl / cost_total * 100.0, 2) if cost_total > 0 else 0.0
     be_price = round((cost_total + sell_fee) / qty, prec) if qty > 0 else avg_cost
+    roundtrip_fee = round(buy_fee + sell_fee, 2)
+    roundtrip_fee_pct = round(roundtrip_fee / buy_amt * 100.0, 2) if buy_amt > 0 else 0.0
+    fee_warning = ""
+    if roundtrip_fee_pct >= 0.8:
+        min_amt_tip = "¥300~¥500" if is_etf else "¥2,000+"
+        fee_warning = (
+            f"⚠ 小额佣金磨损偏高：本笔约 ¥{buy_amt:.0f}，一买一卖最低手续费 ¥{roundtrip_fee:.2f}"
+            f"（占本金 {roundtrip_fee_pct:.2f}%！）。建议下次单笔凑到 {min_amt_tip} 以上，费率更划算。"
+        )
 
     peak_mv = qty * peak_price
     peak_pnl = max(0.0, peak_mv - calc_fee(peak_mv, "SELL", is_etf) - cost_total)
@@ -1411,5 +1420,8 @@ def evaluate_holding_coach(
         "drawdown_from_peak_pct": dd_from_peak_pct,
         "suggest_raise_be": suggest_raise_be,
         "suggested_add_qty": suggested_add_qty,
+        "roundtrip_fee": roundtrip_fee,
+        "roundtrip_fee_pct": roundtrip_fee_pct,
+        "fee_warning": fee_warning,
         "daily_badge": dec["badge"],
     }

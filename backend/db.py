@@ -651,6 +651,7 @@ class Database:
             cfg = json.loads(json.dumps(DEFAULT_LLM_CONFIG))
             cfg["models"] = []
             cfg["active_model_id"] = ""
+            cfg["role_routing"] = {"fast_model_id": "", "deep_model_id": "", "bear_model_id": ""}
             if row:
                 try:
                     loaded = json.loads(row["value"])
@@ -660,6 +661,12 @@ class Database:
                                 cfg["prompts"] = dict(v)
                             elif k == "models" and isinstance(v, list):
                                 cfg["models"] = [dict(m) for m in v if isinstance(m, dict)]
+                            elif k == "role_routing" and isinstance(v, dict):
+                                rr = dict(cfg["role_routing"])
+                                for rk in rr:
+                                    if rk in v:
+                                        rr[rk] = str(v[rk] or "")
+                                cfg["role_routing"] = rr
                             elif k == "active_model_id":
                                 cfg["active_model_id"] = str(v or "")
                             elif k in cfg:
@@ -816,10 +823,25 @@ class Database:
             cfg["models"] = new_models
             if cfg.get("active_model_id") == model_id:
                 cfg["active_model_id"] = new_models[0]["id"] if new_models else ""
+            rr = dict(cfg.get("role_routing") or {})
+            for rk, rv in list(rr.items()):
+                if rv == model_id:
+                    rr[rk] = ""
+            cfg["role_routing"] = rr
             if not new_models:
                 cfg["api_key"] = ""
             self._write_llm_config(cfg)
             return True
+
+    def save_llm_role_routing(self, roles: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            cfg = self.get_llm_config()
+            rr = dict(cfg.get("role_routing") or {"fast_model_id": "", "deep_model_id": "", "bear_model_id": ""})
+            for k in ("fast_model_id", "deep_model_id", "bear_model_id"):
+                if k in roles:
+                    rr[k] = str(roles.get(k) or "").strip()
+            cfg["role_routing"] = rr
+            return self._write_llm_config(cfg)
 
     # ---------- 每日 AI 精选历史归档 ----------
     def add_ai_pick_history(self, rec: dict[str, Any]) -> dict[str, Any]:

@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""增强信息收集模块：免费底座 + 可选 API Key 数据源（Tushare / 博查 / Tavily）+ 群机器人推送。
+"""增强信息收集模块 v0.6：
+  - 免费底座：东方财富个股资讯 + 东方财富官方公告列表（np-anotice-stock）
+  - 可选增强：Tushare Pro（daily_basic 估值 / share_float 限售解禁 / daily 商业备用日K / 可选 fina_indicator & moneyflow）
+  - 可选搜索：博查 Bocha 中文深度搜索 / Tavily 全球检索
+  - 可选推送：飞书 / 企业微信 / 钉钉群机器人
 
-设计原则：
-  - 所有增强源均为选填，未配置时静默降级，不影响免费行情与量化选股。
-  - 所有 API Key / Token / Webhook 仅存本机 SQLite，查询配置时一律脱敏返回。
-  - 纯 Python 标准库 urllib 实现，零第三方依赖。
+注意：所有 API Key / Token / Webhook 仅存本机 SQLite，查询一律脱敏。
 """
 
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from typing import Any
@@ -21,7 +23,7 @@ from .db import Database
 from .news_review import fetch_stock_news
 
 HARD_RISK_TERMS = ["立案", "退市", "暴雷", "爆雷", "违规", "行政处罚", "财务造假", "警示", "大幅预亏", "停牌核查"]
-SOFT_RISK_TERMS = ["减持", "问询", "诉讼", "预亏", "亏损", "下调", "制裁"]
+SOFT_RISK_TERMS = ["减持", "问询", "诉讼", "预亏", "亏损", "下调", "制裁", "解禁"]
 
 
 def _mask_secret(raw: str) -> str:
@@ -34,7 +36,7 @@ def _mask_secret(raw: str) -> str:
 
 
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 10) -> dict[str, Any]:
-    h = {"Content-Type": "application/json", "User-Agent": "StockPilot/0.4"}
+    h = {"Content-Type": "application/json", "User-Agent": "StockPilot/0.6"}
     if headers:
         h.update(headers)
     req = urllib.request.Request(
@@ -43,6 +45,17 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None
         headers=h,
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _get_json(url: str, timeout: int = 8) -> dict[str, Any]:
+    h = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+        "Referer": "https://data.eastmoney.com/",
+    }
+    req = urllib.request.Request(url, headers=h)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
@@ -62,6 +75,25 @@ def _cache_get(db: Database, key: str, ttl: int) -> Any | None:
     if time.time() - updated_at < ttl:
         return payload
     return None
+
+
+def _tushare_code(resp: dict[str, Any]) -> int:
+    """安全解析 Tushare 响应 code（避免 0 被 `or -1` 误判为 -1！）。"""
+    v = resp.get("code")
+    if v is None:
+        return -1
+    try:
+        return int(v)
+    except Exception:
+        return -1
+
+
+def _tushare_call(token: str, api_name: str, params: dict[str, Any], fields: str, timeout: int = 8) -> dict[str, Any]:
+    return _post_json(
+        "https://api.tushare.pro",
+        {"api_name": api_name, "token": token, "params": params, "fields": fields},
+        timeout=timeout,
+    )
 
 
 def get_masked_datasource_config(db: Database) -> dict[str, Any]:
@@ -84,8 +116,8 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "notify_enabled": bool(cfg.get("notify_enabled", False)),
         "enabled_count": enabled_count,
         "free_sources": [
-            {"name": "东方财富公开行情 / 日K / 分时", "status": "已内置 · 免配置"},
-            {"name": "腾讯行情（断线自动兜底）", "status": "已内置 · 免配置"},
+            {"name": "东方财富公开行情 / 日K / 分时 / 官方公告", "status": "已内置 · 免配置"},
+            {"name": "腾讯行情（断线第 2 备源）", "status": "已内置 · 免配置"},
             {"name": "东方财富股吧人气榜 / 7×24快讯 / 个股资讯", "status": "已内置 · 免配置"},
         ],
         "guide": DATASOURCE_GUIDE,
@@ -94,37 +126,27 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
 
 
 def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
-    """获取 Tushare Pro 最新日度估值指标（PE/PB/股息率/市值）。未配置 Token 返回 None。"""
+    """Tushare Pro 最新日度估值指标（PE/PB/股息率/市值）。"""
     c = normalize_code(code)
     if is_etf_code(c):
         return None
     token = str(db.get_datasource_config().get("tushare_token") or "").strip()
     if not token:
         return None
-
     cache_key = f"ts_basic:{c}"
     cached = _cache_get(db, cache_key, ttl=6 * 3600)
     if cached is not None:
         return cached
-
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=14)).strftime("%Y%m%d")
     try:
-        resp = _post_json(
-            "https://api.tushare.pro",
-            {
-                "api_name": "daily_basic",
-                "token": token,
-                "params": {
-                    "ts_code": _ts_code(c),
-                    "start_date": start_dt,
-                    "end_date": end_dt,
-                },
-                "fields": "ts_code,trade_date,pe_ttm,pb,turnover_rate,dv_ttm,total_mv",
-            },
-            timeout=8,
+        resp = _tushare_call(
+            token,
+            "daily_basic",
+            {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
+            "ts_code,trade_date,pe_ttm,pb,turnover_rate,dv_ttm,total_mv",
         )
-        if int(resp.get("code") or -1) != 0:
+        if _tushare_code(resp) != 0:
             return None
         data = resp.get("data") or {}
         fields = data.get("fields") or []
@@ -133,11 +155,8 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
             return None
         items.sort(key=lambda r: str(r[fields.index("trade_date")]) if "trade_date" in fields else "", reverse=True)
         row = dict(zip(fields, items[0]))
-        pe_ttm = row.get("pe_ttm")
-        pb = row.get("pb")
-        dv_ttm = row.get("dv_ttm")
-        total_mv_wan = row.get("total_mv")
-        turnover = row.get("turnover_rate")
+        pe_ttm, pb, dv_ttm = row.get("pe_ttm"), row.get("pb"), row.get("dv_ttm")
+        total_mv_wan, turnover = row.get("total_mv"), row.get("turnover_rate")
 
         tags: list[str] = []
         risk_flag = False
@@ -169,8 +188,233 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
         return None
 
 
+def fetch_tushare_float(db: Database, code: str) -> dict[str, Any] | None:
+    """Tushare Pro 未来 60 天限售解禁排雷预警（避开解禁砸盘坑）。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return None
+    token = str(db.get_datasource_config().get("tushare_token") or "").strip()
+    if not token:
+        return None
+    cache_key = f"ts_float:{c}"
+    cached = _cache_get(db, cache_key, ttl=12 * 3600)
+    if cached is not None:
+        return cached
+    start_dt = datetime.now().strftime("%Y%m%d")
+    end_dt = (datetime.now() + timedelta(days=60)).strftime("%Y%m%d")
+    try:
+        resp = _tushare_call(
+            token,
+            "share_float",
+            {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
+            "ts_code,float_date,float_share,float_ratio,holder_name",
+        )
+        if _tushare_code(resp) != 0:
+            return None
+        data = resp.get("data") or {}
+        fields = data.get("fields") or []
+        items = data.get("items") or []
+        floats = [dict(zip(fields, row)) for row in items[:5]]
+        res = {
+            "count": len(items),
+            "upcoming_floats": [
+                {
+                    "date": str(x.get("float_date") or ""),
+                    "ratio_pct": round(float(x.get("float_ratio") or 0.0), 2),
+                    "holder": str(x.get("holder_name") or "")[:20],
+                }
+                for x in floats
+            ],
+            "risk_flag": len(items) > 0,
+        }
+        db.set_kline_cache(cache_key, res)
+        return res
+    except Exception:
+        return None
+
+
+def fetch_tushare_fina(db: Database, code: str) -> dict[str, Any] | None:
+    """Tushare Pro 财务健康指标（ROE/净利同比/负债率），无权限时缓存 6h 静默降级。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return None
+    token = str(db.get_datasource_config().get("tushare_token") or "").strip()
+    if not token:
+        return None
+    cache_key = f"ts_fina:{c}"
+    cached = _cache_get(db, cache_key, ttl=6 * 3600)
+    if cached is not None:
+        return None if cached.get("_no_perm") else cached
+    try:
+        resp = _tushare_call(
+            token,
+            "fina_indicator",
+            {"ts_code": _ts_code(c), "limit": 1},
+            "ts_code,end_date,roe,netprofit_yoy,debt_to_assets",
+        )
+        if _tushare_code(resp) == 40203:
+            db.set_kline_cache(cache_key, {"_no_perm": True})
+            return None
+        if _tushare_code(resp) != 0:
+            return None
+        data = resp.get("data") or {}
+        fields = data.get("fields") or []
+        items = data.get("items") or []
+        if not items:
+            return None
+        row = dict(zip(fields, items[0]))
+        res = {
+            "end_date": str(row.get("end_date") or ""),
+            "roe": round(float(row["roe"]), 2) if row.get("roe") is not None else None,
+            "netprofit_yoy": round(float(row["netprofit_yoy"]), 2) if row.get("netprofit_yoy") is not None else None,
+            "debt_to_assets": round(float(row["debt_to_assets"]), 2) if row.get("debt_to_assets") is not None else None,
+        }
+        db.set_kline_cache(cache_key, res)
+        return res
+    except Exception:
+        return None
+
+
+def fetch_tushare_moneyflow(db: Database, code: str) -> dict[str, Any] | None:
+    """Tushare Pro 近 5 日主力净流入，无权限时静默降级。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return None
+    token = str(db.get_datasource_config().get("tushare_token") or "").strip()
+    if not token:
+        return None
+    cache_key = f"ts_mf:{c}"
+    cached = _cache_get(db, cache_key, ttl=4 * 3600)
+    if cached is not None:
+        return None if cached.get("_no_perm") else cached
+    end_dt = datetime.now().strftime("%Y%m%d")
+    start_dt = (datetime.now() - timedelta(days=12)).strftime("%Y%m%d")
+    try:
+        resp = _tushare_call(
+            token,
+            "moneyflow",
+            {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
+            "ts_code,trade_date,net_mf_amount",
+        )
+        if _tushare_code(resp) == 40203:
+            db.set_kline_cache(cache_key, {"_no_perm": True})
+            return None
+        if _tushare_code(resp) != 0:
+            return None
+        data = resp.get("data") or {}
+        fields = data.get("fields") or []
+        items = data.get("items") or []
+        if not items:
+            return None
+        idx_d = fields.index("trade_date")
+        idx_a = fields.index("net_mf_amount")
+        items.sort(key=lambda r: str(r[idx_d]), reverse=True)
+        last5 = [float(r[idx_a] or 0.0) for r in items[:5]]
+        res = {
+            "latest_date": str(items[0][idx_d]),
+            "net_1d_wan": round(last5[0], 1),
+            "net_5d_wan": round(sum(last5), 1),
+        }
+        db.set_kline_cache(cache_key, res)
+        return res
+    except Exception:
+        return None
+
+
+def fetch_tushare_daily_klines(db: Database, code: str, limit: int = 240) -> dict[str, Any] | None:
+    """Tushare Pro A 股日线（作为东财/腾讯都断线时的第 3 级商业备用行情源）。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return None
+    token = str(db.get_datasource_config().get("tushare_token") or "").strip()
+    if not token:
+        return None
+    end_dt = datetime.now().strftime("%Y%m%d")
+    start_dt = (datetime.now() - timedelta(days=int(limit * 1.8) + 20)).strftime("%Y%m%d")
+    try:
+        resp = _tushare_call(
+            token,
+            "daily",
+            {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
+            "ts_code,trade_date,open,high,low,close,pre_close,pct_chg,vol,amount",
+        )
+        if _tushare_code(resp) != 0:
+            return None
+        data = resp.get("data") or {}
+        fields = data.get("fields") or []
+        items = data.get("items") or []
+        if not items or not fields:
+            return None
+        rows = [dict(zip(fields, r)) for r in items]
+        rows.sort(key=lambda x: str(x.get("trade_date") or ""))
+        rows = rows[-limit:]
+        bars = []
+        for x in rows:
+            td = str(x["trade_date"])
+            t_fmt = f"{td[:4]}-{td[4:6]}-{td[6:8]}" if len(td) == 8 else td
+            bars.append(
+                {
+                    "time": t_fmt,
+                    "open": float(x["open"]),
+                    "close": float(x["close"]),
+                    "high": float(x["high"]),
+                    "low": float(x["low"]),
+                    "volume": float(x.get("vol") or 0.0),
+                    "amount": float(x.get("amount") or 0.0) * 1000.0,
+                    "pct": round(float(x.get("pct_chg") or 0.0), 2),
+                }
+            )
+        return {
+            "code": c,
+            "name": c,
+            "is_etf": False,
+            "decimal": 2,
+            "period": "1d",
+            "bars": bars,
+            "source": "tushare",
+            "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except Exception:
+        return None
+
+
+def fetch_eastmoney_announcements(db: Database, code: str, limit: int = 5) -> list[dict[str, Any]]:
+    """免费获取东方财富 A 股官方公司公告列表，直接扫雷。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return []
+    cache_key = f"em_ann:{c}"
+    cached = _cache_get(db, cache_key, ttl=1800)
+    if cached is not None:
+        return cached
+    url = (
+        "https://np-anotice-stock.eastmoney.com/api/security/ann"
+        f"?sr=-1&page_size={int(limit)}&page_index=1&ann_type=A&client_source=web&stock_list={urllib.parse.quote(c)}"
+    )
+    try:
+        resp = _get_json(url, timeout=8)
+        rows = ((resp.get("data") or {}).get("list")) or []
+        out: list[dict[str, Any]] = []
+        for r in rows[:limit]:
+            title = str(r.get("title") or "").strip()
+            art_code = str(r.get("art_code") or "").strip()
+            dt = str(r.get("notice_date") or "")[:10]
+            risk_hits = [kw for kw in (*HARD_RISK_TERMS, *SOFT_RISK_TERMS) if kw in title]
+            out.append(
+                {
+                    "title": title,
+                    "date": dt,
+                    "url": f"https://data.eastmoney.com/notices/detail/{c}/{art_code}.html" if art_code else "",
+                    "risk_hits": risk_hits[:3],
+                }
+            )
+        db.set_kline_cache(cache_key, out)
+        return out
+    except Exception:
+        return []
+
+
 def search_bocha_news(db: Database, query: str, count: int = 5) -> list[dict[str, Any]]:
-    """使用博查 Bocha 中文全网搜索补充近 7 天新闻。未配置 Key 返回 []。"""
     key = str(db.get_datasource_config().get("bocha_api_key") or "").strip()
     if not key or not query.strip():
         return []
@@ -181,12 +425,7 @@ def search_bocha_news(db: Database, query: str, count: int = 5) -> list[dict[str
     try:
         resp = _post_json(
             "https://api.bochaai.com/v1/web-search",
-            {
-                "query": query.strip(),
-                "freshness": "oneWeek",
-                "summary": True,
-                "count": int(count),
-            },
+            {"query": query.strip(), "freshness": "oneWeek", "summary": True, "count": int(count)},
             headers={"Authorization": f"Bearer {key}"},
             timeout=10,
         )
@@ -210,7 +449,6 @@ def search_bocha_news(db: Database, query: str, count: int = 5) -> list[dict[str
 
 
 def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[str, Any]]:
-    """使用 Tavily 补充近 7 天全网/海外新闻。未配置 Key 返回 []。"""
     key = str(db.get_datasource_config().get("tavily_api_key") or "").strip()
     if not key or not query.strip():
         return []
@@ -221,13 +459,7 @@ def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[st
     try:
         resp = _post_json(
             "https://api.tavily.com/search",
-            {
-                "api_key": key,
-                "query": query.strip(),
-                "topic": "news",
-                "days": 7,
-                "max_results": int(count),
-            },
+            {"api_key": key, "query": query.strip(), "topic": "news", "days": 7, "max_results": int(count)},
             timeout=10,
         )
         results = resp.get("results") or []
@@ -250,7 +482,7 @@ def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[st
 
 
 def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 6) -> dict[str, Any]:
-    """统一多源个股情报聚合：免费东财新闻 + 已配置的 Tushare / 博查 / Tavily。"""
+    """统一多源个股情报聚合：东财资讯 + 官方公告 + Tushare 估值/解禁/财务/资金流 + 博查/Tavily。"""
     c = normalize_code(code)
     nm = str(name or c).strip()
     sources_used: list[str] = ["东方财富个股资讯"]
@@ -264,24 +496,40 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
     except Exception:
         pass
 
+    announcements = fetch_eastmoney_announcements(db, c, limit=5)
+    if announcements:
+        sources_used.append("东财官方公告")
+
     fundamentals = fetch_tushare_basic(db, c)
     if fundamentals:
-        sources_used.append("Tushare Pro 基本面")
+        sources_used.append("Tushare 估值")
+
+    float_info = fetch_tushare_float(db, c)
+    if float_info and float_info.get("count", 0) > 0:
+        sources_used.append("Tushare 限售解禁")
+
+    fina_info = fetch_tushare_fina(db, c)
+    if fina_info:
+        sources_used.append("Tushare 财务")
+
+    moneyflow_info = fetch_tushare_moneyflow(db, c)
+    if moneyflow_info:
+        sources_used.append("Tushare 资金流")
 
     extra_news: list[dict[str, Any]] = []
     bocha_items = search_bocha_news(db, f"{nm} {c} A股 最新消息 公告", count=4)
     if bocha_items:
-        sources_used.append("博查中文搜索")
+        sources_used.append("博查搜索")
         extra_news.extend(bocha_items)
 
     tavily_items = search_tavily_news(db, f"{nm} {c} stock news", count=3)
     if tavily_items:
-        sources_used.append("Tavily 全球检索")
+        sources_used.append("Tavily")
         extra_news.extend(tavily_items)
 
-    # 跨源硬排雷扫描
     all_text = " ".join(
         [str(x.get("title") or "") + " " + str(x.get("summary") or "") for x in base_news]
+        + [str(x.get("title") or "") for x in announcements]
         + [str(x.get("title") or "") + " " + str(x.get("summary") or "") for x in extra_news]
     )
     hard_hits = [kw for kw in HARD_RISK_TERMS if kw in all_text]
@@ -290,12 +538,18 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
         hard_hits.insert(0, "ST/退市风险股")
     if fundamentals and fundamentals.get("risk_flag"):
         soft_hits.append("亏损股(PE为负)")
+    if float_info and float_info.get("risk_flag"):
+        soft_hits.append(f"未来60天有限售解禁({float_info['count']}笔)")
 
     return {
         "code": c,
         "name": nm,
         "sources_used": sources_used,
         "fundamentals": fundamentals,
+        "float_info": float_info,
+        "fina_info": fina_info,
+        "moneyflow_info": moneyflow_info,
+        "announcements": announcements,
         "base_news": base_news,
         "extra_news": extra_news,
         "risk_alerts": list(dict.fromkeys([*base_risk_alerts, *soft_hits]))[:6],
@@ -304,13 +558,11 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
 
 
 def send_webhook_notification(db: Database, title: str, content_text: str) -> dict[str, Any]:
-    """向飞书 / 企业微信 / 钉钉群机器人发送通知。"""
     cfg = db.get_datasource_config()
     webhook = str(cfg.get("notify_webhook_url") or "").strip()
     ntype = str(cfg.get("notify_type") or "feishu")
     if not webhook:
         return {"ok": False, "error": "尚未配置群机器人 Webhook 地址，请先在「⚙ 配置中心 → ④ 推送与提示词」填写。"}
-
     full_text = f"【稳赚小助手 · {title}】\n{content_text}".strip()
     try:
         if ntype == "wecom":
@@ -329,7 +581,7 @@ def send_webhook_notification(db: Database, title: str, content_text: str) -> di
 
 
 def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
-    """测试单个增强数据源或群机器人连通性。"""
+    """测试单个增强数据源连通性；Tushare 使用 daily_basic + 6 项权限矩阵探测（避开 trade_cal 1次/小时限流）。"""
     sid = str(source_id or "").strip().lower()
     cfg = db.get_datasource_config()
 
@@ -337,22 +589,50 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
         token = str(cfg.get("tushare_token") or "").strip()
         if not token:
             return {"ok": False, "error": "请先粘贴并保存 Tushare Pro Token。"}
-        try:
-            resp = _post_json(
-                "https://api.tushare.pro",
-                {
-                    "api_name": "trade_cal",
-                    "token": token,
-                    "params": {"exchange": "SSE", "limit": 1},
-                    "fields": "cal_date,is_open",
-                },
-                timeout=8,
-            )
-            if int(resp.get("code") or -1) == 0:
-                return {"ok": True, "message": "✅ Tushare Pro Token 验证通过！已解锁基本面估值与亏损排雷。"}
-            return {"ok": False, "error": f"Tushare 返回错误：{resp.get('msg') or resp}"}
-        except Exception as exc:
-            return {"ok": False, "error": f"连接 Tushare 失败：{exc}"}
+        end_d = datetime.now().strftime("%Y%m%d")
+        start_d = (datetime.now() - timedelta(days=14)).strftime("%Y%m%d")
+        fut_d = (datetime.now() + timedelta(days=60)).strftime("%Y%m%d")
+        probes = [
+            ("daily_basic", "估值(PE/PB/股息率)", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,pe_ttm"),
+            ("daily", "A股备用日K", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,close"),
+            ("share_float", "限售解禁排雷", {"ts_code": "600519.SH", "start_date": start_d, "end_date": fut_d}, "ts_code,float_date"),
+            ("fina_indicator", "财务ROE/净利增速", {"ts_code": "600519.SH", "limit": 1}, "ts_code,end_date,roe"),
+            ("moneyflow", "主力资金流", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,net_mf_amount"),
+            ("fund_daily", "ETF备用日K", {"ts_code": "510300.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,close"),
+        ]
+        caps: list[dict[str, Any]] = []
+        ok_names: list[str] = []
+        lock_names: list[str] = []
+        primary_ok = False
+        first_err = ""
+        for api_name, label, params, fields in probes:
+            try:
+                r = _tushare_call(token, api_name, params, fields, timeout=8)
+                code_i = _tushare_code(r)
+                if code_i == 0:
+                    caps.append({"api": api_name, "label": label, "ok": True, "status": "✅ 已解锁"})
+                    ok_names.append(label)
+                    if api_name in ("daily_basic", "daily"):
+                        primary_ok = True
+                elif code_i == 40203:
+                    caps.append({"api": api_name, "label": label, "ok": False, "status": "🔒 需更高积分"})
+                    lock_names.append(label)
+                else:
+                    msg = str(r.get("msg") or code_i)
+                    caps.append({"api": api_name, "label": label, "ok": False, "status": f"⚠ {msg[:24]}"})
+                    if not first_err:
+                        first_err = msg
+            except Exception as exc:
+                caps.append({"api": api_name, "label": label, "ok": False, "status": f"⚠ 连接失败"})
+                if not first_err:
+                    first_err = str(exc)
+
+        if primary_ok:
+            summary = f"✅ Tushare Pro 连通成功！已解锁 {len(ok_names)}/{len(probes)} 项：{'、'.join(ok_names)}"
+            if lock_names:
+                summary += f"（待提积分：{'、'.join(lock_names)}）"
+            return {"ok": True, "message": summary, "capabilities": caps}
+        return {"ok": False, "error": f"Tushare 未能连通：{first_err or '请检查 Token 或积分权限'}", "capabilities": caps}
 
     if sid == "bocha":
         key = str(cfg.get("bocha_api_key") or "").strip()
@@ -393,6 +673,6 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
             return {"ok": False, "error": f"连接 Tavily 失败：{exc}"}
 
     if sid == "notify":
-        return send_webhook_notification(db, "连接测试", "🎉 恭喜！你的稳赚小助手通知推送已连通，后续可一键接收作战计划与复盘提醒。")
+        return send_webhook_notification(db, "连接测试", "🎉 恭喜！你的稳赚小助手通知推送已连通，后续可接收持仓体检与告警提醒。")
 
     return {"ok": False, "error": f"未知数据源：{sid}"}

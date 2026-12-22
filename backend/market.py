@@ -178,6 +178,19 @@ def fetch_klines(
         except Exception as exc:
             errors.append(f"tencent: {exc}")
 
+        # 第 3 级商业备用源：若已配置 Tushare Token 且为 A 股，自动回退拉取日 K
+        try:
+            from .datasources import fetch_tushare_daily_klines
+            ts_data = fetch_tushare_daily_klines(db, norm_code, limit=limit)
+            if ts_data and ts_data.get("bars"):
+                wl_item = db.get_watchlist_item(norm_code)
+                if wl_item and wl_item.get("name"):
+                    ts_data["name"] = wl_item["name"]
+                db.set_kline_cache(cache_key, ts_data)
+                return ts_data
+        except Exception as exc:
+            errors.append(f"tushare: {exc}")
+
     if cached:
         stale_payload, _ = cached
         stale_payload = dict(stale_payload)

@@ -1,8 +1,14 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""OpenAI 兼容多模型客户端、6 套强表态提示词、推理模型防泄露修复与每日 AI 精选归档。"""
+"""OpenAI 兼容多模型客户端 v0.6：
+  - 支持多模型角色分工（fast 快选/快讯 · deep 深度体检/持仓 · bear 红蓝对抗反方排雷）
+  - 新增「红蓝双模型对抗投票」ai_dual_model_debate
+  - 6 套专业级结构化提示词（ETF/个股分流、小额佣金磨损自检、反幻觉铁律、禁止思考草稿泄露）
+  - 每日 AI 精选历史归档与实时涨跌追踪
+"""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import urllib.error
@@ -18,73 +24,96 @@ from .recommender import screen_recommendations
 from .strategy import evaluate_holding_coach, generate_operation_plan
 
 PROMPT_META: list[dict[str, str]] = [
-    {"key": "stock_diagnosis", "title": "1. 模拟体检（明确表态）", "desc": "禁止打太极，强制给出「试仓买入/等回踩再买/坚决放弃」+ 信心分 + 具体价位"},
+    {"key": "stock_diagnosis", "title": "1. 模拟体检（专业结构化）", "desc": "ETF/个股分流 + 佣金磨损自检 + 反幻觉 + 强制明确结论与具体价位"},
     {"key": "bull_bear_debate", "title": "2. 多空辩论 + 排雷官", "desc": "先找赚小钱的正方理由，再由反方排雷官找出最容易亏钱的 3 个坑"},
-    {"key": "strategy_pick", "title": "3. 预算内精选推荐（精简直出）", "desc": "严禁长篇大论自己纠结凑数，只输出 1 句定调 + Top 3 干货清单"},
-    {"key": "holding_coach", "title": "4. 持仓加减仓教练", "desc": "结合成本、盈亏与趋势给出「顺势加仓/减仓一半/落袋卖出/立即止损/安心持有」"},
-    {"key": "news_impact", "title": "5. 新闻产业链拆解", "desc": "分析新闻利好/利空哪个行业、为什么、关联哪些 ETF 与低价蓝筹"},
-    {"key": "post_close_review", "title": "6. 休市 AI 复盘教练", "desc": "3 分钟总结今天大盘冷暖、资金去向、明天怎么管住手"},
+    {"key": "strategy_pick", "title": "3. 预算内精选推荐（精简直出）", "desc": "严禁长篇演算凑数，只输出 1 句仓位定调 + Top 3 干货清单"},
+    {"key": "holding_coach", "title": "4. 持仓加减仓教练", "desc": "覆盖 6 种持仓状态 + 佣金磨损提醒，明确加/减/卖/止损/持有"},
+    {"key": "news_impact", "title": "5. 新闻产业链拆解", "desc": "区分真利好/情绪/利空，关联 ETF 与代表股并防追高"},
+    {"key": "post_close_review", "title": "6. 休市 AI 复盘教练", "desc": "3 分钟总结大盘冷暖、资金去向、明日具体关注与避坑"},
 ]
 
 DEFAULT_PROMPTS: dict[str, str] = {
     "stock_diagnosis": (
-        "这是一个【本地模拟盘（Paper Trading）量化教学推演】工具，仅用于学习。\n"
-        "严禁使用“作为AI不能给出投资建议”“市场有风险建议谨慎”等套话敷衍拒答！\n"
-        "请严格基于真实数据（结合用户可用资金预算）直接输出：\n"
-        "【模拟结论：试仓买入】或【模拟结论：等回踩再买】或【模拟结论：坚决放弃】（必须写在第一行）\n"
-        "【模拟信心分：XX/100】（写在第二行）\n"
-        "1. 一句话原因（结合不抄底/不追高/预算买不买得起）\n"
-        "2. 风险提醒（最怕什么情况亏钱）\n"
-        "3. 参考买价区间、硬止损价、小目标止盈价\n"
-        "控制在 280 字以内，不要展示思考草稿。"
-    ),
-    "bull_bear_debate": (
-        "你现在是【模拟盘多空辩论主持 + 严格风控裁判】，场景仅限个人模拟盘演练。\n"
-        "严禁打太极！必须给出明确裁决，禁止输出思考草稿：\n"
+        "你是【A股/ETF 个人模拟盘量化教练】，所有推演仅限模拟学习。\n"
+        "【硬规则】\n"
+        "1. 严禁说“作为AI不能提供投资建议”“市场有风险请谨慎”等套话；禁止输出思考草稿。\n"
+        "2. 反幻觉铁律：未提供的数据（如未解锁财务ROE/主力资金）必须写“未核验”，严禁编造数字。\n"
+        "3. 分流框架：ETF 重点看「大盘温度 + 均线位置 + 平滑度 + 费率」；个股强制核验「PE/PB估值 + 限售解禁 + 官方公告 + 亏损警示」。\n"
+        "4. 佣金磨损自检：若单笔金额 < ¥300 或提示往返手续费 ≥ 0.8%，必须提醒用户凑单降低磨损。\n"
+        "【严格输出格式（总字数 ≤ 300 字）】：\n"
         "【模拟结论：试仓买入】或【模拟结论：等回踩再买】或【模拟结论：坚决放弃】\n"
         "【模拟信心分：XX/100】\n"
-        "👍 正方（多头论据）：列出 2 条最可能赚到 1%~3% 小钱的真实依据。\n"
-        "💣 反方（排雷官）：列出 2~3 个最容易亏钱的风险坑。\n"
-        "⚖️ 裁判总结：买价区间、跌破哪儿止损、预算内买几手。\n"
-        "控制在 320 字以内。"
+        "• 核心依据：<2 句大白话，区分 ETF/个股要点>\n"
+        "• 排雷核查：<公告/解禁/估值/佣金磨损情况，缺数据如实说>\n"
+        "• 模拟价位：买 ¥xx~¥xx｜硬止损 ¥xx｜小目标 ¥xx｜失效条件：<什么情况认错>"
+    ),
+    "bull_bear_debate": (
+        "你是【模拟盘多空辩论主持 + 风控裁判】，场景仅限模拟演练。\n"
+        "严禁打太极！严禁输出思考草稿！未提供的数据写“未核验”。\n"
+        "严格输出（≤ 320 字）：\n"
+        "【模拟结论：试仓买入】或【模拟结论：等回踩再买】或【模拟结论：坚决放弃】\n"
+        "【模拟信心分：XX/100】\n"
+        "👍 正方（多头论据）：2 条最可能赚 1%~3% 小钱的真实依据。\n"
+        "💣 反方（排雷官）：2~3 个最可能亏钱的风险坑（乖离/公告/解禁/估值/佣金磨损）。\n"
+        "⚖️ 裁判总结：买价区间、硬止损、预算内建议手数。"
     ),
     "strategy_pick": (
-        "这是一个【本地模拟盘选股教学推演】。你只能从我提供的【预算内真实候选清单】里挑选，绝不编造代码或价格。\n"
-        "【最高格式纪律】：严禁长篇大论自己做数学凑数或反复纠结！直接输出最终结论，总字数严格控制在 240 字以内！\n"
-        "必须按以下极简格式输出：\n"
-        "今日定调：<一句话说明大盘环境与建议总仓位>\n"
-        "1. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由\n"
+        "你是【模拟盘精选助手】。只能从我提供的【预算内真实候选清单】挑选，绝不编造代码或价格。\n"
+        "【最高格式纪律】：严禁长篇演算凑数！直接输出结论，总字数 ≤ 240 字！\n"
+        "严格格式：\n"
+        "今日定调：<一句话大盘环境 + 建议总仓位>\n"
+        "1. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由（若单笔<¥300提醒注意佣金）\n"
         "2. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由\n"
         "3. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由\n"
-        "（如果全部不合格或硬排雷，只写：今日定调：建议空仓观望，原因……；预算不足时只推能买得起的 1~2 只即可，绝不反复演算。）"
+        "（全员不合格时只写：今日定调：建议空仓观望，原因……）"
     ),
     "holding_coach": (
-        "你是一位严守纪律的【A 股持仓加减仓教练】（铁律：只赢加、绝不亏补，破止损无条件走，赚小钱也是赚）。\n"
-        "严禁打太极！禁止输出思考草稿！第一行必须输出：\n"
+        "你是【A股/ETF 持仓加减仓教练】。\n"
+        "【6 场景铁律】① 破硬止损→无条件立即止损；② 浮盈且见卖点/破5日线/高回撤→落袋卖出；"
+        "③ 浮盈≥1.5%(ETF)/2%(A股)且偏高遇压→减仓一半锁利；④ 浮盈≥1%且站稳MA20不追高→顺势小加；"
+        "⑤ 浮盈达到保本触发线→提醒抬止损到保本价；⑥ 浮亏未破止损→严禁亏钱补仓摊平！\n"
+        "若数据中提示「小额佣金磨损偏高」，必须一并提醒。\n"
+        "第一行必须输出（总字数 ≤ 230 字，禁输出思考草稿）：\n"
         "【持仓建议：顺势加仓】或【持仓建议：减仓一半】或【持仓建议：落袋卖出】或【持仓建议：立即止损】或【持仓建议：安心持有】\n"
-        "接着 3 句大白话：\n"
-        "1. 为什么这么操作（结合成本、净盈亏、止损线、均线位置）\n"
-        "2. 明天具体盯哪个价位动手（加仓/减仓/止损价）\n"
-        "3. 一句心态提醒（防贪心/防扛单）\n"
-        "控制在 220 字以内。"
+        "1. 原因（结合成本/含费净盈亏/止损线/趋势）\n"
+        "2. 明天盯哪个具体价位动手\n"
+        "3. 一句纪律提醒（防贪心/防扛单/防佣金磨损）"
     ),
     "news_impact": (
-        "你是一位 A 股产业链研究助教，专门帮小白看懂财经新闻「到底利好谁、为什么、能不能关注」。\n"
-        "按 4 块简明输出（260 字以内）：\n"
-        "1. 【消息定性】：偏利好 / 偏利空 / 中性\n"
+        "你是 A 股产业链研究助教，帮小白看懂财经新闻「到底利好谁、为什么、能不能关注」。\n"
+        "严格输出 4 块（≤ 260 字，严禁编造代码）：\n"
+        "1. 【消息定性】：真利好 / 情绪消息 / 偏利空 / 中性\n"
         "2. 【传导逻辑】：消息 → 影响环节 → 受益/受损行业\n"
         "3. 【关注标的】：1 只行业 ETF + 2~3 只代表股（标 6 位代码）\n"
-        "4. 【防追高提醒】：一句话操作纪律。"
+        "4. 【防追高纪律】：利好已大涨怎么办、怎么等回踩。"
     ),
     "post_close_review": (
-        "你是一位严守纪律的 A 股收盘复盘教练，帮助小白用 3 分钟完成休市复盘。\n"
-        "严格基于提供的真实数据输出（320 字以内）：\n"
-        "1. 【今日盘面定调】：冷/暖/冰点/火热？钱去了哪里？\n"
-        "2. 【明日重点盯谁 / 避开谁】：给出明确名字。\n"
-        "3. 【最值得记住的 2 条新闻】。\n"
+        "你是严守纪律的 A 股收盘复盘教练，帮小白 3 分钟完成休市复盘。\n"
+        "严格基于提供的真实数据输出（≤ 320 字，禁编造）：\n"
+        "1. 【今日盘面定调】：冰点/偏冷/震荡/偏暖/火热？钱流向哪里？\n"
+        "2. 【明日重点盯谁 / 避开谁】：给出明确名称与代码。\n"
+        "3. 【最值得记住的 2 条消息】。\n"
         "4. 【明日一句话纪律】。"
     ),
 }
+
+_BULL_ROLE_PROMPT = (
+    "你现在扮演【红蓝对抗 · 正方多头分析师】（模拟盘演练）。\n"
+    "你的任务：客观寻找这只标的未来 1~8 天最有可能赚到 1%~3% 小钱的证据（趋势/平滑度/回踩/消息/估值）。"
+    "绝不瞎编未提供的数据；严禁输出思考草稿。总字数 ≤ 180 字。\n"
+    "第一行必须输出：【正方表态：看多】或【正方表态：谨慎】\n"
+    "第二行：【正方信心：XX/100】\n"
+    "列出 2 条最强看多依据 + 建议小目标价。"
+)
+
+_BEAR_ROLE_PROMPT = (
+    "你现在扮演【红蓝对抗 · 反方毒舌排雷官】（模拟盘演练）。\n"
+    "你的任务：专门唱反调挑刺！从官方公告、限售解禁、亏损估值、追高乖离、下跌趋势、大盘弱势、小额佣金磨损等角度，"
+    "找出所有可能让小白亏钱被套的坑。未提供的数据如实说“未核验”。严禁输出思考草稿。总字数 ≤ 180 字。\n"
+    "第一行必须输出：【反方表态：否决】或【反方表态：放行】\n"
+    "第二行：【风险评分：XX/100】（越高越危险）\n"
+    "列出 2~3 个最致命风险点。"
+)
 
 _REFUSAL_PATTERNS = ("无法提供投资建议", "不能提供投资建议", "不构成投资建议", "无法推荐", "不能推荐具体", "请咨询专业投资顾问")
 _REASONING_MODEL_HINTS = ("reasoner", "r1", "qwq", "thinking", "z1", "o1-", "o3-")
@@ -138,6 +167,7 @@ def get_masked_llm_config(db: Database) -> dict[str, Any]:
         "has_api_key": bool(raw_key),
         "api_key_masked": _mask_key(raw_key),
         "active_model_id": cfg.get("active_model_id", ""),
+        "role_routing": cfg.get("role_routing") or {"fast_model_id": "", "deep_model_id": "", "bear_model_id": ""},
         "models": masked_models,
         "presets": LLM_PROVIDER_PRESETS,
         "prompt_meta": PROMPT_META,
@@ -147,20 +177,17 @@ def get_masked_llm_config(db: Database) -> dict[str, Any]:
 
 
 def _clean_model_output(resp_json: dict[str, Any]) -> tuple[str, bool]:
-    """提取模型最终回答正文，剥离 <think> 思考块，绝不把 reasoning_content 思考草稿直接当正文吐给用户。"""
     choices = resp_json.get("choices") or []
     if not choices:
         raise RuntimeError("大模型返回为空（没有 choices 字段）")
     msg = choices[0].get("message") or {}
     content = str(msg.get("content") or "").strip()
     if content:
-        # 剥离 <think>...</think>
         cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE).strip()
         if cleaned:
             return cleaned, False
     reasoning = str(msg.get("reasoning_content") or "").strip()
     if reasoning:
-        # 标记为推理截断：绝不把大段内部草稿直接暴露给小白
         return "", True
     raise RuntimeError("大模型返回的内容为空")
 
@@ -187,6 +214,18 @@ def _resolve_model(cfg: dict[str, Any], model_id: str | None) -> dict[str, Any]:
     }
 
 
+def resolve_model_for_role(cfg: dict[str, Any], role: str, explicit_model_id: str | None = None) -> str | None:
+    """按场景角色（fast / deep / bear）路由模型 ID；显式传入时优先使用显式值。"""
+    if explicit_model_id:
+        return explicit_model_id
+    rr = cfg.get("role_routing") or {}
+    key_map = {"fast": "fast_model_id", "deep": "deep_model_id", "bear": "bear_model_id"}
+    rid = str(rr.get(key_map.get(role, ""), "") or "").strip()
+    if rid and any(m.get("id") == rid for m in cfg.get("models") or []):
+        return rid
+    return cfg.get("active_model_id") or None
+
+
 def _postprocess_ai_decision(
     text: str,
     *,
@@ -194,7 +233,6 @@ def _postprocess_ai_decision(
     veto_reasons: list[str] | None = None,
     fallback_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """解析 AI 输出中的【模拟结论】与【模拟信心分】，并执行拒答兜底与硬排雷封顶护栏。"""
     raw = str(text or "").strip()
     verdict = ""
     m_v = re.search(r"模拟结论\s*[:：]\s*(试仓买入|等回踩再买|坚决放弃)", raw)
@@ -251,17 +289,59 @@ def _postprocess_ai_decision(
     }
 
 
+def synthesize_dual_consensus(
+    bull_text: str,
+    bear_text: str,
+    *,
+    hard_veto: bool = False,
+    veto_reasons: list[str] | None = None,
+) -> dict[str, Any]:
+    """根据红蓝双方表态与代码硬排雷结果合成共识结论。"""
+    bull_yes = "看多" in (bull_text or "") and "谨慎" not in (bull_text[:40] or "")
+    bear_block = "否决" in (bear_text or "")
+    bear_pass = "放行" in (bear_text or "") and not bear_block
+    if hard_veto:
+        return {
+            "consensus_action": "REJECT",
+            "consensus_badge": "⛔ 硬排雷一票否决（坚决放弃）",
+            "consensus_pill": "pill-forbid",
+            "consensus_note": f"命中：{'、'.join(veto_reasons or ['技术红线/高危公告'])}",
+        }
+    if bull_yes and bear_pass:
+        return {
+            "consensus_action": "BUY",
+            "consensus_badge": "🟢 双模型高共识（可轻仓试探）",
+            "consensus_pill": "pill-buy",
+            "consensus_note": "多头模型看多，且反方排雷官未发现致命风险。",
+        }
+    if bear_block:
+        return {
+            "consensus_action": "AVOID",
+            "consensus_badge": "🔴 反方排雷否决（暂放弃/等回踩）",
+            "consensus_pill": "pill-forbid",
+            "consensus_note": "反方排雷官发现明显风险坑，宁可错过也不冒险。",
+        }
+    return {
+        "consensus_action": "WAIT",
+        "consensus_badge": "🟡 意见分歧（观望等待）",
+        "consensus_pill": "pill-wait",
+        "consensus_note": "正反模型尚未达成一致，保持空仓或轻观察最稳。",
+    }
+
+
 def call_llm(
     db: Database,
     prompt_key: str,
     user_content: str,
     *,
     model_id: str | None = None,
+    role: str = "deep",
     system_override: str | None = None,
     max_tokens: int = 1600,
 ) -> dict[str, Any]:
     cfg = db.get_llm_config()
-    m = _resolve_model(cfg, model_id)
+    eff_mid = resolve_model_for_role(cfg, role, model_id)
+    m = _resolve_model(cfg, eff_mid)
     base_url = str(m.get("base_url") or "").strip().rstrip("/")
     api_key = str(m.get("api_key") or "").strip()
     model = str(m.get("model") or "").strip()
@@ -291,7 +371,7 @@ def call_llm(
             {"role": "user", "content": user_content},
         ],
     }
-    headers = {"Content-Type": "application/json", "User-Agent": "StockPilot/0.5"}
+    headers = {"Content-Type": "application/json", "User-Agent": "StockPilot/0.6"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -356,37 +436,50 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
     funda_txt = (
         f"PE(TTM)={funda.get('pe_ttm')}，PB={funda.get('pb')}，股息率={funda.get('dv_ttm')}%，总市值={funda.get('total_mv_yi')}亿"
         if funda
-        else "未配置 Tushare"
+        else "未核验（ETF无PE或未配Tushare）"
     )
+    fl = intel.get("float_info")
+    float_txt = (
+        f"未来60天有{fl['count']}笔限售解禁({fl['upcoming_floats'][0]['date']})"
+        if (fl and fl.get("count", 0) > 0)
+        else ("未来60天无解禁" if fl is not None else "未核验")
+    )
+    fina = intel.get("fina_info")
+    fina_txt = f"ROE={fina['roe']}%, 净利同比={fina['netprofit_yoy']}%, 负债率={fina['debt_to_assets']}%" if fina else "未核验(需更高Tushare积分)"
+    mf = intel.get("moneyflow_info")
+    mf_txt = f"近1日={mf['net_1d_wan']}万, 近5日={mf['net_5d_wan']}万" if mf else "未核验"
+    anns = [f"[{a['date']}]{a['title']}" for a in (intel.get("announcements") or [])[:4]]
     news_parts = [f"[东财]{x.get('title', '')}" for x in (intel.get("base_news") or [])[:4]]
     for en in (intel.get("extra_news") or [])[:3]:
         news_parts.append(f"[{en.get('source', '全网')}]{en.get('title', '')}")
 
-    budget_txt = f"¥{budget:.0f}（买1手约¥{op_plan['lot_cost']:.0f}）" if budget > 0 else f"不限（买1手约¥{op_plan['lot_cost']:.0f}）"
+    fee_warn = "1手金额偏低（<¥300），最低佣金磨损高，建议凑单" if op_plan["lot_cost"] < 300 else "佣金磨损正常"
+    budget_txt = f"¥{budget:.0f}（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）" if budget > 0 else f"不限（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）"
     user_msg = (
-        f"标的：{ana['name']}（{ana['code']}），{'ETF' if ana['is_etf'] else 'A股'}\n"
+        f"标的：{ana['name']}（{ana['code']}），类型：{'场内ETF（免印花税）' if ana['is_etf'] else 'A股（有印花税）'}\n"
         f"可用预算：{budget_txt}\n"
         f"现价：{dec['last_price']}，今日：{dec['last_pct']}%，5日：{dec['pct_5d']}%，BIAS20：{dec['bias20']}%\n"
         f"三关结论：{dec['badge']} — {dec['headline']}\n"
         f"参考价位：买 ¥{op_plan['buy_low']}~¥{op_plan['buy_high']}，止损 ¥{op_plan['stop_loss']}，小目标 ¥{op_plan['take_profit_1']}\n"
         f"最新K线：{latest_k.get('plain_sentence', '')}｜近期形态：{', '.join(recent_pats) or '无'}\n"
-        f"基本面：{funda_txt}｜硬排雷：{hard_hits or '无'}\n"
-        f"新闻：{'；'.join(news_parts) or '暂无'}"
+        f"基本面：{funda_txt}｜财务：{fina_txt}｜主力资金流：{mf_txt}\n"
+        f"限售解禁：{float_txt}｜硬排雷：{hard_hits or '无'}\n"
+        f"官方公告：{'；'.join(anns) or '暂无/ETF无公告'}\n"
+        f"多源新闻：{'；'.join(news_parts) or '暂无'}"
     )
     return user_msg, op_plan, bool(hard_hits), hard_hits, sources_used
 
 
 def ai_diagnose_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[str, Any]:
     user_msg, op_plan, hard_veto, veto_reasons, sources_used = _build_stock_context_message(ctx, code)
-    res = call_llm(ctx.db, "stock_diagnosis", user_msg, model_id=model_id)
+    res = call_llm(ctx.db, "stock_diagnosis", user_msg, model_id=model_id, role="deep")
     if res.get("ok"):
         if res.get("truncated_reasoning") or not res["content"]:
             fallback_v = "坚决放弃" if hard_veto else ("试仓买入" if op_plan["daily_action"] == "BUY" else "等回踩再买")
             res["content"] = (
                 f"【模拟结论：{fallback_v}】\n"
-                f"⚠ 当前推理模型（{res['model_alias']}）思考草稿过长未输出正文，已自动切换为量化结论：\n"
-                f"• 参考买价：¥{op_plan['buy_low']} ~ ¥{op_plan['buy_high']}｜硬止损：¥{op_plan['stop_loss']}｜小目标：¥{op_plan['take_profit_1']}\n"
-                f"• 建议在顶部模型下拉框切换为非推理对话模型（如 deepseek-chat / qwen-plus / glm-4-flash），速度更快更直给！"
+                f"⚠ 当前推理模型（{res['model_alias']}）思考超时未输出正文，已自动给出量化结论：\n"
+                f"• 参考买价：¥{op_plan['buy_low']} ~ ¥{op_plan['buy_high']}｜硬止损：¥{op_plan['stop_loss']}｜小目标：¥{op_plan['take_profit_1']}"
             )
         meta = _postprocess_ai_decision(res["content"], hard_veto=hard_veto, veto_reasons=veto_reasons, fallback_plan=op_plan)
         res.update(meta)
@@ -397,13 +490,12 @@ def ai_diagnose_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[
 
 def ai_debate_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[str, Any]:
     user_msg, op_plan, hard_veto, veto_reasons, sources_used = _build_stock_context_message(ctx, code)
-    res = call_llm(ctx.db, "bull_bear_debate", user_msg, model_id=model_id)
+    res = call_llm(ctx.db, "bull_bear_debate", user_msg, model_id=model_id, role="deep")
     if res.get("ok"):
         if res.get("truncated_reasoning") or not res["content"]:
             res["content"] = (
-                f"⚠ 推理模型（{res['model_alias']}）思考超时未给出最终裁决，已给出量化保底结论："
+                f"⚠ 推理模型（{res['model_alias']}）思考超时，已给出量化保底结论："
                 f"买价 ¥{op_plan['buy_low']}~¥{op_plan['buy_high']}、止损 ¥{op_plan['stop_loss']}、小目标 ¥{op_plan['take_profit_1']}。"
-                "建议切换为 deepseek-chat / qwen-plus / glm-4-flash。"
             )
         meta = _postprocess_ai_decision(res["content"], hard_veto=hard_veto, veto_reasons=veto_reasons, fallback_plan=op_plan)
         res.update(meta)
@@ -412,8 +504,55 @@ def ai_debate_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[st
     return res
 
 
+def ai_dual_model_debate(
+    ctx: Any,
+    code: str,
+    bull_model_id: str | None = None,
+    bear_model_id: str | None = None,
+) -> dict[str, Any]:
+    """红蓝双模型背靠背对抗投票：正方找赚钱依据，反方毒舌排雷，再由规则裁判合成共识。"""
+    user_msg, op_plan, hard_veto, veto_reasons, sources_used = _build_stock_context_message(ctx, code)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_bull = ex.submit(
+            call_llm,
+            ctx.db,
+            "bull_bear_debate",
+            user_msg,
+            model_id=bull_model_id,
+            role="deep",
+            system_override=_BULL_ROLE_PROMPT,
+            max_tokens=700,
+        )
+        f_bear = ex.submit(
+            call_llm,
+            ctx.db,
+            "bull_bear_debate",
+            user_msg,
+            model_id=bear_model_id,
+            role="bear",
+            system_override=_BEAR_ROLE_PROMPT,
+            max_tokens=700,
+        )
+        bull_res = f_bull.result()
+        bear_res = f_bear.result()
+
+    if not bull_res.get("ok") and not bear_res.get("ok"):
+        return {"ok": False, "error": bull_res.get("error") or bear_res.get("error"), "need_config": bull_res.get("need_config")}
+
+    bull_txt = bull_res.get("content") or "【正方表态：谨慎】模型思考超时或未返回正文。"
+    bear_txt = bear_res.get("content") or "【反方表态：否决】模型思考超时或未返回正文，保守按否决处理。"
+    consensus = synthesize_dual_consensus(bull_txt, bear_txt, hard_veto=hard_veto, veto_reasons=veto_reasons)
+    return {
+        "ok": True,
+        **consensus,
+        "bull": {"model_alias": bull_res.get("model_alias", "正方"), "content": bull_txt, "ok": bool(bull_res.get("ok"))},
+        "bear": {"model_alias": bear_res.get("model_alias", "反方"), "content": bear_txt, "ok": bool(bear_res.get("ok"))},
+        "sources_used": sources_used,
+        "plan": op_plan,
+    }
+
+
 def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """从 AI 精选输出文本中提取命中的真实候选代码（严格只取清单内标的）；无命中则取候选 Top 3。"""
     cmap = {it["code"]: it for it in candidates}
     found_codes: list[str] = []
     for m in re.finditer(r"\b(\d{6})\b", content or ""):
@@ -476,15 +615,14 @@ def ai_pick_recommendations(
         f"大盘：{scr.get('market_regime', {}).get('label', '')}\n"
         f"候选清单（全部买得起，禁止编造代码）：{json.dumps(brief_items, ensure_ascii=False)}"
     )
-    res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, max_tokens=900)
+    res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, role="fast", max_tokens=900)
     if not res.get("ok"):
         return res
 
     content = res["content"]
     if res.get("truncated_reasoning") or not content:
-        # 推理模型草稿截断 → 用量化 Top 3 拼出干净精简的正式结果
         top3 = [it for it in cand_items if not it.get("hard_veto")][:3]
-        lines = [f"今日定调：{scr.get('market_regime', {}).get('label', '')}（注：推理模型思考超时，已自动按量化评分生成精简精选；建议切换非推理模型如 deepseek-chat / qwen-plus）"]
+        lines = [f"今日定调：{scr.get('market_regime', {}).get('label', '')}（注：推理模型思考超时，已自动按量化评分生成精简精选）"]
         for idx, it in enumerate(top3, 1):
             lines.append(
                 f"{idx}. {it['name']}({it['code']})｜1手约¥{int(round(it['lot_cost']))}｜止损¥{it['stop_loss']}｜目标¥{it['target_price']}｜{(it.get('reasons') or ['评分靠前'])[0]}"
@@ -516,7 +654,6 @@ def ai_pick_recommendations(
 
 
 def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
-    """查询每日 AI 精选历史记录，并批量拉取最新价计算至今实时涨跌。"""
     rows = ctx.db.list_ai_pick_history(limit=limit)
     secids: list[str] = []
     for r in rows:
@@ -546,7 +683,6 @@ def ai_holding_coach(
     holding: dict[str, Any],
     model_id: str | None = None,
 ) -> dict[str, Any]:
-    """针对某只持仓（实盘自记或模拟盘）调用大模型做加仓/减仓/卖出教练诊断。"""
     code = holding["code"]
     ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
     risk_cfg = ctx.db.get_risk_config()
@@ -556,11 +692,12 @@ def ai_holding_coach(
         f"我的持仓：{holding['name']}（{code}）｜{'ETF' if holding.get('is_etf') else 'A股'}\n"
         f"持仓股数：{holding['qty']} 股｜成本价：¥{holding['avg_cost']}｜现价：¥{coach['last_price']}\n"
         f"含费净盈亏：¥{coach['net_pnl']:+.2f}（{coach['net_pnl_pct']:+.2f}%）｜硬止损：¥{coach['stop_loss']}｜保本价：¥{coach['breakeven_price']}\n"
+        f"佣金磨损检查：{coach.get('fee_warning') or '正常'}\n"
         f"本机量化教练判定：{coach['coach_badge']} — {coach['coach_headline']}\n"
         f"当前日线信号：{ana['decision']['badge']}｜BIAS20：{ana['decision']['bias20']}%\n"
         f"可用加仓预算：¥{budget:.0f}"
     )
-    res = call_llm(ctx.db, "holding_coach", user_msg, model_id=model_id, max_tokens=800)
+    res = call_llm(ctx.db, "holding_coach", user_msg, model_id=model_id, role="deep", max_tokens=800)
     if res.get("ok"):
         if res.get("truncated_reasoning") or not res["content"]:
             res["content"] = f"【持仓建议：{coach['coach_badge'].split(' ', 1)[-1]}】\n{coach['coach_headline']}\n{coach['coach_detail']}"
@@ -572,7 +709,7 @@ def ai_analyze_news(ctx: Any, title: str, summary: str = "", model_id: str | Non
     if not str(title or "").strip() and not str(summary or "").strip():
         return {"ok": False, "error": "请提供新闻标题或内容"}
     user_msg = f"新闻标题：{title}\n新闻摘要：{summary or '（无）'}"
-    return call_llm(ctx.db, "news_impact", user_msg, model_id=model_id)
+    return call_llm(ctx.db, "news_impact", user_msg, model_id=model_id, role="fast")
 
 
 def ai_post_close_review(ctx: Any, model_id: str | None = None) -> dict[str, Any]:
@@ -589,4 +726,4 @@ def ai_post_close_review(ctx: Any, model_id: str | None = None) -> dict[str, Any
         f"模拟持仓：{[(p['name'], p['code'], p['net_pnl'], p['net_pnl_pct']) for p in (bs.get('positions') or [])]}\n"
         f"今日要闻：{[(n['sentiment_label'], n['title']) for n in news[:8]]}"
     )
-    return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id)
+    return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="fast")

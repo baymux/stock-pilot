@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>稳赚小助手 · Stock Pilot v0.5</title>
+  <title>稳赚小助手 · Stock Pilot v0.6</title>
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">稳</div>
       <div>
-        <div class="brand-title">稳赚小助手 <span class="brand-sub">v0.5</span></div>
+        <div class="brand-title">稳赚小助手 <span class="brand-sub">v0.6</span></div>
         <div class="brand-desc">选好标 · 管持仓 · 守纪律</div>
       </div>
     </div>
@@ -206,10 +206,14 @@
           <p class="muted">铁律：<strong>只赢加、绝不亏补</strong>；浮盈后抬保本，破止损无条件离场。</p>
         </div>
         <div class="toolbar">
+          <span id="monitorStatusPill" class="tag tag-etf" title="交易时段每3分钟纯规则静默巡检（0 Token）">🟢 静默盯盘</span>
+          <button id="btnRunCheckup" class="btn btn-secondary btn-sm">🩺 全持仓体检</button>
           <button id="btnOpenNewHolding" class="btn btn-primary">➕ 记一笔我买的票（实盘/模拟）</button>
-          <button id="btnRefreshHoldings" class="btn btn-secondary btn-sm">↻ 刷新教练建议</button>
+          <button id="btnRefreshHoldings" class="btn btn-secondary btn-sm">↻ 刷新</button>
         </div>
       </div>
+
+      <div id="checkupReportBox" class="card checkup-box hidden"></div>
 
       <div class="subtab-bar" id="holdSubtabs">
         <button class="subtab-btn active" data-htab="coach">💼 我的持仓与加减仓教练</button>
@@ -424,7 +428,7 @@
             </div>
             <div class="toolbar mb-8" style="gap:6px">
               <button id="btnAiDiagnose" class="btn btn-ai btn-sm" style="flex:1">🤖 AI 模拟体检</button>
-              <button id="btnAiDebate" class="btn btn-debate btn-sm" style="flex:1">⚔️ 多空辩论排雷</button>
+              <button id="btnAiDebate" class="btn btn-debate btn-sm" style="flex:1">🔴🔵 双模型对抗</button>
             </div>
             <div id="aiDiagBox" class="ai-result-box hidden"></div>
             <div id="simpleGatesList" class="gates-list mt-8"></div>
@@ -465,7 +469,9 @@
             <div class="card-head"><h3>📰 多源情报与排雷</h3><span id="stockRiskBadge" class="tag tag-neutral">扫描中…</span></div>
             <div id="intelSourcesLine" class="small muted mb-8">来源：东方财富</div>
             <div id="intelFundamentalsBox" class="funda-strip hidden"></div>
+            <div id="intelFloatWarn" class="risk-alert-box hidden"></div>
             <div id="stockRiskBanner" class="risk-alert-box hidden"></div>
+            <div id="intelAnnBox" class="ann-mini-box hidden"></div>
             <div id="stockNewsList" class="news-mini-list"></div>
           </div>
         </div>
@@ -569,13 +575,17 @@
         <div class="card pad-card">
           <div class="card-head">
             <h3>📡 7×24 财经实时快讯（自动拆解利好行业 & 标的）</h3>
-            <div class="btn-group" id="newsFilterGroup">
-              <button class="chip active" data-filter="all">全部</button>
-              <button class="chip" data-filter="has_impact">有选股线索</button>
-              <button class="chip" data-filter="positive">利好</button>
-              <button class="chip" data-filter="negative">利空</button>
+            <div class="toolbar">
+              <button id="btnDeepScanNews" class="btn btn-primary btn-sm">🔬 自动深挖快讯真机会</button>
+              <div class="btn-group" id="newsFilterGroup">
+                <button class="chip active" data-filter="all">全部</button>
+                <button class="chip" data-filter="has_impact">有选股线索</button>
+                <button class="chip" data-filter="positive">利好</button>
+                <button class="chip" data-filter="negative">利空</button>
+              </div>
             </div>
           </div>
+          <div id="newsDeepScanBox" class="deep-scan-box hidden mt-8"></div>
           <div id="marketNewsList" class="fastnews-list mt-8"></div>
         </div>
       </div>
@@ -664,6 +674,19 @@
           </div>
           <div id="llmModelsList" class="models-list mb-10"></div>
 
+          <!-- 多模型场景角色分工 -->
+          <div class="guide-card mb-10">
+            <div class="guide-card-head">
+              <strong>🎭 多模型自动分工（留空则使用默认模型）</strong>
+              <button id="btnSaveRoles" class="btn btn-secondary btn-sm">保存分工</button>
+            </div>
+            <div class="role-grid mt-8">
+              <label><span class="small muted">⚡ 快选 / 快讯 / 复盘</span><select id="roleFastSelect"></select></label>
+              <label><span class="small muted">🧠 深度体检 / 持仓 / 正方</span><select id="roleDeepSelect"></select></label>
+              <label><span class="small muted">💣 红蓝对抗 · 反方排雷官</span><select id="roleBearSelect"></select></label>
+            </div>
+          </div>
+
           <div class="guide-card">
             <div class="guide-card-head">
               <strong id="llmFormTitle">➕ 添加新模型</strong>
@@ -709,8 +732,8 @@
           </div>
           <div class="divider"></div>
           <div class="card-head" style="margin-bottom:6px">
-            <h4 class="sub-h4" style="margin:0">📝 内置 6 套提示词（可微调）</h4>
-            <button id="btnResetPrompts" class="btn btn-ghost btn-sm">恢复默认</button>
+            <h4 class="sub-h4" style="margin:0">📝 内置 6 套提示词（v0.6 已升级 ETF/个股分流 + 佣金检查 + 反幻觉）</h4>
+            <button id="btnResetPrompts" class="btn btn-ghost btn-sm">一键升级/恢复 v0.6 默认</button>
           </div>
           <div class="btn-group mb-8" id="promptTabs"></div>
           <div id="promptDesc" class="muted small mb-8"></div>

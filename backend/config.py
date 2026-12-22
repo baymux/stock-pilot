@@ -57,6 +57,8 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "default_stop_loss_pct": 3.0,    # 默认硬止损幅度（%）
     "usable_budget": 10000,          # 可用入场资金（元，0 表示不限，用于过滤买不起 1 手的票）
     "breakeven_trigger_pct": 1.2,    # 浮盈达到该幅度（%）提醒将止损抬升至保本价
+    "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
+    "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
     "qmt_bridge_url": "",            # 券商 MiniQMT/PTrade HTTP 网关地址
     "qmt_bridge_token": "",          # 桥接鉴权 Token

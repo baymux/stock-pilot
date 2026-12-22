@@ -29,6 +29,7 @@ from .llm import (
     ai_analyze_news,
     ai_debate_stock,
     ai_diagnose_stock,
+    ai_dual_model_debate,
     ai_holding_coach,
     ai_pick_recommendations,
     ai_post_close_review,
@@ -37,8 +38,10 @@ from .llm import (
     test_llm_connection,
 )
 from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, search_symbols
+from .monitor import HoldingMonitor
 from .news_review import (
     build_post_close_review,
+    deep_scan_news_opportunities,
     fetch_hot_stocks,
     fetch_market_news,
     fetch_stock_news,
@@ -64,6 +67,8 @@ class AppContext:
         self.paper = PaperBroker(db)
         self.qmt = QMTBridgeBroker(db)
         self.autopilot = AutoPilot(db, self.paper)
+        self.monitor = HoldingMonitor(self)
+        self.monitor.start()
 
     def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False) -> dict[str, Any]:
         norm = normalize_code(code)
@@ -277,7 +282,18 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.5.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.6.0"})
+                    return
+
+                if path == "/api/monitor/status":
+                    self._send_json({"ok": True, "data": ctx.monitor.get_status()})
+                    return
+
+                if path == "/api/news/deep-scan":
+                    b_raw = qs.get("budget", [None])[0]
+                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    data = deep_scan_news_opportunities(ctx, max_budget=max_budget)
+                    self._send_json({"ok": True, "data": data})
                     return
 
                 if path == "/api/watchlist":
@@ -638,6 +654,38 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     else:
                         ctx.db.save_llm_config(body)
                     self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db), "message": "大模型配置与提示词已保存（本地 SQLite）"})
+                    return
+
+                if path == "/api/monitor/run-now":
+                    push = bool(body.get("push", False))
+                    report = ctx.monitor.run_checkup(push_webhook=push, only_new_alerts=False)
+                    self._send_json({"ok": True, "data": report, "message": report.get("push_msg") or "已完成全持仓体检！"})
+                    return
+
+                if path == "/api/monitor/config":
+                    updates = {}
+                    if "monitor_enabled" in body:
+                        updates["monitor_enabled"] = bool(body["monitor_enabled"])
+                    if "monitor_interval_sec" in body:
+                        updates["monitor_interval_sec"] = max(60, int(body["monitor_interval_sec"]))
+                    cfg = ctx.db.save_risk_config(updates)
+                    self._send_json({"ok": True, "risk_config": cfg, "status": ctx.monitor.get_status(), "message": "巡检设置已保存"})
+                    return
+
+                if path == "/api/llm/roles":
+                    ctx.db.save_llm_role_routing(body)
+                    self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db), "message": "多模型角色分工已保存！"})
+                    return
+
+                m_ddeb = re.fullmatch(r"/api/llm/dual-debate/([0-9a-zA-Z]{6})", path)
+                if m_ddeb:
+                    res = ai_dual_model_debate(
+                        ctx,
+                        m_ddeb.group(1),
+                        bull_model_id=body.get("bull_model_id"),
+                        bear_model_id=body.get("bear_model_id"),
+                    )
+                    self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 if path == "/api/llm/models":

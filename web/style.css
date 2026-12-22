@@ -1740,3 +1740,111 @@ body {
   .top3-grid, .ai-pick-chips, .holding-cards-grid { grid-template-columns: 1fr; }
   .coach-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ========== Stock Pilot v0.6 新增样式 ========== */
+.quick-model-select { white-space: nowrap; max-width: 190px; }
+
+.fee-warn-bar {
+  background: #fefce8;
+  border: 1px solid #fde047;
+  color: #854d0e;
+  font-size: 12px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  font-weight: 600;
+}
+
+.checkup-box {
+  padding: 12px 16px;
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  margin-bottom: 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.checkup-box pre {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  font-family: inherit;
+  color: #0f172a;
+}
+
+.dual-debate-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+.debate-side {
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.debate-bull { background: #f0fdf4; border: 1px solid #86efac; color: #14532d; }
+.debate-bear { background: #fef2f2; border: 1px solid #fca5a5; color: #7f1d1d; }
+
+.ann-mini-box {
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+}
+.ann-mini-box a { display: block; color: #1e40af; text-decoration: none; margin-top: 3px; }
+.ann-mini-box a:hover { text-decoration: underline; }
+
+.deep-scan-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+}
+.deep-scan-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.ds-opp-card {
+  background: #fff;
+  border: 1px solid #bbf7d0;
+  border-radius: 8px;
+  padding: 9px 10px;
+  font-size: 12px;
+}
+
+.role-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.role-grid label { display: flex; flex-direction: column; gap: 4px; }
+.role-grid select {
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  font-size: 12.5px;
+  background: #fff;
+}
+
+.cap-matrix {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.cap-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+}
+.cap-chip.ok { background: #dcfce7; color: #15803d; font-weight: 700; }
+
+@media (max-width: 960px) {
+  .deep-scan-grid, .role-grid { grid-template-columns: 1fr; }
+}

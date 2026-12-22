@@ -24,7 +24,14 @@ from backend.indicators import (
     detect_vcp_contraction,
 )
 from backend.kline_patterns import detect_kline_patterns, explain_single_bar
-from backend.llm import _clean_model_output, _postprocess_ai_decision, get_masked_llm_config
+from backend.llm import (
+    _clean_model_output,
+    _postprocess_ai_decision,
+    get_masked_llm_config,
+    resolve_model_for_role,
+    synthesize_dual_consensus,
+)
+from backend.monitor import is_cn_trading_time
 from backend.news_analyzer import aggregate_news_opportunities, analyze_news_item
 from backend.news_review import classify_news_tags
 from backend.recommender import _simulate_symbol_backtest, apply_budget_and_dedupe
@@ -679,6 +686,41 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         res_sell = self.db.record_holding_trade(h["id"], "SELL", 200, 0.77, "清仓落袋")
         self.assertEqual(res_sell["holding"]["status"], "closed")
         self.assertEqual(len(self.db.list_holding_logs(h["id"])), 4)
+
+    def test_v06_fee_warning_trading_time_roles_and_dual_consensus(self):
+        # 1. 小额 100 股 ¥0.73 ETF 佣金占 1.36% 必须触发 fee_warning；1000 股不应触发
+        bars_up = _make_bars_from_closes([0.70 + i * 0.001 for i in range(40)], spread=0.006)
+        ind_up = compute_indicators(bars_up)
+        chan_up = analyze_chanlun(bars_up, ind_up)
+        dec_up = evaluate_stock(bars=bars_up, ind=ind_up, chan=chan_up, position=None, is_etf=True)
+        ana_up = {"code": "159928", "name": "消费ETF", "is_etf": True, "bars": bars_up, "indicators": ind_up, "decision": dec_up}
+        c_small = evaluate_holding_coach({"qty": 100, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up)
+        self.assertTrue(bool(c_small["fee_warning"]))
+        self.assertGreaterEqual(c_small["roundtrip_fee_pct"], 0.8)
+        c_big = evaluate_holding_coach({"qty": 1000, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up)
+        self.assertEqual(c_big["fee_warning"], "")
+
+        # 2. A股交易时段判断
+        self.assertTrue(is_cn_trading_time(datetime(2026, 12, 22, 10, 0)))   # 周二盘中
+        self.assertFalse(is_cn_trading_time(datetime(2026, 12, 22, 12, 15)))  # 午休
+        self.assertFalse(is_cn_trading_time(datetime(2026, 12, 26, 10, 0)))   # 周六
+
+        # 3. 多模型角色分工路由
+        self.db.upsert_llm_model({"id": "m_fast", "alias": "快模型", "provider": "zhipu", "base_url": "https://x", "model": "glm-4-flash", "api_key": "k1", "set_active": True})
+        self.db.upsert_llm_model({"id": "m_bear", "alias": "排雷模型", "provider": "deepseek", "base_url": "https://y", "model": "deepseek-chat", "api_key": "k2"})
+        self.db.save_llm_role_routing({"fast_model_id": "m_fast", "bear_model_id": "m_bear"})
+        cfg = self.db.get_llm_config()
+        self.assertEqual(resolve_model_for_role(cfg, "fast"), "m_fast")
+        self.assertEqual(resolve_model_for_role(cfg, "bear"), "m_bear")
+        self.assertEqual(resolve_model_for_role(cfg, "deep"), "m_fast")  # 未指定回退默认
+
+        # 4. 红蓝双模型对抗共识合成 + 硬排雷一票否决
+        s_ok = synthesize_dual_consensus("【正方表态：看多】", "【反方表态：放行】", hard_veto=False)
+        self.assertEqual(s_ok["consensus_action"], "BUY")
+        s_block = synthesize_dual_consensus("【正方表态：看多】", "【反方表态：否决】", hard_veto=False)
+        self.assertEqual(s_block["consensus_action"], "AVOID")
+        s_veto = synthesize_dual_consensus("【正方表态：看多】", "【反方表态：放行】", hard_veto=True, veto_reasons=["立案"])
+        self.assertEqual(s_veto["consensus_action"], "REJECT")
 
 
 if __name__ == "__main__":

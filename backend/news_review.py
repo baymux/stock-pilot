@@ -515,3 +515,132 @@ def build_post_close_review(ctx: Any, force_refresh: bool = False) -> dict[str, 
         "diary_history": diary_history,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def deep_scan_news_opportunities(
+    ctx: Any,
+    max_budget: float | None = None,
+    limit_news: int = 16,
+) -> dict[str, Any]:
+    """7×24 财经快讯全自动深挖诊断：自动过滤买不起/已涨高勿追/利空雷股，直接筛出快讯真机会。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from .config import calc_min_lot_cost
+
+    db: Database = ctx.db
+    risk_cfg = db.get_risk_config()
+    budget = float(risk_cfg.get("usable_budget", 0) or 0) if max_budget is None else float(max_budget or 0)
+
+    news_list = fetch_market_news(db, limit=max(limit_news, 20), force_refresh=False)
+    with_impacts = [n for n in news_list if (n.get("impacts") or [])][:limit_news]
+
+    # 收集去重关联标的（最多 14 只，兼顾速度与覆盖）
+    cand_map: dict[str, dict[str, Any]] = {}
+    for n in with_impacts:
+        for imp in n.get("impacts") or []:
+            dir_s = str(imp.get("direction") or "关注")
+            sec_s = str(imp.get("sector") or "")
+            for c in imp.get("candidates") or []:
+                code = normalize_code(c.get("code", ""))
+                if len(code) != 6 or not code.isdigit():
+                    continue
+                if code not in cand_map:
+                    cand_map[code] = {
+                        "code": code,
+                        "name": str(c.get("name") or code),
+                        "is_etf": bool(c.get("is_etf")) or is_etf_code(code),
+                        "sector": sec_s,
+                        "direction": dir_s,
+                        "news_title": str(n.get("title") or ""),
+                    }
+                if len(cand_map) >= 14:
+                    break
+            if len(cand_map) >= 14:
+                break
+        if len(cand_map) >= 14:
+            break
+
+    def _scan_one(cinfo: dict[str, Any]) -> dict[str, Any]:
+        code = cinfo["code"]
+        is_etf = bool(cinfo["is_etf"])
+        try:
+            ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+            dec = ana["decision"]
+            close = float(dec["last_price"])
+            lot_cost = calc_min_lot_cost(close, is_etf)
+            name = ana["name"] if (ana.get("name") and ana["name"] != code) else cinfo["name"]
+            direction = cinfo["direction"]
+            over_budget = budget > 0 and lot_cost > budget
+            if "利空" in direction:
+                v_tag, v_pill, v_score = "⚠️ 利空·规避", "pill-forbid", 10
+            elif over_budget:
+                v_tag, v_pill, v_score = f"💰 超预算(1手¥{int(round(lot_cost))})", "tag-neutral", 20
+            elif dec["action"] == "FORBID":
+                v_tag, v_pill, v_score = "🔴 已涨高/破位·勿追", "pill-forbid", 25
+            elif dec["action"] == "SELL":
+                v_tag, v_pill, v_score = "🟠 走弱·勿碰", "pill-sell", 30
+            elif dec["action"] == "BUY":
+                v_tag, v_pill, v_score = "🟢 真机会·可试仓", "pill-buy", 95
+            else:
+                v_tag, v_pill, v_score = "🟡 等回踩再看", "pill-wait", 65
+            plan = dec.get("plan") or {}
+            return {
+                **cinfo,
+                "name": name,
+                "is_etf": is_etf,
+                "last_price": close,
+                "last_pct": dec["last_pct"],
+                "bias20": dec["bias20"],
+                "lot_cost": lot_cost,
+                "affordable_lots": (int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else None),
+                "action": dec["action"],
+                "badge": dec["badge"],
+                "headline": dec["headline"],
+                "stop_loss": float(plan.get("stop_loss") or round(close * 0.97, 3 if is_etf else 2)),
+                "target_price": round(close * (1.02 if is_etf else 1.03), 3 if is_etf else 2),
+                "verdict_tag": v_tag,
+                "verdict_pill": v_pill,
+                "verdict_score": v_score,
+            }
+        except Exception:
+            return {
+                **cinfo,
+                "last_price": 0.0,
+                "last_pct": 0.0,
+                "lot_cost": 0.0,
+                "verdict_tag": "⏳ 行情暂不可用",
+                "verdict_pill": "tag-neutral",
+                "verdict_score": 0,
+            }
+
+    diag_map: dict[str, dict[str, Any]] = {}
+    if cand_map:
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            for r in ex.map(_scan_one, list(cand_map.values())):
+                diag_map[r["code"]] = r
+
+    # 汇总最值得关注的 Top 6（优先 🟢 真机会 + 🟡 买得起且非利空）
+    actionable = sorted(
+        [x for x in diag_map.values() if x["verdict_score"] >= 60],
+        key=lambda x: (x["verdict_score"], -float(x.get("bias20") or 0.0)),
+        reverse=True,
+    )[:6]
+
+    enriched_news: list[dict[str, Any]] = []
+    for n in with_impacts:
+        n_copy = dict(n)
+        new_imps = []
+        for imp in n.get("impacts") or []:
+            ic = dict(imp)
+            ic["candidates"] = [diag_map.get(normalize_code(c.get("code", "")), c) for c in (imp.get("candidates") or [])]
+            new_imps.append(ic)
+        n_copy["impacts"] = new_imps
+        enriched_news.append(n_copy)
+
+    return {
+        "usable_budget": budget,
+        "scanned_symbols": len(diag_map),
+        "top_actionable": actionable,
+        "enriched_news": enriched_news,
+        "source_label": "东方财富 7×24 快讯 + 实时日K三关体检 + 预算过滤",
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
