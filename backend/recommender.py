@@ -18,13 +18,14 @@ from .config import (
 )
 from .datasources import HARD_RISK_TERMS, fetch_tushare_basic
 from .db import Database
-from .indicators import calc_quality_momentum, compute_indicators
+from .indicators import calc_quality_momentum, compute_indicators, detect_sequoia_signals
 from .market import fetch_batch_quotes, fetch_klines
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
 
 STYLE_LABELS: dict[str, str] = {
-    "etf_rotation": "🏆 稳健ETF轮动（小白首选）",
+    "etf_rotation": "🏆 稳健ETF轮动（首选）",
+    "sequoia": "🌊 红杉放量·RPS（Sequoia）",
     "short": "短线赚小钱（1~8天）",
     "mid": "中线波段（1~5周）",
     "long": "长线稳健（1~3月+）",
@@ -199,6 +200,7 @@ def _score_candidate(
     vcp = dec.get("vcp") or {}
     closes = [float(b["close"]) for b in bars]
     qm = calc_quality_momentum(closes, window=20)
+    seq = detect_sequoia_signals(bars, ind)
     lot_cost = calc_min_lot_cost(close, is_etf)
 
     score = 50.0
@@ -246,11 +248,28 @@ def _score_candidate(
             score -= 28
             reasons.append("触发不抄底/不追高红线，暂不建议买")
 
-        if vcp.get("is_vcp") and style in ("short", "mid"):
+        if vcp.get("is_vcp") and style in ("short", "mid", "sequoia"):
             score += 10
             reasons.append("🎯 缩量企稳（VCP），右侧低吸形态")
 
-        if style == "short":
+        if seq.get("ma_volume"):
+            score += 22 if style == "sequoia" else 8
+            reasons.append("🌊 均线金叉+温和放量（Sequoia形态）")
+        if seq.get("turtle_yang"):
+            score += 18 if style == "sequoia" else 6
+            reasons.append("🐢 海龟20日突破+真阳线防诱多")
+
+        if style == "sequoia":
+            if is_etf:
+                score += 6
+                reasons.append("ETF 免印花税，适合稳健波段")
+            if -1.5 <= bias20 <= 4.5:
+                score += 8
+                reasons.append(f"偏离20日线 {bias20:+.1f}%，位置不追高")
+            if not seq.get("ma_volume") and not seq.get("turtle_yang"):
+                score -= 6
+
+        elif style == "short":
             if -1.5 <= bias20 <= 3.0:
                 score += 12
                 reasons.append(f"离 20 日线很近（{bias20:+.1f}%），位置舒服不追高")
@@ -347,6 +366,11 @@ def _score_candidate(
         "smooth_label": qm["smooth_label"],
         "is_vcp": bool(vcp.get("is_vcp")),
         "vcp_label": vcp.get("label", ""),
+        "ma_volume": bool(seq.get("ma_volume")),
+        "turtle_yang": bool(seq.get("turtle_yang")),
+        "ret_60d_pct": float(seq.get("ret_60d_pct") or 0.0),
+        "sequoia_tags": list(seq.get("tags") or []),
+        "rps": 50,
         "hard_veto": hard_veto,
         "veto_reasons": veto_reasons,
         "pe_ttm": ts_basic.get("pe_ttm") if ts_basic else None,
@@ -456,6 +480,26 @@ def screen_recommendations(
             r = f.result()
             if r is not None:
                 raw_items.append(r)
+
+    # 横向计算欧奈尔 RPS 百分位（0~100，基于 60 日涨幅在本次候选池内的相对强度）
+    if raw_items:
+        sorted_rets = sorted(float(x.get("ret_60d_pct") or 0.0) for x in raw_items)
+        total_n = len(sorted_rets)
+        for it in raw_items:
+            rv = float(it.get("ret_60d_pct") or 0.0)
+            rank = sum(1 for v in sorted_rets if v <= rv)
+            rps = int(round(rank / total_n * 100.0))
+            it["rps"] = rps
+            if rps >= 75 and not it.get("hard_veto") and it.get("action") != "FORBID":
+                tags = list(it.get("sequoia_tags") or [])
+                if "RPS强势" not in tags:
+                    tags.append("RPS强势")
+                it["sequoia_tags"] = tags
+                if st == "sequoia":
+                    it["score"] = min(99, it["score"] + 14)
+                    it["reasons"] = [f"🚀 RPS 相对强度 {rps}（60日 {it['ret_60d_pct']:+.1f}%）"] + list(it["reasons"][:2])
+                elif it["score"] < 96:
+                    it["score"] = min(99, it["score"] + 3)
 
     final_items, filter_meta = apply_budget_and_dedupe(
         raw_items,

@@ -1275,3 +1275,141 @@ def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dic
     if bh > 0 and p > bh * 1.02:
         return {"code": "TOO_HIGH", "label": "⚠ 偏高·勿追涨", "pill": "pill-sell"}
     return {"code": "WAITING", "label": "🟡 等待触发价位", "pill": "pill-wait"}
+
+
+def evaluate_holding_coach(
+    holding: dict[str, Any],
+    ana: dict[str, Any],
+    usable_budget: float = 0.0,
+    risk_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """持仓加仓/减仓/卖出 5 态智能教练（铁律：只赢加、绝不亏补，破止损线无条件走）。"""
+    cfg = {**DEFAULT_RISK_CONFIG, **(risk_cfg or {})}
+    dec = ana["decision"]
+    ind = ana.get("indicators") or {}
+    is_etf = bool(holding.get("is_etf") or ana.get("is_etf"))
+    prec = 3 if is_etf else 2
+    qty = int(holding.get("qty") or 0)
+    avg_cost = float(holding.get("avg_cost") or 0.0)
+    close = float(dec.get("last_price") or avg_cost)
+    bias20 = float(dec.get("bias20") or 0.0)
+    ma5 = ind["ma5"][-1] if ind.get("ma5") else None
+    ma20 = ind["ma20"][-1] if ind.get("ma20") else None
+    resist60 = ind.get("resist60")
+    vcp_ok = bool((dec.get("vcp") or {}).get("is_vcp"))
+
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
+    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 1.2))
+    stored_sl = float(holding.get("stop_loss") or 0.0)
+    stop_loss = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
+    peak_price = max(float(holding.get("peak_price") or avg_cost), close, avg_cost)
+
+    buy_amt = qty * avg_cost
+    buy_fee = calc_fee(buy_amt, "BUY", is_etf)
+    mv = qty * close
+    sell_fee = calc_fee(mv, "SELL", is_etf)
+    cost_total = buy_amt + buy_fee
+    net_pnl = round(mv - sell_fee - cost_total, 2)
+    net_pnl_pct = round(net_pnl / cost_total * 100.0, 2) if cost_total > 0 else 0.0
+    be_price = round((cost_total + sell_fee) / qty, prec) if qty > 0 else avg_cost
+
+    peak_mv = qty * peak_price
+    peak_pnl = max(0.0, peak_mv - calc_fee(peak_mv, "SELL", is_etf) - cost_total)
+    dd_from_peak_pct = round((peak_pnl - max(0.0, net_pnl)) / peak_pnl * 100.0, 1) if peak_pnl > 1.0 else 0.0
+
+    # 关键 4 个参考价
+    add_ref_price = round(max(ma20 or close * 0.99, close * 0.992), prec) if close >= avg_cost else round(be_price * 1.01, prec)
+    trim_ref_price = round(avg_cost * (1.022 if is_etf else 1.03), prec)
+    near_resist = bool(resist60 and close > 0 and close < resist60 and (resist60 - close) / close * 100.0 < 2.8)
+    lot_cost = calc_min_lot_cost(close, is_etf)
+    budget = float(usable_budget or 0.0)
+    can_add_lots = int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else (1 if budget <= 0 else 0)
+    suggested_add_qty = min(qty, max(100, (can_add_lots // 2 or 1) * 100)) if can_add_lots >= 1 else 0
+    suggest_raise_be = bool(net_pnl_pct >= be_trigger_pct and stop_loss < be_price)
+
+    def _p(v: float) -> str:
+        return f"{v:.3f}" if is_etf else f"{v:.2f}"
+
+    # 5 态严格优先级裁决
+    if (stop_loss > 0 and close <= stop_loss) or (net_pnl_pct <= -2.0 and ma20 is not None and close < ma20 and dec["action"] in ("FORBID", "SELL")):
+        action = "STOP_LOSS"
+        badge = "🔴 立即止损卖出"
+        pill = "pill-forbid"
+        headline = f"已跌破保护线（净亏 {net_pnl_pct:.2f}%），不要扛单，认错离场保本金！"
+        detail = f"当前价 ¥{_p(close)} 已触及硬止损 ¥{_p(stop_loss)} 或破位走弱。严守纪律：小亏离场永远有机会赚回来。"
+    elif net_pnl > 0 and (
+        dec["action"] == "SELL"
+        or (net_pnl_pct >= 0.8 and ma5 is not None and close < ma5)
+        or (peak_pnl >= 5.0 and net_pnl_pct >= 0.8 and dd_from_peak_pct >= 30.0)
+        or (net_pnl_pct >= (3.5 if is_etf else 4.5))
+    ):
+        action = "TAKE_PROFIT"
+        badge = "🟢 建议落袋卖出"
+        pill = "pill-buy"
+        why = (
+            "触发日线卖出信号"
+            if dec["action"] == "SELL"
+            else (
+                "已达到赚小钱目标位"
+                if net_pnl_pct >= (3.5 if is_etf else 4.5)
+                else ("盈利后回撤超 30%" if dd_from_peak_pct >= 30.0 else "盈利后跌破 5 日均线")
+            )
+        )
+        headline = f"已净赚 ¥{net_pnl:.2f}（+{net_pnl_pct:.2f}%），{why}，见好就收！"
+        detail = "记住我们的核心原则：赚 1 块钱也是赚，把利润落进口袋最安心。"
+    elif net_pnl_pct >= (1.5 if is_etf else 2.0) and qty >= 200 and (bias20 > 3.5 or near_resist):
+        action = "TRIM_HALF"
+        badge = "🟠 建议减仓一半"
+        pill = "pill-sell"
+        half_qty = (qty // 200) * 100
+        headline = f"已浮盈 +{net_pnl_pct:.2f}%，但位置偏高/接近压力位，先卖 {half_qty} 股锁住利润！"
+        detail = f"卖出一半后，把剩下仓位的止损抬到保本价 ¥{_p(be_price)}，进可攻退可守。"
+    elif (
+        net_pnl_pct >= 1.0
+        and dec["action"] not in ("FORBID", "SELL")
+        and (ma20 is None or close >= ma20)
+        and (bias20 <= 3.0 or vcp_ok or dec["action"] == "BUY")
+        and suggested_add_qty >= 100
+    ):
+        action = "ADD_POSITION"
+        badge = "🔵 可顺势加仓"
+        pill = "pill-add"
+        headline = f"底仓已浮盈 +{net_pnl_pct:.2f}% 且位置不贵，符合「只赢加」原则！"
+        detail = (
+            f"参考在 ¥{_p(add_ref_price)} 附近顺势小加 {suggested_add_qty} 股（约 ¥{suggested_add_qty * close:.0f}）；"
+            f"加仓后务必把整体止损抬到保本价 ¥{_p(be_price)}！"
+        )
+    else:
+        action = "HOLD"
+        badge = "🟡 安心持有"
+        pill = "pill-wait"
+        if net_pnl < 0:
+            headline = f"浮亏 {net_pnl_pct:.2f}%（未破止损 ¥{_p(stop_loss)}），严禁亏钱补仓摊平！"
+            detail = "记住铁律：亏损的票只设止损、绝不加仓越套越深。"
+        elif suggest_raise_be:
+            headline = f"已浮盈 +{net_pnl_pct:.2f}%，建议先点「🛡 抬保本」锁死不亏！"
+            detail = f"把止损线从 ¥{_p(stop_loss)} 抬到保本价 ¥{_p(be_price)}，后面再怎么震荡都不会倒亏。"
+        else:
+            headline = f"趋势正常（净盈亏 {net_pnl:+.2f} 元 / {net_pnl_pct:+.2f}%），守住止损线不动手。"
+            detail = f"跌破 ¥{_p(stop_loss)} 走人，涨到 ¥{_p(trim_ref_price)} 以上再考虑减仓或落袋。"
+
+    return {
+        "coach_action": action,
+        "coach_badge": badge,
+        "coach_pill": pill,
+        "coach_headline": headline,
+        "coach_detail": detail,
+        "last_price": round(close, prec),
+        "market_value": round(mv, 2),
+        "net_pnl": net_pnl,
+        "net_pnl_pct": net_pnl_pct,
+        "breakeven_price": be_price,
+        "stop_loss": round(stop_loss, prec),
+        "add_ref_price": add_ref_price,
+        "trim_ref_price": trim_ref_price,
+        "peak_price": round(peak_price, prec),
+        "drawdown_from_peak_pct": dd_from_peak_pct,
+        "suggest_raise_be": suggest_raise_be,
+        "suggested_add_qty": suggested_add_qty,
+        "daily_badge": dec["badge"],
+    }

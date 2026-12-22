@@ -17,13 +17,19 @@ from backend.chanlun import (
 from backend.config import calc_fee, calc_min_lot_cost
 from backend.datasources import get_masked_datasource_config
 from backend.db import Database
-from backend.indicators import calc_quality_momentum, compute_indicators, detect_vcp_contraction
+from backend.indicators import (
+    calc_quality_momentum,
+    compute_indicators,
+    detect_sequoia_signals,
+    detect_vcp_contraction,
+)
 from backend.kline_patterns import detect_kline_patterns, explain_single_bar
-from backend.llm import _postprocess_ai_decision, get_masked_llm_config
+from backend.llm import _clean_model_output, _postprocess_ai_decision, get_masked_llm_config
 from backend.news_analyzer import aggregate_news_opportunities, analyze_news_item
 from backend.news_review import classify_news_tags
 from backend.recommender import _simulate_symbol_backtest, apply_budget_and_dedupe
 from backend.strategy import (
+    evaluate_holding_coach,
     evaluate_intraday,
     evaluate_plan_live_status,
     evaluate_stock,
@@ -589,6 +595,90 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         fb = _postprocess_ai_decision("作为AI，我无法提供投资建议，建议自行研究。", hard_veto=False, fallback_plan={"daily_action": "BUY"})
         self.assertEqual(fb["verdict"], "试仓买入")
         self.assertTrue(bool(fb["fallback_notice"]))
+
+    def test_v05_sequoia_signals(self):
+        # 构造前20日横盘 + 最后1日温和放量阳线突破新高
+        closes = [10.0 + (0.05 if i % 2 == 0 else -0.05) for i in range(25)]
+        closes[-1] = 10.35
+        bars = _make_bars_from_closes(closes, spread=0.01, vol=1_000_000.0)
+        bars[-1]["open"] = 10.05
+        bars[-1]["high"] = 10.38
+        bars[-1]["low"] = 10.02
+        bars[-1]["volume"] = 10_000_000.0
+        bars[-1]["amount"] = 10_000_000.0 * 10.35
+        sig = detect_sequoia_signals(bars)
+        self.assertTrue(sig["turtle_yang"])
+        # 阴线高开低走必须被防诱多过滤拦截
+        bars[-1]["open"] = 10.50
+        sig_bear = detect_sequoia_signals(bars)
+        self.assertFalse(sig_bear["turtle_yang"])
+
+    def test_v05_multimodel_migration_and_clean_output(self):
+        import json
+        # 模拟旧版单模型直接写入 kv_settings（无 models 字段）
+        with self.db._lock:
+            self.db._conn.execute(
+                "INSERT OR REPLACE INTO kv_settings(key, value) VALUES ('llm_config', ?)",
+                (json.dumps({"provider": "deepseek", "base_url": "https://api.deepseek.com/v1", "api_key": "sk-legacykey123456", "model": "deepseek-chat", "prompts": {}}),),
+            )
+            self.db._conn.commit()
+        cfg = self.db.get_llm_config()
+        self.assertEqual(len(cfg["models"]), 1)
+        self.assertEqual(cfg["models"][0]["api_key"], "sk-legacykey123456")
+
+        # 新增第二个模型并切换
+        self.db.upsert_llm_model({"alias": "智谱免费", "provider": "zhipu", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash", "api_key": "zp-9876543210abcdef", "set_active": True})
+        masked = get_masked_llm_config(self.db)
+        self.assertEqual(len(masked["models"]), 2)
+        self.assertEqual(masked["model"], "glm-4-flash")
+        self.assertTrue(any(m["is_active"] and m["alias"] == "智谱免费" for m in masked["models"]))
+
+        # 验证剥离 <think> 且绝不外泄 reasoning_content
+        txt1, tr1 = _clean_model_output({"choices": [{"message": {"content": "<think>内部纠结…</think>今日定调：稳健轮动"}}]})
+        self.assertFalse(tr1)
+        self.assertEqual(txt1, "今日定调：稳健轮动")
+        txt2, tr2 = _clean_model_output({"choices": [{"message": {"content": "", "reasoning_content": "应该买哪个好呢…"}}]})
+        self.assertTrue(tr2)
+        self.assertEqual(txt2, "")
+
+    def test_v05_ai_pick_history_and_holdings_coach(self):
+        rec = self.db.add_ai_pick_history({
+            "style": "etf_rotation",
+            "style_label": "稳健ETF轮动",
+            "budget_yuan": 1000,
+            "model_alias": "DeepSeek",
+            "picks": [{"code": "159928", "name": "消费ETF", "is_etf": True, "entry_price": 0.73}],
+            "content": "今日定调：轻仓",
+        })
+        self.assertEqual(len(self.db.list_ai_pick_history()), 1)
+        self.assertTrue(self.db.delete_ai_pick_history(rec["id"]))
+
+        # 实盘持仓增删改 + 加仓摊薄 + 减仓盈亏
+        h = self.db.create_or_add_holding(code="159928", name="消费ETF", is_etf=True, qty=200, price=0.70, stop_loss=0.67)
+        self.assertEqual(h["qty"], 200)
+        res_add = self.db.record_holding_trade(h["id"], "ADD", 200, 0.74, "顺势加仓")
+        self.assertEqual(res_add["holding"]["qty"], 400)
+        self.assertAlmostEqual(res_add["holding"]["avg_cost"], 0.72, places=3)
+        res_trim = self.db.record_holding_trade(h["id"], "TRIM", 200, 0.76, "减半锁利")
+        self.assertEqual(res_trim["holding"]["qty"], 200)
+        self.assertGreater(res_trim["net_pnl"], 0)
+
+        # 5 态持仓教练：亏损绝不建议加仓；破止损必出 STOP_LOSS
+        bars_up = _make_bars_from_closes([0.70 + i * 0.002 for i in range(40)], spread=0.008)
+        ind_up = compute_indicators(bars_up)
+        chan_up = analyze_chanlun(bars_up, ind_up)
+        dec_up = evaluate_stock(bars=bars_up, ind=ind_up, chan=chan_up, position=None, is_etf=True)
+        ana_up = {"code": "159928", "name": "消费ETF", "is_etf": True, "bars": bars_up, "indicators": ind_up, "decision": dec_up}
+
+        c_loss = evaluate_holding_coach({"qty": 200, "avg_cost": 0.90, "stop_loss": 0.85, "is_etf": True}, ana_up, usable_budget=1000)
+        self.assertEqual(c_loss["coach_action"], "STOP_LOSS")
+
+        c_win = evaluate_holding_coach({"qty": 200, "avg_cost": 0.75, "stop_loss": 0.72, "is_etf": True}, ana_up, usable_budget=1000)
+        self.assertIn(c_win["coach_action"], ("ADD_POSITION", "HOLD", "TRIM_HALF", "TAKE_PROFIT"))
+
+        res_sell = self.db.record_holding_trade(h["id"], "SELL", 200, 0.77, "清仓落袋")
+        self.assertEqual(res_sell["holding"]["status"], "closed")
+        self.assertEqual(len(self.db.list_holding_logs(h["id"])), 4)
 
 
 if __name__ == "__main__":

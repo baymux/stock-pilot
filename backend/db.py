@@ -19,6 +19,7 @@ from .config import (
     DEFAULT_RISK_CONFIG,
     DEFAULT_WATCHLIST,
     LEGACY_DEFAULT_CODES,
+    calc_fee,
 )
 
 
@@ -178,6 +179,62 @@ class Database:
                     checklist_json TEXT NOT NULL DEFAULT '[]',
                     status TEXT NOT NULL DEFAULT 'active',
                     note TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_pick_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    pick_date TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    style TEXT NOT NULL DEFAULT 'etf_rotation',
+                    style_label TEXT NOT NULL DEFAULT '',
+                    asset_type TEXT NOT NULL DEFAULT 'all',
+                    budget_yuan REAL NOT NULL DEFAULT 0,
+                    model_alias TEXT NOT NULL DEFAULT '',
+                    model_name TEXT NOT NULL DEFAULT '',
+                    market_regime TEXT NOT NULL DEFAULT '',
+                    picks_json TEXT NOT NULL DEFAULT '[]',
+                    content TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_holdings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    account_type TEXT NOT NULL DEFAULT 'real',
+                    qty INTEGER NOT NULL,
+                    avg_cost REAL NOT NULL,
+                    stop_loss REAL NOT NULL DEFAULT 0,
+                    peak_price REAL NOT NULL DEFAULT 0,
+                    bought_date TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS holding_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    holding_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    qty INTEGER NOT NULL,
+                    price REAL NOT NULL,
+                    fee REAL NOT NULL DEFAULT 0,
+                    net_pnl REAL,
+                    reason TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -571,11 +628,29 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
-    # ---------- 大模型配置 ----------
+    # ---------- 大模型配置（v0.5 支持多模型 + 无缝迁移旧版单模型 Key） ----------
+    def _sync_active_model_top_level(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        models = cfg.get("models") or []
+        active_id = str(cfg.get("active_model_id") or "")
+        active = next((m for m in models if m.get("id") == active_id), None)
+        if active is None and models:
+            active = models[0]
+            cfg["active_model_id"] = active["id"]
+        if active:
+            cfg["provider"] = active.get("provider", cfg.get("provider", "deepseek"))
+            cfg["base_url"] = active.get("base_url", "")
+            cfg["api_key"] = active.get("api_key", "")
+            cfg["model"] = active.get("model", "")
+            cfg["temperature"] = active.get("temperature", 0.3)
+            cfg["timeout"] = active.get("timeout", 60)
+        return cfg
+
     def get_llm_config(self) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'llm_config'").fetchone()
             cfg = json.loads(json.dumps(DEFAULT_LLM_CONFIG))
+            cfg["models"] = []
+            cfg["active_model_id"] = ""
             if row:
                 try:
                     loaded = json.loads(row["value"])
@@ -583,25 +658,47 @@ class Database:
                         for k, v in loaded.items():
                             if k == "prompts" and isinstance(v, dict):
                                 cfg["prompts"] = dict(v)
+                            elif k == "models" and isinstance(v, list):
+                                cfg["models"] = [dict(m) for m in v if isinstance(m, dict)]
+                            elif k == "active_model_id":
+                                cfg["active_model_id"] = str(v or "")
                             elif k in cfg:
                                 cfg[k] = v
                 except Exception:
                     pass
-            return cfg
+            # 平滑迁移：如果旧版顶层已有 api_key 或选择了 ollama，但 models 列表为空，自动转成第 1 条模型
+            if not cfg["models"] and (cfg.get("api_key") or cfg.get("provider") == "ollama"):
+                legacy_alias = f"{cfg.get('provider', 'default')} · {cfg.get('model', 'model')}"
+                cfg["models"] = [
+                    {
+                        "id": "default",
+                        "alias": legacy_alias,
+                        "provider": cfg.get("provider", "deepseek"),
+                        "base_url": cfg.get("base_url", ""),
+                        "api_key": cfg.get("api_key", ""),
+                        "model": cfg.get("model", ""),
+                        "temperature": float(cfg.get("temperature", 0.3)),
+                        "timeout": int(cfg.get("timeout", 60)),
+                    }
+                ]
+                cfg["active_model_id"] = "default"
+            return self._sync_active_model_top_level(cfg)
+
+    def _write_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        self._sync_active_model_top_level(cfg)
+        self._conn.execute(
+            """
+            INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (json.dumps(cfg, ensure_ascii=False),),
+        )
+        self._conn.commit()
+        return cfg
 
     def save_llm_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             cfg = self.get_llm_config()
-            for k in ("provider", "base_url", "model", "temperature", "timeout"):
-                if k in updates and updates[k] is not None:
-                    cfg[k] = updates[k]
-            if "api_key" in updates:
-                new_key = str(updates.get("api_key") or "").strip()
-                # 防止前端提交脱敏占位符或留空误覆盖已有 Key
-                if new_key and "***" not in new_key:
-                    cfg["api_key"] = new_key
-                elif updates.get("clear_api_key"):
-                    cfg["api_key"] = ""
             if "prompts" in updates and isinstance(updates["prompts"], dict):
                 merged = dict(cfg.get("prompts") or {})
                 for pk, pv in updates["prompts"].items():
@@ -610,15 +707,367 @@ class Database:
                     else:
                         merged[pk] = str(pv)
                 cfg["prompts"] = merged
-            self._conn.execute(
+            # 若同时更新了顶层连接字段（兼容旧前端/脚本），同步到当前激活模型
+            has_conn = any(k in updates for k in ("provider", "base_url", "model", "api_key", "clear_api_key"))
+            if has_conn:
+                for k in ("provider", "base_url", "model", "temperature", "timeout"):
+                    if k in updates and updates[k] is not None:
+                        cfg[k] = updates[k]
+                if "api_key" in updates:
+                    new_key = str(updates.get("api_key") or "").strip()
+                    if new_key and "***" not in new_key:
+                        cfg["api_key"] = new_key
+                    elif updates.get("clear_api_key"):
+                        cfg["api_key"] = ""
+                models = list(cfg.get("models") or [])
+                aid = str(cfg.get("active_model_id") or "")
+                target = next((m for m in models if m.get("id") == aid), None)
+                if target is None and (cfg.get("api_key") or cfg.get("provider") == "ollama"):
+                    new_id = aid or "default"
+                    target = {
+                        "id": new_id,
+                        "alias": str(updates.get("alias") or f"{cfg.get('provider')} · {cfg.get('model')}"),
+                        "provider": cfg.get("provider", "deepseek"),
+                        "base_url": cfg.get("base_url", ""),
+                        "api_key": cfg.get("api_key", ""),
+                        "model": cfg.get("model", ""),
+                        "temperature": float(cfg.get("temperature", 0.3)),
+                        "timeout": int(cfg.get("timeout", 60)),
+                    }
+                    models.append(target)
+                    cfg["models"] = models
+                    cfg["active_model_id"] = new_id
+                elif target is not None:
+                    for k in ("provider", "base_url", "model", "temperature", "timeout"):
+                        if k in updates and updates[k] is not None:
+                            target[k] = updates[k]
+                    if "api_key" in updates:
+                        new_key = str(updates.get("api_key") or "").strip()
+                        if new_key and "***" not in new_key:
+                            target["api_key"] = new_key
+                        elif updates.get("clear_api_key"):
+                            target["api_key"] = ""
+                    if updates.get("alias"):
+                        target["alias"] = str(updates["alias"]).strip()
+            return self._write_llm_config(cfg)
+
+    def upsert_llm_model(self, model_data: dict[str, Any]) -> dict[str, Any]:
+        import uuid
+
+        with self._lock:
+            cfg = self.get_llm_config()
+            models = list(cfg.get("models") or [])
+            mid = str(model_data.get("id") or "").strip()
+            existing = next((m for m in models if m.get("id") == mid), None) if mid else None
+            provider = str(model_data.get("provider") or (existing.get("provider") if existing else "deepseek")).strip()
+            base_url = str(model_data.get("base_url") or (existing.get("base_url") if existing else "")).strip()
+            model_name = str(model_data.get("model") or (existing.get("model") if existing else "")).strip()
+            alias = str(model_data.get("alias") or (existing.get("alias") if existing else f"{provider} · {model_name}")).strip()
+            raw_key = str(model_data.get("api_key") or "").strip()
+            if existing:
+                api_key = raw_key if (raw_key and "***" not in raw_key) else ("" if model_data.get("clear_api_key") else existing.get("api_key", ""))
+                existing.update(
+                    {
+                        "alias": alias,
+                        "provider": provider,
+                        "base_url": base_url,
+                        "model": model_name,
+                        "api_key": api_key,
+                        "temperature": float(model_data.get("temperature") or existing.get("temperature", 0.3)),
+                        "timeout": int(model_data.get("timeout") or existing.get("timeout", 60)),
+                    }
+                )
+                target_id = existing["id"]
+            else:
+                target_id = mid or f"m_{uuid.uuid4().hex[:8]}"
+                models.append(
+                    {
+                        "id": target_id,
+                        "alias": alias,
+                        "provider": provider,
+                        "base_url": base_url,
+                        "model": model_name,
+                        "api_key": raw_key if "***" not in raw_key else "",
+                        "temperature": float(model_data.get("temperature") or 0.3),
+                        "timeout": int(model_data.get("timeout") or 60),
+                    }
+                )
+            cfg["models"] = models
+            if model_data.get("set_active") or not cfg.get("active_model_id") or len(models) == 1:
+                cfg["active_model_id"] = target_id
+            return self._write_llm_config(cfg)
+
+    def set_active_llm_model(self, model_id: str) -> bool:
+        with self._lock:
+            cfg = self.get_llm_config()
+            if not any(m.get("id") == model_id for m in cfg.get("models") or []):
+                return False
+            cfg["active_model_id"] = model_id
+            self._write_llm_config(cfg)
+            return True
+
+    def delete_llm_model(self, model_id: str) -> bool:
+        with self._lock:
+            cfg = self.get_llm_config()
+            models = list(cfg.get("models") or [])
+            new_models = [m for m in models if m.get("id") != model_id]
+            if len(new_models) == len(models):
+                return False
+            cfg["models"] = new_models
+            if cfg.get("active_model_id") == model_id:
+                cfg["active_model_id"] = new_models[0]["id"] if new_models else ""
+            if not new_models:
+                cfg["api_key"] = ""
+            self._write_llm_config(cfg)
+            return True
+
+    # ---------- 每日 AI 精选历史归档 ----------
+    def add_ai_pick_history(self, rec: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            ts = now_str()
+            pick_date = str(rec.get("pick_date") or today_str())
+            picks_json = json.dumps(rec.get("picks") or [], ensure_ascii=False)
+            cur = self._conn.execute(
                 """
-                INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
-                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                INSERT INTO ai_pick_history(
+                    pick_date, created_at, style, style_label, asset_type,
+                    budget_yuan, model_alias, model_name, market_regime, picks_json, content
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (json.dumps(cfg, ensure_ascii=False),),
+                (
+                    pick_date,
+                    ts,
+                    str(rec.get("style") or "etf_rotation"),
+                    str(rec.get("style_label") or ""),
+                    str(rec.get("asset_type") or "all"),
+                    round(float(rec.get("budget_yuan") or 0.0), 2),
+                    str(rec.get("model_alias") or ""),
+                    str(rec.get("model_name") or ""),
+                    str(rec.get("market_regime") or ""),
+                    picks_json,
+                    str(rec.get("content") or ""),
+                ),
             )
             self._conn.commit()
-            return cfg
+            row = self._conn.execute("SELECT * FROM ai_pick_history WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return self._row_to_ai_pick(row)
+
+    def _row_to_ai_pick(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["picks"] = json.loads(d.get("picks_json") or "[]")
+        except Exception:
+            d["picks"] = []
+        return d
+
+    def list_ai_pick_history(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ai_pick_history ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_ai_pick(r) for r in rows]
+
+    def delete_ai_pick_history(self, rec_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM ai_pick_history WHERE id = ?", (int(rec_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- 实盘/自记持仓与加减仓流水 ----------
+    def create_or_add_holding(
+        self,
+        *,
+        code: str,
+        name: str,
+        is_etf: bool | int,
+        qty: int,
+        price: float,
+        stop_loss: float = 0.0,
+        bought_date: str = "",
+        account_type: str = "real",
+        note: str = "",
+    ) -> dict[str, Any]:
+        with self._lock:
+            ts = now_str()
+            tdate = str(bought_date or today_str())
+            qty_i = int(qty)
+            price_f = float(price)
+            etf_flag = int(bool(is_etf))
+            acc_t = "paper" if account_type == "paper" else "real"
+            fee = calc_fee(qty_i * price_f, "BUY", bool(etf_flag))
+
+            existing = self._conn.execute(
+                "SELECT * FROM user_holdings WHERE code = ? AND account_type = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+                (str(code), acc_t),
+            ).fetchone()
+            if existing:
+                old_qty = int(existing["qty"])
+                old_cost = float(existing["avg_cost"])
+                new_qty = old_qty + qty_i
+                new_cost = (old_qty * old_cost + qty_i * price_f) / new_qty if new_qty > 0 else price_f
+                new_sl = float(stop_loss) if float(stop_loss or 0) > 0 else float(existing["stop_loss"])
+                hid = int(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE user_holdings SET name=?, qty=?, avg_cost=?, stop_loss=?, peak_price=?, note=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        name or existing["name"],
+                        new_qty,
+                        round(new_cost, 4),
+                        round(new_sl, 4),
+                        round(max(float(existing["peak_price"]), price_f), 4),
+                        note or existing["note"],
+                        ts,
+                        hid,
+                    ),
+                )
+                act = "ADD"
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO user_holdings(
+                        code, name, is_etf, account_type, qty, avg_cost, stop_loss,
+                        peak_price, bought_date, note, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                    """,
+                    (
+                        str(code),
+                        str(name or code),
+                        etf_flag,
+                        acc_t,
+                        qty_i,
+                        round(price_f, 4),
+                        round(float(stop_loss or 0.0), 4),
+                        round(price_f, 4),
+                        tdate,
+                        str(note or ""),
+                        ts,
+                        ts,
+                    ),
+                )
+                hid = int(cur.lastrowid)
+                act = "BUY"
+
+            self._conn.execute(
+                """
+                INSERT INTO holding_logs(holding_id, created_at, trade_date, code, name, action, qty, price, fee, net_pnl, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                """,
+                (hid, ts, tdate, str(code), str(name or code), act, qty_i, round(price_f, 4), fee, str(note or ("记录加仓" if act == "ADD" else "记录买入"))),
+            )
+            self._conn.commit()
+            return self.get_holding(hid) or {}
+
+    def list_holdings(self, status: str | None = "open") -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM user_holdings WHERE status = ? ORDER BY updated_at DESC, id DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM user_holdings ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, id DESC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_etf"] = bool(d.get("is_etf"))
+                out.append(d)
+            return out
+
+    def get_holding(self, holding_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM user_holdings WHERE id = ?", (int(holding_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["is_etf"] = bool(d.get("is_etf"))
+            return d
+
+    def record_holding_trade(self, holding_id: int, action: str, qty: int, price: float, reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            h = self.get_holding(holding_id)
+            if not h:
+                raise ValueError("未找到该持仓记录")
+            act = str(action or "").upper()
+            q = int(qty)
+            p = float(price)
+            if q <= 0 or p <= 0:
+                raise ValueError("股数与价格必须大于 0")
+            is_etf = bool(h["is_etf"])
+            old_qty = int(h["qty"])
+            old_cost = float(h["avg_cost"])
+            ts = now_str()
+            tdate = today_str()
+            net_pnl = None
+
+            if act == "ADD":
+                fee = calc_fee(q * p, "BUY", is_etf)
+                new_qty = old_qty + q
+                new_cost = (old_qty * old_cost + q * p) / new_qty
+                self._conn.execute(
+                    "UPDATE user_holdings SET qty=?, avg_cost=?, peak_price=?, status='open', updated_at=? WHERE id=?",
+                    (new_qty, round(new_cost, 4), round(max(float(h["peak_price"]), p), 4), ts, int(holding_id)),
+                )
+            elif act in ("TRIM", "SELL"):
+                sell_q = min(q, old_qty) if act == "TRIM" else old_qty
+                fee = calc_fee(sell_q * p, "SELL", is_etf)
+                buy_fee_part = calc_fee(sell_q * old_cost, "BUY", is_etf)
+                net_pnl = round(sell_q * p - fee - sell_q * old_cost - buy_fee_part, 2)
+                remain = old_qty - sell_q
+                q = sell_q
+                new_status = "closed" if remain <= 0 else "open"
+                self._conn.execute(
+                    "UPDATE user_holdings SET qty=?, status=?, updated_at=? WHERE id=?",
+                    (max(0, remain), new_status, ts, int(holding_id)),
+                )
+            else:
+                raise ValueError(f"不支持的操作类型：{act}")
+
+            self._conn.execute(
+                """
+                INSERT INTO holding_logs(holding_id, created_at, trade_date, code, name, action, qty, price, fee, net_pnl, reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (int(holding_id), ts, tdate, h["code"], h["name"], act, q, round(p, 4), fee, net_pnl, str(reason or "")),
+            )
+            self._conn.commit()
+            return {"holding": self.get_holding(holding_id), "net_pnl": net_pnl, "fee": fee, "action": act, "qty": q}
+
+    def update_holding_stop_loss(self, holding_id: int, new_stop_loss: float, peak_price: float | None = None) -> bool:
+        with self._lock:
+            if peak_price is not None:
+                cur = self._conn.execute(
+                    "UPDATE user_holdings SET stop_loss=?, peak_price=?, updated_at=? WHERE id=?",
+                    (round(float(new_stop_loss), 4), round(float(peak_price), 4), now_str(), int(holding_id)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE user_holdings SET stop_loss=?, updated_at=? WHERE id=?",
+                    (round(float(new_stop_loss), 4), now_str(), int(holding_id)),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_holding_logs(self, holding_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            if holding_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM holding_logs WHERE holding_id = ? ORDER BY id DESC LIMIT ?",
+                    (int(holding_id), int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM holding_logs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_holding(self, holding_id: int) -> bool:
+        with self._lock:
+            self._conn.execute("DELETE FROM holding_logs WHERE holding_id = ?", (int(holding_id),))
+            cur = self._conn.execute("DELETE FROM user_holdings WHERE id = ?", (int(holding_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
 
     # ---------- 增强数据源与通知推送配置 ----------
     def get_datasource_config(self) -> dict[str, Any]:

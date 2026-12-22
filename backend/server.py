@@ -29,8 +29,10 @@ from .llm import (
     ai_analyze_news,
     ai_debate_stock,
     ai_diagnose_stock,
+    ai_holding_coach,
     ai_pick_recommendations,
     ai_post_close_review,
+    evaluate_ai_pick_history,
     get_masked_llm_config,
     test_llm_connection,
 )
@@ -48,6 +50,7 @@ from .recommender import (
 )
 from .strategy import (
     GLOSSARY,
+    evaluate_holding_coach,
     evaluate_intraday,
     evaluate_plan_live_status,
     evaluate_stock,
@@ -274,7 +277,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.4.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.5.0"})
                     return
 
                 if path == "/api/watchlist":
@@ -394,6 +397,59 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/llm/config":
                     self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db)})
+                    return
+
+                if path == "/api/llm/picks/history":
+                    items = evaluate_ai_pick_history(ctx, limit=30)
+                    self._send_json({"ok": True, "items": items})
+                    return
+
+                if path == "/api/holdings":
+                    risk_cfg = ctx.db.get_risk_config()
+                    budget = float(risk_cfg.get("usable_budget", 0) or 0)
+                    real_rows = ctx.db.list_holdings(status="open")
+                    paper_rows = ctx.db.list_positions()
+                    merged: list[dict[str, Any]] = []
+                    for h in real_rows:
+                        try:
+                            ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                            coach = evaluate_holding_coach(h, ana, usable_budget=budget, risk_cfg=risk_cfg)
+                            if coach["last_price"] > float(h.get("peak_price") or 0):
+                                ctx.db.update_holding_stop_loss(h["id"], float(h.get("stop_loss") or 0), peak_price=coach["last_price"])
+                        except Exception:
+                            coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": h["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": h["avg_cost"], "stop_loss": h["stop_loss"], "add_ref_price": h["avg_cost"], "trim_ref_price": h["avg_cost"], "suggest_raise_be": False}
+                        merged.append({**h, "source_kind": "user", "coach": coach})
+                    for p in paper_rows:
+                        ph = {
+                            "id": None,
+                            "paper_code": p["code"],
+                            "code": p["code"],
+                            "name": p["name"],
+                            "is_etf": bool(p["is_etf"]),
+                            "account_type": "paper",
+                            "qty": int(p["qty"]),
+                            "avail_qty": max(0, int(p["qty"]) - int(p["locked_qty"])),
+                            "avg_cost": float(p["avg_cost"]),
+                            "stop_loss": float(p["stop_loss"]),
+                            "peak_price": float(p["peak_price"]),
+                            "bought_date": p["bought_date"],
+                            "note": p.get("plan_note", ""),
+                            "source_kind": "paper",
+                        }
+                        try:
+                            ana = ctx.analyze_symbol(p["code"], period="1d", force_refresh=False)
+                            coach = evaluate_holding_coach(ph, ana, usable_budget=budget, risk_cfg=risk_cfg)
+                        except Exception:
+                            coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": ph["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": ph["avg_cost"], "stop_loss": ph["stop_loss"], "add_ref_price": ph["avg_cost"], "trim_ref_price": ph["avg_cost"], "suggest_raise_be": False}
+                        merged.append({**ph, "coach": coach})
+                    logs = ctx.db.list_holding_logs(limit=40)
+                    self._send_json({"ok": True, "items": merged, "logs": logs, "usable_budget": budget})
+                    return
+
+                if path == "/api/holdings/logs":
+                    hid_raw = qs.get("holding_id", [None])[0]
+                    logs = ctx.db.list_holding_logs(holding_id=int(hid_raw) if hid_raw else None, limit=80)
+                    self._send_json({"ok": True, "items": logs})
                     return
 
                 m = re.fullmatch(r"/api/analyze/([0-9a-zA-Z]{6})", path)
@@ -584,38 +640,139 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db), "message": "大模型配置与提示词已保存（本地 SQLite）"})
                     return
 
+                if path == "/api/llm/models":
+                    ctx.db.upsert_llm_model(body)
+                    self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db), "message": "模型已保存！"})
+                    return
+
+                m_mact = re.fullmatch(r"/api/llm/models/([^/]+)/activate", path)
+                if m_mact:
+                    ok = ctx.db.set_active_llm_model(urllib.parse.unquote(m_mact.group(1)))
+                    self._send_json({"ok": ok, "data": get_masked_llm_config(ctx.db), "message": "已切换默认模型" if ok else "未找到该模型"})
+                    return
+
                 if path == "/api/llm/test":
-                    res = test_llm_connection(ctx.db)
+                    res = test_llm_connection(ctx.db, model_id=body.get("model_id"))
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 m_diag = re.fullmatch(r"/api/llm/diagnose/([0-9a-zA-Z]{6})", path)
                 if m_diag:
-                    res = ai_diagnose_stock(ctx, m_diag.group(1))
+                    res = ai_diagnose_stock(ctx, m_diag.group(1), model_id=body.get("model_id"))
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 m_deb = re.fullmatch(r"/api/llm/debate/([0-9a-zA-Z]{6})", path)
                 if m_deb:
-                    res = ai_debate_stock(ctx, m_deb.group(1))
+                    res = ai_debate_stock(ctx, m_deb.group(1), model_id=body.get("model_id"))
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 if path == "/api/llm/analyze-news":
-                    res = ai_analyze_news(ctx, str(body.get("title") or ""), str(body.get("summary") or ""))
+                    res = ai_analyze_news(ctx, str(body.get("title") or ""), str(body.get("summary") or ""), model_id=body.get("model_id"))
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 if path == "/api/llm/review":
-                    res = ai_post_close_review(ctx)
+                    res = ai_post_close_review(ctx, model_id=body.get("model_id"))
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 if path == "/api/llm/pick":
                     b_raw = body.get("budget")
                     max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
-                    res = ai_pick_recommendations(ctx, str(body.get("style") or "etf_rotation"), str(body.get("asset_type") or "all"), max_budget=max_budget)
+                    res = ai_pick_recommendations(
+                        ctx,
+                        str(body.get("style") or "etf_rotation"),
+                        str(body.get("asset_type") or "all"),
+                        max_budget=max_budget,
+                        model_id=body.get("model_id"),
+                    )
                     self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/llm/holding-coach":
+                    hid = body.get("holding_id")
+                    h_obj = None
+                    if hid:
+                        h_obj = ctx.db.get_holding(int(hid))
+                    elif body.get("code"):
+                        c = normalize_code(body.get("code"))
+                        pos = ctx.db.get_position(c)
+                        if pos:
+                            h_obj = {**pos, "account_type": "paper"}
+                    if not h_obj:
+                        self._send_json({"ok": False, "error": "未找到对应的持仓记录"}, status=404)
+                        return
+                    res = ai_holding_coach(ctx, h_obj, model_id=body.get("model_id"))
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/holdings":
+                    code = normalize_code(body.get("code", ""))
+                    if len(code) != 6 or not code.isdigit():
+                        self._send_json({"ok": False, "error": "请输入有效的 6 位股票/ETF 代码"}, status=400)
+                        return
+                    qty = int(body.get("qty") or 0)
+                    price = float(body.get("price") or 0.0)
+                    if qty <= 0 or price <= 0:
+                        self._send_json({"ok": False, "error": "买入股数和成交价必须大于 0"}, status=400)
+                        return
+                    is_etf = bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code)
+                    name = str(body.get("name") or "").strip()
+                    if not name or name == code:
+                        try:
+                            from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, LOW_PRICE_BLUECHIP_POOL
+                            known = {x["code"]: x["name"] for x in (*CORE_ETF_POOL, *LOW_PRICE_BLUECHIP_POOL, *DEFAULT_WATCHLIST)}
+                            name = known.get(code) or name or code
+                            if name == code:
+                                qm = fetch_batch_quotes([f"{'1' if code.startswith(('5','6','9')) else '0'}.{code}"], timeout=6)
+                                name = (qm.get(code) or {}).get("name") or code
+                        except Exception:
+                            name = code
+                    sl = float(body.get("stop_loss") or 0.0)
+                    if sl <= 0:
+                        sl_pct = float(ctx.db.get_risk_config().get("default_stop_loss_pct", 3.0)) / 100.0
+                        sl = round(price * (1.0 - sl_pct), 3 if is_etf else 2)
+                    saved = ctx.db.create_or_add_holding(
+                        code=code,
+                        name=name,
+                        is_etf=is_etf,
+                        qty=qty,
+                        price=price,
+                        stop_loss=sl,
+                        bought_date=str(body.get("bought_date") or ""),
+                        account_type=str(body.get("account_type") or "real"),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json({"ok": True, "holding": saved, "message": f"已记录持仓：{name} {qty} 股 @ ¥{price}"})
+                    return
+
+                m_htr = re.fullmatch(r"/api/holdings/(\d+)/trade", path)
+                if m_htr:
+                    res = ctx.db.record_holding_trade(
+                        int(m_htr.group(1)),
+                        str(body.get("action") or "TRIM"),
+                        int(body.get("qty") or 0),
+                        float(body.get("price") or 0.0),
+                        str(body.get("reason") or ""),
+                    )
+                    act_cn = {"ADD": "加仓", "TRIM": "减仓", "SELL": "卖出清仓"}.get(res["action"], res["action"])
+                    pnl_s = f"，已实现净盈亏 {res['net_pnl']:+.2f} 元" if res.get("net_pnl") is not None else ""
+                    self._send_json({"ok": True, **res, "message": f"已记录{act_cn} {res['qty']} 股{pnl_s}"})
+                    return
+
+                m_hbe = re.fullmatch(r"/api/holdings/(\d+)/breakeven", path)
+                if m_hbe:
+                    hid = int(m_hbe.group(1))
+                    h = ctx.db.get_holding(hid)
+                    if not h:
+                        self._send_json({"ok": False, "error": "未找到该持仓"}, status=404)
+                        return
+                    ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                    coach = evaluate_holding_coach(h, ana, risk_cfg=ctx.db.get_risk_config())
+                    ctx.db.update_holding_stop_loss(hid, max(float(h.get("stop_loss") or 0), float(coach["breakeven_price"])))
+                    self._send_json({"ok": True, "stop_loss": coach["breakeven_price"], "message": f"已将 {h['name']} 止损抬至保本价 ¥{coach['breakeven_price']}"})
                     return
 
                 if path == "/api/watchlist":
@@ -737,6 +894,21 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)
+            if m_llm_del:
+                removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
+                self._send_json({"ok": removed, "data": get_masked_llm_config(ctx.db), "message": "已删除模型" if removed else "未找到该模型"})
+                return
+            m_aph = re.fullmatch(r"/api/llm/picks/history/(\d+)", path)
+            if m_aph:
+                removed = ctx.db.delete_ai_pick_history(int(m_aph.group(1)))
+                self._send_json({"ok": removed, "message": "已删除该条 AI 精选记录"})
+                return
+            m_hdel = re.fullmatch(r"/api/holdings/(\d+)", path)
+            if m_hdel:
+                removed = ctx.db.delete_holding(int(m_hdel.group(1)))
+                self._send_json({"ok": removed, "message": "已删除该持仓记录"})
+                return
             m_plan = re.fullmatch(r"/api/plans/(\d+)", path)
             if m_plan:
                 removed = ctx.db.delete_operation_plan(int(m_plan.group(1)))

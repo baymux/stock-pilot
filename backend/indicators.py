@@ -211,3 +211,64 @@ def detect_vcp_contraction(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
         "amp_ratio": amp_ratio,
         "vol_ratio_3_20": vol_ratio_3_20,
     }
+
+
+def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None = None) -> dict[str, Any]:
+    """吸收 Sequoia-X（sngyai/Sequoia-X）稳健形态因子（严格保留不追高防诱多过滤）：
+      1. ma_volume：近 3 日内 MA5 上穿 MA20 且当日放量（>20日均量 1.35 倍）且不追高（BIAS20 ≤ 5.5%）
+      2. turtle_yang：收盘突破前 20 日最高价 + 真涨阳线防诱多（close>open 且 close>prev_close）+ 流动性过滤
+      3. ret_60d_pct：60 日区间涨幅，供候选池横向计算欧奈尔 RPS 百分位（0~100）
+    """
+    n = len(bars)
+    if n < 22:
+        return {"ma_volume": False, "turtle_yang": False, "ret_60d_pct": 0.0, "tags": []}
+
+    ind_d = ind or compute_indicators(bars)
+    ma5 = ind_d.get("ma5") or []
+    ma20 = ind_d.get("ma20") or []
+    bias20_list = ind_d.get("bias20") or []
+
+    last = bars[-1]
+    prev = bars[-2]
+    close = float(last["close"])
+    opn = float(last["open"])
+    prev_close = float(prev["close"])
+    amt = float(last.get("amount") or (close * float(last.get("volume") or 0.0)))
+    b20 = float(bias20_list[-1] or 0.0) if bias20_list else 0.0
+
+    vols = [float(b.get("volume") or 0.0) for b in bars]
+    vol_ma20 = sum(vols[-20:]) / 20.0 if len(vols) >= 20 else 0.0
+    vol_surge = vol_ma20 > 0 and vols[-1] > vol_ma20 * 1.35
+
+    # 1. 近 3 个交易日内出现 MA5 金叉 MA20 + 温和放量 + 不追高
+    ma_cross = False
+    for idx in range(max(1, n - 3), n):
+        if idx < len(ma5) and idx < len(ma20):
+            if ma5[idx - 1] is not None and ma20[idx - 1] is not None and ma5[idx] is not None and ma20[idx] is not None:
+                if float(ma5[idx - 1]) <= float(ma20[idx - 1]) and float(ma5[idx]) > float(ma20[idx]):
+                    ma_cross = True
+                    break
+    ma_volume = bool(ma_cross and vol_surge and b20 <= 5.5)
+
+    # 2. 海龟 20 日突破 + 阳线防诱多 + 成交额 ≥ 5000 万 + BIAS20 ≤ 6%
+    prev20_high = max(float(b["high"]) for b in bars[max(0, n - 21) : n - 1])
+    is_yang = close > opn and close > prev_close
+    liquid = amt >= 50_000_000.0
+    turtle_yang = bool(close > prev20_high and is_yang and liquid and b20 <= 6.0)
+
+    # 3. 60 日涨幅（供候选池横向计算欧奈尔 RPS）
+    lookback = min(60, n - 1)
+    base_close = float(bars[-1 - lookback]["close"])
+    ret_60d = round((close - base_close) / base_close * 100.0, 2) if base_close > 0 else 0.0
+
+    tags: list[str] = []
+    if ma_volume:
+        tags.append("均线放量")
+    if turtle_yang:
+        tags.append("海龟阳线")
+    return {
+        "ma_volume": ma_volume,
+        "turtle_yang": turtle_yang,
+        "ret_60d_pct": ret_60d,
+        "tags": tags,
+    }
