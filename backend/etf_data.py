@@ -103,6 +103,7 @@ def fetch_etf_shares_sh(
     page_count = 1
     declared_total = 0
     pages_fetched = 0
+    missing_date_count = 0
     try:
         page = 1
         while page <= page_count:
@@ -145,21 +146,23 @@ def fetch_etf_shares_sh(
                 if not code:
                     continue
                 sd = _norm_date(r.get("STAT_DATE"))
-                if sd:
-                    actual_dates.add(sd)
-                    # E12：请求指定日期但返回了不同日期记录，立即拒绝且不缓存
-                    if req_d and sd != req_d:
-                        return {
-                            "ok": False,
-                            "exchange": "SH",
-                            "requested_date": req_d,
-                            "trade_date": sd,
-                            "unit": "万份",
-                            "data_kind": "confirmed_official",
-                            "items": [],
-                            "error": f"上交所返回日期（{sd}）与请求日期（{req_d}）不一致，已拒绝返回及缓存",
-                            "source": "sse",
-                        }
+                if not sd:
+                    missing_date_count += 1
+                    continue
+                actual_dates.add(sd)
+                # E12：请求指定日期但返回了不同日期记录，立即拒绝且不缓存
+                if req_d and sd != req_d:
+                    return {
+                        "ok": False,
+                        "exchange": "SH",
+                        "requested_date": req_d,
+                        "trade_date": sd,
+                        "unit": "万份",
+                        "data_kind": "confirmed_official",
+                        "items": [],
+                        "error": f"上交所返回日期（{sd}）与请求日期（{req_d}）不一致，已拒绝返回及缓存",
+                        "source": "sse",
+                    }
                 shares = _safe_float(r.get("TOT_VOL"))
                 if shares is None:
                     continue
@@ -176,6 +179,21 @@ def fetch_etf_shares_sh(
                 break
             page += 1
 
+        # F15：严禁在行记录缺失 STAT_DATE 时拿请求日期补齐冒充
+        if missing_date_count > 0 or (req_d and not actual_dates):
+            return {
+                "ok": False,
+                "exchange": "SH",
+                "requested_date": req_d,
+                "trade_date": sorted(actual_dates)[-1] if actual_dates else "",
+                "unit": "万份",
+                "data_kind": "confirmed_official",
+                "complete": False,
+                "missing_date_count": missing_date_count,
+                "items": [],
+                "error": f"上交所 ETF 份额有 {missing_date_count} 条记录缺少 STAT_DATE，拒绝用请求日期补齐及缓存",
+                "source": "sse",
+            }
         if not items_by_code:
             return {
                 "ok": False,
@@ -188,8 +206,8 @@ def fetch_etf_shares_sh(
                 "error": "上交所未返回指定日期的 ETF 份额数据",
                 "source": "sse",
             }
-        actual_date = sorted(actual_dates)[-1] if actual_dates else req_d
-        complete = (pages_fetched >= page_count) and (len(items_by_code) >= declared_total if declared_total > 0 else True)
+        actual_date = sorted(actual_dates)[-1] if actual_dates else ""
+        complete = bool(actual_date) and (pages_fetched >= page_count) and (len(items_by_code) >= declared_total if declared_total > 0 else True)
         items = sorted(items_by_code.values(), key=lambda x: -float(x["shares_wan"]))
         res = {
             "ok": True,
@@ -232,7 +250,7 @@ def fetch_etf_shares_sz(
     db: Database,
     trade_date: str | None = None,
     *,
-    max_pages: int = 12,
+    max_pages: int = 50,
 ) -> dict[str, Any]:
     """查询深交所公开 ETF 份额快照（单位：万份；修复中文名称解析并支持分页与严格日期校验）。"""
     req_d = _norm_date(trade_date) if trade_date else ""
@@ -288,10 +306,13 @@ def fetch_etf_shares_sz(
                         "source": "szse",
                     }
             meta = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
+            subname = str(meta.get("subname") or meta.get("title") or "")
+            page_date = _norm_date(subname) or _norm_date(meta.get("date") or "")
+            page_total = int(meta.get("recordcount") or 0)
+            page_pages = int(meta.get("pagecount") or 0)
             if page == 1:
-                subname = str(meta.get("subname") or meta.get("title") or "")
-                snap_date = _norm_date(subname) or _norm_date(meta.get("date") or "")
-                if req_d and snap_date and snap_date != req_d:
+                snap_date = page_date
+                if req_d and (not snap_date or snap_date != req_d):
                     return {
                         "ok": False,
                         "exchange": "SZ",
@@ -299,12 +320,34 @@ def fetch_etf_shares_sz(
                         "trade_date": snap_date,
                         "unit": "万份",
                         "data_kind": "latest_snapshot",
+                        "complete": False,
                         "items": [],
-                        "error": f"深交所仅提供最新快照（{snap_date}），不能用它冒充历史日期 {req_d}",
+                        "error": f"深交所仅提供最新快照（{snap_date or '日期缺失'}），不能用它冒充历史日期 {req_d}",
                         "source": "szse",
                     }
-                declared_total = int(meta.get("recordcount") or len(block["data"]))
-                page_count = max(1, int(meta.get("pagecount") or 1))
+                declared_total = page_total or len(block["data"])
+                page_count = max(1, page_pages or 1)
+            else:
+                # F12：分页中途快照日期/总数/页数发生漂移时立即拒收，绝不混日标记 complete 或覆盖缓存
+                drift_date = bool(page_date and snap_date and page_date != snap_date)
+                drift_total = bool(page_total > 0 and declared_total > 0 and page_total != declared_total)
+                drift_pages = bool(page_pages > 0 and page_count > 0 and page_pages != page_count)
+                if drift_date or drift_total or drift_pages:
+                    return {
+                        "ok": False,
+                        "exchange": "SZ",
+                        "requested_date": req_d,
+                        "trade_date": "",
+                        "unit": "万份",
+                        "data_kind": "latest_snapshot",
+                        "complete": False,
+                        "items": [],
+                        "error": (
+                            f"深交所分页中途快照发生变化（第 1 页 {snap_date or '未知'}/{declared_total}条/{page_count}页，"
+                            f"第 {page} 页 {page_date or '未知'}/{page_total}条/{page_pages}页），已放弃本批次且未覆盖缓存"
+                        ),
+                        "source": "szse",
+                    }
             rows = block["data"]
             if not rows:
                 break
@@ -436,6 +479,7 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
     constituents: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
     cash_excluded = 0
+    raw_component_count = 0
 
     for elem in root.iter():
         t = _strip_tag(elem.tag)
@@ -448,11 +492,14 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
             "FundInstrumentID",
             "SecurityID",
             "Symbol",
+            "RecordNumber",
+            "TotalRecordNum",
         ):
             txt = (elem.text or "").strip()
             if txt and t not in meta:
                 meta[t] = txt
         if t == "Component":
+            raw_component_count += 1
             fields: dict[str, str] = {}
             for ch in elem:
                 fields[_strip_tag(ch.tag)] = (ch.text or "").strip()
@@ -493,6 +540,17 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
     file_fund_id = normalize_code(meta.get("FundInstrumentID") or meta.get("SecurityID") or meta.get("FundID") or meta.get("FundID1") or "")
     if file_fund_id and file_fund_id != want_code:
         raise ValueError(f"PCF 文件基金代码（{file_fund_id}）与请求代码（{want_code}）不匹配")
+    # F13：校核交易所声明的记录总数（RecordNumber / TotalRecordNum），防截断文件被当成完整篮子
+    declared_raw = meta.get("RecordNumber") or meta.get("TotalRecordNum") or ""
+    if declared_raw:
+        try:
+            declared_n = int(float(declared_raw))
+        except Exception:
+            raise ValueError(f"PCF XML 声明记录数非法：{declared_raw}")
+        if declared_n > 0 and raw_component_count != declared_n:
+            raise ValueError(
+                f"PCF XML 疑似截断：声明 {declared_n} 条记录，实际仅解析到 {raw_component_count} 条"
+            )
     if not constituents:
         raise ValueError("PCF XML 中未解析到有效股票成份（剔除现金占位行后为空）")
 
@@ -509,7 +567,12 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
 
 
 def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
-    """解析 JSON 形态 PCF 申赎清单。"""
+    """解析 JSON 形态 PCF 申赎清单（含 F19 基金代码身份校验）。"""
+    want_code = normalize_code(etf_code)
+    raw_fc = payload.get("code") or payload.get("FundInstrumentID") or payload.get("SecurityID") or payload.get("FundID") or ""
+    file_code = normalize_code(str(raw_fc))
+    if file_code and file_code != want_code:
+        raise ValueError(f"PCF JSON 基金代码（{file_code}）与请求代码（{want_code}）不匹配")
     rows = payload.get("constituents") or payload.get("components") or (
         ((payload.get("data") or {}).get("list")) if isinstance(payload.get("data"), dict) else None
     )
@@ -563,13 +626,13 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
     req_d = _norm_date(trade_date) if trade_date else ""
     d_str = req_d or datetime.now().strftime("%Y-%m-%d")
     d_compact = d_str.replace("-", "")
-    if req_d:
-        ck_check = f"etf_pcf:v2:{c}:{req_d}"
-        cached = db.get_kline_cache(ck_check)
-        if cached and (time.time() - cached[1] < 6 * 3600):
-            c_res = cached[0]
-            if isinstance(c_res, dict) and c_res.get("ok") and c_res.get("trade_date") == req_d:
-                return c_res
+    # F24：未显式传 trade_date 时同样命中当日已成功缓存的 PCF 篮子，避免重复外网请求
+    ck_check = f"etf_pcf:v2:{c}:{req_d}" if req_d else f"etf_pcf:latest:v2:{c}:{d_str}"
+    cached = db.get_kline_cache(ck_check)
+    if cached and (time.time() - cached[1] < 6 * 3600):
+        c_res = cached[0]
+        if isinstance(c_res, dict) and c_res.get("ok") and (not req_d or c_res.get("trade_date") == req_d):
+            return c_res
 
     errors: list[str] = []
     if c.startswith(("15", "16")):
@@ -614,6 +677,8 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
             res = {"ok": True, "source": src_name, **parsed}
             cache_date = got_date or d_str
             db.set_kline_cache(f"etf_pcf:v2:{c}:{cache_date}", res)
+            if not req_d:
+                db.set_kline_cache(f"etf_pcf:latest:v2:{c}:{d_str}", res)
             return res
         except Exception as exc:
             errors.append(f"{url}: {exc}")
@@ -628,7 +693,7 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
 
 
 def _validate_basket_weights(items: list[dict[str, Any]]) -> tuple[bool, str]:
-    """校验单篮子权重是否合法：完整存在、非负有限、单项 <= 100、无重复代码、总和 <= 105%。"""
+    """校验单篮子权重是否合法：完整存在、非负有限、单项 <= 100、无重复代码、总和 <= 100.5%（F11）。"""
     if not items:
         return False, "篮子为空"
     seen: set[str] = set()
@@ -648,8 +713,8 @@ def _validate_basket_weights(items: list[dict[str, Any]]) -> tuple[bool, str]:
         if not math.isfinite(wf) or wf < 0 or wf > 100.0:
             return False, f"成份 {c} 权重超出合法范围（{wf}%）"
         total_w += wf
-    if total_w > 105.0:
-        return False, f"篮子权重总和异常超限（{total_w:.2f}% > 105%），已拒算权重重合度"
+    if total_w > 100.5:
+        return False, f"篮子权重总和异常超限（{total_w:.2f}% > 100.5%），已拒算权重重合度"
     return True, ""
 
 
@@ -690,7 +755,11 @@ def calc_etf_basket_overlap(
         ok_wb, msg_wb = _validate_basket_weights(list_b)
         if ok_wa and ok_wb:
             w_ov = sum(min(float(map_a[c]["weight_pct"]), float(map_b[c]["weight_pct"])) for c in shared)
-            weight_overlap_pct = round(w_ov, 2)
+            if w_ov > 100.0 + 1e-6:
+                weight_overlap_pct = None
+                weight_note = f"权重重合度异常超过 100%（{w_ov:.2f}%），已拒算（请核查上游权重口径）"
+            else:
+                weight_overlap_pct = round(w_ov, 2)
         else:
             weight_note = msg_wa if not ok_wa else msg_wb
 

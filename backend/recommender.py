@@ -431,6 +431,8 @@ def _score_candidate(
         "is_stale": stale_flag,
         "quote_quality": quality_out,
         "last_bar_date": last_bar_date,
+        "market_time": str(ana.get("market_time") or ""),
+        "fetched_at": str(ana.get("fetched_at") or ""),
     }
 
 

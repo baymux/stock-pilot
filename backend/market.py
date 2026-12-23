@@ -293,6 +293,8 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
     flt = urllib.parse.quote(f'(MARKET="全部")(DATETIME=\'{d_str}\')')
     all_rows: list[dict[str, Any]] = []
     seen_codes: set[str] = set()
+    seen_row_keys: set[tuple[str, str, str, str, str]] = set()
+    duplicate_rows = 0
     items: list[dict[str, Any]] = []
     total_pages = 1
     declared_count: int | None = None
@@ -381,7 +383,20 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
                 if not isinstance(r, dict):
                     continue
                 c = normalize_code(str(r.get("SECURITY_CODE") or ""))
-                if not c or c in seen_codes:
+                if not c:
+                    continue
+                row_key = (
+                    c,
+                    str(r.get("SUSPEND_START_DATE") or "").strip(),
+                    str(r.get("SUSPEND_START_TIME") or "").strip(),
+                    str(r.get("SUSPEND_END_TIME") or "").strip(),
+                    str(r.get("SUSPEND_REASON") or "").strip(),
+                )
+                if row_key in seen_row_keys:
+                    duplicate_rows += 1
+                    continue
+                seen_row_keys.add(row_key)
+                if c in seen_codes:
                     continue
                 start_d = str(r.get("SUSPEND_START_DATE") or "")[:10]
                 end_d = str(r.get("SUSPEND_END_TIME") or "")[:10]
@@ -402,7 +417,7 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
                     }
                 )
             page += 1
-        if declared_count is not None and len(all_rows) < declared_count:
+        if duplicate_rows > 0:
             return {
                 "ok": False,
                 "date": d_str,
@@ -410,8 +425,23 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
                 "items": [],
                 "pages": total_pages,
                 "raw_count": len(all_rows),
+                "unique_row_count": len(seen_row_keys),
+                "duplicate_rows": duplicate_rows,
                 "declared_count": declared_count,
-                "error": f"停复牌记录不完整：接口声明 {declared_count} 条，实际仅收到 {len(all_rows)} 条",
+                "error": f"停复牌分页出现 {duplicate_rows} 条重复记录（去重后 {len(seen_row_keys)}/{declared_count}），已拒收且未缓存",
+                "source": "eastmoney",
+            }
+        if declared_count is not None and len(seen_row_keys) < declared_count:
+            return {
+                "ok": False,
+                "date": d_str,
+                "codes": [],
+                "items": [],
+                "pages": total_pages,
+                "raw_count": len(all_rows),
+                "unique_row_count": len(seen_row_keys),
+                "declared_count": declared_count,
+                "error": f"停复牌记录不完整：接口声明 {declared_count} 条，去重后仅收到 {len(seen_row_keys)} 条",
                 "source": "eastmoney",
             }
         res = {
@@ -421,7 +451,8 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
             "items": items,
             "pages": total_pages,
             "raw_count": len(all_rows),
-            "declared_count": declared_count if declared_count is not None else len(all_rows),
+            "unique_row_count": len(seen_row_keys),
+            "declared_count": declared_count if declared_count is not None else len(seen_row_keys),
             "error": "",
             "source": "eastmoney",
         }

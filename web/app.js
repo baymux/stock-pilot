@@ -3707,11 +3707,13 @@ function renderAutoTradePanel(d) {
     const typeLbl = { STOP_LOSS: "🔴 硬止损", TRAIL_PROFIT: "📈 回落止盈", BUY_LIMIT: "🟢 低吸买入" };
     const statusLbl = {
       active: "⏳ 监控中",
+      claimed: "🔒 正在认领执行",
       partial: "🟡 部分成交·余量在途",
       submitted: "📤 已报单·待成交回报",
       triggered: "✅ 已成交触发",
       dry_run: "🧪 演练成功·未报单",
       uncertain: "⚠️ 回执未知·已冻结",
+      needs_review: "🟠 待人工复核（当前不执行）",
       archived: "📦 已归档·旧周期",
       cancelled: "⚪ 已撤",
     };
@@ -3722,13 +3724,18 @@ function renderAutoTradePanel(d) {
       const trailInfo = o.order_type === "TRAIL_PROFIT" ? `（回落 ${Number(o.trail_pct || 0).toFixed(1)}%）` : "";
       const lp = o.last_price ? `¥${Number(o.last_price).toFixed(prec)}` : "--";
       const pk = o.peak_price ? ` / 峰¥${Number(o.peak_price).toFixed(prec)}` : "";
+      const filledQ = Number(o.filled_qty || 0);
+      const remQ = Number(o.remaining_qty || 0);
+      const qtyExtra = (filledQ > 0 || (remQ > 0 && remQ !== Number(o.qty || 0)))
+        ? `<div class="muted small">已成 ${filledQ} / 余 ${remQ}</div>`
+        : "";
       return `
         <tr>
           <td><strong>${escapeHtml(o.name)}</strong><div class="muted small">${escapeHtml(o.code)}</div></td>
           <td>${escapeHtml(typeLbl[o.order_type] || o.order_type)}${escapeHtml(trailInfo)}</td>
           <td class="num">¥${trig}</td>
           <td class="num">${lp}${pk}</td>
-          <td class="num">${o.qty}</td>
+          <td class="num">${o.qty}${qtyExtra}</td>
           <td><div><strong>${escapeHtml(statusLbl[o.status] || o.status)}</strong></div><div class="muted small">${escapeHtml(o.result_msg || o.note || "")}</div></td>
           <td class="center"><button class="btn btn-secondary btn-xs at-del-cond" data-id="${o.id}">删除</button></td>
         </tr>

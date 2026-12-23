@@ -13,6 +13,24 @@
 
 ---
 
+## 🛡 v1.9.6（v1.9.3 复审 F01–F24 全量闭环：跨连接锁保护 · 在途资金预留 · 数据漂移与截断严检）
+
+> **继续暂停扩展自动交易新功能**：本版仅完成 `v1.9.4 / v1.9.5 / v1.9.6` 全部缺陷整改与展示清晰度优化，不新增任何自动交易策略或实盘提交能力。
+>
+> - **v1.9.4 执行并发锁与盘后门禁（F01、F03、F05、F08、F09）**：
+>   - `Database` 维护活跃实例注册表与 `condition_orders.claimed_by`（Schema v20），第二连接启动时绝不抢夺仍在活跃连接/存活进程上的 `claimed` 锁；`reserve_order_intent` 事务内纵深复核 `claimed` 状态与 `emergency_stop`。
+>   - `AppContext.analyze_symbol()` 与推荐评分链路完整透传 `market_time`，确保盘中滞后行情在托管执行前被严格拦截。
+>   - `_attach_protection_orders()` 按剩余未成交保护量（`remaining_qty` / `qty - filled_qty`）动态扩容，彻底修复部分止损后再加仓的欠保护问题。
+>   - `POST /api/autotrade/run-now` 严格校验 `allow_after_hours` 布尔类型（字符串 `"false"` 返回 HTTP 400）；盘后模式即使显式开启演练也仅限模拟盘，严禁 `qmt` 外部桥接盘后下单。
+> - **v1.9.5 资金预留、拒绝重试与状态轮询（F06、F07、F16、F17、F22、F23）**：
+>   - 策略意图键支持 `:a{attempt_no}`，显式 `rejected` 保留历史审计记录并允许同日后续正常复检；启动恢复仅检查当前轮次意图或未终结在途意图，不被旧 `rejected` 误冻结。
+>   - `reserve_order_intent()` 在 `BEGIN IMMEDIATE` 写锁内实时重读最新 `auto_max_daily_buys` 并校验 `est_amount` 在途买入资金预留，防止 QMT 模式下同轮多单超买。
+>   - `autotrade_runs.planned_count` 改按去重标的集合统计；`get_status()` 复用买入参考卡缓存，不再重复触发 `screen_recommendations()`。
+> - **v1.9.6 数据完整性、全量分页与界面说明（F11–F15、F19、F24）**：
+>   - 篮子权重总和收紧至 `≤ 100.5%`、权重重合度硬拒绝 `> 100%`；深交所 ETF 份额提升默认页数预算（`max_pages=50`）并在分页中途检测日期/总数/页数漂移；上交所缺 `STAT_DATE` 拒用请求日补齐。
+>   - PCF XML 校核 `<RecordNumber>` / `<TotalRecordNum>` 防截断；PCF JSON 校核基金代码身份；未显式指定日期的 PCF 查询同样命中当日缓存；停复牌按行指纹去重拒收重复分页。
+>   - 条件单表补充 `needs_review` / `claimed` 标签及 `已成 / 余` 数量展示；ETF 份额表区分「已加载部分未命中」与「完整名单无此代码」。
+
 ## 🛡 v1.9.3（v1.9.0 复审 E01–E24 与 M01 全量闭环：执行校验 · 原子额度 · 故障恢复 · 真实 PCF 适配）
 
 > **继续暂停扩展自动交易新功能**：本版按建议顺序完成 v1.9.1 / v1.9.2 / v1.9.3 全部整改，不新增无人值守策略。

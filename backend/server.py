@@ -136,6 +136,7 @@ class AppContext:
             "period": market_data["period"],
             "source": market_data["source"],
             "last_bar_date": last_bar_date,
+            "market_time": str(market_data.get("market_time") or ""),
             "is_stale": bool(market_data.get("is_stale", False)),
             "quote_quality": str(market_data.get("quote_quality") or ("stale" if is_stale_quote(market_data) else "fresh")),
             "fetched_at": market_data["fetched_at"],
@@ -315,7 +316,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.3"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.6"})
                     return
 
                 if path == "/api/calendar/status":
@@ -1423,11 +1424,24 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/autotrade/run-now":
-                    include_strat = bool(body.get("include_strategy", True))
-                    allow_after_hours = bool(body.get("allow_after_hours", False))
+                    raw_include = body.get("include_strategy", True)
+                    if not isinstance(raw_include, bool):
+                        self._send_json(
+                            {"ok": False, "error": "include_strategy 参数必须为布尔值（true/false）", "actions": []},
+                            status=400,
+                        )
+                        return
+                    raw_after = body.get("allow_after_hours", False)
+                    if not isinstance(raw_after, bool):
+                        self._send_json(
+                            {"ok": False, "error": "allow_after_hours 参数必须为严格布尔值（true/false），拒绝非布尔字符串", "actions": []},
+                            status=400,
+                        )
+                        return
                     res = ctx.autotrade.run_tick(
-                        include_strategy=include_strat,
-                        enforce_trading_hours=not allow_after_hours,
+                        include_strategy=raw_include,
+                        enforce_trading_hours=True,
+                        allow_after_hours_demo=raw_after,
                     )
                     self._send_json({**res, "status": ctx.autotrade.get_status()})
                     return

@@ -316,10 +316,13 @@
         const covTxt = obj.declared_total
           ? ` ｜ 已加载 ${obj.count}/${obj.declared_total}${obj.complete === false ? "（仅搜索已加载部分）" : ""}`
           : "";
+        const emptyMsg = obj.complete === false
+          ? `已加载部分未命中（${obj.count}/${obj.declared_total || "?"} 条，列表未拉全，不代表交易所无此代码）`
+          : "完整名单无此代码";
         const trs = (obj.items || []).slice(0, 10)
           .map((x) => `<tr><td><strong>${esc(x.name)}</strong> <span class="muted small">${esc(x.code)}</span></td><td class="num">${Number(x.shares_wan).toLocaleString()} 万份</td><td class="small muted">${esc(x.trade_date || "--")}</td></tr>`)
           .join("");
-        return `<div class="table-card mt-8"><div class="small muted" style="padding:6px 8px"><strong>${esc(title)}</strong>（日期：${esc(obj.trade_date || "未知")} ｜ ${esc(obj.data_kind)}${covTxt}）</div><table class="data-table"><thead><tr><th>ETF</th><th class="num">份额规模（万份）</th><th>日期</th></tr></thead><tbody>${trs || `<tr><td colspan="3" class="center muted pad-lg">无匹配项</td></tr>`}</tbody></table></div>`;
+        return `<div class="table-card mt-8"><div class="small muted" style="padding:6px 8px"><strong>${esc(title)}</strong>（日期：${esc(obj.trade_date || "未知")} ｜ ${esc(obj.data_kind)}${covTxt}）</div><table class="data-table"><thead><tr><th>ETF</th><th class="num">份额规模（万份）</th><th>日期</th></tr></thead><tbody>${trs || `<tr><td colspan="3" class="center muted pad-lg">${esc(emptyMsg)}</td></tr>`}</tbody></table></div>`;
       };
       if (wrap) {
         wrap.innerHTML = `
