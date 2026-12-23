@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import uuid
+from datetime import datetime
+from . import market
 import re
 import urllib.error
 import urllib.request
@@ -505,7 +508,7 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
     mem_block = format_stock_memory_block(ctx.db, ana["code"], float(dec["last_price"]))
 
     fee_warn = "1手金额偏低（<¥300），最低佣金磨损高，建议凑单" if op_plan["lot_cost"] < 300 else "佣金磨损正常"
-    budget_txt = f"¥{budget:.0f}（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）" if budget > 0 else f"不限（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）"
+    budget_txt = f"¥{budget:.0f}（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）" if budget > 0 else f"暂停新增（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）"
     user_msg = (
         f"标的：{ana['name']}（{ana['code']}），类型：{'场内ETF（免印花税）' if ana['is_etf'] else 'A股（有印花税）'}\n"
         f"可用预算：{budget_txt}\n"
@@ -711,7 +714,19 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 selected_codes.append(sel_c)
             if len(selected_codes) >= 3:
                 break
-        if overlap_detected:
+        valid_ids = {it.get("evidence_id", f"{code}:score{it.get('score')}") for code, it in cmap.items()}
+        expected = {cmap[c].get("evidence_id", f"{c}:score{cmap[c].get('score')}") for c in selected_codes}
+        invalid = (not selected_codes or not expected.issubset(evidence_ids) or not set(evidence_ids).issubset(valid_ids)
+                   or any(normalize_code(str(x.get("code") if isinstance(x, dict) else x)) not in cmap
+                          for x in [*(parsed_json.get("selected") or []), *(parsed_json.get("excluded") or [])]))
+        try:
+            stamp = datetime.fromisoformat(as_of)
+            invalid |= any(it.get("as_of", as_of) != as_of for it in candidates)
+            if any(it.get("as_of") for it in candidates):
+                invalid |= not 0 <= (market.now_cn().replace(tzinfo=None) - stamp).total_seconds() <= 300
+        except (TypeError, ValueError):
+            invalid = True
+        if overlap_detected or invalid:
             return {
                 "parse_status": "unverified",
                 "decision_enum": "UNVERIFIED",
@@ -719,7 +734,7 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 "excluded_items": excluded_items,
                 "evidence_ids": evidence_ids,
                 "as_of": as_of,
-                "overlap_detected": True,
+                "overlap_detected": overlap_detected,
             }
         parse_status = "structured_ok"
         decision_enum = "PICK" if selected_codes else "ABSTAIN"
@@ -741,6 +756,10 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                         excluded_codes.add(c)
                         excluded_items.append({"code": c, "name": cmap[c]["name"], "reason": "正文子句明确排除"})
                 continue
+            if has_abstain_only or re.search(r"仅供观察|等待确认|观察|假设|如果|若|不入选|未入选|并非|暂缓|备选", cl):
+                continue
+            if not re.search(r"入选|选中|首选|明确推荐|推荐买入|选择", cl):
+                continue
             for c in codes_in_clause:
                 if c in cmap and c not in excluded_codes and c not in selected_codes and not cmap[c].get("hard_veto"):
                     selected_codes.append(c)
@@ -750,6 +769,8 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
         if selected_codes:
             parse_status = "text_verified"
             decision_enum = "PICK"
+        elif re.search(r"观察|等待确认", txt):
+            parse_status, decision_enum = "observe", "OBSERVE"
         elif has_abstain_only:
             parse_status = "abstain"
             decision_enum = "ABSTAIN"
@@ -797,19 +818,26 @@ def ai_pick_recommendations(
     asset_type: str = "all",
     max_budget: float | None = None,
     model_id: str | None = None,
+    profile: str = "",
 ) -> dict[str, Any]:
-    scr = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=10, max_budget=max_budget)
+    scr = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget, profile=profile)
     budget = float(scr.get("usable_budget") or 0.0)
-    cand_items = scr["items"]
+    snapshot_id = str(scr.get("snapshot_id") or uuid.uuid4().hex)
+    as_of = market.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    cand_items = [dict(it, as_of=as_of, evidence_id=f"{snapshot_id}:{it['code']}") for it in scr["items"][:8]]
     brief_items = [
         {
-            "代码": it["code"],
+            "代码": it["code"], "evidence_id": it["evidence_id"],
             "名称": it["name"],
             "类型": "ETF" if it["is_etf"] else "A股",
             "评分": it["score"],
             "现价": it["last_price"],
             "1手门槛": it.get("lot_cost"),
-            "可买手数": it.get("affordable_lots"),
+            "允许股数": it.get("decision_contract", {}).get("allowed_qty", 0),
+            "报价时间": it.get("quote_freshness", {}).get("quote_time"),
+            "报价状态": it.get("quote_freshness", {}).get("state"),
+            "偏好检查": it.get("profile_check", {}).get("reason"),
+            "风险": it.get("opposing_reasons", []),
             "信号灯": it["badge"],
             "止损": it["stop_loss"],
             "目标": it["target_price"],
@@ -818,16 +846,20 @@ def ai_pick_recommendations(
         for it in cand_items[:8]
     ]
     user_msg = (
-        f"风格：{scr['style_label']}｜预算：{('¥' + str(int(budget))) if budget > 0 else '不限'}\n"
+        f"风格：{scr['style_label']}｜预算：{('¥' + str(int(budget))) if budget > 0 else '暂停新增'}\n"
         f"大盘：{scr.get('market_regime', {}).get('label', '')}\n"
-        f"候选清单（全部买得起，禁止编造代码）：{json.dumps(brief_items, ensure_ascii=False)}"
+        "只做候选研究，允许股数为 0 时不得建议立即买入。\n"
+        f"仅返回 JSON，decision 为 PICK 或 ABSTAIN，selected 和 excluded 为代码数组，evidence_ids 引用所选证据，as_of 原样填写 {as_of}。\n"
+        f"候选清单（禁止编造代码）：{json.dumps(brief_items, ensure_ascii=False)}"
     )
     res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, role="fast", max_tokens=900)
     if not res.get("ok"):
         return res
 
-    content = res["content"]
-    if res.get("truncated_reasoning") or not content:
+    content = str(res.get("content") or "").strip()
+    original = content
+    fallback = bool(res.get("truncated_reasoning") or not content)
+    if fallback:
         top3 = [it for it in cand_items if not it.get("hard_veto")][:3]
         lines = [f"今日定调：{scr.get('market_regime', {}).get('label', '')}（注：推理模型思考超时，已自动按量化评分生成精简精选）"]
         for idx, it in enumerate(top3, 1):
@@ -837,12 +869,17 @@ def ai_pick_recommendations(
         content = "\n".join(lines)
         res["content"] = content
 
-    contract = parse_ai_pick_contract(content, cand_items)
+    contract = parse_ai_pick_contract("" if fallback else content, cand_items)
+    if fallback:
+        contract.update(parse_status="quant_fallback", decision_enum="QUANT")
+        res["quant_items"] = top3
+    origin = "quant" if fallback else "model"
+    res["origin"] = origin
     picked_items = contract["selected_items"]
     parse_status = contract["parse_status"]
 
     # v2.1：仅在结构化或文本明确校验通过（PICK/ABSTAIN）时写入历史；无法确认（unverified）保留原文但不污染 AI 入选历史
-    if parse_status in ("structured_ok", "text_verified", "abstain"):
+    if parse_status in ("structured_ok", "text_verified", "abstain", "observe", "quant_fallback"):
         saved = ctx.db.add_ai_pick_history(
             {
                 "style": scr["style"],
@@ -853,6 +890,9 @@ def ai_pick_recommendations(
                 "model_name": res.get("model", ""),
                 "market_regime": scr.get("market_regime", {}).get("label", ""),
                 "picks": picked_items,
+                "audit": {"origin": origin, "status": parse_status, "snapshot_id": snapshot_id,
+                          "as_of": as_of, "candidates": brief_items, "raw": original,
+                          "excluded": contract["excluded_items"], "evidence": contract["evidence_ids"]},
                 "content": content,
             }
         )

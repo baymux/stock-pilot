@@ -114,7 +114,7 @@
       <div class="kpi-grid mt-8">
         <div class="card kpi-card"><div class="kpi-label">期末净值 / 收益率</div><div class="kpi-val small-val">¥${Number(r.final_equity).toLocaleString()}</div><div class="kpi-sub">${r.total_return_pct >= 0 ? "+" : ""}${r.total_return_pct}% ｜ ${esc(benchTxt)}</div></div>
         <div class="card kpi-card"><div class="kpi-label">最大回撤 / 持续期</div><div class="kpi-val small-val">-${r.max_drawdown_pct}%</div><div class="kpi-sub">最长回撤 ${r.max_drawdown_days} 交易日</div></div>
-        <div class="card kpi-card"><div class="kpi-label">样本内 vs 样本外 (OOS)</div><div class="kpi-val small-val">${is.return_pct}% / ${oos.return_pct}%</div><div class="kpi-sub">OOS胜率 ${oos.win_rate}%（${oos.trade_count}笔）</div></div>
+        <div class="card kpi-card"><div class="kpi-label">样本内 vs 样本外 (OOS)</div><div class="kpi-val small-val">${is.return_pct}% / ${oos.return_pct}%</div><div class="kpi-sub">样本外胜率 ${oos.win_rate == null ? "暂无样本" : oos.win_rate + "%"}（${oos.trade_count}笔）</div></div>
         <div class="card kpi-card"><div class="kpi-label">成交 / 拒单 / 利用率</div><div class="kpi-val small-val">${r.trade_count}笔 / ${r.rejected_total}拒</div><div class="kpi-sub">资金拒 ${rej.insufficient_cash || 0} / 零量拒 ${rej.zero_volume || 0} ｜ 均仓 ${r.avg_utilization_pct}%</div></div>
         <div class="card kpi-card"><div class="kpi-label">费用磨损 / 滑点</div><div class="kpi-val small-val">¥${Number(r.total_fees).toFixed(2)}</div><div class="kpi-sub">占本金 ${r.fee_drag_pct}% ｜ 滑点 ${r.slippage_bps}bps</div></div>
       </div>

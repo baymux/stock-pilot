@@ -89,7 +89,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "min_take_profit_pct": 1.0,      # 自动止盈触发参考（净盈利 ≥ 1% 即可按卖点/回撤落袋）
     "trail_drawdown_pct": 0.30,      # 盈利回撤止盈比例（从最高盈利回落 30% 自动落袋）
     "default_stop_loss_pct": 3.0,    # 默认硬止损幅度（%）
-    "usable_budget": 10000,          # 可用入场资金（元，0 表示不限，用于过滤买不起 1 手的票）
+    "usable_budget": 10000,          # 可用入场资金（元，0 暂停人工计划新增仓位）
     "breakeven_trigger_pct": 1.2,    # 浮盈达到该幅度（%）提醒将止损抬升至保本价
     "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）

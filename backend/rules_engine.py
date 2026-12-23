@@ -112,8 +112,8 @@ def validate_rule_draft(draft: dict[str, Any]) -> tuple[bool, dict[str, Any], li
             except Exception:
                 errors.append(f"第 {idx} 条时间偏移必须为整数")
                 continue
-            if offset_days < 0 or offset_days > 5:
-                errors.append(f"第 {idx} 条时间偏移超出范围（0~5）")
+            if offset_days or str(c["offset_days"]) != "0":
+                errors.append(f"第 {idx} 条暂不支持历史偏移，不能按当日值代替")
                 continue
 
         f_meta = ALLOWED_RULE_FIELDS[field]
@@ -209,39 +209,12 @@ def _parse_deterministic_cn(text: str) -> dict[str, Any]:
     if any(k in t for k in ("均线多头", "MA5大于MA20", "5日线高于20日线", "金叉趋势")):
         conds.append({"field": "ma5", "op": "above_field", "ref_field": "ma20", "label": "5日均线 高于 20日均线"})
 
-    # 量比
-    m_vol = re.search(r"量比\s*(?:大于等于|>=|大于|>|超过)\s*(\d+(?:\.\d+)?)", t)
-    if m_vol:
-        conds.append({"field": "vol_ratio", "op": ">=", "value": float(m_vol.group(1)), "label": f"量比 >= {float(m_vol.group(1)):g}倍"})
-    elif any(k in t for k in ("成交量放大", "放量", "量能放大")):
-        conds.append({"field": "vol_ratio", "op": ">=", "value": 1.2, "label": "量比 >= 1.2倍（温和放量）"})
-    elif any(k in t for k in ("缩量", "量能萎缩")):
-        conds.append({"field": "vol_ratio", "op": "<=", "value": 0.9, "label": "量比 <= 0.9倍（缩量企稳）"})
-
-    # 乖离率 / 不追高
-    m_bias = re.search(r"乖离(?:率)?\s*(?:小于等于|<=|小于|<|不超过)\s*(\d+(?:\.\d+)?)\s*%?", t)
-    if m_bias:
-        conds.append({"field": "bias20", "op": "<=", "value": float(m_bias.group(1)), "label": f"20日乖离率 <= {float(m_bias.group(1)):g}%"})
-    elif any(k in t for k in ("不追高", "低乖离", "离均线近")):
-        conds.append({"field": "bias20", "op": "<=", "value": 4.0, "label": "20日乖离率 <= 4%（防追高）"})
-
-    # 价格上限
-    m_px = re.search(r"(?:价格|股价|现价|收盘价)\s*(?:小于等于|<=|小于|<|低于|不超过)\s*(\d+(?:\.\d+)?)\s*元?", t)
-    if m_px:
-        conds.append({"field": "close", "op": "<=", "value": float(m_px.group(1)), "label": f"收盘/现价 <= {float(m_px.group(1)):g}元"})
-
-    # 5日涨幅 / 当日涨幅
-    m_p5 = re.search(r"5日涨幅\s*(?:小于等于|<=|小于|<|不超过)\s*(\d+(?:\.\d+)?)\s*%?", t)
-    if m_p5:
-        conds.append({"field": "pct_5d", "op": "<=", "value": float(m_p5.group(1)), "label": f"5日涨跌幅 <= {float(m_p5.group(1)):g}%"})
-    m_p1 = re.search(r"(?:今日|当日|单日)涨幅\s*(?:小于等于|<=|小于|<|不超过)\s*(\d+(?:\.\d+)?)\s*%?", t)
-    if m_p1:
-        conds.append({"field": "pct_1d", "op": "<=", "value": float(m_p1.group(1)), "label": f"当日涨跌幅 <= {float(m_p1.group(1)):g}%"})
-
-    # 综合得分
-    m_sc = re.search(r"(?:得分|评分|分数)\s*(?:大于等于|>=|大于|>|高于)\s*(\d+(?:\.\d+)?)", t)
-    if m_sc:
-        conds.append({"field": "score", "op": ">=", "value": float(m_sc.group(1)), "label": f"综合得分 >= {float(m_sc.group(1)):g}分"})
+    if t in ("成交量放大", "放量", "量能放大"):
+        conds.append(dict(field="vol_ratio", op=">=", value=1.2, label="量比 ≥ 1.2 倍（默认，可改写为量比大于等于指定值）"))
+    elif t in ("缩量", "量能萎缩"):
+        conds.append(dict(field="vol_ratio", op="<=", value=0.9, label="量比 ≤ 0.9 倍（默认）"))
+    elif t in ("不追高", "避免追高"):
+        conds.append(dict(field="bias20", op="<=", value=4, label="20 日乖离率 ≤ 4%（默认）"))
 
     # 排除过期行情
     if any(k in t for k in ("排除过期", "不要过期", "排除行情过期", "有效行情", "新鲜行情")):
@@ -268,7 +241,36 @@ def parse_nl_to_rule_draft(text: str, *, name: str = "", raw_draft: dict[str, An
             "allowed_fields": list(ALLOWED_RULE_FIELDS.keys()),
         }
 
-    cand = dict(raw_draft) if isinstance(raw_draft, dict) else _parse_deterministic_cn(t)
+    segments = [x.strip() for x in re.split(r"[，,。；;、\n]+", t) if x.strip()]
+    unparsed = []
+    fields = {"股价": "close", "价格": "close", "现价": "close", "收盘价": "close",
+              "得分": "score", "评分": "score", "分数": "score", "量比": "vol_ratio",
+              "乖离率": "bias20", "20日乖离率": "bias20", "5日涨幅": "pct_5d",
+              "当日涨幅": "pct_1d", "今日涨幅": "pct_1d", "单日涨幅": "pct_1d"}
+    ops = {"低于": "<", "小于": "<", "不超过": "<=", "小于等于": "<=", "不高于": "<=",
+           "高于": ">", "大于": ">", "超过": ">", "大于等于": ">=", "不低于": ">=", "等于": "=="}
+    cand = dict(raw_draft) if isinstance(raw_draft, dict) else dict(name=t[:20], scope="all", conditions=[])
+    if raw_draft is None:
+        for original in segments:
+            part = re.sub(r"\s+", "", original).replace("最近五天", "5日").replace("近5天", "5日")
+            number = re.fullmatch(r"(.+?)(小于等于|大于等于|不高于|不低于|不超过|高于|低于|小于|大于|超过|等于|<=|>=|<|>|==)(-?\d+(?:\.\d+)?)(元|%|倍|分)?", part)
+            if number and number[1] in fields:
+                field = fields[number[1]]
+                if number[4] and number[4] != ALLOWED_RULE_FIELDS[field]["unit"]:
+                    unparsed.append(original)
+                    continue
+                cand["conditions"].append(dict(field=field, op=ops.get(number[2], number[2]), value=float(number[3])))
+                continue
+            if not re.fullmatch(r"(?:只看|只选|仅|场内)(?:ETF|A股)|(?:股价|现价|收盘价?)?(?:在|站上|高于|低于|跌破)(?:MA|)(?:5|20|60)(?:日)?(?:均线|线)?(?:上方|上)?|均线多头|MA5大于MA20|5日线高于20日线|成交量放大|放量|量能放大|缩量|量能萎缩|不追高|避免追高|排除(?:行情)?过期(?:标的)?|不要过期|有效行情|新鲜行情", part):
+                unparsed.append(original)
+                continue
+            parsed = _parse_deterministic_cn(part)
+            if not parsed["conditions"] or parsed["scope"] not in ("all", cand["scope"]) and cand["scope"] != "all":
+                unparsed.append(original)
+                continue
+            if parsed["scope"] != "all":
+                cand["scope"] = parsed["scope"]
+            cand["conditions"].extend(parsed["conditions"])
     if name.strip():
         cand["name"] = name.strip()
     cand["raw_prompt"] = t or str(cand.get("raw_prompt") or "")
@@ -283,9 +285,11 @@ def parse_nl_to_rule_draft(text: str, *, name: str = "", raw_draft: dict[str, An
             "allowed_ops": list(ALLOWED_RULE_OPS.keys()),
         }
     return {
-        "ok": True,
+        "ok": not unparsed,
         "draft": norm,
-        "errors": [],
+        "unparsed": unparsed, "segments": segments,
+        "required_fields": sorted({c[k] for c in norm["conditions"] for k in ("field", "ref_field") if k in c}),
+        "errors": ["未支持，需修改后重新预览：" + part for part in unparsed],
         "allowed_fields": list(ALLOWED_RULE_FIELDS.keys()),
         "allowed_ops": list(ALLOWED_RULE_OPS.keys()),
         "preview_summary": f"适用范围：{'全部' if norm['scope']=='all' else ('仅ETF' if norm['scope']=='etf' else '仅A股')} ｜ 共 {len(norm['conditions'])} 条条件 ｜ {norm['price_basis']}",
@@ -340,6 +344,9 @@ def evaluate_custom_rule(rule: dict[str, Any], item: dict[str, Any]) -> dict[str
         field = str(c.get("field") or "")
         op = str(c.get("op") or "")
         label = str(c.get("label") or f"{field} {op}")
+        if c.get("offset_days"):
+            failed.append(f"{label}（不支持历史偏移）")
+            continue
         lhs = _extract_field_value(item, field)
         if lhs is None:
             failed.append(f"{label}（缺少数据）")

@@ -16,7 +16,7 @@ import hashlib
 import json
 from typing import Any
 
-from .config import calc_fee
+from .config import calc_fee, resolve_fee_rates
 from .indicators import compute_indicators
 from .market import fetch_csi_index_klines, fetch_klines
 
@@ -78,7 +78,7 @@ def _segment_stats(
     start_equity: float | None = None,
 ) -> dict[str, Any]:
     if not curve:
-        return {"days": 0, "return_pct": 0.0, "max_drawdown_pct": 0.0, "trade_count": 0, "win_rate": 0.0}
+        return {"days": 0, "return_pct": 0.0, "max_drawdown_pct": 0.0, "trade_count": 0, "win_rate": None}
     start_eq = float(start_equity) if (start_equity is not None and start_equity > 0) else float(curve[0]["equity"])
     end_eq = float(curve[-1]["equity"])
     ret_pct = round((end_eq - start_eq) / start_eq * 100.0, 2) if start_eq > 0 else 0.0
@@ -92,7 +92,7 @@ def _segment_stats(
         if dd > max_dd:
             max_dd = dd
     wins = sum(1 for t in trades if float(t["net_pnl"]) > 0)
-    win_rate = round(wins / len(trades) * 100.0, 1) if trades else 0.0
+    win_rate = round(wins / len(trades) * 100.0, 1) if trades else None
     return {
         "days": len(curve),
         "start_date": curve[0]["date"],
@@ -116,6 +116,7 @@ def run_portfolio_backtest(
     benchmark_bars: list[dict[str, Any]] | None = None,
     oos_ratio: float = 0.4,
     warmup_bars: int = 60,
+    audit: bool = False,
 ) -> dict[str, Any]:
     """共享资金池的组合级逐日净值回测（严格确定性、次日开盘成交、T+1、买费分摊）。"""
     if style == "mid":
@@ -145,6 +146,7 @@ def run_portfolio_backtest(
     slip = max(0.0, float(slippage_bps)) / 10000.0
     cash = round(float(initial_cash), 2)
     positions: dict[str, dict[str, Any]] = {}
+    ledger = []
     pending_entries: list[dict[str, Any]] = []
     pending_exits: dict[str, str] = {}
     trades: list[dict[str, Any]] = []
@@ -197,6 +199,7 @@ def run_portfolio_backtest(
                         "code": c,
                         "name": pos["name"],
                         "is_etf": pos["is_etf"],
+                        "signal_date": pos["signal_date"],
                         "entry_date": pos["entry_date"],
                         "exit_date": d_str,
                         "entry_price": round(pos["entry_price"], 3 if pos["is_etf"] else 2),
@@ -270,6 +273,7 @@ def run_portfolio_backtest(
                     "is_etf": is_etf,
                     "qty": qty,
                     "entry_price": fill_price,
+                    "signal_date": pe["signal_date"],
                     "entry_date": d_str,
                     "entry_d_i": d_i,
                     "buy_fee": fee,
@@ -337,6 +341,9 @@ def run_portfolio_backtest(
             }
         )
 
+        if audit:
+            ledger.append((d_str, cash, round(total_fees, 2),
+                           [(c, p["qty"], p["entry_price"], p["last_close"]) for c, p in sorted(positions.items())]))
         # 4. 收盘扫描下一日待撮合买入信号
         if d_i < len(dates) - 1:
             for c in sorted(ind_map.keys()):
@@ -348,12 +355,12 @@ def run_portfolio_backtest(
                 enter, score = _eval_daily_entry_signal(bars_by_code[c]["bars"], ind_map[c], idx, style)
                 if enter:
                     signal_count += 1
-                    pending_entries.append({"code": c, "score": score})
+                    pending_entries.append({"code": c, "score": score, "signal_date": d_str})
 
     final_eq = equity_curve[-1]["equity"] if equity_curve else float(initial_cash)
     total_ret_pct = round((final_eq - float(initial_cash)) / float(initial_cash) * 100.0, 2) if initial_cash > 0 else 0.0
     wins = sum(1 for t in trades if float(t["net_pnl"]) > 0)
-    win_rate = round(wins / len(trades) * 100.0, 1) if trades else 0.0
+    win_rate = round(wins / len(trades) * 100.0, 1) if trades else None
     total_rejected = sum(rejections.values())
     avg_util = round(sum(util_samples) / len(util_samples), 1) if util_samples else 0.0
 
@@ -403,7 +410,13 @@ def run_portfolio_backtest(
     oos_trades = [t for t in trades if t["exit_date"] > split_date]
 
     fp_payload = {
-        "rule_version": "v2.1.0",
+        "rule_version": "v2.1.1",
+        "input_digest": hashlib.sha256(json.dumps(
+            {"series": {c: [m.get("is_etf"), m["bars"]] for c, m in bars_by_code.items()},
+             "benchmark": benchmark_bars}, sort_keys=True).encode()).hexdigest(),
+        "fees": resolve_fee_rates(risk_cfg) if risk_cfg is not None else
+                {"etf_rate": 0.0001, "etf_min": 0.5, "stock_min": 5, "stock_rate": 0.00025, "stock_stamp": 0.0005},
+        "oos_ratio": oos_ratio,
         "style": style,
         "initial_cash": round(float(initial_cash), 2),
         "slippage_bps": float(slippage_bps),
@@ -418,7 +431,7 @@ def run_portfolio_backtest(
     }
     fp_sha256 = hashlib.sha256(
         json.dumps(fp_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
+    ).hexdigest()
     credibility_evidence = {
         **fp_payload,
         "fingerprint_sha256": fp_sha256,
@@ -479,7 +492,8 @@ def run_portfolio_backtest(
             start_equity=(float(is_curve[-1]["equity"]) if is_curve else float(initial_cash)),
         ),
         "equity_curve": equity_curve[-120:],
-        "trades": list(reversed(trades[-30:])),
+        **({"ledger": ledger} if audit else {}),
+        "trades": list(reversed(trades if audit else trades[-30:])),
         "label": "固定样本组合级逐日回测（共享资金池 · 次日开盘成交 · T+1 · 确定性排序）",
     }
 
@@ -717,15 +731,16 @@ def verify_backtest_no_lookahead(
         }
 
     max_pos_pct = 0.40 if initial_cash <= 5000 else 0.25
-    base_res = run_portfolio_backtest(
-        bars_by_code,
-        initial_cash=initial_cash,
-        style=style,
-        risk_cfg=risk_cfg,
-        slippage_bps=slippage_bps,
-        max_pos_pct=max_pos_pct,
-        warmup_bars=warmup_bars,
-    )
+    def replay(data):
+        return run_portfolio_backtest(data, initial_cash=initial_cash, style=style, risk_cfg=risk_cfg,
+                                      slippage_bps=slippage_bps, max_pos_pct=max_pos_pct,
+                                      warmup_bars=warmup_bars, audit=True)
+
+    base_res = replay(bars_by_code)
+
+    def history(result, end):
+        return ([row for row in result.get("ledger", []) if row[0] <= end],
+                [t for t in result.get("trades", []) if t.get("exit_date", "") <= end])
 
     def _collect_signals_upto(data_map: dict[str, dict[str, Any]], cut_d: str) -> list[tuple[str, str, bool, float]]:
         out: list[tuple[str, str, bool, float]] = []
@@ -745,21 +760,22 @@ def verify_backtest_no_lookahead(
     checks: list[dict[str, Any]] = []
 
     # 1. 成交时序严格 T+1 / 次日开盘检查
-    timing_bad = 0
-    for tr in base_res.get("trades") or []:
-        ed = str(tr.get("entry_date") or "")
-        xd = str(tr.get("exit_date") or "")
-        sd = str(tr.get("signal_date") or "")
-        if (sd and ed and sd >= ed) or (ed and xd and ed >= xd):
-            timing_bad += 1
-    checks.append(
-        {
-            "name": "execution_timing_t1",
-            "label": "成交时序核验（信号日 < 买入日 < 卖出日）",
-            "ok": timing_bad == 0,
-            "detail": "全部成交符合次日开盘与严格 T+1 顺序" if timing_bad == 0 else f"发现 {timing_bad} 笔时序异常成交",
-        }
-    )
+    trades = base_res.get("trades") or []
+    bad = []
+    missing = 0
+    for tr in trades:
+        sd, ed, xd = (tr.get(k) for k in ("signal_date", "entry_date", "exit_date"))
+        if not (sd and ed and xd):
+            missing += 1
+        elif sd < ed < xd and sd in all_dates and ed in all_dates and xd in all_dates:
+            continue
+        bad.append(tr)
+    checks.append({
+        "name": "execution_timing_t1", "label": "成交时序核验（信号日 < 买入日 < 卖出日）",
+        "ok": not bad, "total": len(trades), "verified": len(trades)-len(bad), "missing": missing,
+        "failures": bad[:10], "covered": bool(trades),
+        "detail": f"共 {len(trades)} 笔，异常或不可验证 {len(bad)} 笔，缺字段 {missing} 笔" if trades else "无已平仓交易，时序未覆盖",
+    })
 
     # 2. 截断 & 未来扰动检查
     for ratio in cut_ratios:
@@ -792,8 +808,9 @@ def verify_backtest_no_lookahead(
         trunc_sigs = _collect_signals_upto(trunc_map, cut_d)
         pert_sigs = _collect_signals_upto(pert_map, cut_d)
 
-        trunc_ok = (trunc_sigs == base_sigs)
-        pert_ok = (pert_sigs == base_sigs)
+        base_history = history(base_res, cut_d)
+        trunc_ok = bool(base_sigs) and trunc_sigs == base_sigs and history(replay(trunc_map), cut_d) == base_history
+        pert_ok = bool(base_sigs) and pert_sigs == base_sigs and history(replay(pert_map), cut_d) == base_history
         checks.append(
             {
                 "name": f"truncation_{cut_d}",
@@ -848,7 +865,10 @@ def run_walkforward_backtest(
     all_dates = sorted(all_dates_set)
     candidate_styles = [style] if style in ("short", "mid", "long") else ["short"]
     # 对比多风格以观察过拟合风险
-    compare_styles = ["short", "mid", "long"]
+    compare_styles = ["short", "mid", "long"] if style == "auto" else candidate_styles
+    overlap = step_days < test_days
+    if min(step_days, test_days, train_days) <= 0:
+        raise ValueError("窗口与步长必须大于零")
 
     folds: list[dict[str, Any]] = []
     min_need = warmup_bars + max(15, train_days) + max(10, test_days)
@@ -939,7 +959,8 @@ def run_walkforward_backtest(
         t_ret = float(te_res.get("total_return_pct") or 0.0)
         t_dd = float(te_res.get("max_drawdown_pct") or 0.0)
         t_cnt = int(te_res.get("trade_count") or 0)
-        compound_eq *= (1.0 + t_ret / 100.0)
+        if not overlap:
+            compound_eq *= (1.0 + t_ret / 100.0)
         max_dd_list.append(t_dd)
         ok_folds += 1
         if t_ret >= 0:
@@ -953,9 +974,10 @@ def run_walkforward_backtest(
                 "test_return_pct": round(t_ret, 2),
                 "test_max_dd_pct": round(t_dd, 2),
                 "test_trades": t_cnt,
-                "win_rate": float(te_res.get("win_rate") or 0.0),
+                "win_rate": te_res.get("win_rate"),
+                "outcome": "flat" if not te_res.get("entry_filled_count") else "profit" if t_ret > 0 else "loss" if t_ret < 0 else "zero",
                 "status": "ok",
-                "skip_reason": "" if t_cnt > 0 else "样本外区间未触发买点（空仓防守）",
+                "skip_reason": "" if t_cnt else ("尚未平仓" if te_res.get("entry_filled_count") else "无成交"),
             }
         )
         start_idx += max(5, step_days)
@@ -968,12 +990,16 @@ def run_walkforward_backtest(
         "folds": folds,
         "ok_folds": ok_folds,
         "skipped_count": skipped_folds,
-        "oos_compound_return_pct": oos_compound_pct,
+        "oos_compound_return_pct": None if overlap or not ok_folds else oos_compound_pct,
+        "overlap_policy": "distribution_only" if overlap else "non_overlapping",
+        "training": {"styles": compare_styles, "objective": "收益率 - 0.5 × 最大回撤", "warmup": warmup_bars,
+                     "reset_positions": True, "train_days": train_days, "test_days": test_days, "step_days": step_days},
         "avg_fold_drawdown_pct": avg_dd,
         "positive_fold_ratio_pct": pos_ratio,
         "summary": (
             f"滚动样本外完成 {ok_folds} 段（跳过 {skipped_folds} 段）："
-            f"拼接收益 {oos_compound_pct:+.2f}% ｜ 段均最大回撤 {avg_dd:.2f}% ｜ 非负段占比 {pos_ratio:.1f}%"
+            + ("重叠窗口仅展示分段分布" if overlap else f"拼接收益 {oos_compound_pct:+.2f}%")
+            + f" ｜ 段均最大回撤 {avg_dd:.2f}% ｜ 非负段占比 {pos_ratio:.1f}%"
         ),
     }
 

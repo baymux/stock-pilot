@@ -3,6 +3,10 @@ from __future__ import annotations
 
 """A 股 & ETF 智能筛选推荐（含资金预算过滤、稳健 ETF 动量轮动、代码硬排雷与行业桶去重）。"""
 
+import time
+from collections import Counter
+from .events import record_pool
+from . import profiles
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
@@ -20,17 +24,17 @@ from .config import (
 from .datasources import HARD_RISK_TERMS, fetch_tushare_basic, search_eastmoney_smart_tag
 from .db import Database
 from .indicators import calc_quality_momentum, compute_indicators, detect_sequoia_signals
-from .market import evaluate_quote_freshness, fetch_batch_quotes, fetch_klines, is_executable_quote, is_stale_quote, record_data_capability
+from .market import quote_deadline, evaluate_quote_freshness, fetch_batch_quotes, fetch_klines, is_executable_quote, is_stale_quote, record_data_capability
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
 from .rules_engine import evaluate_custom_rule
-from .strategy import evaluate_holding_coach
+from .strategy import evaluate_holding_coach, generate_operation_plan
 
 STYLE_LABELS: dict[str, str] = {
-    "etf_rotation": "🏆 稳健ETF轮动（首选）",
-    "ashare_steady": "🏛️ 稳健A股精选",
+    "etf_rotation": "ETF 轮动",
+    "ashare_steady": "A股精选",
     "sequoia": "🌊 红杉放量·RPS（Sequoia）",
-    "short": "短线赚小钱（1~8天）",
+    "short": "短线动量（1~8天）",
     "mid": "中线波段（1~5周）",
     "long": "长线稳健（1~3月+）",
     "news": "新闻利好驱动",
@@ -429,6 +433,9 @@ def _score_candidate(
         "news_direction": boost_info["direction"] if boost_info else "",
         "news_summary": boost_info["news_title"] if boost_info else "",
         "source": ana["source"],
+        "adjust": ana.get("adjust", "unknown"),
+        "indicators": {**{k: (ana.get("indicators", {}).get(k) or [None])[-1] for k in ("ma5", "ma20", "ma60")},
+                       "vol_ratio": dec.get("vol_ratio"), "bias20": dec.get("bias20")},
         "is_stale": stale_flag,
         "quote_quality": quality_out,
         "last_bar_date": last_bar_date,
@@ -462,10 +469,11 @@ def apply_budget_and_dedupe(
                 continue
             it["affordable_lots"] = int(budget // lot_cost) if lot_cost > 0 else 0
         else:
-            it["affordable_lots"] = None
+            it["affordable_lots"] = 0
         affordable.append(it)
 
-    affordable.sort(key=lambda x: (x["score"], 1 if x["action"] == "BUY" else 0, x.get("momentum_score", 0.0)), reverse=True)
+    if not any("profile_check" in it for it in affordable):
+        affordable.sort(key=lambda x: (x["score"], 1 if x["action"] == "BUY" else 0, x.get("momentum_score", 0.0)), reverse=True)
 
     deduped_count = 0
     if dedupe_sector:
@@ -617,7 +625,6 @@ def build_daily_capital_plan(
                     raise RuntimeError("行情已过期或非当日有效报价")
                 coach = evaluate_holding_coach(h, ana, usable_budget=real_cash, risk_cfg=risk_cfg, budget_known=True)
             except Exception:
-                valuation_unknown_count += 1
                 coach = {
                     "coach_action": "UNKNOWN",
                     "coach_badge": "⚠️ 行情暂不可用（估值未知）",
@@ -643,8 +650,8 @@ def build_daily_capital_plan(
         mv = None if is_unk else round(qty * float(last_p), 2)
         if mv is not None:
             holdings_mv += mv
-        elif c.get("coach_action") == "UNKNOWN":
-            valuation_unknown_count += 0  # 已在异常分支计数
+        else:
+            valuation_unknown_count += 1
         code_r = str(row.get("code") or "")
         net_pnl_val = None if is_unk else float(c.get("net_pnl") or 0.0)
         net_pnl_pct_val = None if is_unk else float(c.get("net_pnl_pct") or 0.0)
@@ -679,6 +686,7 @@ def build_daily_capital_plan(
             }
         )
 
+    valuation_unknown_count = sum(row["market_value"] is None for row in existing_actions)
     valuation_incomplete = valuation_unknown_count > 0
     prev_snaps = ctx.db.list_real_equity_snapshots(limit=1) if hasattr(ctx.db, "list_real_equity_snapshots") else []
     last_valid_snapshot = prev_snaps[0] if prev_snaps else None
@@ -714,8 +722,12 @@ def build_daily_capital_plan(
         if budget_cap is not None:
             deployable_cash = round(min(deployable_cash, max(0.0, float(budget_cap))), 2)
 
-    max_single_pos_pct = float(risk_cfg.get("max_single_pos_pct", 0.20) or 0.20)
-    max_single_order_yuan = float(risk_cfg.get("max_single_order_yuan", 20000) or 20000)
+    changed = (real_acc.get("account_version") != ctx.db.get_real_account().get("account_version")
+               or risk_cfg != ctx.db.get_risk_config())
+    if changed or risk_cfg.get("emergency_stop") or total_pnl_pct <= -3:
+        deployable_cash = 0
+    max_single_pos_pct = min(float(risk_cfg.get("max_single_pos_pct", 0.20)), regime.get("single_cap", 1))
+    max_single_order_yuan = float(risk_cfg.get("max_single_order_yuan", 20000))
 
     # 从筛选结果里挑出绿灯可买候选（H04：已持亏损禁止补仓；H06/H23：拦截过期行情）
     green_cands: list[dict[str, Any]] = []
@@ -725,6 +737,8 @@ def build_daily_capital_plan(
         if it.get("hard_veto"):
             continue
         if _is_candidate_quote_blocked(it):
+            continue
+        if (it.get("quote_freshness") or it.get("market_time") or it.get("last_bar_date")) and evaluate_quote_freshness(it)["state"] != "live":
             continue
         lp_it = float(it.get("last_price") or 0.0)
         if lp_it <= 0:
@@ -754,7 +768,11 @@ def build_daily_capital_plan(
     hold_cash_reason = ""
     watch_next: list[dict[str, Any]] = []
 
-    if valuation_unknown_count > 0:
+    if changed:
+        hold_cash_reason = "账户或配置已变化，请刷新后重新核验"
+    elif risk_cfg.get("emergency_stop"):
+        hold_cash_reason = "急停中，暂停新增仓位"
+    elif valuation_unknown_count > 0:
         hold_cash_reason = (
             f"⚠️ 有 {valuation_unknown_count} 只现有持仓行情暂不可用，无法核实真实仓位与盈亏，"
             "今日暂停分配新开仓金额，请先核对持仓！"
@@ -769,7 +787,7 @@ def build_daily_capital_plan(
             f"🛡 当前总资金回撤 {total_pnl_pct:.2f}%（超 -3% 防守线），今日暂停开新仓，先控风险稳住心态。"
         )
     elif not green_cands:
-        hold_cash_reason = "✋ 今天候选池没有触发绿灯买点的稳健标的，宁可空着等机会，也绝不手痒乱买！"
+        hold_cash_reason = "暂不新增。请核对交易时段、行情时间、买入信号与已有持仓。"
     else:
         affordable_greens = [g for g in green_cands if float(g["lot_cost"]) <= deployable_cash]
         if not affordable_greens:
@@ -811,19 +829,9 @@ def build_daily_capital_plan(
                 lot_cost = float(cand["lot_cost"])
                 # H05：同步约束单票仓位上限与单笔金额上限
                 existing_mv = float((held_map.get(c_code) or {}).get("mv") or 0.0)
-                single_pos_room = (
-                    max(0.0, total_assets * max_single_pos_pct - existing_mv)
-                    if (max_single_pos_pct > 0 and total_assets > 0)
-                    else rem_budget
-                )
+                single_pos_room = max(0.0, total_assets * max_single_pos_pct - existing_mv)
                 hard_cap = min(rem_budget, single_pos_room, max_single_order_yuan)
-                if hard_cap < lot_cost:
-                    continue
-                # 若剩余有多只可选且金额够分散，单只最多用 60%（至少留 1 手给第二只）
-                cap_for_this = hard_cap * 0.6 if (len(affordable_greens) > 1 and max_picks > 1 and idx == 0 and hard_cap >= lot_cost * 2) else hard_cap
-                lots = int(cap_for_this // lot_cost)
-                if lots < 1:
-                    lots = 1
+                lots = int(hard_cap // (price * 100))
                 # H07：全程传入当前 risk_cfg 计算真实手续费
                 while lots >= 1:
                     qty = lots * 100
@@ -846,6 +854,7 @@ def build_daily_capital_plan(
                         "name": cand["name"],
                         "is_etf": etf,
                         "price": price,
+                        "quote_freshness": evaluate_quote_freshness(cand),
                         "suggested_qty": qty,
                         "lots": lots,
                         "est_cost": est_cost,
@@ -863,6 +872,8 @@ def build_daily_capital_plan(
                 if bkt:
                     used_buckets.add(bkt)
 
+    if not suggested_buys and not hold_cash_reason:
+        hold_cash_reason = "单只仓位或单笔额度不足以买入一手（含手续费）。"
     planned_spend = round(sum(float(b["est_cost"]) for b in suggested_buys), 2)
     remaining_cash_after = round(max(0.0, real_cash - planned_spend), 2)
     if remaining_cash_after <= 0:
@@ -898,12 +909,17 @@ def build_daily_capital_plan(
             "max_amount_yuan": float(b.get("est_cost") or 0.0) if not valuation_incomplete else 0.0,
             "fee_yuan": float(b.get("buy_fee") or 0.0),
             "blocked_reason": "" if not valuation_incomplete else hold_cash_reason,
-            "quote_time": str(b.get("quote_time") or ""),
-            "quote_state": str(b.get("quote_state") or "unknown"),
-            "valid_until": f"{datetime.now().strftime('%Y-%m-%d')} 15:00",
+            "account_version": real_acc.get("account_version"),
+            "budget_cap": budget_cap, "regime_cap": regime_max_pos_pct,
+            "price": b["price"], "reason_code": "", "profile": regime.get("profile", ""),
+            "quote_time": b["quote_freshness"]["quote_time"],
+            "quote_state": b["quote_freshness"]["state"],
+            "valid_until": quote_deadline(b["quote_freshness"]),
         }
 
     return {
+        "profile": regime.get("profile", ""),
+        "budget_cap": budget_cap,
         "deposited_capital": round(deposited_capital, 2),
         "real_cash": round(real_cash, 2),
         "holdings_mv": holdings_mv_out,
@@ -935,8 +951,10 @@ def screen_recommendations(
     limit: int = 12,
     max_budget: float | None = None,
     dedupe_sector: bool = True,
+    profile: str = "",
 ) -> dict[str, Any]:
     """按风格、资产类型与用户可用资金预算筛选推荐 A 股与 ETF。"""
+    batch = time.time_ns()
     st = style if style in STYLE_LABELS else "etf_rotation"
     if st == "etf_rotation":
         at = "etf"
@@ -959,6 +977,8 @@ def screen_recommendations(
         budget = max(0.0, float(max_budget or 0))
 
     regime = _detect_market_regime(ctx.db)
+    ctx.db.set_kline_cache("market_regime", regime)
+    regime = profiles.limits(regime, profile)
     candidates, news_opp = _collect_candidates(ctx, st, at, max_budget=budget)
     boost_map = news_opp.get("code_boost") or {}
     has_tushare = bool(str(ctx.db.get_datasource_config().get("tushare_token") or "").strip())
@@ -974,6 +994,17 @@ def screen_recommendations(
                 ana["name"] = c["name"]
             ts_basic = fetch_tushare_basic(ctx.db, c["code"]) if (has_tushare and not ana.get("is_etf")) else None
             scored = _score_candidate(ana, st, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
+            if profile:
+                scored["profile_check"] = profiles.evaluate(ana, profile)
+                scored["profile_history"] = profiles.history(ana, profile, risk_cfg)
+                if not scored["profile_check"]["passed"] and scored.get("action") == "BUY":
+                    scored.update(action="WAIT", badge="等待条件")
+                levels = generate_operation_plan(ana, budget, risk_cfg)
+                scored.update(stop_loss=levels["stop_loss"], target_price=levels["take_profit_1"],
+                              buy_low=levels["buy_low"], buy_high=levels["buy_high"])
+                if scored["action"] == "BUY" and not levels["buy_low"] <= scored["last_price"] <= levels["buy_high"]:
+                    scored.update(action="WAIT", badge="等待回到计划区间")
+                    scored["reasons"].insert(0, "现价不在计划区间")
             scored["pool_tags"] = c.get("tags", [])
             return c["code"], scored
         except Exception:
@@ -1046,8 +1077,8 @@ def screen_recommendations(
         qf = it.get("quote_freshness") if isinstance(it.get("quote_freshness"), dict) else {}
         opposing: list[str] = []
         matched_strats: list[str] = []
-        if act == "BUY":
-            matched_strats.append(STYLE_LABELS.get(st, st))
+        if it.get("profile_check", {}).get("passed") and not _is_candidate_quote_blocked(it):
+            matched_strats.append(it["profile_check"]["label"] + "条件符合")
         for tg in (it.get("sequoia_tags") or []):
             if tg:
                 matched_strats.append(str(tg))
@@ -1081,6 +1112,12 @@ def screen_recommendations(
         elif qf.get("state") in ("stale", "missing"):
             risk_dim = {"status": "fail", "label": "行情过期", "detail": str(qf.get("reason") or "行情失效")}
             opposing.append("行情已过期或日期错配")
+        elif qf.get("state") in ("unknown", "delayed"):
+            risk_dim = {"status": "unknown", "label": "报价待核实", "detail": qf.get("reason", "")}
+            opposing.append("时间未知或报价延迟")
+        elif bias20 is None:
+            opposing.append("缺少 20 日均线偏离数据")
+            risk_dim = {"status": "unknown", "label": "风险未知", "detail": "缺少 BIAS20"}
         elif bias20 is not None and float(bias20) > 5.0:
             risk_dim = {"status": "fail", "label": "乖离过高", "detail": f"BIAS20 +{float(bias20):.1f}%"}
             opposing.append(f"离 20 日线偏远 (+{float(bias20):.1f}%)，属追高区")
@@ -1089,12 +1126,12 @@ def screen_recommendations(
             opposing.append(f"乖离率略高 (+{float(bias20):.1f}%)")
         else:
             b_txt = f"BIAS20 {float(bias20):+.1f}%" if bias20 is not None else "风险可控"
-            risk_dim = {"status": "pass", "label": "低位无雷", "detail": f"{b_txt} · {qf.get('label', '')}"}
+            risk_dim = {"status": "pass", "label": "偏离在范围内", "detail": f"{b_txt} · {qf.get('label', '')}"}
 
         # 资金维度（1 手门槛 & ETF 免税）
-        lc_it = float(it.get("lot_cost") or calc_min_lot_cost(last_p, bool(it.get("is_etf")), risk_cfg=risk_cfg) if last_p > 0 else 0.0)
+        lc_it = float(calc_min_lot_cost(last_p, bool(it.get("is_etf")), risk_cfg=risk_cfg) if last_p > 0 else 0.0)
         it["lot_cost"] = lc_it
-        if budget > 0 and lc_it > budget:
+        if lc_it > budget:
             cap_dim = {"status": "fail", "label": "超预算", "detail": f"1手 ¥{lc_it:.0f} > 预算 ¥{budget:.0f}"}
             opposing.append(f"1 手约 ¥{lc_it:.0f} 超出预算")
         elif bool(it.get("is_etf")):
@@ -1126,6 +1163,9 @@ def screen_recommendations(
         it["opposing_reasons"] = list(dict.fromkeys(opposing))
         it["custom_rule_matches"] = custom_matches
 
+    if profile:
+        raw_items.sort(key=lambda x: (_is_candidate_quote_blocked(x), x.get("hard_veto", False), not x["profile_check"]["passed"],
+                                      x["action"] != "BUY", -x["score"], x["code"]))
     final_items, filter_meta = apply_budget_and_dedupe(
         raw_items,
         max_budget=budget,
@@ -1146,73 +1186,33 @@ def screen_recommendations(
             f"⚠️ 本轮候选池 {len(failed_codes)}/{len(candidates)} 只行情拉取失败，无法评估机会，请稍后重试！"
         )
 
-    # v2.1：持久化候选池进出池（POOL_ENTER / POOL_EXIT）与买入信号（BUY_SIGNAL）分开记录
-    pool_changes: dict[str, Any] = {"entered": [], "exited": [], "initialized": False}
-    pool_key = f"{st}:{at}"
-    if hasattr(ctx.db, "get_pool_baseline") and hasattr(ctx.db, "save_pool_baseline") and hasattr(ctx.db, "add_alert_event"):
-        try:
-            cur_pool = {
-                str(x["code"]): str(x["name"])
-                for x in final_items
-                if str(x.get("action") or "").upper() in ("BUY", "WAIT")
-                and not x.get("hard_veto")
-                and not _is_candidate_quote_blocked(x)
-            }
-            prev_pool = ctx.db.get_pool_baseline(pool_key)
-            if prev_pool is None:
-                # 首次运行建立基线，不刷屏
-                ctx.db.save_pool_baseline(pool_key, cur_pool)
-                pool_changes["initialized"] = True
-            else:
-                entered = sorted(set(cur_pool.keys()) - set(prev_pool.keys()))
-                exited = sorted(set(prev_pool.keys()) - set(cur_pool.keys()))
-                for ec in entered[:6]:
-                    item_e = next((x for x in final_items if str(x["code"]) == ec), None)
-                    ev_type = "BUY_SIGNAL" if (item_e and str(item_e.get("action")).upper() == "BUY") else "POOL_ENTER"
-                    ctx.db.add_alert_event(
-                        event_type=ev_type,
-                        source_kind="screener",
-                        code=ec,
-                        name=cur_pool[ec],
-                        rule_name=STYLE_LABELS.get(st, st),
-                        severity="info",
-                        state="triggered",
-                        price=float(item_e.get("last_price") or 0.0) if item_e else None,
-                        ref_price=float(item_e.get("stop_loss") or 0.0) if item_e else None,
-                        quote_time=str((item_e or {}).get("quote_freshness", {}).get("quote_time") or (item_e or {}).get("last_bar_date") or ""),
-                        title=("🟢 满足买点规则（待预算核对）" if ev_type == "BUY_SIGNAL" else "👀 新进入观察名单"),
-                        detail=(f"策略「{STYLE_LABELS.get(st, st)}」下新出现" + ("并满足买入信号" if ev_type == "BUY_SIGNAL" else "，尚无买点")),
-                    )
-                    pool_changes["entered"].append({"code": ec, "name": cur_pool[ec]})
-                for xc in exited[:6]:
-                    ctx.db.add_alert_event(
-                        event_type="POOL_EXIT",
-                        source_kind="screener",
-                        code=xc,
-                        name=prev_pool[xc],
-                        rule_name=STYLE_LABELS.get(st, st),
-                        severity="info",
-                        state="triggered",
-                        title="↩ 已移出观察名单",
-                        detail=f"策略「{STYLE_LABELS.get(st, st)}」下排名或条件变化，已离开候选池（已有持仓仍受保护）",
-                    )
-                    pool_changes["exited"].append({"code": xc, "name": prev_pool[xc]})
-                ctx.db.save_pool_baseline(pool_key, cur_pool)
-        except Exception:
-            pass
+    pool_key = f"{st}:{at}" + (f":{profile}:v1" if profile else "")
+    label = STYLE_LABELS[st] + (" · " + regime["profile_label"] if profile else "")
+    pool_changes = record_pool(ctx.db, pool_key, label, raw_items, batch)
+    allocations = {b["code"]: b["decision_contract"] for b in capital_plan.get("suggested_buys", [])}
+    for it in final_items:
+        it["decision_contract"] = allocations.get(it["code"], {
+            "allow_new_buy": False, "allowed_qty": 0, "allowed_direction": "WAIT",
+            "blocked_reason": capital_plan.get("hold_cash_reason") or "未获资金分配",
+        })
 
+    if profile:
+        final_items.sort(key=lambda x: x["code"] not in allocations)
     vetoed_count = sum(1 for x in raw_items if x.get("hard_veto"))
     sources_used = sorted({str((x.get("quote_freshness") or {}).get("source") or x.get("source") or "") for x in raw_items if (x.get("quote_freshness") or {}).get("source") or x.get("source")})
     eff_dates = sorted({str((x.get("quote_freshness") or {}).get("price_date") or x.get("last_bar_date") or "") for x in raw_items if (x.get("quote_freshness") or {}).get("price_date") or x.get("last_bar_date")})
-    eff_date = eff_dates[-1] if eff_dates else ""
+    eff_date = ", ".join(eff_dates)
     pool_label = f"{STYLE_LABELS[st]}池"
-    cov_status = "unavailable" if (len(candidates) > 0 and len(raw_items) == 0) else ("degraded" if (len(failed_codes) > 0 or stale_count > 0) else "ready")
+    cov_status = "unavailable" if not raw_items else ("degraded" if (failed_codes or stale_count or len(eff_dates) > 1) else "ready")
     banner_text = (
         f"当前覆盖{pool_label}：成功 {len(raw_items)}/{len(candidates)}，失败 {len(failed_codes)}，过期 {stale_count}，硬排雷 {vetoed_count}"
         + (f"｜数据日 {eff_date}" if eff_date else "")
     )
     coverage_summary = {
-        "pool_label": pool_label,
+        "pool_label": pool_label, "batch": str(batch),
+        "date_counts": dict(Counter(x.get("last_bar_date") or "未知" for x in raw_items)),
+        "valid_count": len(raw_items) - stale_count,
+        "outcome": "empty" if not candidates else "failed" if not raw_items else "filtered" if not final_items else "scanned",
         "status": cov_status,
         "requested_count": len(candidates),
         "success_count": len(raw_items),
@@ -1223,7 +1223,7 @@ def screen_recommendations(
         "failed_codes": failed_codes[:20],
         "sources": sources_used,
         "effective_date": eff_date,
-        "banner_text": banner_text,
+        "banner_text": banner_text if candidates else "候选来源为空，未建立基线",
     }
     record_data_capability(
         "daily_kline",
@@ -1235,14 +1235,28 @@ def screen_recommendations(
         detail=banner_text,
     )
 
+    snapshot_id = str(batch)
+    snapshot = {
+        "id": snapshot_id, "items": final_items, "budget": budget, "regime": regime,
+        "risk_flags": {x["code"]: x.get("veto_reasons") for x in raw_items if x.get("hard_veto")},
+    }
+    if profile:
+        cache_key = "manual_screen:" + pool_key
+        with ctx.db.transaction(immediate=True):
+            previous = ctx.db.get_kline_cache(cache_key)
+            if not previous or int(previous[0].get("id", 0)) < batch:
+                ctx.db.set_kline_cache(cache_key, snapshot)
     # H42：手动选股同样更新参考卡共享缓存（消费者读取时仍逐条校验行情有效性与实时现金）
     if st in ("etf_rotation", "ashare_steady"):
         ctx.db.set_kline_cache(
             "ths_cards:screener_candidates:v2",
-            {"strategy": st, "items": final_items, "capital_plan": capital_plan},
+            {"strategy": st, "items": final_items, "capital_plan": capital_plan, "regime": regime, "budget": budget},
         )
 
     return {
+        "snapshot_id": snapshot_id, "profile": profile,
+        "matched_count": sum(it.get("profile_check", {}).get("passed", False) and not it.get("hard_veto") and it["action"] not in ("FORBID", "SELL")
+                             and not _is_candidate_quote_blocked(it) for it in final_items),
         "style": st,
         "style_label": STYLE_LABELS[st],
         "asset_type": at,
@@ -1262,11 +1276,7 @@ def screen_recommendations(
         "hot_news_sectors": (news_opp.get("sectors") or [])[:5],
         "items": final_items,
         "capital_plan": capital_plan,
-        "source_label": (
-            "东方财富实时日K/7×24快讯 + Tushare Pro 基本面 + 质量动量/硬排雷引擎"
-            if has_tushare
-            else "东方财富实时日K/热门榜/7×24快讯 + 质量动量/硬排雷引擎（可配 Tushare 增强估值排雷）"
-        ),
+        "source_label": "、".join(sources_used) or "未取得行情",
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -1405,7 +1415,7 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
             "sample_count": len(series_map),
             "trade_count": 0,
             "win_count": 0,
-            "win_rate": 0.0,
+            "win_rate": None,
             "avg_return_pct": 0.0,
             "total_return_pct": 0.0,
             "max_drawdown_pct": 0.0,
@@ -1514,7 +1524,7 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
 
     total = len(trades)
     wins = sum(1 for t in trades if t["net_return_pct"] > 0)
-    win_rate = round(wins / total * 100.0, 1) if total else 0.0
+    win_rate = round(wins / total * 100.0, 1) if total else None
     avg_ret = round(sum(t["net_return_pct"] for t in trades) / total, 2) if total else 0.0
     total_ret = round((equity - 1.0) * 100.0, 2)
 
@@ -1578,7 +1588,7 @@ def run_historical_backtest(
     all_trades.sort(key=lambda t: t["exit_date"])
     total = len(all_trades)
     wins = sum(1 for t in all_trades if t["net_return_pct"] > 0)
-    win_rate = round(wins / total * 100.0, 1) if total else 0.0
+    win_rate = round(wins / total * 100.0, 1) if total else None
     avg_ret = round(sum(t["net_return_pct"] for t in all_trades) / total, 2) if total else 0.0
 
     equity = 1.0
@@ -1629,7 +1639,7 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
             "summary": {
                 "total": 0,
                 "win_count": 0,
-                "win_rate": 0.0,
+                "win_rate": None,
                 "avg_net_return_pct": 0.0,
                 "avg_excess_pct": 0.0,
                 "by_source": {},
@@ -1751,7 +1761,7 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
             "unvalued_count": unvalued_count,
             "excess_count": excess_count,
             "win_count": wins,
-            "win_rate": round(wins / valued_count * 100.0, 1) if valued_count > 0 else 0.0,
+            "win_rate": round(wins / valued_count * 100.0, 1) if valued_count > 0 else None,
             "avg_net_return_pct": round(total_ret / valued_count, 2) if valued_count > 0 else None,
             "avg_excess_pct": round(total_excess / excess_count, 2) if excess_count > 0 else None,
             "by_source": src_stats,

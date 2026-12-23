@@ -23,7 +23,7 @@ from .datasources import send_webhook_notification
 from .db import today_str
 from .market import evaluate_quote_freshness, is_executable_quote, is_stale_quote
 from .reconcile import reconcile_paper_account
-from .recommender import screen_recommendations
+from .recommender import screen_recommendations, build_daily_capital_plan
 
 
 def _fmt_price(val: float, is_etf: bool) -> str:
@@ -1549,7 +1549,7 @@ class AutoTradeEngine:
         }
 
 
-def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> list[dict[str, Any]]:
+def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True, screen=None) -> list[dict[str, Any]]:
     """生成「同花顺 App 云条件单参数参考卡」（参数已生成，需在手机客户端设置并核对生效状态）。
 
     refresh_screener=False 时（如 get_status 轮询）绝不重复触发 screen_recommendations，仅复用已有买入卡缓存（F23）。
@@ -1564,6 +1564,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
 
     # 1. 为真实持仓生成「止盈止损 + 回落卖出」参考参数卡
     for h in ctx.db.list_holdings(status="open"):
+        if h.get("account_type", "real") != "real":
+            continue
         code = normalize_code(h["code"])
         is_etf = bool(h.get("is_etf"))
         qty = int(h.get("qty") or 0)
@@ -1575,12 +1577,14 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         sl = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
         tp = round(avg_cost * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
         be_trigger = round(avg_cost * 1.012, prec)
-        last_price = avg_cost
         try:
             ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
             last_price = float(ana["decision"]["last_price"])
+            qf = evaluate_quote_freshness(ana)
         except Exception:
-            pass
+            continue
+        if last_price <= 0 or (screen is not None and qf["state"] != "live"):
+            continue
         buy_fee = calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=cfg)
         sell_fee = calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg)
         rt_fee = round(buy_fee + sell_fee, 2)
@@ -1598,6 +1602,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         )
         cards.append(
             {
+                "quote_freshness": qf,
                 "id": f"hold-tp-sl-{h['id']}",
                 "kind": "STOP_PROFIT",
                 "badge": "🛡 持仓止盈止损",
@@ -1629,6 +1634,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         )
         cards.append(
             {
+                "quote_freshness": qf,
                 "id": f"hold-trail-{h['id']}",
                 "kind": "TRAIL_PROFIT",
                 "badge": "📈 持仓回落止盈",
@@ -1659,7 +1665,10 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
 
     cand_items: list[dict[str, Any]] | None = None
     cap_plan_meta: dict[str, Any] | None = None
-    if not refresh_screener:
+    if screen is not None:
+        cand_items = screen.get("items") or []
+        cap_plan_meta = screen.get("capital_plan") or {}
+    elif not refresh_screener:
         cached_cands = ctx.db.get_kline_cache(_THS_CANDIDATES_CACHE_KEY)
         if (
             cached_cands
@@ -1672,6 +1681,11 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             cp_raw = cached_cands[0].get("capital_plan")
             if isinstance(cp_raw, dict):
                 cap_plan_meta = cp_raw
+                if cp_raw.get("suggested_buys"):
+                    cache = cached_cands[0]
+                    cap_plan_meta = build_daily_capital_plan(
+                        ctx, cand_items, cache.get("regime") or {"max_pos_pct": 20},
+                        budget_cap=min(float(cfg.get("usable_budget") or 0), float(cache.get("budget", budget))))
         else:
             return cards
     else:
@@ -1689,7 +1703,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                 cap_plan_meta = cp_raw
             ctx.db.set_kline_cache(
                 _THS_CANDIDATES_CACHE_KEY,
-                {"strategy": strategy, "items": cand_items, "capital_plan": cap_plan_meta},
+                {"strategy": strategy, "items": cand_items, "capital_plan": cap_plan_meta,
+                 "regime": scr.get("market_regime"), "budget": budget},
             )
         except Exception as exc:
             cards.append(
@@ -1720,7 +1735,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         if dep_cap > 0 and not open_real_list and ((budget - dep_cap) / dep_cap * 100.0 <= -3.0):
             pause_buy = True
 
-    if budget > 0 and not pause_buy and cand_items:
+    allocations = {b["code"]: b for b in (cap_plan_meta or {}).get("suggested_buys", [])}
+    if budget > 0 and not pause_buy and cand_items and not cfg.get("emergency_stop"):
         for it in cand_items:
             if it.get("action") != "BUY" or bool(it.get("hard_veto")):
                 continue
@@ -1735,31 +1751,28 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             last_p = float(it.get("last_price") or 0.0)
             if last_p <= 0:
                 continue
-            buy_p = round(last_p * 0.995, prec)
-            sl = float(it.get("stop_loss") or round(buy_p * (1.0 - default_sl_pct), prec))
-            tp = round(buy_p * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
-            fee_one = calc_fee(buy_p * 100.0, "BUY", is_etf, risk_cfg=cfg)
-            lot_cost = buy_p * 100.0 + fee_one
-            if lot_cost > budget:
+            b = allocations.get(code) or {}
+            dc = b.get("decision_contract") or {}
+            qf_it = evaluate_quote_freshness(it)
+            if not (dc.get("allow_new_buy") and dc.get("quote_state") == qf_it["state"] == "live"
+                    and b.get("price") == last_p and 0 < b.get("est_cost", 0) <= budget):
+                # 旧缓存仅保留候选标识，不能提供数量或可复制参数。
+                if cap_plan_meta is None and calc_fee(last_p*100, "BUY", is_etf, cfg) + last_p*100 <= budget:
+                    cards.append({"id": f"buy-pick-{code}", "kind": "BUY_LIMIT", "code": code,
+                                  "qty": 0, "copy_text": "", "decision_contract": {"allow_new_buy": False}})
                 continue
-            lots = max(1, int(min(budget * 0.4, budget) // lot_cost))
-            qty = lots * 100
-            rt_fee = round(
-                calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg)
-                + calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg),
-                2,
-            )
-            rt_pct = round(rt_fee / (qty * buy_p) * 100.0, 3)
+            buy_p = b["price"]
+            qty = b["suggested_qty"]
+            sl, tp = b["stop_loss"], b["target_price"]
+            rt_fee, rt_pct = b["roundtrip_fee"], b["roundtrip_fee_pct"]
             copy_buy = (
-                f"【同花顺·股价条件买入参考参数】{preset['label']}\n"
+                f"【同花顺·股价条件参考】{preset['label']}\n"
                 f"证券：{it['name']} ({code})\n"
-                f"买入数量：{qty} 股/份（约 ¥{qty * buy_p:.2f}）\n"
-                f"触发买入价：≤ ¥{_fmt_price(buy_p, is_etf)}（现价回踩 0.5% 低吸，不追高）\n"
-                f"买后立刻设止损：¥{_fmt_price(sl, is_etf)} | 小目标：¥{_fmt_price(tp, is_etf)}\n"
-                f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）\n"
-                f"提醒：需在同花顺 App 手动设置并核对生效状态"
+                f"价格上限：¥{_fmt_price(buy_p, is_etf)}，数量上限：{qty} 股/份\n"
+                f"预计支出：¥{b['est_cost']:.2f}（含买入费用 ¥{b['buy_fee']:.2f}）\n"
+                f"止损参考：¥{_fmt_price(sl, is_etf)}，目标参考：¥{_fmt_price(tp, is_etf)}\n"
+                f"核验有效至 {dc['valid_until']}，价格或账户变化后请重新核对。"
             )
-            qf_it = it.get("quote_freshness") if isinstance(it.get("quote_freshness"), dict) else evaluate_quote_freshness(it)
             cards.append(
                 {
                     "id": f"buy-pick-{code}",
@@ -1777,19 +1790,9 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                     "roundtrip_fee": rt_fee,
                     "roundtrip_fee_pct": rt_pct,
                     "quote_freshness": qf_it,
-                    "decision_contract": {
-                        "allow_new_buy": True,
-                        "allowed_direction": "BUY",
-                        "allowed_qty": qty,
-                        "max_amount_yuan": round(qty * buy_p + calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
-                        "fee_yuan": round(calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
-                        "blocked_reason": "",
-                        "quote_time": str(qf_it.get("quote_time") or qf_it.get("price_date") or ""),
-                        "quote_state": str(qf_it.get("state") or "unknown"),
-                        "valid_until": f"{now_cn().strftime('%Y-%m-%d')} 15:00",
-                    },
+                    "decision_contract": dc,
                     "ths_path": "同花顺 → 交易 → 条件单 → 股价条件（买入）",
-                    "summary": f"参数已生成（未自动挂单）：回踩 ¥{_fmt_price(buy_p, is_etf)} 低吸 {qty} 股，请核对后在 App 设置。",
+                    "summary": "仅供核对，未挂单。往返费用按同价估算。",
                     "copy_text": copy_buy,
                 }
             )

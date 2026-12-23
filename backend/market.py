@@ -4,12 +4,13 @@ from __future__ import annotations
 """A 股（含场内 ETF）公开行情采集与搜索模块：东财为主源、腾讯为备源，带 SQLite 缓存。"""
 
 import json
+import math
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from .calendar_cn import is_trading_day as is_cn_trading_day, now_cn
@@ -703,13 +704,14 @@ def record_data_capability(
             "purpose": key,
             "status": st,
             "status_label": _CAP_STATUS_LABELS[st],
-            "source": source or str(prev.get("source") or ""),
-            "adjust": adjust or str(prev.get("adjust") or ""),
-            "effective_date": effective_date or str(prev.get("effective_date") or ""),
+            "source": source,
+            "adjust": adjust,
+            "effective_date": effective_date,
             "ok_count": int(ok_count),
             "fail_count": int(fail_count),
-            "total_ok": int(prev.get("total_ok") or 0) + (1 if st in ("ready", "degraded") and ok_count >= 0 and fail_count == 0 else (ok_count if ok_count > 0 else 0)),
-            "total_fail": int(prev.get("total_fail") or 0) + (1 if st == "unavailable" and fail_count == 0 else max(0, int(fail_count))),
+            "total_ok": int(prev.get("total_ok") or 0) + int(ok_count > 0),
+            "total_fail": int(prev.get("total_fail") or 0) + int(fail_count > 0 or st == "unavailable"),
+            "last_success_at": ts if ok_count > 0 else prev.get("last_success_at", ""),
             "updated_at": ts,
             "detail": str(detail or ""),
         }
@@ -734,24 +736,26 @@ def get_data_capability_matrix(db: Database | None = None) -> list[dict[str, Any
         detail = str(rec.get("detail") or default_desc)
         source = str(rec.get("source") or "")
         adjust = str(rec.get("adjust") or "")
+        if rec.get("updated_at") and (now_cn().replace(tzinfo=None) - datetime.fromisoformat(rec["updated_at"])).total_seconds() > 1800:
+            status, detail = "idle", "观测已过期，请重新验证"
         if purpose == "tushare":
             has_key = bool(str(ds_cfg.get("tushare_token") or "").strip())
             if not has_key:
                 status = "unconfigured"
                 detail = "未填写 Tushare Token（免费源可正常运行）"
             elif status == "idle":
-                status = "ready"
+                status = "idle"
                 source = source or "tushare"
-                detail = "已配置 Token，按需作为财务估值与备用日线源"
+                detail = "已配置，尚未验证 Token"
         elif purpose == "tavily":
             has_key = bool(str(ds_cfg.get("tavily_api_key") or "").strip())
             if not has_key:
                 status = "unconfigured"
                 detail = "未填写 Tavily Key（可仍使用免费快讯与东财源）"
             elif status == "idle":
-                status = "ready"
+                status = "idle"
                 source = source or "tavily"
-                detail = "已配置 API Key，支持自动检索 X 与微博观点"
+                detail = "已配置，尚未验证 API Key"
         elif purpose == "calendar" and status == "idle":
             status = "ready"
             source = source or "cn_calendar_builtin"
@@ -792,7 +796,7 @@ def _extract_price_value(obj: dict[str, Any]) -> float | None:
         if cand not in (None, "", "-"):
             try:
                 val = float(cand)
-                if val > 0:
+                if math.isfinite(val) and val > 0:
                     return val
             except Exception:
                 pass
@@ -802,7 +806,7 @@ def _extract_price_value(obj: dict[str, Any]) -> float | None:
         if last_b.get("close") not in (None, "", "-"):
             try:
                 val = float(last_b["close"])
-                if val > 0:
+                if math.isfinite(val) and val > 0:
                     return val
             except Exception:
                 pass
@@ -864,6 +868,7 @@ def evaluate_quote_freshness(
     ) -> dict[str, Any]:
         return {
             "state": state,
+            "checked_at": fetched_at_default,
             "label": label,
             "badge_class": badge_class,
             "price_date": price_date,
@@ -1007,7 +1012,7 @@ def evaluate_quote_freshness(
                 source=source,
                 adjust=adjust,
             )
-        if qt_dt > cur_dt + timedelta(minutes=5):
+        if qt_dt > cur_dt:
             return _pack(
                 "stale",
                 "时钟异常",
@@ -1372,6 +1377,14 @@ def search_symbols(query: str, count: int = 10) -> list[dict[str, Any]]:
     return results
 
 
+def quote_deadline(qf):
+    if qf.get("state") != "live":
+        return ""
+    stamp = datetime.fromisoformat(qf["quote_time"])
+    end = stamp.replace(hour=11 if stamp.hour < 12 else 15, minute=30 if stamp.hour < 12 else 0, second=0)
+    return min(end, stamp + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[str, Any]]:
     """批量拉取东财实时快照（现价、涨跌幅、成交额、涨跌家数等）。"""
     clean = [s for s in secids if s]
@@ -1381,7 +1394,7 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
     url = (
         "https://push2.eastmoney.com/api/qt/ulist.np/get"
         f"?fltt=2&secids={urllib.parse.quote(joined)}"
-        "&fields=f2,f3,f4,f6,f8,f12,f14,f104,f105,f106"
+        "&fields=f2,f3,f4,f6,f8,f12,f14,f104,f105,f106,f124"
     )
     try:
         payload = _http_get_json(url, timeout=timeout)
@@ -1394,7 +1407,13 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
         code = str(row.get("f12") or "").strip()
         if not code:
             continue
+        try:
+            stamp = datetime.fromtimestamp(int(row["f124"]), timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            stamp = ""
         out[code] = {
+            "source": "eastmoney", "market_time": stamp, "price_date": stamp[:10],
+            "adjust": "none", "fetched_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             "code": code,
             "name": str(row.get("f14") or code),
             "price": float(row["f2"]) if row.get("f2") not in (None, "-") else None,
@@ -1406,15 +1425,13 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
             "down_count": int(row["f105"]) if row.get("f105") not in (None, "-") else 0,
             "flat_count": int(row["f106"]) if row.get("f106") not in (None, "-") else 0,
         }
+    valid = [q for q in out.values() if q["price"] and q["price"] > 0 and q["market_time"]]
+    dates = sorted({q["price_date"] for q in valid})
     record_data_capability(
-        "realtime_quote",
-        status="ready" if out else "degraded",
-        source="eastmoney",
-        adjust="qfq",
-        effective_date=now_cn().strftime("%Y-%m-%d"),
-        ok_count=len(out),
-        fail_count=max(0, len(clean) - len(out)),
-        detail=f"批量快照返回 {len(out)}/{len(clean)} 只",
+        "realtime_quote", status="ready" if len(valid) == len(clean) and len(dates) == 1 else "degraded" if valid else "unavailable",
+        source="eastmoney", adjust="none", effective_date=", ".join(dates),
+        ok_count=len(valid), fail_count=max(0, len(clean)-len(valid)),
+        detail=f"含价格和源时间 {len(valid)}/{len(clean)} 只",
     )
     return out
 

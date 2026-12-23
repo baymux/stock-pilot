@@ -1213,8 +1213,8 @@ def generate_operation_plan(
         )
     else:
         affordable_lots = 0
-        suggested_qty = 100
-        budget_warning = ""
+        suggested_qty = 0
+        budget_warning = "当前预算为零"
 
     # H30 / H31 / H32：统一生成 allow_new_buy 与 buy_blocked_reason，严禁禁止/卖出/超预算/过期时给出买入数量与文案
     allow_new_buy = True
@@ -1235,7 +1235,11 @@ def generate_operation_plan(
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = "现价异常或缺失，暂不可生成买入数量。"
-    elif budget > 0 and affordable_lots < 1:
+    elif dec["action"] != "BUY" or ana.get("hard_veto"):
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "等待买点确认"
+    elif affordable_lots < 1:
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = budget_warning
@@ -1262,7 +1266,7 @@ def generate_operation_plan(
 
     checklist = [
         f"确认 1 手约 ¥{lot_cost:.0f} 在我的预算范围内（{('可买' if not budget_warning else '超预算！')}）",
-        f"买入前先接受最坏亏损：跌破 ¥{_p(stop_loss)}（约 -{(close - stop_loss) / close * 100:.1f}%）无条件离场",
+        f"买入前先接受最坏亏损：跌破 ¥{_p(stop_loss)}（约 -{(close - stop_loss) / max(close, 1e-9) * 100:.1f}%）无条件离场",
         f"浮盈到 ¥{_p(breakeven_trigger)} 以上立刻把止损抬到成本价，到 ¥{_p(take_profit_1)} 可落袋一半",
     ]
 

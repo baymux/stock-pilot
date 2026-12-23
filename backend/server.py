@@ -4,6 +4,8 @@ from __future__ import annotations
 """Stock Pilot HTTP 服务（纯 Python 标准库，仅监听 127.0.0.1 回环地址）。"""
 
 import json
+import uuid
+import time
 import mimetypes
 import re
 import traceback
@@ -13,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .autotrade import AutoTradeEngine
+from .autotrade import AutoTradeEngine, build_ths_condition_cards
 from .backtest import (
     run_portfolio_backtest_for_ctx,
     run_small_capital_experiments_for_ctx,
@@ -67,6 +69,7 @@ from .llm import (
 from .market import (
     evaluate_quote_freshness,
     fetch_batch_quotes,
+    fetch_tencent_batch_quotes,
     fetch_intraday,
     fetch_klines,
     fetch_suspension_list,
@@ -76,6 +79,7 @@ from .market import (
     search_symbols,
 )
 from .monitor import HoldingMonitor
+from .plans import budget_limit, review_plan
 from .news_review import (
     build_post_close_review,
     deep_scan_news_opportunities,
@@ -152,6 +156,7 @@ class AppContext:
             "period": market_data["period"],
             "source": market_data["source"],
             "last_bar_date": last_bar_date,
+            "adjust": market_data.get("adjust", "unknown"),
             "market_time": str(market_data.get("market_time") or ""),
             "is_stale": bool(market_data.get("is_stale", False)),
             "quote_quality": str(market_data.get("quote_quality") or ("stale" if is_stale_quote(market_data) else "fresh")),
@@ -289,6 +294,25 @@ class AppContext:
         }
 
 
+def plan_regime(db):
+    cached = db.get_kline_cache("market_regime")
+    if cached and time.time() - cached[1] < 300:
+        return cached[0]
+    return _detect_market_regime(db) if db.get_kline_cache("510300:1d:120") else {"max_pos_pct": 20, "mode": "defense"}
+
+
+def review_saved(ctx, plans):
+    if not plans:
+        return []
+    from .config import secid_of
+    try:
+        quotes = fetch_batch_quotes(list({secid_of(p["code"]) for p in plans}), timeout=6)
+    except Exception:
+        quotes = {}
+    regime = plan_regime(ctx.db) if quotes else None
+    return [review_plan(ctx, p["code"], regime, saved=p, quote=quotes.get(p["code"])) for p in plans]
+
+
 def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -296,6 +320,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             return
 
         def _send_json(self, payload: Any, status: int = 200) -> None:
+            # 只返回配置状态，浏览器无需接触已存桥接凭据。
+            if isinstance(payload, dict):
+                for root in (payload, payload.get("data")):
+                    if isinstance(root, dict) and isinstance(root.get("risk_config"), dict):
+                        cfg = root["risk_config"]
+                        root["risk_config"] = {k: v for k, v in cfg.items() if k != "qmt_bridge_token"}
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -334,7 +364,28 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "2.1.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "2.1.1"})
+                    return
+
+                if path == "/api/desk":
+                    cfg = ctx.db.get_risk_config()
+                    holdings = [h for h in ctx.db.list_holdings(status="open") if h["account_type"] == "real"]
+                    self._send_json({"ok": True, "calendar": get_trading_phase(), "watch": ctx.db.list_watchlist(),
+                                     "account": ctx.db.get_real_account(), "holdings": holdings,
+                                     "alerts": ctx.db.list_alert_events(limit=4),
+                                     "risk_config": {k: cfg.get(k) for k in ("usable_budget", "emergency_stop", "max_single_pos_pct")}})
+                    return
+
+                if path == "/api/desk/quotes":
+                    codes = [w["code"] for w in ctx.db.list_watchlist()]
+                    codes.extend(h["code"] for h in ctx.db.list_holdings(status="open"))
+                    try:
+                        quotes = fetch_tencent_batch_quotes(codes, timeout=5)
+                    except (OSError, ValueError, RuntimeError):
+                        quotes = {}
+                    for q in quotes.values():
+                        q["freshness"] = evaluate_quote_freshness(q)
+                    self._send_json({"ok": True, "quotes": quotes})
                     return
 
                 if path == "/api/system/capabilities":
@@ -352,7 +403,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             "items": ctx.db.list_alert_events(
                                 event_type=ev_type,
                                 source_kind=src_kind,
-                                code=code_f,
+                                code=code_f, rule_name=qs.get("strategy", [""])[0], day=qs.get("day", [""])[0],
+                                delivery=qs.get("delivery", [""])[0], before=qs.get("before", [None])[0],
                                 limit=lim,
                             ),
                         }
@@ -382,7 +434,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/market/snapshot":
                     scope = str(qs.get("scope", ["ashare"])[0])
                     b_raw = qs.get("budget", [None])[0]
-                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    max_budget = budget_limit(b_raw if b_raw is not None else ctx.db.get_risk_config()["usable_budget"])
                     force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
                     lim = max(1, min(100, int(qs.get("limit", [30])[0])))
                     self._send_json(
@@ -457,7 +509,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/news/deep-scan":
                     b_raw = qs.get("budget", [None])[0]
-                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    max_budget = budget_limit(b_raw if b_raw is not None else ctx.db.get_risk_config()["usable_budget"])
                     data = deep_scan_news_opportunities(ctx, max_budget=max_budget)
                     self._send_json({"ok": True, "data": data})
                     return
@@ -538,13 +590,19 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "data": data})
                     return
 
-                if path == "/api/recommend/screen":
+                if path in ("/api/recommend/screen", "/api/capital-plan"):
                     style = qs.get("style", ["etf_rotation"])[0]
                     asset_type = qs.get("asset_type", ["all"])[0]
                     b_raw = qs.get("budget", [None])[0]
-                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
-                    data = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget)
-                    self._send_json({"ok": True, "data": data})
+                    limit = budget_limit(ctx.db.get_risk_config()["usable_budget"])
+                    max_budget = min(limit, budget_limit(b_raw)) if b_raw is not None else limit
+                    data = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget, profile=qs.get("profile", [""])[0])
+                    if path == "/api/capital-plan":
+                        self._send_json({"ok": True, "capital_plan": data["capital_plan"],
+                                         "market_regime": data["market_regime"],
+                                         "ths_cards": build_ths_condition_cards(ctx, screen=data)})
+                    else:
+                        self._send_json({"ok": True, "data": data})
                     return
 
                 if path == "/api/recommend/backtest":
@@ -575,51 +633,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/plans":
                     status_f = qs.get("status", [None])[0]
                     plans = ctx.db.list_operation_plans(status=status_f or None, limit=50)
-                    # 附带实时触发状态与统一决策合同（重新加载的计划同样受守卫约束：H30-H32）
-                    if plans:
-                        secids = []
-                        for p in plans:
-                            c = normalize_code(p["code"])
-                            sid = f"{'1' if c.startswith(('5', '6', '9')) else '0'}.{c}"
-                            if sid not in secids:
-                                secids.append(sid)
-                        qmap = {}
-                        try:
-                            qmap = fetch_batch_quotes(secids, timeout=6)
-                        except Exception:
-                            pass
-                        for p in plans:
-                            q_live = qmap.get(p["code"]) or {}
-                            cur_p = float(q_live.get("price") or p.get("current_price") or 0.0)
-                            p["live_price"] = round(cur_p, 3 if p["is_etf"] else 2)
-                            if q_live.get("price"):
-                                p["quote_freshness"] = evaluate_quote_freshness(
-                                    {
-                                        "price": cur_p,
-                                        "source": "eastmoney",
-                                        "price_date": today_str(),
-                                        "market_time": str(q_live.get("market_time") or ""),
-                                    }
-                                )
-                            p["live_status"] = evaluate_plan_live_status(p, cur_p)
-                            allow_b = bool(p.get("allow_new_buy", True)) and str(p.get("daily_action") or "").upper() not in ("FORBID", "SELL")
-                            qty_b = int(p.get("suggested_qty") or 0) if allow_b else 0
-                            qf_p = p.get("quote_freshness") if isinstance(p.get("quote_freshness"), dict) else {}
-                            if qf_p.get("state") in ("stale", "missing"):
-                                allow_b = False
-                                qty_b = 0
-                            p["decision_contract"] = {
-                                "allow_new_buy": allow_b,
-                                "allowed_direction": "BUY" if allow_b else (str(p.get("daily_action") or "").upper() if str(p.get("daily_action") or "").upper() in ("SELL", "FORBID") else "WAIT"),
-                                "allowed_qty": qty_b,
-                                "max_amount_yuan": round(float(p.get("budget_yuan") or 0.0), 2) if allow_b else 0.0,
-                                "fee_yuan": 0.0,
-                                "blocked_reason": str(p.get("buy_blocked_reason") or (qf_p.get("reason") if not allow_b else "")),
-                                "quote_time": str(qf_p.get("quote_time") or qf_p.get("price_date") or p.get("plan_date") or ""),
-                                "quote_state": str(qf_p.get("state") or "unknown"),
-                                "valid_until": f"{p.get('plan_date') or today_str()} 15:00",
-                            }
-                    self._send_json({"ok": True, "items": plans})
+                    self._send_json({"ok": True, "items": review_saved(ctx, plans)})
                     return
 
                 if path == "/api/llm/config":
@@ -629,12 +643,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/llm/picks/history":
                     items = evaluate_ai_pick_history(ctx, limit=30)
                     self._send_json({"ok": True, "items": items})
-                    return
-
-                if path == "/api/capital-plan":
-                    style = qs.get("style", ["etf_rotation"])[0]
-                    scr = screen_recommendations(ctx, style=style, asset_type="all", limit=12)
-                    self._send_json({"ok": True, "capital_plan": scr.get("capital_plan"), "market_regime": scr.get("market_regime")})
                     return
 
                 if path == "/api/decision-tree":
@@ -697,7 +705,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
                             h_qf = ana.get("quote_freshness") if isinstance(ana.get("quote_freshness"), dict) else evaluate_quote_freshness(ana)
-                            if is_stale_quote(ana):
+                            if is_stale_quote(ana) or h_qf.get("state") not in ("live", "closed"):
                                 raise RuntimeError("行情为旧缓存/过期数据")
                             # H03：严格使用实盘真实可用现金（绝不用配置预算 max 覆盖 0 现金）
                             coach = evaluate_holding_coach(h, ana, usable_budget=real_cash, risk_cfg=risk_cfg, budget_known=True)
@@ -841,7 +849,13 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     code = m.group(1)
                     period = qs.get("period", ["1d"])[0]
                     refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
-                    data = ctx.analyze_symbol(code, period=period, force_refresh=refresh)
+                    try:
+                        data = ctx.analyze_symbol(code, period=period, force_refresh=refresh)
+                    except (TimeoutError, ConnectionError, OSError, RuntimeError) as err:
+                        self._send_json({"ok": False, "error": f"行情暂不可用，请重试。{err}"}, status=503)
+                        return
+                    if data.get("active_plan"):
+                        data["active_plan"] = review_saved(ctx, [data["active_plan"]])[0]
                     self._send_json({"ok": True, "data": data})
                     return
 
@@ -863,6 +877,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_file(target)
                     return
                 self._send_json({"ok": False, "error": "Forbidden"}, status=403)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
@@ -879,7 +895,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/review/diary":
-                    from .db import today_str
                     rdate = str(body.get("review_date") or today_str()).strip()
                     saved = ctx.db.save_daily_review(
                         rdate,
@@ -949,42 +964,18 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
-                if path == "/api/plans/generate":
+                if path in ("/api/plans/generate", "/api/plans"):
                     code = normalize_code(body.get("code", ""))
                     if len(code) != 6 or not code.isdigit():
                         self._send_json({"ok": False, "error": "无效的 6 位股票/ETF 代码"}, status=400)
                         return
-                    ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
-                    if not ana.get("name") or ana["name"] == code:
-                        from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, LOW_PRICE_BLUECHIP_POOL
-                        wl_it = ctx.db.get_watchlist_item(code)
-                        known = {x["code"]: x["name"] for x in (*CORE_ETF_POOL, *LOW_PRICE_BLUECHIP_POOL, *DEFAULT_WATCHLIST)}
-                        ana["name"] = (wl_it["name"] if (wl_it and wl_it["name"] != code) else None) or known.get(code) or str(body.get("name") or code)
-                    risk_cfg = ctx.db.get_risk_config()
-                    budget = float(body["budget"]) if ("budget" in body and body["budget"] is not None) else float(risk_cfg.get("usable_budget", 0) or 0)
-                    plan = generate_operation_plan(ana, usable_budget=budget, risk_cfg=risk_cfg)
-                    saved_plan = plan
+                    budget = budget_limit(body["budget"]) if "budget" in body else None
+                    plan = review_plan(ctx, code, plan_regime(ctx.db), budget=budget,
+                                       profile=str(body.get("profile") or ""), style=body.get("style", "etf_rotation"),
+                                       asset_type=body.get("asset_type", "all"))
                     if body.get("save", True):
-                        saved_plan = ctx.db.save_operation_plan(plan)
-                        saved_plan["lot_cost"] = plan["lot_cost"]
-                        saved_plan["affordable_lots"] = plan["affordable_lots"]
-                        saved_plan["budget_warning"] = plan["budget_warning"]
-                        saved_plan["allow_new_buy"] = plan["allow_new_buy"]
-                        saved_plan["buy_blocked_reason"] = plan["buy_blocked_reason"]
-                        saved_plan["daily_action"] = plan["daily_action"]
-                        saved_plan["daily_badge"] = plan["daily_badge"]
-                    saved_plan["live_price"] = plan["current_price"]
-                    saved_plan["live_status"] = evaluate_plan_live_status(saved_plan, plan["current_price"])
-                    self._send_json({"ok": True, "plan": saved_plan, "message": f"已生成 {plan['name']} 盘前作战计划卡！"})
-                    return
-
-                if path == "/api/plans":
-                    code = normalize_code(body.get("code", ""))
-                    if len(code) != 6 or not code.isdigit():
-                        self._send_json({"ok": False, "error": "无效的 6 位股票/ETF 代码"}, status=400)
-                        return
-                    saved = ctx.db.save_operation_plan({**body, "code": code})
-                    self._send_json({"ok": True, "plan": saved, "message": f"已保存 {saved['name']} 作战计划"})
+                        plan = {**ctx.db.save_operation_plan(plan), **plan}
+                    self._send_json({"ok": True, "plan": plan, "message": "计划已核验"})
                     return
 
                 m_plan_st = re.fullmatch(r"/api/plans/(\d+)/status", path)
@@ -1000,15 +991,13 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         if not p:
                             self._send_json({"ok": False, "error": "未找到该作战计划"}, status=404)
                             return
-                        title = f"作战计划 · {p['name']}({p['code']})"
-                        txt = (
-                            f"现价：¥{p['current_price']}\n"
-                            f"买价区间：¥{p['buy_low']} ~ ¥{p['buy_high']}\n"
-                            f"硬止损：¥{p['stop_loss']}\n"
-                            f"小目标止盈：¥{p['take_profit_1']}（保本线 ¥{p['breakeven_trigger']}）\n"
-                            f"建议手数：{p['suggested_qty']} 股\n"
-                            f"平开预案：{p['scenario_flat']}"
-                        )
+                        p = review_saved(ctx, [p])[0]
+                        dc = p["decision_contract"]
+                        title = f"计划核对 · {p['name']}({p['code']})"
+                        txt = (f"报价时间 {dc['quote_time']} · 单价 {dc['price']} 元\n"
+                               f"上限 {dc['allowed_qty']} 股 · 手续费 {dc['fee_yuan']:.2f} 元 · 合计 {dc['max_amount_yuan']:.2f} 元\n"
+                               f"有效至 {dc['valid_until']}，操作前重新核对" if dc["allow_new_buy"]
+                               else f"计划暂停，当前允许 0 股。{dc['blocked_reason']}")
                     else:
                         title = str(body.get("title") or "消息提醒")
                         txt = str(body.get("content") or "")
@@ -1098,12 +1087,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/llm/pick":
                     b_raw = body.get("budget")
-                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    max_budget = budget_limit(b_raw if b_raw is not None else ctx.db.get_risk_config()["usable_budget"])
                     res = ai_pick_recommendations(
                         ctx,
                         str(body.get("style") or "etf_rotation"),
                         str(body.get("asset_type") or "all"),
-                        max_budget=max_budget,
+                        max_budget=max_budget, profile=str(body.get("profile") or ""),
                         model_id=body.get("model_id"),
                     )
                     self._send_json(res, status=200 if res.get("ok") else 400)
@@ -1136,6 +1125,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     if qty <= 0 or price <= 0:
                         self._send_json({"ok": False, "error": "买入股数和成交价必须大于 0"}, status=400)
                         return
+                    if body.get("from_plan"):
+                        plan = review_plan(ctx, code, plan_regime(ctx.db), profile=str(body.get("profile") or ""),
+                                           style=body.get("style", "etf_rotation"), asset_type=body.get("asset_type", "all"))
+                        if qty > plan["decision_contract"]["allowed_qty"] or price > plan["current_price"]:
+                            self._send_json({"ok": False, "error": "额度或报价已变，请重新核对计划"}, status=409)
+                            return
                     is_etf = bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code)
                     name = str(body.get("name") or "").strip()
                     if not name or name == code:
@@ -1268,32 +1263,41 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     amount = float(body.get("amount") or 0.0)
                     dep = body.get("deposited_capital")
                     csh = body.get("cash")
-                    acc = ctx.db.adjust_real_account(
-                        mode=mode,
-                        amount=amount,
-                        deposited_capital=float(dep) if dep is not None and str(dep).strip() != "" else None,
-                        cash=float(csh) if csh is not None and str(csh).strip() != "" else None,
-                    )
-                    if mode in ("deposit", "withdraw"):
-                        ctx.db.save_risk_config({"usable_budget": acc["deposited_capital"]})
-                    # 顺便重算今日快照
+                    before = ctx.db.get_real_account()
                     real_mv = 0.0
+                    complete = True
                     for h in ctx.db.list_holdings(status="open"):
                         if h.get("account_type", "real") != "real":
                             continue
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                            if evaluate_quote_freshness(ana)["state"] not in ("live", "closed"):
+                                complete = False
+                                break
                             real_mv += float(h["qty"]) * float(ana["decision"]["last_price"])
                         except Exception:
-                            real_mv += float(h["qty"]) * float(h["avg_cost"])
-                    snap = ctx.db.upsert_real_equity_snapshot(today_str(), acc["deposited_capital"], acc["cash"], round(real_mv, 2))
+                            complete = False
+                            break
+                    with ctx.db.transaction(immediate=True):
+                        if before["account_version"] != ctx.db.get_real_account()["account_version"]:
+                            self._send_json({"ok": False, "error": "账户已变化，请刷新后核对余额"}, status=409)
+                            return
+                        acc = ctx.db.adjust_real_account(
+                            mode=mode, amount=budget_limit(amount),
+                            deposited_capital=budget_limit(dep) if dep not in (None, "") else None,
+                            cash=budget_limit(csh) if csh not in (None, "") else None,
+                        )
+                        snap = (ctx.db.upsert_real_equity_snapshot(today_str(), acc["deposited_capital"],
+                                                                   acc["cash"], round(real_mv, 2))
+                                if complete else {"valuation_incomplete": True, "total_assets": None})
+                        curve = ctx.db.list_real_equity_snapshots(limit=90)
                     mode_cn = {"deposit": "存入", "withdraw": "取出", "set": "校准"}.get(mode, "调整")
                     self._send_json(
                         {
                             "ok": True,
                             "real_account": acc,
                             "snapshot": snap,
-                            "equity_curve": ctx.db.list_real_equity_snapshots(limit=90),
+                            "equity_curve": curve,
                             "message": f"✅ 已{mode_cn}资金：累计本金 ¥{acc['deposited_capital']:,.2f} ｜ 可用现金 ¥{acc['cash']:,.2f}",
                         }
                     )
@@ -1464,6 +1468,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/risk/config":
+                    if "usable_budget" in body:
+                        body["usable_budget"] = budget_limit(body["usable_budget"])
                     allowed_keys = {
                         "emergency_stop",
                         "max_single_pos_pct",
@@ -1493,6 +1499,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         "qmt_bridge_token",
                     }
                     updates = {k: v for k, v in body.items() if k in allowed_keys}
+                    if not updates.get("qmt_bridge_token") and not body.get("clear_qmt_bridge_token"):
+                        updates.pop("qmt_bridge_token", None)
                     if "broker_fee_profile" in updates and updates["broker_fee_profile"] in BROKER_FEE_PRESETS and updates["broker_fee_profile"] != "custom":
                         preset = BROKER_FEE_PRESETS[updates["broker_fee_profile"]]
                         updates["etf_commission_rate"] = preset["etf_commission_rate"]
@@ -1583,6 +1591,9 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         name=str(body.get("name") or ""),
                         raw_draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
                     )
+                    if res.get("ok"):
+                        res["draft"]["preview_id"] = uuid.uuid4().hex
+                        ctx.db.save_state("rule_preview", res["draft"])
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
@@ -1591,14 +1602,16 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     if not ok_v:
                         self._send_json({"ok": False, "errors": errs, "error": "；".join(errs)}, status=400)
                         return
-                    saved = ctx.db.save_custom_rule(
-                        name=norm["name"],
-                        description=norm["description"],
-                        raw_prompt=norm["raw_prompt"],
-                        conditions=norm["conditions"],
-                        scope=norm["scope"],
-                        enabled=bool(body.get("enabled", True)),
-                    )
+                    with ctx.db.transaction(immediate=True):
+                        preview = ctx.db.read_state("rule_preview")
+                        if not preview or preview != {**norm, "preview_id": body.get("preview_id")}:
+                            self._send_json({"ok": False, "error": "预览已失效，请重新预览"}, status=409)
+                            return
+                        saved = ctx.db.save_custom_rule(
+                            name=norm["name"], description=norm["description"], raw_prompt=norm["raw_prompt"],
+                            conditions=norm["conditions"], scope=norm["scope"], enabled=True,
+                        )
+                        ctx.db.save_state("rule_preview", {})
                     self._send_json({"ok": True, "rule": saved, "message": f"已保存并启用自定义规则「{saved['name']}」"})
                     return
 
@@ -1772,6 +1785,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
             except Exception as exc:
                 traceback.print_exc()
                 self._send_json({"ok": False, "error": str(exc)}, status=500)

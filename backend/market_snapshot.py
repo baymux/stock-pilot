@@ -109,6 +109,7 @@ def fetch_market_snapshot(
     invalid_count = 0
     pages_expected = 1
     pages_fetched = 0
+    retries = 0
     error_msg = ""
 
     try:
@@ -123,7 +124,15 @@ def fetch_market_snapshot(
                 f"&fltt=2&invt=2&fid=f12&fs={urllib.parse.quote(fs)}"
                 "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23"
             )
-            payload = _http_get_json(url, timeout=8)
+            try:
+                payload = _http_get_json(url, timeout=8)
+            except (ConnectionError, TimeoutError):
+                # 同页最多补拉一次，每批最多两次，不混入上一轮结果。
+                if retries >= 2:
+                    raise
+                retries += 1
+                time.sleep(0.4 * retries)
+                payload = _http_get_json(url, timeout=8)
             if not isinstance(payload, dict):
                 error_msg = f"第 {page} 页响应非 JSON 对象"
                 break
@@ -172,7 +181,8 @@ def fetch_market_snapshot(
     complete = (
         (not error_msg)
         and (pages_fetched == pages_expected)
-        and (raw_count >= declared_total)
+        and (raw_count == declared_total)
+        and (invalid_count == 0)
         and (duplicate_count == 0)
         and (unique_count > 0)
     )
@@ -197,6 +207,7 @@ def fetch_market_snapshot(
         "invalid_count": invalid_count,
         "unique_count": unique_count,
         "pages_fetched": pages_fetched,
+        "retries": retries,
         "pages_expected": pages_expected,
         "complete": complete,
         "source": "eastmoney_clist",

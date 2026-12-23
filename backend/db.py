@@ -34,7 +34,7 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 _REGISTRY_LOCK = threading.Lock()
 _ACTIVE_DB_INSTANCES: dict[str, set[str]] = {}
@@ -86,9 +86,11 @@ class Database:
             self._conn.commit()
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, immediate=False) -> Iterator[None]:
         """原子事务上下文：支持可重入嵌套，异常时整笔回滚。"""
         with self._lock:
+            if immediate and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
             self._tx_depth += 1
             try:
                 yield
@@ -620,7 +622,7 @@ class Database:
 
             plan_cols = {r["name"] for r in cur.execute("PRAGMA table_info(operation_plans)").fetchall()}
             if "allow_new_buy" not in plan_cols:
-                cur.execute("ALTER TABLE operation_plans ADD COLUMN allow_new_buy INTEGER NOT NULL DEFAULT 1")
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN allow_new_buy INTEGER NOT NULL DEFAULT 0")
             if "buy_blocked_reason" not in plan_cols:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN buy_blocked_reason TEXT NOT NULL DEFAULT ''")
             if "daily_action" not in plan_cols:
@@ -629,6 +631,17 @@ class Database:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN daily_badge TEXT NOT NULL DEFAULT ''")
             if "quote_freshness_json" not in plan_cols:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN quote_freshness_json TEXT NOT NULL DEFAULT '{}'")
+
+            if "creation_json" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN creation_json TEXT NOT NULL DEFAULT '{}'")
+            if "verified_version" not in {r["name"] for r in cur.execute("PRAGMA table_info(custom_rules)")}:
+                cur.execute("ALTER TABLE custom_rules ADD COLUMN verified_version INTEGER NOT NULL DEFAULT 0")
+                cur.execute("UPDATE custom_rules SET enabled=0")
+            if "audit_json" not in {r["name"] for r in cur.execute("PRAGMA table_info(ai_pick_history)")}:
+                cur.execute("ALTER TABLE ai_pick_history ADD COLUMN audit_json TEXT NOT NULL DEFAULT '{}'")
+            cur.execute("""CREATE TABLE IF NOT EXISTS alert_deliveries(
+                event_id INTEGER, channel TEXT, attempts INTEGER DEFAULT 0, last_error TEXT,
+                next_try REAL, delivered_at TEXT, PRIMARY KEY(event_id, channel))""")
 
             # M01：升级前缺少峰值实测时间证据的活动回落止盈单，一律暂停自动执行并标为待复核（保留原 peak_price 供查看）
             cur.execute(
@@ -858,7 +871,7 @@ class Database:
                 """,
                 (cache_key, json.dumps(payload, ensure_ascii=False), time.time()),
             )
-            self._conn.commit()
+            self._commit_if_outer()
 
     # ---------- 配置 ----------
     def get_risk_config(self) -> dict[str, Any]:
@@ -1485,12 +1498,16 @@ class Database:
                     str(rec.get("content") or ""),
                 ),
             )
+            self._conn.execute("UPDATE ai_pick_history SET audit_json=? WHERE id=?",
+                               (json.dumps(rec.get("audit") or {}, ensure_ascii=False), cur.lastrowid))
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM ai_pick_history WHERE id = ?", (int(cur.lastrowid),)).fetchone()
             return self._row_to_ai_pick(row)
 
     def _row_to_ai_pick(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        d["audit"] = json.loads(d.pop("audit_json") or "{}")
+        d["origin"] = d["audit"].get("origin", "unknown")
         try:
             d["picks"] = json.loads(d.get("picks_json") or "[]")
         except Exception:
@@ -1717,7 +1734,7 @@ class Database:
 
     # ---------- 实盘真实资金账本与每日浮动资产快照 ----------
     def _ensure_real_account_locked(self) -> dict[str, Any]:
-        row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at FROM real_account WHERE id = 1").fetchone()
+        row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at, account_version FROM real_account WHERE id = 1").fetchone()
         if row:
             return dict(row)
         cfg_row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'risk_config'").fetchone()
@@ -1746,7 +1763,7 @@ class Database:
             (deposited, cash, ts),
         )
         self._conn.commit()
-        return {"id": 1, "deposited_capital": deposited, "cash": cash, "updated_at": ts}
+        return {"id": 1, "deposited_capital": deposited, "cash": cash, "updated_at": ts, "account_version": 1}
 
     def _deduct_real_cash_locked(self, cost_total: float, ts: str) -> None:
         acc = self._ensure_real_account_locked()
@@ -1809,8 +1826,8 @@ class Database:
                 "UPDATE real_account SET deposited_capital=?, cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
                 (dep, cur_cash, ts),
             )
-            self._conn.commit()
-            return {"id": 1, "deposited_capital": dep, "cash": cur_cash, "updated_at": ts}
+            self._commit_if_outer()
+            return {"id": 1, "account_version": self._get_real_account_version_locked(), "deposited_capital": dep, "cash": cur_cash, "updated_at": ts}
 
     def upsert_real_equity_snapshot(
         self,
@@ -1847,7 +1864,7 @@ class Database:
                 """,
                 (sdate, dep, c, mv, total, pnl, pnl_pct, pos_ratio, ts),
             )
-            self._conn.commit()
+            self._commit_if_outer()
             return {
                 "snap_date": sdate,
                 "deposited_capital": dep,
@@ -1938,7 +1955,8 @@ class Database:
         except Exception:
             d["quote_freshness"] = {}
         # 兼容旧库升级后的守卫一致性（H30-H32）
-        raw_allow = d.get("allow_new_buy")
+        d["creation_snapshot"] = json.loads(d.pop("creation_json") or "{}")
+        raw_allow = d.get("allow_new_buy") if d["creation_snapshot"] else False
         sc_flat = str(d.get("scenario_flat") or "")
         daily_act = str(d.get("daily_action") or "").upper()
         if daily_act in ("FORBID", "SELL"):
@@ -2030,7 +2048,9 @@ class Database:
                     vals,
                 )
                 plan_id = int(cur.lastrowid)
-            self._conn.commit()
+            self._conn.execute("UPDATE operation_plans SET creation_json=? WHERE id=?",
+                               (json.dumps(plan.get("decision_contract") or {}, ensure_ascii=False), plan_id))
+            self._commit_if_outer()
             row = self._conn.execute("SELECT * FROM operation_plans WHERE id = ?", (plan_id,)).fetchone()
             return self._row_to_plan(row)
 
@@ -3289,13 +3309,32 @@ class Database:
             )
             self._commit_if_outer()
 
+    def claim_delivery(self, event_id, channel, now, only_new):
+        row = self._conn.execute("SELECT next_try,delivered_at FROM alert_deliveries WHERE event_id=? AND channel=?",
+                                 (event_id, channel)).fetchone()
+        if row and row["next_try"] > now and (only_new or not row["delivered_at"]):
+            return False
+        self._conn.execute("""INSERT INTO alert_deliveries(event_id, channel, attempts, next_try)
+                           VALUES (?,?,1,?) ON CONFLICT(event_id,channel) DO UPDATE SET
+                           attempts=attempts+1,next_try=excluded.next_try""", (event_id, channel, now + 60))
+        return True
+
+    def finish_delivery(self, event_id, channel, success, error):
+        with self.transaction():
+            self._conn.execute("""UPDATE alert_deliveries SET last_error=?, next_try=?,
+                               delivered_at=COALESCE(?,delivered_at) WHERE event_id=? AND channel=?""",
+                               ("" if success else error[:200], time.time() + (1800 if success else 0),
+                                now_str() if success else None, event_id, channel))
+            if success:
+                self.mark_alert_event_delivered(event_id)
+
     def list_alert_events(
         self,
         *,
         event_type: str | None = None,
         source_kind: str | None = None,
         code: str | None = None,
-        limit: int = 80,
+        limit: int = 80, rule_name="", day="", delivery="", before=None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -3308,6 +3347,14 @@ class Database:
         if code:
             clauses.append("code = ?")
             params.append(str(code).strip())
+        for expr, value in (("rule_name LIKE ?", "%" + rule_name + "%" if rule_name else ""),
+                            ("date(created_at)=?", day), ("id < ?", before)):
+            if value:
+                clauses.append(expr)
+                params.append(value)
+        if delivery in ("0", "1"):
+            clauses.append("delivered=?")
+            params.append(int(delivery))
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM alert_events {where_sql} ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(300, int(limit))))
@@ -3317,12 +3364,25 @@ class Database:
             for r in rows:
                 d = dict(r)
                 d["delivered"] = bool(d.get("delivered"))
+                d["deliveries"] = [dict(x) for x in self._conn.execute(
+                    "SELECT * FROM alert_deliveries WHERE event_id=?", (d["id"],))]
                 try:
                     d["meta"] = json.loads(d.get("meta_json") or "{}")
                 except Exception:
                     d["meta"] = {}
                 out.append(d)
             return out
+
+    def read_state(self, key):
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_settings WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def save_state(self, key, value):
+        with self._lock:
+            self._conn.execute("INSERT OR REPLACE INTO kv_settings(key,value) VALUES (?,?)",
+                               (key, json.dumps(value, ensure_ascii=False)))
+            self._commit_if_outer()
 
     def get_pool_baseline(self, pool_key: str) -> dict[str, str] | None:
         key = f"pool_baseline:{pool_key}"
@@ -3395,6 +3455,7 @@ class Database:
                     (str(name).strip()[:80], str(description)[:240], str(raw_prompt)[:500], cond_json, sc, int(bool(enabled)), ts, ts),
                 )
                 rid = int(cur.lastrowid)
+            self._conn.execute("UPDATE custom_rules SET verified_version=1 WHERE id=?", (rid,))
             self._commit_if_outer()
             row = self._conn.execute("SELECT * FROM custom_rules WHERE id = ?", (rid,)).fetchone()
             return self._row_to_custom_rule(row)
@@ -3410,7 +3471,7 @@ class Database:
     def toggle_custom_rule(self, rule_id: int, enabled: bool) -> bool:
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE custom_rules SET enabled = ?, updated_at = ? WHERE id = ?",
+                "UPDATE custom_rules SET enabled = ?, updated_at = ? WHERE id = ? AND verified_version=1",
                 (1 if enabled else 0, now_str(), int(rule_id)),
             )
             self._commit_if_outer()

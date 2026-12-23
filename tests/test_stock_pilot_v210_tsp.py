@@ -140,7 +140,7 @@ class TestV210TspModules(unittest.TestCase):
 
     # ---------- 2. 持久化事件流 + 触发/恢复/再触发 ----------
     def test_alert_events_and_retrigger_persistence(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 22)
+        self.assertEqual(SCHEMA_VERSION, 23)
         self.db.adjust_real_account("set", deposited_capital=20000, cash=10000)
         self.db.create_or_add_holding(
             code="600036", name="招商银行", is_etf=False, price=10.0, qty=200, stop_loss=9.7, account_type="real"

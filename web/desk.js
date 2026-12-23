@@ -1,0 +1,288 @@
+/* 行情看板。行情请求与本地账户独立加载，旧请求不得覆盖新选择。 */
+const desk = {watch: [], quotes: {}, holdings: [], period: "1d", sequence: 0, revision: 0, sort: 0};
+
+// 依据服务端核验时刻计算剩余展示时间，避免浏览器时区或设备时钟偏差。
+const expiryTimers = new Map();
+function expireQuotes(scope, rows, invalidate) {
+  clearTimeout(expiryTimers.get(scope));
+  const lifetimes = rows.filter(r => r.quote_freshness?.state === "live").map(r => {
+    const q = r.quote_freshness;
+    const parse = s => Date.parse(s.replace(" ", "T") + "+08:00");
+    if (!q.checked_at || !q.quote_time) return 0;
+    const sessionEnd = q.quote_time.slice(0,11) + (q.quote_time.slice(11,13) < "12" ? "11:30:00" : "15:00:00");
+    return Math.min(parse(sessionEnd), parse(q.quote_time) + 300000) - parse(q.checked_at);
+  });
+  if (lifetimes.length) expiryTimers.set(scope, setTimeout(invalidate, Math.max(0,Math.min(...lifetimes))));
+}
+
+function sourceLabel(name) {
+  return (name || "来源未知").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
+}
+
+function drawWatch() {
+  const list = [...desk.watch];
+  if (desk.sort) list.sort((a,b) => {
+    const x = desk.quotes[a.code]?.pct, y = desk.quotes[b.code]?.pct;
+    return x == null || y == null ? Number(x == null) - Number(y == null) : desk.sort * (x - y);
+  });
+  $("watchCount").textContent = list.length;
+  $("deskSymbols").innerHTML = list.map(w => {
+    const q = desk.quotes[w.code], cls = pctClass(q?.pct);
+    const warning = q && !["live","closed"].includes(q.freshness.state) ? " · " + escapeHtml(q.freshness.label) : "";
+    const info = q ? [q.freshness.label, q.market_time].join(" ") : "暂无报价";
+    return `<div class="symbol-line"><button class="watch-row" data-symbol="${escapeHtml(w.code)}"
+      aria-pressed="${w.code === state.currentCode}" title="${escapeHtml(info)}">
+      <span><b>${escapeHtml(w.name)}</b><small>${escapeHtml(w.code)}${warning}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small></span>
+      <span class="${cls}">${fmtPrice(q?.price, w.is_etf)}</span>
+      <span class="${cls}">${fmtPct(q?.pct)}</span></button>
+      ${desk.edit ? `<button class="remove-watch" data-remove="${escapeHtml(w.code)}" aria-label="移除${escapeHtml(w.name)}">移除</button>` : ""}</div>`;
+  }).join("") || '<p class="muted pad-lg">搜索证券代码或名称，添加自选。</p>';
+  $("deskStar").textContent = list.some(w => w.code === state.currentCode) ? "★ 已自选" : "＋ 加入自选";
+}
+
+function drawDeskChart(data) {
+  const el = $("deskPlot");
+  const bars = data.bars;
+  if (!bars?.length) throw new Error("暂无 K 线数据");
+  el.replaceChildren();
+  const chart = LightweightCharts.createChart(el, {
+    autoSize: true, layout: {textColor:"#586b80", fontSize:12, background:{color:"#fff"}},
+    grid: {vertLines:{color:"#f2f5f8"},horzLines:{color:"#e9edf2"}},
+    timeScale:{timeVisible:desk.period !== "1d", secondsVisible:false, borderColor:"#dce4ed"},
+    rightPriceScale:{borderVisible:false,scaleMargins:{top:0.1,bottom:0.25}},
+    crosshair:{mode:LightweightCharts.CrosshairMode.Normal}
+  });
+  desk.chart = chart;
+  const candles = chart.addCandlestickSeries({
+    upColor:"#fa3561", downColor:"#00ae87", wickUpColor:"#fa3561", wickDownColor:"#00ae87",
+    borderVisible:false, priceFormat:{type:"price",precision:data.is_etf ? 3 : 2,minMove:data.is_etf ? 0.001 : 0.01}
+  });
+  const points = bars.map(b => ({...b,time:toChartTime(b.time,desk.period)}));
+  candles.setData(points);
+  const vol = chart.addHistogramSeries({priceScaleId:"vol",priceFormat:{type:"volume"},lastValueVisible:false,priceLineVisible:false});
+  vol.priceScale().applyOptions({scaleMargins:{top:0.82,bottom:0}});
+  vol.setData(points.map(b => ({time:b.time,value:b.volume || 0,color:b.close >= b.open ? "#ff91ad" : "#6fdfc5"})));
+  const lines = [["ma5","#b36b05"],["ma20","#2964d1"],["ma60","#8552bd"]];
+  for (const [k,color] of lines) {
+    const values = data.indicators[k] || [];
+    const ma = chart.addLineSeries({color,lineWidth:1,lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false});
+    ma.setData(points.flatMap((b,i) => values[i] == null ? [] : [{time:b.time,value:values[i]}]));
+  }
+  chart.timeScale().setVisibleLogicalRange({from:Math.max(0,bars.length-88),to:bars.length+2});
+  const legend = i => {
+    const b = bars[i], fmt = v => fmtPrice(v,data.is_etf);
+    $("deskOhlc").innerHTML = `<span>${escapeHtml(b.time)}　开 ${fmt(b.open)}　高 ${fmt(b.high)}　低 ${fmt(b.low)}　收 ${fmt(b.close)}</span>` +
+      lines.map(([k,color]) => `<span style="color:${color}">${k.toUpperCase()} ${fmt(data.indicators[k]?.[i])}</span>`).join("");
+  };
+  legend(bars.length-1);
+  chart.subscribeCrosshairMove(e => legend(bars[e.logical] ? e.logical : bars.length-1));
+}
+
+async function selectSymbol(code, refresh=false) {
+  const request = ++desk.sequence;
+  state.currentCode = code;
+  desk.data = null;
+  desk.chart?.remove();
+  desk.chart = null;
+  drawWatch();
+  $("deskName").textContent = desk.watch.find(w => w.code === code)?.name || "证券行情";
+  $("deskCode").textContent = code;
+  $("deskPrice").textContent = $("deskChange").textContent = "--";
+  $("deskAsOf").textContent = $("deskOhlc").textContent = "";
+  $("deskPlot").innerHTML = '<div class="plot-empty">加载行情中…</div>';
+  $("deskPlan").disabled = true;
+  try {
+    const {data} = await apiGet(`/api/analyze/${code}?period=${desk.period}&refresh=${Number(refresh)}`);
+    if (request !== desk.sequence || state.activeTab !== "desk") return;
+    drawDeskChart(data);
+    desk.data = data;
+    const q = data.quote_freshness;
+    $("deskName").textContent = data.name;
+    $("deskPrice").textContent = fmtPrice(data.decision.last_price,data.is_etf);
+    $("deskChange").textContent = fmtPct(data.decision.last_pct);
+    $("deskPrice").className = $("deskChange").className = pctClass(data.decision.last_pct);
+    $("deskAsOf").textContent = [q.label, q.quote_time || q.price_date, sourceLabel(q.source), q.adjust === "qfq" ? "前复权" : q.adjust === "none" ? "未复权" : "复权未知",q.state === "live" ? "" : "仅供研究"].filter(Boolean).join("  ·  ");
+    $("deskPlan").disabled = false;
+    expireQuotes("desk", [data], () => {
+      if (request === desk.sequence) $("deskAsOf").textContent = "报价已过期，请刷新行情";
+    });
+  } catch (err) {
+    if (request !== desk.sequence) return;
+    $("deskPlot").innerHTML = '<div class="plot-empty"><strong>暂时没有行情</strong><span>检查网络或切换标的，恢复后重新加载。</span><button class="btn btn-secondary" id="retryPlot">重新加载</button></div>';
+    $("retryPlot").onclick = () => selectSymbol(code,true);
+    $("deskAsOf").textContent = err.message;
+  }
+}
+
+async function loadDesk(refresh=false, focusCode="") {
+  const rev = ++desk.revision;
+  try {
+    const d = await apiGet("/api/desk");
+    if (rev !== desk.revision) return;
+    desk.watch = d.watch;
+    desk.holdings = d.holdings;
+    desk.quotes = {};
+    applyEmergencyUI({...state.riskConfig,...d.risk_config});
+    $("phase").textContent = "沪深 · " + d.calendar.phase_label.split("（")[0];
+    $("marketClock").textContent = "更新于 " + d.calendar.market_time.slice(-8);
+    $("deskCash").textContent = fmtMoney(d.account.cash);
+    $("deskValue").textContent = d.holdings.length ? "估值中" : "¥0.00";
+    $("deskRatio").textContent = d.holdings.length ? "--" : "0.0%";
+    $("deskAlertCount").textContent = d.alerts.length ? "查看最新 →" : "暂无提醒";
+    $("deskTimeline").innerHTML = d.alerts.map(e =>
+      `<button data-id="${e.id}"><time>${escapeHtml(e.created_at.slice(5))}</time><b>${escapeHtml(e.name)}</b><span>${escapeHtml(e.title)}</span><small>${e.delivered ? "已送达" : "本地记录"}</small></button>`
+    ).join("") || '<div class="empty-events">暂无提醒。持仓风险和候选变化会显示在这里。</div>';
+    if (state.activeTab === "desk") {
+      selectSymbol(focusCode || (desk.started ? state.currentCode : d.watch[0]?.code || state.currentCode),refresh);
+      desk.started = true;
+    }
+    $("deskSource").textContent = "更新报价中…";
+    const {quotes} = await apiGet("/api/desk/quotes");
+    if (rev !== desk.revision) return;
+    desk.quotes = quotes;
+    expireQuotes("watch", Object.values(quotes).map(q => ({quote_freshness:q.freshness})), () => {
+      if (rev !== desk.revision) return;
+      desk.quotes = {};
+      drawWatch();
+      $("deskValue").textContent = $("deskRatio").textContent = "--";
+      $("deskSource").textContent = "报价到期，请刷新";
+    });
+    const prices = d.holdings.map(h => quotes[h.code]);
+    if (prices.some(q => !["live","closed"].includes(q?.freshness.state))) {
+      $("deskValue").textContent = "估值未知";
+      $("deskRatio").textContent = "--";
+    } else {
+      const value = prices.reduce((sum,q,i) => sum + q.price*d.holdings[i].qty,0);
+      $("deskValue").textContent = fmtMoney(value);
+      $("deskRatio").textContent = value+d.account.cash > 0 ? (value*100/(value+d.account.cash)).toFixed(1)+"%" : "--";
+    }
+    const valid = d.watch.map(w => quotes[w.code]).filter(q => q?.price > 0);
+    const times = valid.map(q => q.market_time).filter(Boolean).sort();
+    $("deskSource").textContent = valid.length ? `${sourceLabel(valid[0].source)} · ${valid.length}/${d.watch.length} · ${times[0]?.slice(5,16) || "时间未知"}` : "未获取报价";
+    drawWatch();
+  } catch (err) {
+    if (rev !== desk.revision) return;
+    desk.quotes = {};
+    drawWatch();
+    $("deskValue").textContent = $("deskRatio").textContent = "--";
+    $("deskSource").textContent = "刷新失败，请重试";
+  }
+}
+
+function openPlan(code) {
+  state.currentCode = code;
+  switchTab("plan").then(() => { if (state.activeTab === "plan" && code === $("planCode").value) checkPlan(false); });
+}
+
+async function checkPlan(save) {
+  const code = $("planCode").value.trim(), out = $("planResult");
+  if (!/^\d{6}$/.test(code)) {out.textContent = "请输入 6 位证券代码"; return;}
+  const rev = ++desk.planRev;
+  out.textContent = "核对中…";
+  $("planSave").disabled = true;
+  try {
+    const res = await apiPost("/api/plans/generate", {code,budget:state.usableBudget,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,save});
+    if (save && res.ok) loadOperationPlans();
+    if (rev !== desk.planRev) return;
+    if (!res.ok) throw new Error(res.error);
+    const p = res.plan, dc = p.decision_contract;
+    expireQuotes("single", [p], () => {
+      if (rev === desk.planRev) out.textContent = "报价到期，请重新核验";
+    });
+    out.textContent = (save ? "已保存 · " : "") + p.name + " · " + (dc?.allow_new_buy === true ?
+      `上限 ${dc.allowed_qty} 股 · 手续费 ${fmtMoney(dc.fee_yuan)} · 合计 ${fmtMoney(dc.max_amount_yuan)} · 有效至 ${dc.valid_until}` :
+      `允许 0 股 · ${dc?.blocked_reason || "未通过核验"}`);
+  } catch (e) {out.textContent = "无法核验 · " + e.message;}
+  finally { $("planSave").disabled = false; }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  desk.planRev = 0;
+  $("planCode").oninput = () => { ++desk.planRev; $("planResult").textContent = "请重新核验"; };
+  $("planPreview").onclick = () => checkPlan(false);
+  $("planSave").onclick = () => checkPlan(true);
+  $("deskHoldings").onclick = () => switchTab("holdings","coach");
+  $("deskAlert").onclick = $("deskAll").onclick = $("deskTimeline").onclick = () => switchTab("holdings","events");
+  $("deskRefresh").onclick = () => loadDesk(true);
+  $("watchAdd").onclick = () => $("searchInput").focus();
+  $("watchEdit").onclick = () => {desk.edit = !desk.edit; $("watchEdit").textContent = desk.edit ? "完成" : "管理"; drawWatch();};
+  $("sortWatch").onclick = () => {
+    desk.sort = desk.sort === 0 ? -1 : desk.sort === -1 ? 1 : 0;
+    $("sortWatch").textContent = "涨跌幅 " + (desk.sort === 0 ? "↕" : desk.sort === 1 ? "↑" : "↓");
+    drawWatch();
+  };
+  $("deskSymbols").onclick = async e => {
+    const target = e.target.closest("button");
+    if (target?.dataset.symbol) selectSymbol(target.dataset.symbol);
+    if (target?.dataset.remove && confirm("从自选移除 " + target.dataset.remove + "？")) {
+      await apiDelete("/api/watchlist/" + target.dataset.remove);
+      loadDesk();
+    }
+  };
+  $("deskPeriods").onclick = e => {
+    if (!e.target.dataset.k) return;
+    desk.period = e.target.dataset.k;
+    for (const btn of $("deskPeriods").children) btn.classList.toggle("active",btn === e.target);
+    selectSymbol(state.currentCode);
+  };
+  $("deskDetail").onclick = () => switchTab("chart");
+  $("deskPlan").onclick = () => openPlan(state.currentCode);
+  $("deskStar").onclick = async () => {
+    if (desk.watch.some(w => w.code === state.currentCode)) { $("watchEdit").click(); return; }
+    const r = await apiPost("/api/watchlist",{code:state.currentCode,name:desk.data?.name || state.currentCode});
+    if (r.ok) loadDesk();
+    else showToast(r.error,"error");
+  };
+  document.addEventListener("keydown", e => {
+    if (e.ctrlKey || e.altKey || e.metaKey || e.target.closest("input,textarea,select,[contenteditable]") || document.querySelector(".modal:not(.hidden)")) return;
+    if (e.key === "/") { e.preventDefault(); $("searchInput").focus(); }
+    if (state.activeTab === "desk" && ["ArrowUp","ArrowDown"].includes(e.key)) {
+      const rows = [...document.querySelectorAll(".watch-row")];
+      const idx = rows.findIndex(r => r.dataset.symbol === state.currentCode);
+      if (!rows.length) return;
+      e.preventDefault();
+      const row = rows[(idx + (e.key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length];
+      row.scrollIntoView({block:"nearest"});
+      row.click();
+    }
+  });
+  document.querySelector(".help-menu").addEventListener("click", e => { if (e.target.closest("button")) e.currentTarget.open = false; });
+  loadDesk();
+});
+
+function chooseProfile(key) {
+  const profiles = {steady:"20 日均线不下行，价格在均线上方 0～2%，成交量至少为前 5 日均量的 0.8 倍。",
+    normal:"20 日均线不下行，价格在均线上方 0～3.5%，成交量至少达到前 5 日均量。",
+    active:"20 日均线近 5 日至少上升 0.5%，价格在均线上方 0～5%，成交量至少为前 5 日均量的 1.3 倍。"};
+  state.profile = Object.hasOwn(profiles,key) ? key : "steady";
+  localStorage.setItem("pilotProfile",state.profile);
+  $("planProfile").value = state.profile;
+  for (const btn of $("riskProfiles").children) btn.setAttribute("aria-pressed",btn.dataset.profile === state.profile);
+  $("profileTip").textContent = profiles[state.profile] + " 仅影响人工筛选和计划，大盘或账户限制更低时按更低值计算。";
+  $("planCode").dispatchEvent(new Event("input"));
+}
+document.addEventListener("DOMContentLoaded", () => {
+  chooseProfile(state.profile);
+  $("startScreen").onclick = () => switchTab("recommend");
+  $("riskProfiles").onclick = e => {
+    const btn = e.target.closest("[data-profile]");
+    if (btn) { chooseProfile(btn.dataset.profile); loadScreener(); }
+  };
+  $("planProfile").onchange = e => {chooseProfile(e.target.value); $("btnRefreshPlanHub").click();};
+});
+
+async function verifyHolding(pick) {
+  const r = await apiPost("/api/plans/generate", {code:pick.code,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,budget:state.usableBudget,save:false});
+  const dc = r.plan?.decision_contract;
+  if (!r.ok || dc?.allow_new_buy !== true || dc.allowed_qty !== pick.suggested_qty || dc.price !== pick.price || dc.max_amount_yuan !== pick.est_cost || dc.fee_yuan !== pick.buy_fee) {
+    showToast(dc?.blocked_reason || "额度或价格已变化，请重新核对","error");
+    $("btnRefreshPlanHub").click();
+    return;
+  }
+  openHoldingModal("BUY", {code:pick.code,name:pick.name,price:dc.price,stop_loss:pick.stop_loss,qty:dc.allowed_qty,fromPlan:true});
+}
+
+async function loadHistorical() {
+  try {renderBacktest((await apiGet("/api/recommend/backtest?" + screenParams())).data);}
+  catch { $("btSourcePill").textContent = "历史行情不足，请稍后重试"; }
+}

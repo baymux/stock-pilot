@@ -4,7 +4,7 @@ from __future__ import annotations
 """后台静默持仓巡检器（借鉴 Vibe-Trading：平时规则 0 Token 盯盘，触发止损/止盈/异动才告警推送）。"""
 
 import threading
-import time
+from .events import record_risks
 from datetime import datetime
 from typing import Any
 
@@ -23,9 +23,6 @@ class HoldingMonitor:
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_checkup: dict[str, Any] | None = None
-        self._last_alert_push: dict[str, float] = {}  # key -> timestamp (30分钟去重)
-        self._active_alert_keys: set[str] = set()  # H12：当前持续触发态 key，恢复后自动清除允许再触发
-        self._ever_recovered_keys: set[str] = set()  # v2.1：已触发并恢复过的 key，再触发记为 RE_TRIGGER
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -75,7 +72,8 @@ class HoldingMonitor:
 
         all_holdings: list[dict[str, Any]] = []
         for h in real_rows:
-            all_holdings.append({**h, "source_kind": "实盘"})
+            if h.get("account_type", "real") == "real":
+                all_holdings.append({**h, "source_kind": "实盘"})
         for p in paper_rows:
             all_holdings.append(
                 {
@@ -98,13 +96,16 @@ class HoldingMonitor:
         total_pnl = 0.0
         expected_count = len(all_holdings)
 
+        failed = set()
+        checked = {}
         for h in all_holdings:
+            identity = f"{h['source_kind']}:{h['code']}:{h.get('position_id') or h.get('id') or cur_paper_session}"
             try:
                 ana = self.ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
                 # H09：盘中巡检采用严格 is_executable_quote，拦截昨日收盘价与滞后行情
                 qf = evaluate_quote_freshness(ana)
                 exec_ok, exec_reason = is_executable_quote(ana)
-                if not exec_ok:
+                if not exec_ok or qf["state"] in ("unknown", "delayed", "missing", "stale", "historical"):
                     raise RuntimeError(exec_reason or qf.get("reason") or "行情为旧缓存/过期或非当日数据")
                 # H10：后台巡检独立记录有效峰值，保证不开持仓页也能给出一致止盈建议
                 lp_now = float((ana.get("decision") or {}).get("last_price") or 0.0)
@@ -123,6 +124,7 @@ class HoldingMonitor:
                 coach = evaluate_holding_coach(h, ana, usable_budget=h_budget, risk_cfg=risk_cfg, budget_known=True)
                 last_pct = float(ana["decision"].get("last_pct") or 0.0)
             except Exception as exc:
+                failed.add(identity)
                 err_txt = str(exc) or "拉取失败"
                 failed_items.append(
                     {
@@ -134,7 +136,7 @@ class HoldingMonitor:
                 )
                 alerts.append(
                     {
-                        "key": f"{h['source_kind']}:{h['code']}:DATA_ERR",
+                        "key": identity + ":v1:DATA_ERR", "holding": identity,
                         "event_type": "DATA_ERROR",
                         "code": h["code"],
                         "name": h["name"],
@@ -172,6 +174,7 @@ class HoldingMonitor:
                 "quote_freshness": qf,
             }
             items.append(row)
+            checked[identity] = row
 
             # 判定是否需要告警
             reason_tag = ""
@@ -195,15 +198,18 @@ class HoldingMonitor:
                 ev_sev = "warn"
 
             if reason_tag:
+                rule = coach["coach_action"]
+                if ev_type == "RISK_ALERT":
+                    rule = "RAISE_BE" if coach.get("suggest_raise_be") else ("MOVE_UP" if last_pct >= 0 else "MOVE_DOWN")
                 alerts.append(
                     {
-                        "key": f"{h['source_kind']}:{h['code']}:{coach['coach_action']}",
+                        "key": identity + ":v1:" + rule, "holding": identity,
                         "event_type": ev_type,
                         "code": h["code"],
                         "name": h["name"],
                         "source_kind": h["source_kind"],
                         "db_source_kind": "real" if h["source_kind"] == "实盘" else "paper",
-                        "rule_name": str(coach["coach_action"]),
+                        "rule_name": rule,
                         "severity": ev_sev,
                         "badge": reason_tag,
                         "headline": coach["coach_headline"],
@@ -237,86 +243,23 @@ class HoldingMonitor:
         summary_text = "\n".join(lines)
         pushed = False
         push_msg = ""
-        current_alert_keys = {a["key"] for a in alerts}
-        # H12 & v2.1：行情恢复正常、不再触发的旧 key 立即复位并记录可再触发周期
-        with self._lock:
-            recovered_keys = self._active_alert_keys - current_alert_keys
-            for rk in recovered_keys:
-                self._active_alert_keys.discard(rk)
-                self._last_alert_push.pop(rk, None)
-                self._ever_recovered_keys.add(rk)
-            re_triggered_keys = {a["key"] for a in alerts if a["key"] in self._ever_recovered_keys and a["key"] not in self._active_alert_keys}
-            new_event_alerts = [a for a in alerts if a["key"] not in self._active_alert_keys]
-
-        # v2.1：先持久化事件到 SQLite alert_events，仅在 webhook 返回 ok=True 后标记 delivered=1
-        event_ids_by_key: dict[str, int] = {}
-        for a in new_event_alerts:
-            orig_type = str(a.get("event_type") or "RISK_ALERT")
-            is_re = a["key"] in re_triggered_keys
+        config = self.ctx.db.get_datasource_config()
+        channel = (config.get("notify_type") or "webhook") if push_webhook and config.get("notify_webhook_url") else ""
+        due = record_risks(self.ctx.db, alerts, checked, failed, now_s, channel, only_new_alerts)
+        if not channel:
+            push_msg = "仅本地记录"
+        elif due or (not only_new_alerts and not alerts):
+            if only_new_alerts:
+                summary_text = "\n".join([f"持仓提醒（{now_s}）"] + [
+                    f"• [{a['source_kind']}] {a['name']}({a['code']}) {a['badge']}：{a['headline']}" for a in due])
             try:
-                ev_id = self.ctx.db.add_alert_event(
-                    event_type="RE_TRIGGER" if is_re else orig_type,
-                    source_kind=str(a.get("db_source_kind") or "system"),
-                    code=str(a.get("code") or ""),
-                    name=str(a.get("name") or ""),
-                    rule_name=str(a.get("rule_name") or ""),
-                    severity=str(a.get("severity") or "warn"),
-                    state="triggered",
-                    price=a.get("price"),
-                    ref_price=a.get("ref_price"),
-                    peak_price=a.get("peak_price"),
-                    quote_time=str(a.get("quote_time") or ""),
-                    title=f"{'🔁 恢复后再触发 · ' if is_re else ''}{a.get('badge') or orig_type}",
-                    detail=str(a.get("headline") or ""),
-                    delivered=False,
-                    meta={"original_event_type": orig_type, "re_triggered": is_re},
-                )
-                event_ids_by_key[a["key"]] = ev_id
+                result = send_webhook_notification(self.ctx.db, "持仓体检简报", summary_text)
+                pushed = result.get("ok") is True
+                push_msg = result.get("message") or result.get("error") or ("" if pushed else "投递未确认")
             except Exception:
-                pass
-
-        if push_webhook:
-            ds_cfg = self.ctx.db.get_datasource_config()
-            if str(ds_cfg.get("notify_webhook_url") or "").strip():
-                should_push = True
-                fresh_keys: list[str] = []
-                if only_new_alerts:
-                    ts_now = time.time()
-                    with self._lock:
-                        fresh = [
-                            a for a in alerts
-                            if (a["key"] not in self._active_alert_keys)
-                            or (ts_now - self._last_alert_push.get(a["key"], 0) >= 1800)
-                        ]
-                    if not fresh:
-                        should_push = False
-                    else:
-                        fresh_keys = [a["key"] for a in fresh]
-                        lines = [f"交易时段异常提醒（{now_s}）"] + [
-                            f"• [{a['source_kind']}] {a['name']}({a['code']}) {a['badge']}：{a['headline']}" for a in fresh
-                        ]
-                        summary_text = "\n".join(lines)
-                if should_push:
-                    pr = send_webhook_notification(self.ctx.db, "持仓体检简报", summary_text)
-                    pushed = bool(pr.get("ok"))
-                    push_msg = pr.get("message") or pr.get("error") or ""
-                    if pushed:
-                        done_ts = time.time()
-                        keys_to_mark = fresh_keys or list(current_alert_keys)
-                        with self._lock:
-                            for k in keys_to_mark:
-                                self._last_alert_push[k] = done_ts
-                                self._active_alert_keys.add(k)
-                                self._ever_recovered_keys.discard(k)
-                        for k in keys_to_mark:
-                            ev_id = event_ids_by_key.get(k)
-                            if ev_id:
-                                try:
-                                    self.ctx.db.mark_alert_event_delivered(ev_id, True)
-                                except Exception:
-                                    pass
-            else:
-                push_msg = "尚未配置群机器人 Webhook，仅在页面内展示简报。"
+                push_msg = "投递失败，等待下轮重试"
+            for a in due:
+                self.ctx.db.finish_delivery(a["event_id"], channel, pushed, push_msg)
 
         report = {
             "checked_at": now_s,
