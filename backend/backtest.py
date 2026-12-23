@@ -16,7 +16,20 @@ from typing import Any
 
 from .config import calc_fee
 from .indicators import compute_indicators
-from .market import fetch_klines
+from .market import fetch_csi_index_klines, fetch_klines
+
+
+def _check_bar_tradable(bar: dict[str, Any]) -> tuple[bool, str]:
+    """严格检查 K 线是否可撮合：区分缺失/非法开盘价与显式零成交量（停牌/无量）。"""
+    if float(bar.get("open") or 0.0) <= 0:
+        return False, "missing_bar"
+    if "volume" in bar and bar["volume"] is not None:
+        try:
+            if float(bar["volume"]) <= 0:
+                return False, "zero_volume"
+        except Exception:
+            return False, "missing_bar"
+    return True, ""
 
 
 def _eval_daily_entry_signal(
@@ -141,6 +154,7 @@ def run_portfolio_backtest(
         "max_positions": 0,
         "already_held": 0,
         "missing_bar": 0,
+        "zero_volume": 0,
     }
     peak_eq = cash
     max_dd = 0.0
@@ -161,10 +175,11 @@ def run_portfolio_backtest(
                     # 停牌/缺 bar，顺延到下一个可交易日开盘
                     pending_exits[c] = exit_reason
                     continue
-                raw_open = float(bars_by_code[c]["bars"][idx]["open"])
-                if raw_open <= 0:
+                tradable, _ = _check_bar_tradable(bars_by_code[c]["bars"][idx])
+                if not tradable:
                     pending_exits[c] = exit_reason
                     continue
+                raw_open = float(bars_by_code[c]["bars"][idx]["open"])
                 fill_exit = round(raw_open * (1.0 - slip), 4)
                 amt_sell = round(pos["qty"] * fill_exit, 2)
                 sell_fee = calc_fee(amt_sell, "SELL", pos["is_etf"], risk_cfg=risk_cfg)
@@ -211,10 +226,11 @@ def run_portfolio_backtest(
                 meta = bars_by_code[c]
                 is_etf = bool(meta.get("is_etf"))
                 bar = meta["bars"][idx]
-                raw_open = float(bar["open"])
-                if raw_open <= 0:
-                    rejections["missing_bar"] += 1
+                tradable, rej_reason = _check_bar_tradable(bar)
+                if not tradable:
+                    rejections[rej_reason] = rejections.get(rej_reason, 0) + 1
                     continue
+                raw_open = float(bar["open"])
                 fill_price = round(raw_open * (1.0 + slip), 4)
                 cur_mv = 0.0
                 for pc, pos in positions.items():
@@ -270,8 +286,7 @@ def run_portfolio_backtest(
             if c in pending_exits:
                 continue
             hold_days = d_i - int(pos["entry_d_i"])
-            if hold_days < 1:
-                continue
+            # 收盘确认信号可从买入日（hold_days=0）开始评估，但实际卖出严格排队至下一交易日开盘成交（严格满足 T+1）
             gross_ret = (close - pos["entry_price"]) / pos["entry_price"]
             m5 = ind_map[c]["ma5"][idx]
             m20 = ind_map[c]["ma20"][idx]
@@ -339,10 +354,33 @@ def run_portfolio_backtest(
     total_rejected = sum(rejections.values())
     avg_util = round(sum(util_samples) / len(util_samples), 1) if util_samples else 0.0
 
-    # 基准对照
+    # 基准对照与元数据溯源
+    sample_metadata: dict[str, dict[str, Any]] = {}
+    adjust_modes: set[str] = set()
+    for c in sorted(ind_map.keys()):
+        meta_c = bars_by_code[c]
+        bs_c = meta_c.get("bars") or []
+        adj = str(meta_c.get("adjust") or "unknown")
+        if adj != "unknown":
+            adjust_modes.add(adj)
+        sample_metadata[c] = {
+            "source": str(meta_c.get("source") or "custom"),
+            "adjust": adj,
+            "volume_unit": str(meta_c.get("volume_unit") or "unknown"),
+            "bar_count": len(bs_c),
+            "start_date": str(bs_c[0]["time"]) if bs_c else "",
+            "end_date": str(bs_c[-1]["time"]) if bs_c else "",
+        }
+    adjust_warning = (
+        f"样本混用不同复权口径（{', '.join(sorted(adjust_modes))}），请谨慎横向比较收益率。"
+        if len(adjust_modes) > 1
+        else ""
+    )
+
     bench_ret: float | None = None
     excess_ret: float | None = None
     bench_status = "不可计算"
+    bench_range = ""
     if benchmark_bars and dates:
         bmap = {str(b["time"]): float(b["close"]) for b in benchmark_bars if float(b.get("close") or 0) > 0}
         b_start = bmap.get(dates[0])
@@ -351,6 +389,7 @@ def run_portfolio_backtest(
             bench_ret = round((b_end - b_start) / b_start * 100.0, 2)
             excess_ret = round(total_ret_pct - bench_ret, 2)
             bench_status = "ok"
+            bench_range = f"{dates[0]} ~ {dates[-1]}"
 
     # 样本内 / 样本外拆分
     split_idx = max(1, int(len(equity_curve) * (1.0 - max(0.1, min(0.6, float(oos_ratio)))))) if len(equity_curve) >= 4 else len(equity_curve)
@@ -397,6 +436,14 @@ def run_portfolio_backtest(
         "benchmark_return_pct": bench_ret,
         "excess_return_pct": excess_ret,
         "benchmark_status": bench_status,
+        "benchmark_meta": {
+            "return_basis": "close_to_close_price_return",
+            "date_range": bench_range,
+            "status": bench_status,
+        },
+        "sample_metadata": sample_metadata,
+        "adjust_warning": adjust_warning,
+        "execution_rules": "收盘确认信号（含买入日收盘确认止损）-> 下一可交易日开盘成交；严格 T+1；拒绝显式零成交量撮合",
         "in_sample": _segment_stats(is_curve, is_trades, start_equity=float(initial_cash)),
         "out_of_sample": _segment_stats(
             oos_curve,
@@ -508,29 +555,66 @@ def run_small_capital_experiments(
     }
 
 
-def _load_sample_bars(ctx: Any, pool: str = "etf") -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]] | None]:
+def _load_sample_bars(
+    ctx: Any,
+    pool: str = "etf",
+    benchmark: str = "000300",
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]] | None, dict[str, Any]]:
     if pool == "stock":
         codes = ["601398", "601288", "600028", "601668", "600019", "601006", "000725", "600036"]
     else:
         codes = ["510300", "510500", "159915", "510880", "512890", "518880", "159928", "512010"]
     bars_map: dict[str, dict[str, Any]] = {}
-    bench: list[dict[str, Any]] | None = None
+    etf_510300_bars: list[dict[str, Any]] | None = None
+    etf_510300_src = ""
     for c in codes:
         try:
             m = fetch_klines(ctx.db, c, period="1d", limit=200, force_refresh=False)
             if len(m.get("bars") or []) >= 65:
-                bars_map[c] = {"name": m.get("name") or c, "is_etf": bool(m.get("is_etf")), "bars": m["bars"]}
+                bars_map[c] = {
+                    "name": m.get("name") or c,
+                    "is_etf": bool(m.get("is_etf")),
+                    "source": str(m.get("source") or "unknown"),
+                    "adjust": str(m.get("adjust") or "unknown"),
+                    "volume_unit": str(m.get("volume_unit") or "unknown"),
+                    "bars": m["bars"],
+                }
                 if c == "510300":
-                    bench = m["bars"]
+                    etf_510300_bars = m["bars"]
+                    etf_510300_src = str(m.get("source") or "unknown")
         except Exception:
             continue
-    if bench is None:
+
+    bench_code = str(benchmark or "000300").strip()
+    bench_bars: list[dict[str, Any]] | None = None
+    bench_info: dict[str, Any] = {
+        "code": bench_code,
+        "name": "沪深300指数" if bench_code == "000300" else "沪深300ETF(510300)",
+        "source": "",
+        "return_basis": "close_to_close_price_return",
+    }
+    if bench_code == "000300":
         try:
-            m_b = fetch_klines(ctx.db, "510300", period="1d", limit=200, force_refresh=False)
-            bench = m_b.get("bars")
+            idx_data = fetch_csi_index_klines(ctx.db, "000300", limit=200)
+            bench_bars = idx_data.get("bars")
+            bench_info["source"] = str(idx_data.get("source") or "tencent_index")
+            bench_info["name"] = str(idx_data.get("name") or "沪深300指数")
         except Exception:
-            bench = None
-    return bars_map, bench
+            bench_bars = None
+            bench_info["source"] = "unavailable"
+    else:
+        if etf_510300_bars is not None:
+            bench_bars = etf_510300_bars
+            bench_info["source"] = etf_510300_src
+        else:
+            try:
+                m_b = fetch_klines(ctx.db, "510300", period="1d", limit=200, force_refresh=False)
+                bench_bars = m_b.get("bars")
+                bench_info["source"] = str(m_b.get("source") or "unknown")
+            except Exception:
+                bench_bars = None
+                bench_info["source"] = "unavailable"
+    return bars_map, bench_bars, bench_info
 
 
 def run_portfolio_backtest_for_ctx(
@@ -540,8 +624,9 @@ def run_portfolio_backtest_for_ctx(
     initial_cash: float = 10000.0,
     style: str = "short",
     slippage_bps: float = 0.0,
+    benchmark: str = "000300",
 ) -> dict[str, Any]:
-    bars_map, bench = _load_sample_bars(ctx, pool=pool)
+    bars_map, bench, bench_info = _load_sample_bars(ctx, pool=pool, benchmark=benchmark)
     if not bars_map:
         return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
     res = run_portfolio_backtest(
@@ -553,6 +638,9 @@ def run_portfolio_backtest_for_ctx(
         max_pos_pct=0.40 if initial_cash <= 5000 else 0.25,
         benchmark_bars=bench,
     )
+    bm = dict(res.get("benchmark_meta") or {})
+    bm.update(bench_info)
+    res["benchmark_meta"] = bm
     return {"ok": True, "pool": pool, "sample_codes": sorted(bars_map.keys()), **res}
 
 
@@ -561,9 +649,11 @@ def run_small_capital_experiments_for_ctx(
     *,
     pool: str = "etf",
     style: str = "short",
+    benchmark: str = "000300",
 ) -> dict[str, Any]:
-    bars_map, bench = _load_sample_bars(ctx, pool=pool)
+    bars_map, bench, bench_info = _load_sample_bars(ctx, pool=pool, benchmark=benchmark)
     if not bars_map:
         return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
     res = run_small_capital_experiments(bars_map, style=style, benchmark_bars=bench)
+    res["benchmark_meta"] = bench_info
     return {"ok": True, "pool": pool, "sample_codes": sorted(bars_map.keys()), **res}

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
@@ -20,7 +21,7 @@ from typing import Any, Callable
 
 from .config import calc_fee, normalize_code
 from .db import Database, now_str
-from .market import is_stale_quote
+from .market import is_executable_quote, is_stale_quote
 
 
 class RiskGuard:
@@ -408,9 +409,12 @@ class PaperBroker(BrokerAdapter):
         self.db.unlock_all_positions()
         return {"ok": True, "sim_date": new_date, "message": f"已推进到下一交易日：{new_date}，所有 T+1 锁仓份额已解锁可卖。"}
 
-    def raise_stop_loss_to_breakeven(self, code: str, price: float) -> dict[str, Any]:
-        """将某持仓止损线抬升至保本价。"""
-        pos = self.db.get_position(normalize_code(code))
+    def raise_stop_loss_to_breakeven(
+        self, code: str, price: float, *, expected_session_id: int | None = None
+    ) -> dict[str, Any]:
+        """将某持仓止损线抬升至保本价（传入 expected_session_id 时禁止跨周期写回复活旧持仓）。"""
+        norm_code = normalize_code(code)
+        pos = self.db.get_position(norm_code)
         if not pos:
             return {"ok": False, "error": "未找到该持仓。"}
         qty = int(pos["qty"])
@@ -426,7 +430,14 @@ class PaperBroker(BrokerAdapter):
         sell_fee = calc_fee(qty * price, "SELL", is_etf, risk_cfg=risk_cfg)
         be_price = round((qty * avg_cost + buy_fee + sell_fee) / qty, 3 if is_etf else 2)
         new_sl = max(float(pos["stop_loss"]), be_price)
-        self.db.upsert_position({**pos, "stop_loss": new_sl, "peak_price": max(float(pos["peak_price"]), price)})
+        if expected_session_id is not None:
+            updated = self.db.update_position_stop_loss_if_session(
+                norm_code, new_sl, max(float(pos["peak_price"]), price), int(expected_session_id)
+            )
+            if not updated:
+                return {"ok": False, "error": "模拟周期已重置或持仓已清空，跳过抬保本。"}
+        else:
+            self.db.upsert_position({**pos, "stop_loss": new_sl, "peak_price": max(float(pos["peak_price"]), price)})
         p_txt = f"{new_sl:.3f}" if is_etf else f"{new_sl:.2f}"
         return {"ok": True, "stop_loss": new_sl, "message": f"已将 {pos['name']} 止损线上移至保本价 ¥{p_txt}"}
 
@@ -601,6 +612,27 @@ class QMTBridgeBroker(BrokerAdapter):
                 ),
                 "detail": data,
             }
+        except urllib.error.HTTPError as exc:
+            # 仅在桥接协议明确返回 JSON 拒绝（400/401/403/422 且 ok=false）时判定 rejected；其余按 uncertain 冻结
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                err_obj = json.loads(raw_err)
+            except Exception:
+                err_obj = None
+            if (
+                int(exc.code) in (400, 401, 403, 422)
+                and isinstance(err_obj, dict)
+                and err_obj.get("ok") is False
+                and str(err_obj.get("error") or "").strip()
+            ):
+                return {
+                    "ok": False,
+                    "status": "rejected",
+                    "uncertain": False,
+                    "http_status": int(exc.code),
+                    "error": str(err_obj["error"]).strip(),
+                }
+            return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"调用 QMT 桥接网关失败：{exc}"}
         except Exception as exc:
             return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"调用 QMT 桥接网关失败：{exc}"}
 
@@ -624,6 +656,7 @@ class AutoPilot:
 
         results: list[dict[str, Any]] = []
         acc = self.db.get_account()
+        cur_session = int(acc.get("session_id") or 1)
         watchlist = self.db.list_watchlist()
         positions = {p["code"]: p for p in self.db.list_positions()}
 
@@ -634,13 +667,14 @@ class AutoPilot:
         for code in codes:
             try:
                 ana = analyze_fn(code)
-                if is_stale_quote(ana):
+                exec_ok, exec_reason = is_executable_quote(ana)
+                if not exec_ok:
                     results.append(
                         {
                             "code": code,
                             "name": str(ana.get("name") or code),
                             "event": "STALE",
-                            "detail": "行情为旧缓存/过期数据，拒绝执行自动委托。",
+                            "detail": exec_reason or "行情为旧缓存/过期数据，拒绝执行自动委托。",
                         }
                     )
                     continue
@@ -659,9 +693,9 @@ class AutoPilot:
             if not pm:
                 continue
             price = float(dec["last_price"])
-            # 顺便更新持仓最高价峰值
+            # 顺便更新持仓最高价峰值（严格校验模拟周期，绝不跨周期写回）
             if price > float(pos.get("peak_price") or 0):
-                self.db.upsert_position({**pos, "peak_price": price})
+                self.db.update_position_peak_if_session(code, price, cur_session)
 
             if pm["avail_qty"] <= 0:
                 results.append(
@@ -687,6 +721,7 @@ class AutoPilot:
                     strategy_action="SELL",
                     source="autopilot",
                     price_map=price_map,
+                    expected_session_id=cur_session,
                 )
                 results.append(
                     {
@@ -709,6 +744,7 @@ class AutoPilot:
                     strategy_action="SELL",
                     source="autopilot",
                     price_map=price_map,
+                    expected_session_id=cur_session,
                 )
                 results.append(
                     {
@@ -719,7 +755,7 @@ class AutoPilot:
                     }
                 )
             elif pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 1.0)) and pm["suggest_raise_be"]:
-                r = self.broker.raise_stop_loss_to_breakeven(code, price)
+                r = self.broker.raise_stop_loss_to_breakeven(code, price, expected_session_id=cur_session)
                 results.append(
                     {
                         "code": code,

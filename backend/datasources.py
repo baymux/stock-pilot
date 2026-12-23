@@ -411,23 +411,36 @@ def fetch_eastmoney_announcements(
     limit: int = 5,
     raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
-    """免费获取东方财富 A 股官方公司公告列表，直接扫雷。"""
+    """免费获取东方财富 A 股官方公司公告列表，严格校验业务状态与响应结构，错误绝不缓存。"""
     c = normalize_code(code)
     if is_etf_code(c):
         return []
-    cache_key = f"em_ann:{c}"
+    lim = max(1, int(limit))
+    cache_key = f"em_ann:v2:{c}:{lim}"
     cached = _cache_get(db, cache_key, ttl=1800)
     if cached is not None:
         return cached
     url = (
         "https://np-anotice-stock.eastmoney.com/api/security/ann"
-        f"?sr=-1&page_size={int(limit)}&page_index=1&ann_type=A&client_source=web&stock_list={urllib.parse.quote(c)}"
+        f"?sr=-1&page_size={lim}&page_index=1&ann_type=A&client_source=web&stock_list={urllib.parse.quote(c)}"
     )
     try:
         resp = _get_json(url, timeout=8)
-        rows = ((resp.get("data") or {}).get("list")) or []
+        if not isinstance(resp, dict):
+            raise RuntimeError("东财公告响应格式异常（非 JSON 对象）")
+        if resp.get("success") is False:
+            raise RuntimeError(f"东财公告业务失败：{resp.get('error') or resp.get('message') or 'success=false'}")
+        biz_code = resp.get("code")
+        if biz_code not in (None, 0, "0", 1, "1"):
+            raise RuntimeError(f"东财公告返回异常码（code={biz_code}）：{resp.get('message') or resp.get('error') or ''}")
+        data_obj = resp.get("data")
+        if not isinstance(data_obj, dict) or not isinstance(data_obj.get("list"), list):
+            raise RuntimeError("东财公告缺少 data.list 列表结构")
+        rows = data_obj["list"]
         out: list[dict[str, Any]] = []
-        for r in rows[:limit]:
+        for r in rows[:lim]:
+            if not isinstance(r, dict):
+                continue
             title = str(r.get("title") or "").strip()
             art_code = str(r.get("art_code") or "").strip()
             dt = str(r.get("notice_date") or "")[:10]
@@ -460,7 +473,8 @@ def fetch_cninfo_announcements(
     c = normalize_code(code)
     if is_etf_code(c):
         return []
-    ck = f"cninfo_ann:{c}"
+    lim = max(1, min(20, int(limit)))
+    ck = f"cninfo_ann:v2:{c}:{lim}"
     cached = _cache_get(db, ck, ttl=1800)
     if cached is not None:
         return cached
@@ -468,7 +482,7 @@ def fetch_cninfo_announcements(
     form = urllib.parse.urlencode(
         {
             "pageNum": "1",
-            "pageSize": str(max(1, min(20, int(limit)))),
+            "pageSize": str(lim),
             "column": "sse" if c.startswith("6") else "szse",
             "tabName": "fulltext",
             "stock": "",
@@ -493,10 +507,14 @@ def fetch_cninfo_announcements(
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rows = payload.get("announcements") or []
+        if not isinstance(payload, dict) or not isinstance(payload.get("announcements"), list):
+            raise RuntimeError("巨潮公告响应格式异常（缺少 announcements 列表）")
+        rows = payload["announcements"]
         out: list[dict[str, Any]] = []
         fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for r in rows[:limit]:
+        for r in rows[:lim]:
+            if not isinstance(r, dict):
+                continue
             sec_code = str(r.get("secCode") or "")
             if sec_code and sec_code != c:
                 continue
@@ -783,6 +801,12 @@ def fetch_eastmoney_longhubang(
     )
     try:
         resp = _get_json(url, timeout=8)
+        if not isinstance(resp, dict) or resp.get("success") is False:
+            raise RuntimeError(f"东财龙虎榜业务失败：{(resp or {}).get('message') if isinstance(resp, dict) else '非JSON对象'}")
+        if resp.get("code") not in (None, 0, "0"):
+            raise RuntimeError(f"东财龙虎榜异常码：{resp.get('code')}")
+        if resp.get("result") is not None and not isinstance(resp.get("result"), dict):
+            raise RuntimeError("东财龙虎榜 result 格式异常")
         items = parse_eastmoney_longhubang(resp, limit=limit)
         db.set_kline_cache(ck, items)
         return items

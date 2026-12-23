@@ -33,7 +33,9 @@ from .db import Database, today_str
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
 from .decision_tree import build_decision_tree
+from .etf_data import calc_etf_basket_overlap, fetch_etf_pcf, fetch_etf_shares_overview
 from .hottrend import fetch_social_hot_trends
+from .market_snapshot import get_layered_market_screener
 from .kol_verifier import (
     evaluate_kol_ledger,
     fetch_weibo_user_posts,
@@ -56,7 +58,7 @@ from .llm import (
     get_masked_llm_config,
     test_llm_connection,
 )
-from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, fetch_suspension_list, is_stale_quote, search_symbols
+from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, fetch_suspension_list, is_executable_quote, is_stale_quote, search_symbols
 from .monitor import HoldingMonitor
 from .news_review import (
     build_post_close_review,
@@ -96,6 +98,7 @@ class AppContext:
 
     def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False) -> dict[str, Any]:
         norm = normalize_code(code)
+        acc_session = int(self.db.get_account().get("session_id") or 1)
         market_data = fetch_klines(self.db, norm, period=period, limit=240, force_refresh=force_refresh)
         bars = market_data["bars"]
         ind = compute_indicators(bars)
@@ -116,11 +119,11 @@ class AppContext:
         if wl_item and (wl_item["name"] == norm) and market_data["name"] != norm:
             self.db.add_watchlist(norm, market_data["name"], market_data["is_etf"], wl_item.get("note", ""))
 
-        # 更新持仓峰值（严禁使用旧缓存/过期行情污染峰值！）
-        if pos and decision.get("last_price") and not is_stale_quote(market_data):
+        # 更新持仓峰值（严禁使用旧缓存/非当日行情污染峰值，且严禁跨周期写回）
+        if pos and decision.get("last_price") and is_executable_quote(market_data)[0]:
             lp = float(decision["last_price"])
             if lp > float(pos.get("peak_price") or 0):
-                self.db.upsert_position({**pos, "peak_price": lp})
+                self.db.update_position_peak_if_session(norm, lp, acc_session)
 
         return {
             "code": norm,
@@ -308,7 +311,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.7.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.0"})
                     return
 
                 if path == "/api/calendar/status":
@@ -325,6 +328,56 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/market/suspensions":
                     d_str = qs.get("date", [None])[0]
                     self._send_json(fetch_suspension_list(ctx.db, trade_date=d_str))
+                    return
+
+                if path == "/api/market/snapshot":
+                    scope = str(qs.get("scope", ["ashare"])[0])
+                    b_raw = qs.get("budget", [None])[0]
+                    max_budget = float(b_raw) if (b_raw is not None and str(b_raw).strip() != "") else None
+                    force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    lim = max(1, min(100, int(qs.get("limit", [30])[0])))
+                    self._send_json(
+                        get_layered_market_screener(
+                            ctx,
+                            scope=scope,
+                            max_budget=max_budget,
+                            force_refresh=force,
+                            limit=lim,
+                        )
+                    )
+                    return
+
+                if path == "/api/etf/shares":
+                    d_str = qs.get("date", [None])[0]
+                    q_str = str(qs.get("query", [""])[0] or "")
+                    self._send_json(fetch_etf_shares_overview(ctx.db, trade_date=d_str, query=q_str))
+                    return
+
+                if path == "/api/etf/pcf":
+                    c_str = str(qs.get("code", [""])[0] or "")
+                    d_str = qs.get("date", [None])[0]
+                    self._send_json(fetch_etf_pcf(ctx.db, c_str, trade_date=d_str))
+                    return
+
+                if path == "/api/etf/overlap":
+                    ca = str(qs.get("code_a", ["510300"])[0] or "510300")
+                    cb = str(qs.get("code_b", ["510500"])[0] or "510500")
+                    d_str = qs.get("date", [None])[0]
+                    pa = fetch_etf_pcf(ctx.db, ca, trade_date=d_str)
+                    pb = fetch_etf_pcf(ctx.db, cb, trade_date=d_str)
+                    if not pa.get("ok") or not pb.get("ok"):
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "code_a": ca,
+                                "code_b": cb,
+                                "pcf_a": pa,
+                                "pcf_b": pb,
+                                "error": " / ".join([str(x.get("error") or "") for x in (pa, pb) if not x.get("ok")]),
+                            }
+                        )
+                        return
+                    self._send_json({**calc_etf_basket_overlap(pa, pb), "pcf_a_meta": {"trade_date": pa.get("trade_date"), "cash_placeholder_excluded": pa.get("cash_placeholder_excluded")}, "pcf_b_meta": {"trade_date": pb.get("trade_date"), "cash_placeholder_excluded": pb.get("cash_placeholder_excluded")}})
                     return
 
                 if path == "/api/reconcile":
@@ -1317,14 +1370,16 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     cap = max(500.0, float(body.get("initial_cash") or 10000.0))
                     style = str(body.get("style") or "short")
                     slip = max(0.0, float(body.get("slippage_bps") or 0.0))
-                    res = run_portfolio_backtest_for_ctx(ctx, pool=pool, initial_cash=cap, style=style, slippage_bps=slip)
+                    bench = str(body.get("benchmark") or "000300")
+                    res = run_portfolio_backtest_for_ctx(ctx, pool=pool, initial_cash=cap, style=style, slippage_bps=slip, benchmark=bench)
                     self._send_json(res)
                     return
 
                 if path == "/api/backtest/experiments":
                     pool = str(body.get("pool") or "etf")
                     style = str(body.get("style") or "short")
-                    res = run_small_capital_experiments_for_ctx(ctx, pool=pool, style=style)
+                    bench = str(body.get("benchmark") or "000300")
+                    res = run_small_capital_experiments_for_ctx(ctx, pool=pool, style=style, benchmark=bench)
                     self._send_json(res)
                     return
 
@@ -1388,15 +1443,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         return
                     name = str(body.get("name") or "").strip()
                     is_etf = bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code)
-                    last_p = 0.0
-                    try:
-                        ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
-                        if not name:
-                            name = ana["name"]
-                        last_p = float(ana["decision"]["last_price"])
-                    except Exception:
-                        if not name:
-                            name = code
                     qty = max(100, (int(body.get("qty") or 100) // 100) * 100)
                     trigger_p = float(body.get("trigger_price") or 0.0)
                     trail_pct = float(body.get("trail_pct") or 0.0)
@@ -1405,6 +1451,33 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         return
                     if otype == "TRAIL_PROFIT" and trail_pct <= 0:
                         trail_pct = 0.8
+
+                    from .db import now_str as _now_str
+                    last_p = 0.0
+                    quote_ok = False
+                    init_note_msg = ""
+                    try:
+                        ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+                        if not name:
+                            name = ana["name"]
+                        cand_p = float((ana.get("decision") or {}).get("last_price") or 0.0)
+                        if cand_p > 0 and is_executable_quote(ana)[0]:
+                            last_p = cand_p
+                            quote_ok = True
+                        else:
+                            init_note_msg = "创建时行情过期/非当日，待首次有效行情确认后再激活与追踪峰值"
+                    except Exception:
+                        if not name:
+                            name = code
+                        init_note_msg = "创建时行情暂不可用，待首次有效行情确认后再激活与追踪峰值"
+
+                    # 绝不拿 trigger_price 或过期行情伪造实测峰值（修复 D26 / D27）
+                    now_ts = _now_str()
+                    init_peak = last_p if quote_ok else 0.0
+                    init_peak_at = now_ts if quote_ok else ""
+                    init_activated = 1 if (otype == "TRAIL_PROFIT" and quote_ok and last_p >= trigger_p > 0) else 0
+                    init_activated_at = now_ts if init_activated else ""
+
                     oid = ctx.db.add_condition_order(
                         {
                             "code": code,
@@ -1414,11 +1487,15 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             "side": "BUY" if otype == "BUY_LIMIT" else "SELL",
                             "trigger_price": trigger_p,
                             "trail_pct": trail_pct,
-                            "peak_price": last_p or trigger_p,
+                            "peak_price": init_peak,
+                            "peak_at": init_peak_at,
+                            "activated": init_activated,
+                            "activated_at": init_activated_at,
                             "qty": qty,
                             "stop_loss": float(body.get("stop_loss") or 0.0),
                             "note": str(body.get("note") or ""),
                             "last_price": last_p,
+                            "result_msg": init_note_msg if (otype == "TRAIL_PROFIT" and not quote_ok) else "",
                             "source": "manual",
                         }
                     )
@@ -1488,7 +1565,13 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             m_cond_del = re.fullmatch(r"/api/condition-orders/(\d+)", path)
             if m_cond_del:
                 removed = ctx.db.delete_condition_order(int(m_cond_del.group(1)))
-                self._send_json({"ok": removed, "message": "已删除该条条件单" if removed else "未找到该条件单"})
+                self._send_json(
+                    {
+                        "ok": removed,
+                        "message": "已删除该条条件单" if removed else "该条件单已进入执行/在途状态或不存在，无法直接删除",
+                    },
+                    status=(200 if removed else 409),
+                )
                 return
             m_hdel = re.fullmatch(r"/api/holdings/(\d+)", path)
             if m_hdel:

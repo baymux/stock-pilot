@@ -89,6 +89,9 @@ def _fetch_eastmoney_klines(code: str, period: str, limit: int) -> dict[str, Any
         "is_etf": etf_flag,
         "decimal": dec,
         "period": period,
+        "adjust": "qfq",
+        "volume_unit": "hand",
+        "last_bar_date": bars[-1]["time"][:10],
         "bars": bars,
         "source": "eastmoney",
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -224,86 +227,189 @@ def _fetch_ths_daily_klines(code: str, limit: int) -> dict[str, Any]:
 
 
 def fetch_tencent_batch_quotes(codes: list[str], timeout: int = 8) -> dict[str, dict[str, Any]]:
-    """腾讯批量实时报价交叉核验（返回逐标的价、涨跌与市场时间）。"""
-    syms = [tx_symbol_of(c) for c in codes if normalize_code(c)]
+    """腾讯批量实时报价交叉核验（自动按 60 只分批请求，返回逐标的价、涨跌与市场时间）。"""
+    syms = list(dict.fromkeys([tx_symbol_of(c) for c in codes if normalize_code(c)]))
     if not syms:
         return {}
-    url = "https://qt.gtimg.cn/q=" + ",".join(syms[:60])
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("gbk", errors="replace")
     out: dict[str, dict[str, Any]] = {}
-    for line in raw.splitlines():
-        if "=\"" not in line:
-            continue
-        k_part, v_part = line.split("=\"", 1)
-        sym = k_part.strip().split("_")[-1]
-        code = normalize_code(sym)
-        fields = v_part.rstrip("\";").split("~")
-        if len(fields) < 35:
-            continue
-        ts_raw = str(fields[30] or "").strip()
-        mkt_time = (
-            f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]} {ts_raw[8:10]}:{ts_raw[10:12]}:{ts_raw[12:14]}"
-            if len(ts_raw) >= 14 and ts_raw[:14].isdigit()
-            else ts_raw
-        )
-        try:
-            price = float(fields[3] or 0.0)
-            prev_c = float(fields[4] or 0.0)
-            pct = float(fields[32] or 0.0)
-        except Exception:
-            continue
-        out[code] = {
-            "code": code,
-            "name": str(fields[1] or code).strip(),
-            "price": price,
-            "prev_close": prev_c,
-            "pct": pct,
-            "market_time": mkt_time,
-            "source": "tencent_quote",
-        }
+    for offset in range(0, len(syms), 60):
+        chunk = syms[offset : offset + 60]
+        url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("gbk", errors="replace")
+        for line in raw.splitlines():
+            if "=\"" not in line:
+                continue
+            k_part, v_part = line.split("=\"", 1)
+            sym = k_part.strip().split("_")[-1]
+            code = normalize_code(sym)
+            fields = v_part.rstrip("\";").split("~")
+            if len(fields) < 35:
+                continue
+            ts_raw = str(fields[30] or "").strip()
+            mkt_time = (
+                f"{ts_raw[:4]}-{ts_raw[4:6]}-{ts_raw[6:8]} {ts_raw[8:10]}:{ts_raw[10:12]}:{ts_raw[12:14]}"
+                if len(ts_raw) >= 14 and ts_raw[:14].isdigit()
+                else ts_raw
+            )
+            try:
+                price = float(fields[3] or 0.0)
+                prev_c = float(fields[4] or 0.0)
+                pct = float(fields[32] or 0.0)
+            except Exception:
+                continue
+            out[code] = {
+                "code": code,
+                "name": str(fields[1] or code).strip(),
+                "price": price,
+                "prev_close": prev_c,
+                "pct": pct,
+                "market_time": mkt_time,
+                "source": "tencent_quote",
+            }
     return out
 
 
-def fetch_suspension_list(db: Database, trade_date: str | None = None) -> dict[str, Any]:
-    """查询指定交易日 A 股停复牌公告列表（查询失败与无停牌明确区分）。"""
+def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pages: int = 50) -> dict[str, Any]:
+    """查询指定交易日 A 股停复牌公告列表（参考 simonlin1212/a-stock-data，Apache-2.0）。
+
+    严格修复：
+      - 使用 (MARKET="全部")(DATETIME='YYYY-MM-DD') 筛选条件（避免东财 9501 参数报错）；
+      - 校验 success=True 与业务 code，错误或断页绝不伪装成空集且绝不写入缓存；
+      - 自动遍历所有页（pageNumber=1..pages），防止遗漏第 2 页以后的停牌标的；
+      - 升级缓存键为 susp_list:v2:{date}，彻底隔离旧版假空集缓存。
+    """
     d_str = str(trade_date or now_cn().strftime("%Y-%m-%d"))[:10]
-    ck = f"susp_list:{d_str}"
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str):
+        return {"ok": False, "date": d_str, "codes": [], "items": [], "pages": 0, "error": f"非法日期参数：{d_str}", "source": "eastmoney"}
+    ck = f"susp_list:v2:{d_str}"
     cached = db.get_kline_cache(ck)
     if cached and (time.time() - cached[1] < 3600):
-        return cached[0]
-    flt = urllib.parse.quote(f"(SUSPEND_START_DATE<='{d_str}')(SUSPEND_EXPIRE>='{d_str}')")
-    url = (
-        "https://datacenter-web.eastmoney.com/api/data/v1/get"
-        "?reportName=RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
-        "&columns=ALL&source=WEB&client=WEB&pageNumber=1&pageSize=200"
-        f"&sortColumns=SUSPEND_START_DATE&sortTypes=-1&filter={flt}"
-    )
+        c_val = cached[0]
+        if isinstance(c_val, dict) and c_val.get("ok") is True:
+            return c_val
+
+    flt = urllib.parse.quote(f'(MARKET="全部")(DATETIME=\'{d_str}\')')
+    all_rows: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    items: list[dict[str, Any]] = []
+    total_pages = 1
     try:
-        payload = _http_get_json(url, timeout=8)
-        rows = ((payload.get("result") or {}).get("data")) or []
-        items: list[dict[str, Any]] = []
-        codes: list[str] = []
-        for r in rows:
-            c = normalize_code(str(r.get("SECURITY_CODE") or ""))
-            if not c:
-                continue
-            codes.append(c)
-            items.append(
-                {
-                    "code": c,
-                    "name": str(r.get("SECURITY_NAME_ABBR") or c),
-                    "reason": str(r.get("SUSPEND_REASON") or ""),
-                    "start_date": str(r.get("SUSPEND_START_DATE") or "")[:10],
-                    "expected_resume": str(r.get("EXPECTED_RESUME_DATE") or "")[:10],
+        page = 1
+        while page <= total_pages:
+            if page > max_pages:
+                return {
+                    "ok": False,
+                    "date": d_str,
+                    "codes": [],
+                    "items": [],
+                    "pages": total_pages,
+                    "error": f"停复牌分页数超过安全上限（{total_pages} > {max_pages}），结果不完整",
+                    "source": "eastmoney",
                 }
+            url = (
+                "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                "?reportName=RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
+                f"&columns=ALL&source=WEB&client=WEB&pageNumber={page}&pageSize=200"
+                f"&sortColumns=SECURITY_CODE&sortTypes=1&filter={flt}"
             )
-        res = {"ok": True, "date": d_str, "codes": sorted(set(codes)), "items": items, "error": "", "source": "eastmoney"}
+            payload = _http_get_json(url, timeout=8)
+            if not isinstance(payload, dict) or payload.get("success") is not True:
+                err_msg = str((payload or {}).get("message") or "业务状态非成功") if isinstance(payload, dict) else "响应格式异常"
+                err_code = (payload or {}).get("code") if isinstance(payload, dict) else None
+                return {
+                    "ok": False,
+                    "date": d_str,
+                    "codes": [],
+                    "items": [],
+                    "pages": 0,
+                    "error": f"停复牌接口业务错误（code={err_code}）：{err_msg}",
+                    "source": "eastmoney",
+                }
+            biz_code = payload.get("code")
+            if biz_code not in (None, 0, "0"):
+                return {
+                    "ok": False,
+                    "date": d_str,
+                    "codes": [],
+                    "items": [],
+                    "pages": 0,
+                    "error": f"停复牌接口返回异常码（code={biz_code}）：{payload.get('message') or ''}",
+                    "source": "eastmoney",
+                }
+            res_obj = payload.get("result")
+            if not isinstance(res_obj, dict):
+                # 合法业务成功但 result 为空，视作完整空集
+                if page == 1 and res_obj is None:
+                    res = {"ok": True, "date": d_str, "codes": [], "items": [], "pages": 0, "raw_count": 0, "error": "", "source": "eastmoney"}
+                    db.set_kline_cache(ck, res)
+                    return res
+                return {
+                    "ok": False,
+                    "date": d_str,
+                    "codes": [],
+                    "items": [],
+                    "pages": 0,
+                    "error": f"停复牌接口第 {page} 页缺少 result 对象",
+                    "source": "eastmoney",
+                }
+            rows = res_obj.get("data")
+            if not isinstance(rows, list):
+                return {
+                    "ok": False,
+                    "date": d_str,
+                    "codes": [],
+                    "items": [],
+                    "pages": 0,
+                    "error": f"停复牌接口第 {page} 页 data 非列表",
+                    "source": "eastmoney",
+                }
+            if page == 1:
+                try:
+                    total_pages = max(1, int(res_obj.get("pages") or 1))
+                except Exception:
+                    total_pages = 1
+            all_rows.extend(rows)
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                c = normalize_code(str(r.get("SECURITY_CODE") or ""))
+                if not c or c in seen_codes:
+                    continue
+                start_d = str(r.get("SUSPEND_START_DATE") or "")[:10]
+                end_d = str(r.get("SUSPEND_END_TIME") or "")[:10]
+                # 仅保留当日处于停牌区间内的标的（结束时间为空表示持续停牌/待复牌）
+                if start_d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", start_d) and start_d > d_str:
+                    continue
+                if end_d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", end_d) and end_d < d_str:
+                    continue
+                seen_codes.add(c)
+                items.append(
+                    {
+                        "code": c,
+                        "name": str(r.get("SECURITY_NAME_ABBR") or c),
+                        "reason": str(r.get("SUSPEND_REASON") or ""),
+                        "start_date": start_d,
+                        "end_date": end_d,
+                        "expected_resume": str(r.get("PREDICT_RESUME_DATE") or r.get("EXPECTED_RESUME_DATE") or "")[:10],
+                    }
+                )
+            page += 1
+        res = {
+            "ok": True,
+            "date": d_str,
+            "codes": sorted(seen_codes),
+            "items": items,
+            "pages": total_pages,
+            "raw_count": len(all_rows),
+            "error": "",
+            "source": "eastmoney",
+        }
         db.set_kline_cache(ck, res)
         return res
     except Exception as exc:
-        return {"ok": False, "date": d_str, "codes": [], "items": [], "error": f"停复牌查询失败：{exc}", "source": "eastmoney"}
+        return {"ok": False, "date": d_str, "codes": [], "items": [], "pages": 0, "error": f"停复牌查询失败：{exc}", "source": "eastmoney"}
 
 
 def fetch_csi_index_klines(db: Database, index_code: str = "000300", limit: int = 120) -> dict[str, Any]:
@@ -365,26 +471,59 @@ def is_stale_quote(
     max_bar_age_days: int = 12,
     ref_date: date | None = None,
 ) -> bool:
-    """统一判断行情或分析结果是否过期（兼容旧缓存标识 + 真实末根 K 线日期 age 检查）。"""
+    """判断行情或分析结果是否过期/非法/未来日期（适用于研究与历史展示）。"""
     if isinstance(quote_or_source, dict):
         if bool(quote_or_source.get("is_stale")):
             return True
-        if str(quote_or_source.get("quote_quality") or "").lower() in ("stale", "expired", "invalid"):
+        if str(quote_or_source.get("quote_quality") or "").lower() in ("stale", "expired", "invalid", "unavailable"):
             return True
         src = str(quote_or_source.get("source") or "")
         mkt_date_str = _extract_market_date(quote_or_source)
-        if mkt_date_str and max_bar_age_days > 0:
+        if mkt_date_str:
             try:
                 mkt_d = datetime.strptime(mkt_date_str, "%Y-%m-%d").date()
                 today_d = ref_date or now_cn().date()
-                if (today_d - mkt_d).days > max_bar_age_days:
+                # 未来日期一律视为非法过期行情
+                if mkt_d > today_d:
+                    return True
+                if max_bar_age_days > 0 and (today_d - mkt_d).days > max_bar_age_days:
                     return True
             except Exception:
-                pass
+                return True
     else:
         src = str(quote_or_source or "")
     low = src.lower()
     return ("旧缓存" in src) or ("stale" in low) or ("expired" in low)
+
+
+def is_executable_quote(
+    quote_or_source: Any,
+    *,
+    ref_date: date | None = None,
+) -> tuple[bool, str]:
+    """严格判断行情是否允许用于盘中条件单触发或持仓峰值刷新。
+
+    规则：
+      1. 过期/旧缓存/未来日期一律拒绝；
+      2. 若带有实际市场日期，必须等于当前北京时间日期（绝不用前一日收盘价直接触发今天条件单）。
+      3. 未带任何日期字段且未被标记 stale 的旧测试替身保持兼容放行。
+    """
+    if is_stale_quote(quote_or_source, ref_date=ref_date):
+        return False, "行情为旧缓存/过期或未来日期数据，拒绝触发条件单或刷新峰值"
+    if isinstance(quote_or_source, dict):
+        mkt_date_str = _extract_market_date(quote_or_source)
+        if mkt_date_str:
+            try:
+                mkt_d = datetime.strptime(mkt_date_str, "%Y-%m-%d").date()
+                today_d = ref_date or now_cn().date()
+                if mkt_d != today_d:
+                    return (
+                        False,
+                        f"行情日期（{mkt_date_str}）非当前交易日（{today_d.strftime('%Y-%m-%d')}），拒绝用历史收盘价触发委托或刷新峰值",
+                    )
+            except Exception:
+                return False, f"行情日期格式异常（{mkt_date_str}），拒绝执行委托"
+    return True, ""
 
 
 def fetch_klines(
@@ -394,7 +533,7 @@ def fetch_klines(
     limit: int = 240,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """获取 A 股/ETF K 线，自动走缓存、主源失败降级备源、全失败时兜底过期缓存。"""
+    """获取 A 股/ETF K 线，自动走缓存、主源失败或过期均继续尝试备源，全失败时兜底过期缓存。"""
     norm_code = normalize_code(code)
     if period not in PERIOD_TO_KLT:
         period = "1d"
@@ -417,11 +556,20 @@ def fetch_klines(
             return _finalize_fresh(dict(payload))
 
     errors: list[str] = []
+    stale_candidate: dict[str, Any] | None = None
+
+    def _record_stale(cand: dict[str, Any]) -> None:
+        nonlocal stale_candidate
+        if stale_candidate is None or str(cand.get("last_bar_date") or "") > str(stale_candidate.get("last_bar_date") or ""):
+            stale_candidate = cand
+
     try:
         data = _finalize_fresh(_fetch_eastmoney_klines(norm_code, period, limit))
         if not data["is_stale"]:
             db.set_kline_cache(cache_key, data)
-        return data
+            return data
+        _record_stale(data)
+        errors.append(f"eastmoney: stale({data.get('last_bar_date', '')})")
     except Exception as exc:
         errors.append(f"eastmoney: {exc}")
 
@@ -434,7 +582,9 @@ def fetch_klines(
             data = _finalize_fresh(data)
             if not data["is_stale"]:
                 db.set_kline_cache(cache_key, data)
-            return data
+                return data
+            _record_stale(data)
+            errors.append(f"tencent: stale({data.get('last_bar_date', '')})")
         except Exception as exc:
             errors.append(f"tencent: {exc}")
 
@@ -446,7 +596,9 @@ def fetch_klines(
             data = _finalize_fresh(data)
             if not data["is_stale"]:
                 db.set_kline_cache(cache_key, data)
-            return data
+                return data
+            _record_stale(data)
+            errors.append(f"ths: stale({data.get('last_bar_date', '')})")
         except Exception as exc:
             errors.append(f"ths: {exc}")
 
@@ -461,9 +613,14 @@ def fetch_klines(
                 ts_data = _finalize_fresh(ts_data)
                 if not ts_data["is_stale"]:
                     db.set_kline_cache(cache_key, ts_data)
-                return ts_data
+                    return ts_data
+                _record_stale(ts_data)
+                errors.append(f"tushare: stale({ts_data.get('last_bar_date', '')})")
         except Exception as exc:
             errors.append(f"tushare: {exc}")
+
+    if stale_candidate is not None:
+        return stale_candidate
 
     if cached:
         stale_payload, _ = cached

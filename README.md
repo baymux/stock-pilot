@@ -13,6 +13,27 @@
 
 ---
 
+## 🚀 v1.9.0（D01–D30 增量复审闭环 + 全市场分层快筛 + 沪深300基准 + ETF 份额/PCF 篮子重合度）
+
+> **暂停扩展自动交易功能**：本版本仅修复 v1.7.0 增量复审发现的 25 项安全/正确性缺陷，不新增任何自动交易策略或实盘自动化提交功能。
+>
+> **v1.7.1a / v1.7.1b / v1.7.2 安全与数据质量闭环（D01–D30）**：
+> - **回落止盈单安全初始化（D26–D29）**：新增 `activated` / `activated_at` / `peak_at` 列（Schema v18）；行情超时或过期时绝不用激活价/旧价初始化峰值，仅在真实有效当日行情达标激活后才追踪回落。
+> - **跨连接原子认领与预发送 `pending` 意图（D03–D05 / D24）**：`claim_condition_order()` 使用 `BEGIN IMMEDIATE` 原子置 `claimed`；`delete_condition_order()` 拒绝删除已认领/在途单；发送前强制落盘 `pending` 意图防双实例及写盘失败重发。
+> - **模拟盘与 QMT 周期彻底隔离（D02 / D20）**：QMT 外部委托与条件单固定使用 `session_id=0`，重置模拟本金绝不导致 QMT 重复报单。
+> - **每日新开仓额度保守统计（D06 / D07）**：`pending` / `partial` / `uncertain` / `submitted` / `filled` 买入意图全部占额，杜绝最坏成交超限。
+> - **跨周期写回防护 & 覆盖率 & QMT 显式拒绝（D08–D10 / D21）**：卖出传 `expected_session_id`，峰值更新改用 `UPDATE ... WHERE EXISTS(session_id)`；自选扫描异常计入 `autotrade_runs`；桥接 HTTP 400/401/403/422 JSON 明确拒绝归类为 `rejected`（非 `uncertain`）。
+> - **行情日期门禁、停复牌 9501 与公告校验（D11–D16 / D22–D23 / D30）**：新增 `is_executable_quote()` 拦截昨日收盘价与未来日期；主源过期自动继续尝试备源；停复牌升级为 `(MARKET="全部")(DATETIME='YYYY-MM-DD')` + 多页遍历 + `v2` 缓存隔离；东财/巨潮公告与龙虎榜严检业务状态绝不把错误当空集缓存；决策树缺价/过期统一 `suggested_qty=0` 且禁入 `actionable`。
+> - **回测口径（D17 / D18）**：支持买入日收盘确认止损并排队次日开盘成交（严格 T+1）；拒绝显式零成交量撮合。
+>
+> **v1.8 市场覆盖与基准对照**：
+> - 新增 [backend/market_snapshot.py](./backend/market_snapshot.py)：分页拉取全市场 A 股/ETF 快照（失败/残缺批次绝不覆盖上次完整快照）+ ST/停牌/零量/流动性/预算分层过滤。
+> - 组合回测默认支持独立 **沪深300指数（`000300`）** 基准对照与样本来源/复权/单位溯源元数据。
+> - 增强 `fetch_szse_month_calendar()` 缺行、重日与交易标志完整性硬校验。
+>
+> **v1.9 ETF 份额规模与 PCF 申赎篮子重合度**：
+> - 新增 [backend/etf_data.py](./backend/etf_data.py)（纯标准库实现，参考 `simonlin1212/a-stock-data`，Apache-2.0）：上交所/深交所 ETF 份额规模分日期返回（单位 `万份`，深交所不冒充历史日期，明确份额增减≠净流入）；ETF PCF 申赎篮子解析（剔除现金占位行、保留替代标志）与成份股/权重重合度计算。
+
 ## 🛡 v1.7.0（v1.6 复审 C01–C19 全量闭环 + a-stock-data P0/P1 多源行情升级）
 
 > **执行保护（v1.6.1）**：

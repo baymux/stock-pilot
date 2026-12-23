@@ -32,7 +32,7 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 class Database:
@@ -41,7 +41,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tx_depth = 0
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
@@ -370,6 +370,9 @@ class Database:
                     broker_mode TEXT NOT NULL DEFAULT 'paper',
                     session_id INTEGER NOT NULL DEFAULT 1,
                     pending_external_id TEXT NOT NULL DEFAULT '',
+                    activated INTEGER NOT NULL DEFAULT 0,
+                    activated_at TEXT NOT NULL DEFAULT '',
+                    peak_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -500,6 +503,22 @@ class Database:
                 cur.execute("ALTER TABLE condition_orders ADD COLUMN filled_qty INTEGER NOT NULL DEFAULT 0")
             if "remaining_qty" not in cond_cols:
                 cur.execute("ALTER TABLE condition_orders ADD COLUMN remaining_qty INTEGER NOT NULL DEFAULT 0")
+            if "activated" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN activated INTEGER NOT NULL DEFAULT 0")
+            if "activated_at" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN activated_at TEXT NOT NULL DEFAULT ''")
+            if "peak_at" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN peak_at TEXT NOT NULL DEFAULT ''")
+            # 对升级前缺少峰值实测证据的活动回落止盈单写入复核提示
+            cur.execute(
+                """
+                UPDATE condition_orders
+                SET result_msg = '历史回落单缺少峰值实测时间，请核对激活价与峰值'
+                WHERE order_type = 'TRAIL_PROFIT' AND status = 'active'
+                  AND peak_at = '' AND peak_price >= trigger_price AND trigger_price > 0
+                  AND (result_msg IS NULL OR result_msg = '')
+                """
+            )
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -780,6 +799,44 @@ class Database:
             )
             self._commit_if_outer()
 
+    def update_position_peak_if_session(self, code: str, peak_price: float, expected_session_id: int) -> bool:
+        """仅当模拟周期匹配且持仓仍存在时抬高最高价峰值，绝不新增/复活已清空持仓。"""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE positions
+                SET peak_price = MAX(peak_price, ?), updated_at = ?
+                WHERE code = ? AND qty > 0
+                  AND EXISTS (SELECT 1 FROM account WHERE id = 1 AND session_id = ?)
+                """,
+                (round(float(peak_price), 4), now_str(), str(code).strip(), int(expected_session_id)),
+            )
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
+    def update_position_stop_loss_if_session(
+        self, code: str, stop_loss: float, peak_price: float, expected_session_id: int
+    ) -> bool:
+        """仅当模拟周期匹配且持仓仍存在时抬升保本止损线，绝不新增/复活已清空持仓。"""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE positions
+                SET stop_loss = ?, peak_price = MAX(peak_price, ?), updated_at = ?
+                WHERE code = ? AND qty > 0
+                  AND EXISTS (SELECT 1 FROM account WHERE id = 1 AND session_id = ?)
+                """,
+                (
+                    round(float(stop_loss), 4),
+                    round(float(peak_price), 4),
+                    now_str(),
+                    str(code).strip(),
+                    int(expected_session_id),
+                ),
+            )
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
     def insert_order(self, order: dict[str, Any]) -> int:
         with self._lock:
             cur = self._conn.execute(
@@ -853,12 +910,12 @@ class Database:
                 """,
                 (initial_cash, initial_cash, today_str(), ts),
             )
-            # 归档旧模拟周期所有未终结条件单及执行意图，避免重置后被错误执行
+            # 归档旧模拟周期所有未终结条件单及执行意图，避免重置后被错误执行（绝不影响 QMT）
             self._conn.execute(
                 """
                 UPDATE condition_orders
                 SET status = 'archived', result_msg = '模拟盘本金已重置，旧周期条件单已自动归档', updated_at = ?
-                WHERE broker_mode = 'paper' AND status IN ('active', 'submitted', 'partial', 'uncertain')
+                WHERE broker_mode = 'paper' AND status IN ('active', 'claimed', 'submitted', 'partial', 'uncertain')
                 """,
                 (ts,),
             )
@@ -1929,29 +1986,45 @@ class Database:
             self._conn.commit()
             return cur.rowcount
 
-    # ---------- 条件单与自动交易审计日志（v1.2） ----------
+    # ---------- 条件单与自动交易审计日志（v1.2 / v1.7.1） ----------
     def add_condition_order(self, item: dict[str, Any]) -> int:
         ts = now_str()
         broker_mode = str(item.get("broker_mode") or self.get_risk_config().get("broker_mode") or "paper").lower()
-        session_id = int(item.get("session_id") or self.get_account().get("session_id") or 1)
+        # QMT 外部委托与模拟盘重置周期彻底解耦，固定使用 session_id = 0
+        if broker_mode == "qmt":
+            session_id = 0
+        else:
+            session_id = int(item.get("session_id") if item.get("session_id") is not None else (self.get_account().get("session_id") or 1))
+        otype = str(item["order_type"]).upper()
+        trig_p = round(float(item.get("trigger_price") or 0.0), 4)
+        peak_p = round(float(item.get("peak_price") or 0.0), 4)
+        if "activated" in item:
+            activated_val = int(bool(item["activated"]))
+        elif otype == "TRAIL_PROFIT" and peak_p >= trig_p > 0:
+            activated_val = 1
+        else:
+            activated_val = 0
+        activated_at = str(item.get("activated_at") or (ts if activated_val else ""))
+        peak_at = str(item.get("peak_at") or (ts if (peak_p > 0 and activated_val) else ""))
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO condition_orders(
                     code, name, is_etf, order_type, side, trigger_price, trail_pct, peak_price,
                     qty, stop_loss, status, note, last_price, triggered_at, result_msg, source,
-                    broker_mode, session_id, pending_external_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    broker_mode, session_id, pending_external_id, activated, activated_at, peak_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(item["code"]).strip(),
                     str(item.get("name") or item["code"]).strip(),
                     int(bool(item.get("is_etf", 0))),
-                    str(item["order_type"]).upper(),
-                    str(item.get("side") or ("BUY" if str(item["order_type"]).upper() == "BUY_LIMIT" else "SELL")).upper(),
-                    round(float(item.get("trigger_price") or 0.0), 4),
+                    otype,
+                    str(item.get("side") or ("BUY" if otype == "BUY_LIMIT" else "SELL")).upper(),
+                    trig_p,
                     round(float(item.get("trail_pct") or 0.0), 2),
-                    round(float(item.get("peak_price") or 0.0), 4),
+                    peak_p,
                     max(100, (int(item.get("qty") or 100) // 100) * 100),
                     round(float(item.get("stop_loss") or 0.0), 4),
                     str(item.get("status") or "active"),
@@ -1963,6 +2036,9 @@ class Database:
                     broker_mode,
                     session_id,
                     str(item.get("pending_external_id") or "")[:64],
+                    activated_val,
+                    activated_at,
+                    peak_at,
                     ts,
                     ts,
                 ),
@@ -2007,7 +2083,7 @@ class Database:
         allowed = {
             "status", "peak_price", "last_price", "triggered_at", "result_msg",
             "trigger_price", "trail_pct", "qty", "stop_loss", "note", "pending_external_id",
-            "filled_qty", "remaining_qty",
+            "filled_qty", "remaining_qty", "activated", "activated_at", "peak_at",
         }
         fields = []
         vals: list[Any] = []
@@ -2034,8 +2110,15 @@ class Database:
             return cur.rowcount > 0
 
     def delete_condition_order(self, order_id: int) -> bool:
+        """安全删除条件单：已认领或正在提交/在途的单据拒绝删除，避免宣称取消成功但委托已执行。"""
         with self._lock:
-            cur = self._conn.execute("DELETE FROM condition_orders WHERE id = ?", (int(order_id),))
+            cur = self._conn.execute(
+                """
+                DELETE FROM condition_orders
+                WHERE id = ? AND status NOT IN ('claimed', 'submitting', 'submitted', 'partial', 'uncertain')
+                """,
+                (int(order_id),),
+            )
             self._commit_if_outer()
             return cur.rowcount > 0
 
@@ -2075,32 +2158,43 @@ class Database:
             return [dict(r) for r in rows]
 
     def count_today_auto_buys(self, sim_date: str, mode: str = "paper") -> int:
+        """按账户模式与交易日统计已占用的新开仓额度（包含 pending/partial/uncertain 在途意图，严防超限）。"""
         m = str(mode or "paper").lower()
+        d_str = str(sim_date or today_str())[:10]
         with self._lock:
             if m == "qmt":
-                d_str = str(sim_date or today_str())[:10]
-                r1 = self._conn.execute(
+                r_int = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM order_intents
+                    WHERE broker_mode = 'qmt' AND side = 'BUY' AND signal_date = ?
+                      AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                    """,
+                    (d_str,),
+                ).fetchone()
+                r_cond = self._conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM condition_orders
-                    WHERE broker_mode = 'qmt' AND side = 'BUY' AND status IN ('triggered', 'submitted')
-                      AND substr(triggered_at, 1, 10) = ?
+                    WHERE broker_mode = 'qmt' AND side = 'BUY'
+                      AND status IN ('claimed', 'triggered', 'submitted', 'partial', 'uncertain')
+                      AND (substr(triggered_at, 1, 10) = ? OR (triggered_at = '' AND substr(updated_at, 1, 10) = ?))
                     """,
-                    (d_str,),
+                    (d_str, d_str),
                 ).fetchone()
-                r2 = self._conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt FROM autotrade_logs
-                    WHERE mode = 'qmt' AND event IN ('BUY', 'SUBMITTED')
-                      AND substr(created_at, 1, 10) = ?
-                    """,
-                    (d_str,),
-                ).fetchone()
-                return max(int(r1["cnt"]) if r1 else 0, int(r2["cnt"]) if r2 else 0)
+                return max(int(r_int["cnt"]) if r_int else 0, int(r_cond["cnt"]) if r_cond else 0)
+            cur_sess = int(self.get_account().get("session_id") or 1)
+            r_int = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM order_intents
+                WHERE broker_mode = 'paper' AND session_id = ? AND side = 'BUY' AND signal_date = ?
+                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                """,
+                (cur_sess, d_str),
+            ).fetchone()
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM orders WHERE sim_date = ? AND side = 'BUY' AND source IN ('autopilot', 'condition')",
-                (sim_date,),
+                (d_str,),
             ).fetchone()
-            return int(row["cnt"]) if row else 0
+            return max(int(r_int["cnt"]) if r_int else 0, int(row["cnt"]) if row else 0)
 
     # ---------- 一致性在线备份与分页遍历（v1.3） ----------
     def backup_to(self, dest_path: Path | str) -> Path:
@@ -2312,7 +2406,7 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ---------- 委托意图幂等与原子条件单认领（v1.6.1 / v1.7） ----------
+    # ---------- 委托意图幂等与原子条件单认领（v1.6.1 / v1.7.1） ----------
     def claim_condition_order(
         self,
         order_id: int,
@@ -2320,30 +2414,60 @@ class Database:
         expected_mode: str,
         expected_session_id: int | None = None,
     ) -> dict[str, Any] | None:
-        """原子复核模式、周期与 active 状态；若中途被重置/取消/切换模式返回 None。"""
+        """跨连接原子认领条件单：在 BEGIN IMMEDIATE 事务内将 active 置为 claimed，防止双执行者/中途取消竞争。"""
+        exp_mode = str(expected_mode or "paper").lower()
         with self._lock:
-            cur_mode = str(self.get_risk_config().get("broker_mode") or "paper").lower()
-            if cur_mode != str(expected_mode).lower():
-                return None
-            if cur_mode == "paper" and expected_session_id is not None:
-                cur_sess = int(self.get_account().get("session_id") or 1)
-                if cur_sess != int(expected_session_id):
+            started_immediate = False
+            if self._tx_depth == 0 and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+                started_immediate = True
+            try:
+                cur_mode = str(self.get_risk_config().get("broker_mode") or "paper").lower()
+                if cur_mode != exp_mode:
+                    if started_immediate:
+                        self._conn.rollback()
                     return None
-            row = self._conn.execute(
-                "SELECT * FROM condition_orders WHERE id = ?",
-                (int(order_id),),
-            ).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            if d.get("status") != "active":
-                return None
-            if str(d.get("broker_mode") or "paper").lower() != cur_mode:
-                return None
-            if cur_mode == "paper" and expected_session_id is not None:
-                if int(d.get("session_id") or 1) != int(expected_session_id):
+                if cur_mode == "paper" and expected_session_id is not None:
+                    cur_sess = int(self.get_account().get("session_id") or 1)
+                    if cur_sess != int(expected_session_id):
+                        if started_immediate:
+                            self._conn.rollback()
+                        return None
+                clauses = ["id = ?", "status = 'active'", "broker_mode = ?"]
+                params: list[Any] = [now_str(), int(order_id), cur_mode]
+                if cur_mode == "paper" and expected_session_id is not None:
+                    clauses.append("session_id = ?")
+                    params.append(int(expected_session_id))
+                cur = self._conn.execute(
+                    f"UPDATE condition_orders SET status = 'claimed', updated_at = ? WHERE {' AND '.join(clauses)}",
+                    tuple(params),
+                )
+                if cur.rowcount != 1:
+                    if started_immediate:
+                        self._conn.rollback()
                     return None
-            return d
+                row = self._conn.execute("SELECT * FROM condition_orders WHERE id = ?", (int(order_id),)).fetchone()
+                if started_immediate:
+                    self._conn.commit()
+                return dict(row) if row else None
+            except BaseException:
+                if started_immediate and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+
+    def release_claimed_condition_order(self, order_id: int, result_msg: str = "") -> bool:
+        """显式风控拒绝且确认未发送后，将 claimed 条件单恢复为 active。"""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE condition_orders
+                SET status = 'active', result_msg = ?, updated_at = ?
+                WHERE id = ? AND status = 'claimed'
+                """,
+                (str(result_msg or "")[:240], now_str(), int(order_id)),
+            )
+            self._commit_if_outer()
+            return cur.rowcount == 1
 
     def find_blocking_order_intent(
         self,
@@ -2354,7 +2478,7 @@ class Database:
         side: str,
         intent_key: str = "",
     ) -> dict[str, Any] | None:
-        """查找会阻断重复报单的已有意图（同 key 已执行，或同标的同方向仍在途/未知）。"""
+        """查找会阻断重复报单的已有意图（包含 pending 预留状态；QMT 模式忽略模拟盘 session_id）。"""
         m = str(broker_mode or "paper").lower()
         c = str(code or "").strip()
         s = str(side or "BUY").upper()
@@ -2363,23 +2487,123 @@ class Database:
                 row = self._conn.execute(
                     """
                     SELECT * FROM order_intents
-                    WHERE intent_key = ? AND status IN ('submitted', 'partial', 'uncertain', 'filled')
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                     ORDER BY id DESC LIMIT 1
                     """,
                     (intent_key,),
                 ).fetchone()
                 if row:
                     return dict(row)
-            row2 = self._conn.execute(
-                """
-                SELECT * FROM order_intents
-                WHERE broker_mode = ? AND session_id = ? AND code = ? AND side = ?
-                  AND status IN ('submitted', 'partial', 'uncertain')
-                ORDER BY id DESC LIMIT 1
-                """,
-                (m, int(session_id), c, s),
-            ).fetchone()
+            if m == "qmt":
+                row2 = self._conn.execute(
+                    """
+                    SELECT * FROM order_intents
+                    WHERE broker_mode = 'qmt' AND code = ? AND side = ?
+                      AND status IN ('pending', 'submitted', 'partial', 'uncertain')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (c, s),
+                ).fetchone()
+            else:
+                row2 = self._conn.execute(
+                    """
+                    SELECT * FROM order_intents
+                    WHERE broker_mode = ? AND session_id = ? AND code = ? AND side = ?
+                      AND status IN ('pending', 'submitted', 'partial', 'uncertain')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (m, int(session_id), c, s),
+                ).fetchone()
             return dict(row2) if row2 else None
+
+    def reserve_order_intent(self, item: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+        """发送委托前在 BEGIN IMMEDIATE 短事务内原子预留 pending 意图，彻底防止双引擎/丢写盘重复提交。"""
+        ts = now_str()
+        ikey = str(item["intent_key"]).strip()
+        m = str(item.get("broker_mode") or "paper").lower()
+        sess = 0 if m == "qmt" else int(item.get("session_id") or 1)
+        c = str(item.get("code") or "").strip()
+        s = str(item.get("side") or "BUY").upper()
+        with self._lock:
+            started_immediate = False
+            if self._tx_depth == 0 and not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+                started_immediate = True
+            try:
+                r1 = self._conn.execute(
+                    """
+                    SELECT * FROM order_intents
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (ikey,),
+                ).fetchone()
+                if r1:
+                    if started_immediate:
+                        self._conn.rollback()
+                    return False, dict(r1)
+                if m == "qmt":
+                    r2 = self._conn.execute(
+                        """
+                        SELECT * FROM order_intents
+                        WHERE broker_mode = 'qmt' AND code = ? AND side = ?
+                          AND status IN ('pending', 'submitted', 'partial', 'uncertain')
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (c, s),
+                    ).fetchone()
+                else:
+                    r2 = self._conn.execute(
+                        """
+                        SELECT * FROM order_intents
+                        WHERE broker_mode = ? AND session_id = ? AND code = ? AND side = ?
+                          AND status IN ('pending', 'submitted', 'partial', 'uncertain')
+                        ORDER BY id DESC LIMIT 1
+                        """,
+                        (m, sess, c, s),
+                    ).fetchone()
+                if r2:
+                    if started_immediate:
+                        self._conn.rollback()
+                    return False, dict(r2)
+                self._conn.execute(
+                    """
+                    INSERT INTO order_intents(
+                        intent_key, broker_mode, session_id, code, name, side, strategy, signal_date,
+                        qty, filled_qty, remaining_qty, status, external_order_id, condition_order_id,
+                        result_msg, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?)
+                    """,
+                    (
+                        ikey,
+                        m,
+                        sess,
+                        c,
+                        str(item.get("name") or c),
+                        s,
+                        str(item.get("strategy") or ""),
+                        str(item.get("signal_date") or today_str())[:10],
+                        int(item.get("qty") or 0),
+                        0,
+                        int(item.get("qty") or 0),
+                        item.get("condition_order_id"),
+                        str(item.get("result_msg") or "已预留发送锁（pending），等待网关回报")[:240],
+                        ts,
+                        ts,
+                    ),
+                )
+                if started_immediate:
+                    self._conn.commit()
+                return True, None
+            except sqlite3.IntegrityError:
+                if started_immediate and self._conn.in_transaction:
+                    self._conn.rollback()
+                ex = self._conn.execute("SELECT * FROM order_intents WHERE intent_key = ?", (ikey,)).fetchone()
+                return False, (dict(ex) if ex else {"status": "pending", "intent_key": ikey})
+            except BaseException:
+                if started_immediate and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     def upsert_order_intent(self, item: dict[str, Any]) -> int:
         ts = now_str()

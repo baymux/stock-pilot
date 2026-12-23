@@ -23,6 +23,7 @@ from .db import Database
 from .hottrend import fetch_social_hot_trends
 from .intel_eval import check_and_consume_channel_budget, record_signal_audit
 from .kol_verifier import fetch_social_via_tavily
+from .market import is_stale_quote
 from .news_analyzer import analyze_news_item
 from .news_review import fetch_market_news, fetch_market_overview
 from .recommender import _detect_market_regime
@@ -238,7 +239,13 @@ def _apply_live_capital_to_tree(ctx: Any, tree_data: dict[str, Any]) -> dict[str
         item = dict(raw_item)
         price = float(item.get("last_price") or 0.0)
         etf = bool(item.get("is_etf"))
-        if price <= 0:
+        item_stale = bool(item.get("is_stale")) or is_stale_quote(item)
+        if price <= 0 or item_stale:
+            item["suggested_qty"] = 0
+            if item.get("leaf_bucket") == "actionable":
+                item["leaf_bucket"] = "watch"
+            if item_stale and not item.get("why"):
+                item["why"] = "行情已过期或不可用，待刷新有效行情后再核对。"
             recomputed.append(item)
             continue
         lot_cost = calc_min_lot_cost(price, etf, risk_cfg=risk_cfg)
@@ -408,12 +415,16 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
                 "action": "WAIT",
                 "badge": "⚪ 行情暂缺",
                 "leaf_bucket": "watch",
+                "is_stale": True,
+                "quote_quality": "unavailable",
                 "why": "暂未拉取到实时日 K，请点看图重试。",
                 "filters": [],
                 "stop_loss": 0.0,
                 "target_price": 0.0,
-                "suggested_qty": 100,
+                "suggested_qty": 0,
             }
+
+        quote_stale = is_stale_quote(ana) or price <= 0
 
         hard_hits: list[str] = []
         missing_risk_sources: list[str] = []
@@ -456,7 +467,9 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
         else:
             f_budget = {"key": "budget", "label": "资金", "status": "pass", "detail": f"买得起(1手¥{lot_cost:.0f})"}
 
-        if action == "FORBID":
+        if quote_stale:
+            f_gate = {"key": "gate", "label": "三关", "status": "warn", "detail": "行情为旧缓存/过期，暂不可作为可执行信号"}
+        elif action == "FORBID":
             f_gate = {"key": "gate", "label": "三关", "status": "fail", "detail": headline or "触发红灯禁入"}
         elif action == "BUY":
             f_gate = {"key": "gate", "label": "三关", "status": "pass", "detail": "绿灯未追高"}
@@ -478,11 +491,14 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
             "detail": f"{res_n} 渠道印证",
         }
 
-        # 阶段 ④：收敛叶子节点（必须 资金/三关/排雷 全部 pass 才可进入 actionable）
+        # 阶段 ④：收敛叶子节点（必须 资金/三关/排雷 全部 pass 且行情有效才可进入 actionable）
         if f_risk["status"] == "fail" or f_gate["status"] == "fail" or f_budget["status"] == "fail":
             leaf_bucket = "blocked"
             reasons = [f["detail"] for f in (f_risk, f_gate, f_budget) if f["status"] == "fail"]
             why = "拦截：" + "；".join(reasons[:2])
+        elif quote_stale:
+            leaf_bucket = "watch"
+            why = "行情已过期或不可用，待刷新有效行情后再核对。"
         elif f_gate["status"] == "pass" and f_budget["status"] == "pass" and f_risk["status"] == "pass":
             leaf_bucket = "actionable"
             why = f"符合当前规则待核对！止损 ¥{sl}，小目标 ¥{tp}"
@@ -496,13 +512,15 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
                 why = headline or "等绿灯回踩再看"
 
         suggested_qty = 0
-        if real_cash > 0 and deployable_cash >= lot_cost > 0:
+        if (not quote_stale) and real_cash > 0 and deployable_cash >= lot_cost > 0:
             suggested_qty = max(1, int(deployable_cash // lot_cost)) * 100
 
         return {
             **cinfo,
             "name": name,
             "is_etf": etf,
+            "is_stale": bool(quote_stale),
+            "quote_quality": "stale" if quote_stale else str(ana.get("quote_quality") or "fresh"),
             "last_price": round(price, 3 if etf else 2),
             "last_pct": round(pct, 2),
             "bias20": round(bias20, 2),

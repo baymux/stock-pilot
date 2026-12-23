@@ -332,6 +332,10 @@
                 <option value="10000" selected>¥10,000</option>
                 <option value="100000">¥100,000</option>
               </select>
+              <select id="labBench" class="btn-secondary btn-sm" title="基准对照">
+                <option value="000300" selected>基准：沪深300指数(000300)</option>
+                <option value="510300">基准：沪深300ETF(510300)</option>
+              </select>
               <input id="labSlip" type="number" min="0" max="50" step="5" value="0" style="width:76px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" title="单边滑点 bps" />
               <button id="btnRunPortfolioBt" class="btn btn-primary btn-sm">▶ 跑组合回测</button>
               <button id="btnRunCapExp" class="btn btn-secondary btn-sm">📊 小资金对照矩阵</button>
@@ -339,6 +343,42 @@
           </div>
           <div id="labBtSummary" class="mt-8 muted small">点击「跑组合回测」查看逐日净值、最大回撤持续天数、样本内外（OOS）表现与资金拒单统计。</div>
           <div id="labExpWrap" class="mt-8"></div>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head">
+            <div>
+              <h3>🗺 全市场分层快筛（v1.8 · 完整批次保护 · 排除 ST/停牌/零量/买不起）</h3>
+              <span class="source-pill">只读研究接口 · 分页失败绝不覆盖上次完整快照 · 绝不自动下单</span>
+            </div>
+            <div class="toolbar">
+              <select id="snapScope" class="btn-secondary btn-sm">
+                <option value="ashare" selected>沪深 A 股</option>
+                <option value="etf">场内 ETF</option>
+              </select>
+              <input id="snapBudget" type="number" min="0" step="500" placeholder="预算(0=默认)" style="width:110px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" />
+              <button id="btnRunSnapshot" class="btn btn-primary btn-sm">↻ 拉取全市场分层快筛</button>
+            </div>
+          </div>
+          <div id="labSnapshotWrap" class="mt-8 muted small">点击「拉取全市场分层快筛」查看批次元数据（声明总数 / 去重数 / 排除统计）与温和流动候选表。</div>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head">
+            <div>
+              <h3>📦 ETF 每日份额规模 &amp; PCF 申赎篮子重合度（v1.9）</h3>
+              <span class="source-pill">单位：万份（份额≠资金净流入）｜ 沪深分日期展示 ｜ PCF 篮子≠实时持仓或净值</span>
+            </div>
+            <div class="toolbar">
+              <input id="etfSharesQuery" type="text" placeholder="筛代码/名称" style="width:110px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" />
+              <button id="btnLoadEtfShares" class="btn btn-secondary btn-sm">↻ 查 ETF 份额</button>
+              <input id="pcfCodeA" type="text" value="510300" maxlength="6" style="width:74px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" />
+              <input id="pcfCodeB" type="text" value="510500" maxlength="6" style="width:74px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" />
+              <button id="btnCalcPcfOverlap" class="btn btn-primary btn-sm">🔍 对比篮子重合</button>
+            </div>
+          </div>
+          <div id="labEtfSharesWrap" class="mt-8 muted small">点击「查 ETF 份额」分别查看上交所与深交所各自日期的 ETF 份额规模。</div>
+          <div id="labPcfOverlapWrap" class="mt-8"></div>
         </div>
 
         <div class="card pad-card mt-10">

@@ -95,22 +95,33 @@
       el.innerHTML = `<span style="color:#b91c1c">❌ ${esc((r && r.error) || "回测失败")}</span>`;
       return;
     }
+    const bmeta = r.benchmark_meta || {};
+    const benchLabel = bmeta.name || "沪深300";
     const benchTxt =
       r.benchmark_status === "ok"
-        ? `沪深300 ${r.benchmark_return_pct > 0 ? "+" : ""}${r.benchmark_return_pct}%（超额 ${r.excess_return_pct > 0 ? "+" : ""}${r.excess_return_pct}%）`
+        ? `${benchLabel} ${r.benchmark_return_pct > 0 ? "+" : ""}${r.benchmark_return_pct}%（超额 ${r.excess_return_pct > 0 ? "+" : ""}${r.excess_return_pct}%）`
         : "不可计算（基准缺失）";
     const rej = r.rejection_counts || {};
     const is = r.in_sample || {};
     const oos = r.out_of_sample || {};
+    const adjWarn = r.adjust_warning
+      ? `<div class="small" style="color:#b45309;margin-top:4px">⚠️ ${esc(r.adjust_warning)}</div>`
+      : "";
+    const metaRows = Object.entries(r.sample_metadata || {})
+      .map(([c, m]) => `${esc(c)}(${esc(m.source)}/${esc(m.adjust)}/${esc(m.volume_unit)})`)
+      .join("、");
     el.innerHTML = `
       <div class="kpi-grid mt-8">
         <div class="card kpi-card"><div class="kpi-label">期末净值 / 收益率</div><div class="kpi-val small-val">¥${Number(r.final_equity).toLocaleString()}</div><div class="kpi-sub">${r.total_return_pct >= 0 ? "+" : ""}${r.total_return_pct}% ｜ ${esc(benchTxt)}</div></div>
         <div class="card kpi-card"><div class="kpi-label">最大回撤 / 持续期</div><div class="kpi-val small-val">-${r.max_drawdown_pct}%</div><div class="kpi-sub">最长回撤 ${r.max_drawdown_days} 交易日</div></div>
         <div class="card kpi-card"><div class="kpi-label">样本内 vs 样本外 (OOS)</div><div class="kpi-val small-val">${is.return_pct}% / ${oos.return_pct}%</div><div class="kpi-sub">OOS胜率 ${oos.win_rate}%（${oos.trade_count}笔）</div></div>
-        <div class="card kpi-card"><div class="kpi-label">成交 / 拒单 / 利用率</div><div class="kpi-val small-val">${r.trade_count}笔 / ${r.rejected_total}拒</div><div class="kpi-sub">资金不足拒 ${rej.insufficient_cash || 0} ｜ 均仓 ${r.avg_utilization_pct}%</div></div>
+        <div class="card kpi-card"><div class="kpi-label">成交 / 拒单 / 利用率</div><div class="kpi-val small-val">${r.trade_count}笔 / ${r.rejected_total}拒</div><div class="kpi-sub">资金拒 ${rej.insufficient_cash || 0} / 零量拒 ${rej.zero_volume || 0} ｜ 均仓 ${r.avg_utilization_pct}%</div></div>
         <div class="card kpi-card"><div class="kpi-label">费用磨损 / 滑点</div><div class="kpi-val small-val">¥${Number(r.total_fees).toFixed(2)}</div><div class="kpi-sub">占本金 ${r.fee_drag_pct}% ｜ 滑点 ${r.slippage_bps}bps</div></div>
       </div>
-      <div class="small muted mt-8">${esc(r.label)} ｜ 区间：${esc(r.date_range)}（${r.trading_days} 交易日）｜ 样本：${esc((r.sample_codes || []).join(", "))}</div>
+      <div class="small muted mt-8">${esc(r.label)} ｜ 区间：${esc(r.date_range)}（${r.trading_days} 交易日）｜ 基准口径：${esc(bmeta.return_basis || "close_to_close")}</div>
+      <div class="small muted mt-4">规则：${esc(r.execution_rules || "")}</div>
+      <div class="small muted mt-4">样本溯源：${metaRows || esc((r.sample_codes || []).join(", "))}</div>
+      ${adjWarn}
     `;
   }
 
@@ -127,6 +138,7 @@
           style: $("labStyle") ? $("labStyle").value : "short",
           initial_cash: Number($("labCash") ? $("labCash").value : 10000),
           slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
+          benchmark: $("labBench") ? $("labBench").value : "000300",
         }),
       });
       renderPortfolioBt(r);
@@ -146,6 +158,7 @@
         body: JSON.stringify({
           pool: $("labPool") ? $("labPool").value : "etf",
           style: $("labStyle") ? $("labStyle").value : "short",
+          benchmark: $("labBench") ? $("labBench").value : "000300",
         }),
       });
       if (!r || !r.ok) {
@@ -235,6 +248,116 @@
     }
   }
 
+  // ==================== v1.8 全市场快照分层快筛 ====================
+  async function runMarketSnapshot() {
+    const btn = $("btnRunSnapshot");
+    const wrap = $("labSnapshotWrap");
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.textContent = "正在分页拉取全市场完整快照并核验停复牌列表…";
+    try {
+      const scope = $("snapScope") ? $("snapScope").value : "ashare";
+      const budget = $("snapBudget") && $("snapBudget").value !== "" ? `&budget=${encodeURIComponent($("snapBudget").value)}` : "";
+      const r = await reqJson(`/api/market/snapshot?scope=${encodeURIComponent(scope)}${budget}&limit=25`);
+      if (!r || !r.ok) {
+        const m = (r && r.meta) || {};
+        if (wrap) {
+          wrap.innerHTML = `<div class="small" style="color:#b91c1c">❌ ${esc((r && r.error) || "快照拉取失败")}（已保留上次完整快照，未覆盖）｜批次 ${esc(m.batch_id || "")}：${m.pages_fetched || 0}/${m.pages_expected || 0} 页</div>`;
+        }
+        return;
+      }
+      const m = r.meta || {};
+      const ex = r.excluded || {};
+      const exTxt = `ST/退市 ${ex.st_or_delist || 0} · 停牌 ${ex.suspended || 0} · 零量 ${ex.zero_volume || 0} · 低流动性 ${ex.low_liquidity || 0} · 异动 ${ex.extreme_move || 0} · 买不起 ${ex.unaffordable || 0}`;
+      const rows = (r.items || [])
+        .map(
+          (it) => `<tr>
+            <td><strong>${esc(it.name)}</strong> <span class="muted small">${esc(it.code)}</span></td>
+            <td class="num">¥${Number(it.price).toFixed(it.is_etf ? 3 : 2)}</td>
+            <td class="num">${it.pct == null ? "--" : (it.pct >= 0 ? "+" : "") + it.pct + "%"}</td>
+            <td class="num">${(Number(it.amount || 0) / 1e8).toFixed(2)}亿</td>
+            <td class="num">¥${Number(it.min_lot_cost || 0).toFixed(0)}</td>
+            <td class="num">${it.affordable_lots == null ? "--" : it.affordable_lots + "手"}</td>
+          </tr>`
+        )
+        .join("");
+      if (wrap) {
+        wrap.innerHTML = `
+          <div class="small muted" style="margin-bottom:6px">
+            批次 <strong>${esc(m.batch_id)}</strong>（${m.complete ? "完整" : "受限"}）｜去重 <strong>${m.unique_count}</strong> / 声明 ${m.declared_total}（${m.pages_fetched}/${m.pages_expected} 页）｜预算 ¥${Number(r.budget_yuan || 0).toLocaleString()}｜${esc(r.suspension_note || "")}<br/>
+            排除明细：${exTxt} → 通过初筛 <strong>${r.passed_count}</strong> 只
+          </div>
+          <div class="table-card"><table class="data-table"><thead><tr><th>标的</th><th class="num">现价</th><th class="num">涨跌</th><th class="num">成交额</th><th class="num">1手门槛</th><th class="num">可买手数</th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="center muted pad-lg">当前预算与条件无符合标的。</td></tr>`}</tbody></table></div>
+          <div class="small muted mt-8">${esc(r.disclaimer || "")}</div>
+        `;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  // ==================== v1.9 ETF 份额规模 & PCF 申赎篮子重合度 ====================
+  async function loadEtfShares() {
+    const btn = $("btnLoadEtfShares");
+    const wrap = $("labEtfSharesWrap");
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.textContent = "正在分别查询上交所与深交所 ETF 份额规模…";
+    try {
+      const q = $("etfSharesQuery") ? $("etfSharesQuery").value.trim() : "";
+      const r = await reqJson(`/api/etf/shares?query=${encodeURIComponent(q)}`);
+      if (!r || !r.ok) {
+        if (wrap) wrap.innerHTML = `<div class="small" style="color:#b91c1c">查询失败：${esc((r && r.alignment_note) || (r && r.error) || "")}</div>`;
+        return;
+      }
+      const mkTable = (title, obj) => {
+        if (!obj || !obj.ok) return `<div class="small muted" style="color:#b91c1c">${esc(title)}：${esc((obj && obj.error) || "暂不可用")}</div>`;
+        const trs = (obj.items || []).slice(0, 10)
+          .map((x) => `<tr><td><strong>${esc(x.name)}</strong> <span class="muted small">${esc(x.code)}</span></td><td class="num">${Number(x.shares_wan).toLocaleString()} 万份</td><td class="small muted">${esc(x.trade_date || "--")}</td></tr>`)
+          .join("");
+        return `<div class="table-card mt-8"><div class="small muted" style="padding:6px 8px"><strong>${esc(title)}</strong>（日期：${esc(obj.trade_date || "未知")} ｜ ${esc(obj.data_kind)}）</div><table class="data-table"><thead><tr><th>ETF</th><th class="num">份额规模（万份）</th><th>日期</th></tr></thead><tbody>${trs || `<tr><td colspan="3" class="center muted pad-lg">无匹配项</td></tr>`}</tbody></table></div>`;
+      };
+      if (wrap) {
+        wrap.innerHTML = `
+          <div class="small muted">${esc(r.alignment_note)} ｜ ${esc(r.disclaimer)}</div>
+          <div class="split-2">${mkTable("上交所 SH", r.sh)}${mkTable("深交所 SZ", r.sz)}</div>
+        `;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function calcPcfOverlap() {
+    const btn = $("btnCalcPcfOverlap");
+    const wrap = $("labPcfOverlapWrap");
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.textContent = "正在拉取两只 ETF 的公开 PCF 申赎篮子并计算重合度…";
+    try {
+      const ca = $("pcfCodeA") ? $("pcfCodeA").value.trim() : "510300";
+      const cb = $("pcfCodeB") ? $("pcfCodeB").value.trim() : "510500";
+      const r = await reqJson(`/api/etf/overlap?code_a=${encodeURIComponent(ca)}&code_b=${encodeURIComponent(cb)}`);
+      if (!r || !r.ok) {
+        if (wrap) wrap.innerHTML = `<div class="small" style="color:#b91c1c">❌ ${esc((r && r.error) || "PCF 篮子获取失败")}</div>`;
+        return;
+      }
+      const wTxt = r.weight_overlap_pct == null ? `--（${esc(r.weight_note || "无完整权重")}）` : `${r.weight_overlap_pct}%`;
+      const trs = (r.shared_constituents || []).slice(0, 15)
+        .map((s) => `<tr><td><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.code)}</span></td><td class="num">${s.qty_a == null ? "--" : s.qty_a}</td><td class="num">${s.qty_b == null ? "--" : s.qty_b}</td><td class="small muted">${esc(s.sub_flag_a || "-")} / ${esc(s.sub_flag_b || "-")}</td></tr>`)
+        .join("");
+      if (wrap) {
+        wrap.innerHTML = `
+          <div class="small" style="margin-bottom:6px">
+            <strong>${esc(r.code_a)}</strong>（${r.count_a}只，${esc(r.date_a || "未知")}） vs <strong>${esc(r.code_b)}</strong>（${r.count_b}只，${esc(r.date_b || "未知")}）：
+            重合 <strong>${r.shared_count}</strong> 只 ｜ Jaccard <strong>${r.jaccard_pct}%</strong> ｜ 占小篮子 <strong>${r.overlap_by_min_pct}%</strong> ｜ 权重重合：${wTxt}
+          </div>
+          <div class="small muted" style="margin-bottom:6px">${esc(r.disclaimer)}</div>
+          <div class="table-card"><table class="data-table"><thead><tr><th>重合成份股</th><th class="num">A篮子股数</th><th class="num">B篮子股数</th><th>替代标志 A/B</th></tr></thead><tbody>${trs || `<tr><td colspan="4" class="center muted pad-lg">两篮子无重合股票成份。</td></tr>`}</tbody></table></div>
+        `;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   window.loadStrategyLab = function () {
     loadIntelEval();
   };
@@ -245,6 +368,9 @@
     if ($("btnRunPortfolioBt")) $("btnRunPortfolioBt").addEventListener("click", runPortfolioBt);
     if ($("btnRunCapExp")) $("btnRunCapExp").addEventListener("click", runCapExperiments);
     if ($("btnRefreshIntelEval")) $("btnRefreshIntelEval").addEventListener("click", loadIntelEval);
+    if ($("btnRunSnapshot")) $("btnRunSnapshot").addEventListener("click", runMarketSnapshot);
+    if ($("btnLoadEtfShares")) $("btnLoadEtfShares").addEventListener("click", loadEtfShares);
+    if ($("btnCalcPcfOverlap")) $("btnCalcPcfOverlap").addEventListener("click", calcPcfOverlap);
   }
 
   document.addEventListener("DOMContentLoaded", bindLabEvents);

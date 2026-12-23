@@ -139,11 +139,15 @@ def is_cn_trading_time(dt: datetime | None = None) -> bool:
 
 
 def fetch_szse_month_calendar(year: int, month: int, timeout: int = 8) -> dict[str, Any]:
-    """只读校验深交所官方月历（与内置 CN_HOLIDAYS 逐日对比，缺月绝不覆盖或推断）。"""
+    """只读校验深交所官方月历（含缺行、重日、非法/缺失 jybz 完整性校验；缺月绝不推断）。"""
+    import calendar
     import json
     import urllib.request
 
-    ym = f"{int(year):04d}-{int(month):02d}"
+    y_i = int(year)
+    m_i = int(month)
+    ym = f"{y_i:04d}-{m_i:02d}"
+    expected_days = calendar.monthrange(y_i, m_i)[1]
     url = f"https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month={ym}"
     try:
         req = urllib.request.Request(
@@ -152,37 +156,73 @@ def fetch_szse_month_calendar(year: int, month: int, timeout: int = 8) -> dict[s
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        rows = payload.get("data") or []
-        if not rows:
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows:
             return {
                 "ok": False,
                 "month": ym,
                 "open_days": 0,
                 "total_days": 0,
+                "expected_days": expected_days,
                 "diff": [],
+                "issues": ["深交所返回空月历"],
                 "error": "深交所尚未返回该月日历；不能推断全月休市或全月照常交易。",
             }
         diffs: list[dict[str, Any]] = []
+        issues: list[str] = []
+        seen_dates: set[str] = set()
         open_cnt = 0
         for r in rows:
-            jyrq = str(r.get("jyrq") or "")[:10]
-            jybz = str(r.get("jybz") or "")
-            if not jyrq:
+            if not isinstance(r, dict):
+                issues.append("存在非对象记录")
                 continue
+            jyrq = str(r.get("jyrq") or "")[:10]
+            jybz_raw = r.get("jybz")
+            jybz = "" if jybz_raw is None else str(jybz_raw).strip()
+            if not jyrq or not jyrq.startswith(ym):
+                issues.append(f"非法或跨月日期：{jyrq or '空'}")
+                continue
+            if jyrq in seen_dates:
+                issues.append(f"重复日期：{jyrq}")
+                continue
+            try:
+                d = datetime.strptime(jyrq, "%Y-%m-%d").date()
+            except Exception:
+                issues.append(f"日期格式错误：{jyrq}")
+                continue
+            if jybz not in ("0", "1"):
+                issues.append(f"日期 {jyrq} 缺少有效交易标志 jybz={jybz!r}")
+                continue
+            seen_dates.add(jyrq)
             remote_open = (jybz == "1")
             if remote_open:
                 open_cnt += 1
-            d = datetime.strptime(jyrq, "%Y-%m-%d").date()
             if is_calendar_known(d):
                 local_open = is_trading_day(d)
                 if local_open != remote_open:
                     diffs.append({"date": jyrq, "szse_open": remote_open, "local_open": local_open})
+        if len(seen_dates) != expected_days:
+            missing_n = max(0, expected_days - len(seen_dates))
+            issues.append(f"月历天数不完整：有效去重 {len(seen_dates)} 天 / 应有 {expected_days} 天（缺 {missing_n} 天）")
+        if issues:
+            return {
+                "ok": False,
+                "month": ym,
+                "total_days": len(seen_dates),
+                "expected_days": expected_days,
+                "open_days": open_cnt,
+                "diff": diffs,
+                "issues": issues[:10],
+                "error": f"深交所月历完整性校验未通过：{'；'.join(issues[:3])}",
+            }
         return {
             "ok": True,
             "month": ym,
-            "total_days": len(rows),
+            "total_days": len(seen_dates),
+            "expected_days": expected_days,
             "open_days": open_cnt,
             "diff": diffs,
+            "issues": [],
             "error": "",
         }
     except Exception as exc:
@@ -191,6 +231,8 @@ def fetch_szse_month_calendar(year: int, month: int, timeout: int = 8) -> dict[s
             "month": ym,
             "open_days": 0,
             "total_days": 0,
+            "expected_days": expected_days,
             "diff": [],
+            "issues": [str(exc)],
             "error": f"深交所月历校验失败：{exc}",
         }

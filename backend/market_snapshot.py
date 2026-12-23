@@ -1,0 +1,328 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""全市场 A 股 / ETF 分层快筛快照模块（Stock Pilot v1.8）。
+
+参考 simonlin1212/a-stock-data (Apache-2.0) 公开接口形态，纯 Python 标准库 urllib 实现。
+安全与完整性保证：
+  1. 严格记录每批元数据（开始/结束时间、接口声明总数、去重代码数、页数、完整性标志）。
+  2. 任意分页失败或结构异常即中止，绝不用残缺批次覆盖上次完整快照缓存。
+  3. 分层筛选仅用于研究与人工核对，绝不直接触发任何自动交易委托。
+"""
+
+import json
+import math
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime
+from typing import Any
+
+from .calendar_cn import now_cn
+from .config import calc_min_lot_cost, is_etf_code, normalize_code
+from .db import Database
+from .market import HEADERS, fetch_suspension_list
+
+_SCOPE_FS: dict[str, str] = {
+    "ashare": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+    "etf": "b:MK0021,b:MK0022,b:MK0023,b:MK0024",
+}
+
+_COMPLETE_KEY = "market_snapshot:complete:v1:{scope}"
+_LAST_ATTEMPT_KEY = "market_snapshot:last_attempt:v1:{scope}"
+
+
+def _http_get_json(url: str, timeout: int = 8) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _safe_num(val: Any) -> float | None:
+    if val in (None, "", "-", "--"):
+        return None
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
+def _normalize_row(raw: dict[str, Any], scope: str) -> dict[str, Any] | None:
+    code = normalize_code(str(raw.get("f12") or ""))
+    if len(code) != 6 or not code.isdigit():
+        return None
+    if scope == "ashare" and not code.startswith(("00", "30", "60", "68")):
+        return None
+    name = str(raw.get("f14") or code).strip()
+    price = _safe_num(raw.get("f2"))
+    pct = _safe_num(raw.get("f3"))
+    vol = _safe_num(raw.get("f5"))
+    amount = _safe_num(raw.get("f6"))
+    turnover = _safe_num(raw.get("f8"))
+    pe_dyn = _safe_num(raw.get("f9"))
+    pb = _safe_num(raw.get("f23"))
+    etf_flag = (scope == "etf") or is_etf_code(code)
+    return {
+        "code": code,
+        "name": name,
+        "is_etf": etf_flag,
+        "price": round(price, 3 if etf_flag else 2) if (price is not None and price > 0) else 0.0,
+        "pct": round(pct, 2) if pct is not None else None,
+        "volume": vol if vol is not None else None,
+        "amount": amount if amount is not None else 0.0,
+        "turnover": round(turnover, 2) if turnover is not None else None,
+        "pe_dyn": round(pe_dyn, 2) if pe_dyn is not None else None,
+        "pb": round(pb, 2) if pb is not None else None,
+    }
+
+
+def fetch_market_snapshot(
+    db: Database,
+    *,
+    scope: str = "ashare",
+    force_refresh: bool = False,
+    page_size: int = 100,
+    max_pages: int = 80,
+    ttl_sec: int = 1800,
+) -> dict[str, Any]:
+    """分页拉取全市场快照；仅完整批次才会写入并覆盖 complete 缓存。"""
+    sc = "etf" if str(scope or "ashare").lower() == "etf" else "ashare"
+    ck_complete = _COMPLETE_KEY.format(scope=sc)
+    ck_attempt = _LAST_ATTEMPT_KEY.format(scope=sc)
+    cached = db.get_kline_cache(ck_complete)
+    if cached and not force_refresh and (time.time() - cached[1] < ttl_sec):
+        payload = dict(cached[0])
+        payload["from_cache"] = True
+        return payload
+
+    fs = _SCOPE_FS[sc]
+    ps = max(20, min(100, int(page_size)))
+    batch_id = f"snap_{sc}_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rows_by_code: dict[str, dict[str, Any]] = {}
+    declared_total = 0
+    pages_expected = 1
+    pages_fetched = 0
+    error_msg = ""
+
+    try:
+        page = 1
+        while page <= pages_expected:
+            if page > max_pages:
+                error_msg = f"分页数超过上限（{pages_expected} > {max_pages}），已拒绝覆盖完整快照"
+                break
+            url = (
+                "https://push2.eastmoney.com/api/qt/clist/get"
+                f"?pn={page}&pz={ps}&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
+                f"&fltt=2&invt=2&fid=f6&fs={urllib.parse.quote(fs)}"
+                "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23"
+            )
+            payload = _http_get_json(url, timeout=8)
+            if not isinstance(payload, dict):
+                error_msg = f"第 {page} 页响应非 JSON 对象"
+                break
+            data = payload.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("diff"), list):
+                error_msg = f"第 {page} 页缺少 data.diff 列表"
+                break
+            if page == 1:
+                declared_total = int(data.get("total") or 0)
+                if declared_total <= 0:
+                    error_msg = "接口声明 total<=0，视为异常空快照"
+                    break
+                pages_expected = max(1, math.ceil(declared_total / float(ps)))
+            diff = data["diff"]
+            if not diff and page < pages_expected:
+                error_msg = f"第 {page}/{pages_expected} 页提前返回空列表，批次不完整"
+                break
+            for raw in diff:
+                if not isinstance(raw, dict):
+                    continue
+                norm = _normalize_row(raw, sc)
+                if norm and norm["code"] not in rows_by_code:
+                    rows_by_code[norm["code"]] = norm
+            pages_fetched = page
+            page += 1
+    except Exception as exc:
+        error_msg = f"分页拉取失败（第 {pages_fetched + 1} 页）：{exc}"
+
+    finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    unique_count = len(rows_by_code)
+    complete = (not error_msg) and (pages_fetched == pages_expected) and (unique_count > 0)
+    # 若声明总数远大于去重数（例如严重缺页），仍视为不完整
+    if complete and declared_total > 0 and unique_count < max(1, int(declared_total * 0.7)):
+        complete = False
+        error_msg = f"去重覆盖率异常：{unique_count}/{declared_total}（不足 70%），拒绝覆盖完整快照"
+
+    batch_meta = {
+        "batch_id": batch_id,
+        "scope": sc,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "declared_total": declared_total,
+        "unique_count": unique_count,
+        "pages_fetched": pages_fetched,
+        "pages_expected": pages_expected,
+        "complete": complete,
+        "source": "eastmoney_clist",
+        "error": error_msg,
+    }
+    db.set_kline_cache(ck_attempt, batch_meta)
+
+    if complete:
+        result = {
+            "ok": True,
+            "from_cache": False,
+            "using_last_complete": False,
+            "meta": batch_meta,
+            "rows": list(rows_by_code.values()),
+        }
+        db.set_kline_cache(ck_complete, result)
+        return result
+
+    # 失败/不完整绝不覆盖上次完整快照！
+    last_complete_meta = cached[0].get("meta") if (cached and isinstance(cached[0], dict)) else None
+    return {
+        "ok": False,
+        "from_cache": False,
+        "using_last_complete": False,
+        "meta": batch_meta,
+        "last_complete_meta": last_complete_meta,
+        "rows": [],
+        "error": error_msg or "快照批次不完整，已保留上次完整快照",
+    }
+
+
+def filter_market_snapshot(
+    rows: list[dict[str, Any]],
+    *,
+    max_budget: float = 0.0,
+    exclude_st: bool = True,
+    suspended_codes: set[str] | list[str] | None = None,
+    min_amount: float = 10000000.0,
+    max_pct: float = 6.0,
+    min_pct: float = -5.0,
+    limit: int = 30,
+    risk_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """分层筛选全市场快照：逐项统计排除原因，绝不静默丢弃。"""
+    susp_set = {normalize_code(c) for c in (suspended_codes or []) if normalize_code(c)}
+    excluded = {
+        "invalid_price": 0,
+        "st_or_delist": 0,
+        "suspended": 0,
+        "zero_volume": 0,
+        "low_liquidity": 0,
+        "extreme_move": 0,
+        "unaffordable": 0,
+    }
+    passed: list[dict[str, Any]] = []
+    budget = max(0.0, float(max_budget or 0.0))
+
+    for raw in rows:
+        code = normalize_code(str(raw.get("code") or ""))
+        name = str(raw.get("name") or code)
+        price = float(raw.get("price") or 0.0)
+        etf_flag = bool(raw.get("is_etf"))
+        if price <= 0:
+            excluded["invalid_price"] += 1
+            continue
+        if exclude_st and ("ST" in name.upper() or "退" in name):
+            excluded["st_or_delist"] += 1
+            continue
+        if code in susp_set:
+            excluded["suspended"] += 1
+            continue
+        vol = raw.get("volume")
+        if vol is not None and float(vol) <= 0:
+            excluded["zero_volume"] += 1
+            continue
+        amt = float(raw.get("amount") or 0.0)
+        if min_amount > 0 and amt < min_amount:
+            excluded["low_liquidity"] += 1
+            continue
+        pct = raw.get("pct")
+        if pct is not None and (float(pct) > max_pct or float(pct) < min_pct):
+            excluded["extreme_move"] += 1
+            continue
+        lot_cost = calc_min_lot_cost(price, etf_flag, risk_cfg=risk_cfg)
+        if budget > 0 and lot_cost > budget:
+            excluded["unaffordable"] += 1
+            continue
+        passed.append(
+            {
+                **raw,
+                "min_lot_cost": lot_cost,
+                "affordable_lots": int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else None,
+            }
+        )
+
+    # 优先高流动性 + 温和上涨（靠近 1%~2.5% 区间）
+    passed.sort(
+        key=lambda x: (
+            -(float(x.get("amount") or 0.0)),
+            abs(float(x.get("pct") or 0.0) - 1.5),
+            str(x.get("code") or ""),
+        )
+    )
+    return {
+        "input_count": len(rows),
+        "passed_count": len(passed),
+        "excluded": excluded,
+        "items": passed[: max(1, int(limit))],
+    }
+
+
+def get_layered_market_screener(
+    ctx: Any,
+    *,
+    scope: str = "ashare",
+    max_budget: float | None = None,
+    force_refresh: bool = False,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """组合调用全市场完整快照 + 当日停复牌列表 + 分层过滤（只读研究接口）。"""
+    risk_cfg = ctx.db.get_risk_config()
+    budget = float(risk_cfg.get("usable_budget") or 0.0) if max_budget is None else max(0.0, float(max_budget))
+    snap = fetch_market_snapshot(ctx.db, scope=scope, force_refresh=force_refresh)
+    susp = fetch_suspension_list(ctx.db)
+    susp_codes = susp.get("codes") or []
+    susp_note = (
+        f"已结合当日停复牌核验（{len(susp_codes)} 只停牌）"
+        if susp.get("ok")
+        else f"停复牌状态未知：{susp.get('error') or '接口异常'}"
+    )
+    if not snap.get("ok"):
+        return {
+            "ok": False,
+            "scope": snap["meta"]["scope"],
+            "meta": snap["meta"],
+            "last_complete_meta": snap.get("last_complete_meta"),
+            "suspension_ok": bool(susp.get("ok")),
+            "suspension_note": susp_note,
+            "error": snap.get("error") or "全市场快照拉取失败",
+            "items": [],
+            "excluded": {},
+        }
+    filtered = filter_market_snapshot(
+        snap["rows"],
+        max_budget=budget,
+        exclude_st=True,
+        suspended_codes=susp_codes if susp.get("ok") else None,
+        min_amount=(5000000.0 if snap["meta"]["scope"] == "etf" else 20000000.0),
+        limit=limit,
+        risk_cfg=risk_cfg,
+    )
+    return {
+        "ok": True,
+        "scope": snap["meta"]["scope"],
+        "budget_yuan": budget,
+        "from_cache": bool(snap.get("from_cache")),
+        "meta": snap["meta"],
+        "suspension_ok": bool(susp.get("ok")),
+        "suspension_note": susp_note,
+        **filtered,
+        "disclaimer": "全市场快照分层初筛结果仅供研究与人工核对，不包含技术面/公告深挖，绝不自动下单。",
+    }
