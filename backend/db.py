@@ -263,6 +263,46 @@ class Database:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kol_watchlist (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL DEFAULT 'x',
+                    handle TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    last_trust_score INTEGER NOT NULL DEFAULT 0,
+                    last_verdict TEXT NOT NULL DEFAULT '',
+                    last_checked_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(platform, handle)
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kol_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kol_id INTEGER,
+                    platform TEXT NOT NULL DEFAULT 'x',
+                    handle TEXT NOT NULL,
+                    post_id TEXT NOT NULL DEFAULT '',
+                    post_time TEXT NOT NULL DEFAULT '',
+                    post_url TEXT NOT NULL DEFAULT '',
+                    post_text TEXT NOT NULL DEFAULT '',
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    claimed_stance TEXT NOT NULL DEFAULT 'BULL',
+                    claimed_price REAL NOT NULL DEFAULT 0,
+                    ref_price REAL NOT NULL DEFAULT 0,
+                    hindsight_flag INTEGER NOT NULL DEFAULT 0,
+                    trust_score INTEGER NOT NULL DEFAULT 50,
+                    audit_summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -1302,6 +1342,9 @@ class Database:
                 "tavily_api_key",
                 "eastmoney_qgqp_bid",
                 "iwencai_cookie",
+                "x_auth_token",
+                "x_ct0",
+                "x_bearer_token",
                 "notify_webhook_url",
             )
             for field in secret_fields:
@@ -1311,6 +1354,8 @@ class Database:
                         cfg[field] = val
                 if updates.get(f"clear_{field}"):
                     cfg[field] = ""
+            if "x_rss_base_url" in updates:
+                cfg["x_rss_base_url"] = str(updates.get("x_rss_base_url") or "").strip()
             if "notify_type" in updates and updates["notify_type"] in ("feishu", "wecom", "dingtalk"):
                 cfg["notify_type"] = str(updates["notify_type"])
             if "notify_enabled" in updates:
@@ -1442,5 +1487,155 @@ class Database:
     def delete_operation_plan(self, plan_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM operation_plans WHERE id = ?", (int(plan_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- X / 大V 关注与打假台账 ----------
+    def upsert_kol(
+        self,
+        platform: str,
+        handle: str,
+        display_name: str = "",
+        note: str = "",
+        last_trust_score: int | None = None,
+        last_verdict: str | None = None,
+    ) -> dict[str, Any]:
+        plat = str(platform or "x").strip().lower()
+        h = str(handle or "").strip().lstrip("@")
+        if not h:
+            raise ValueError("请输入有效的大V账号名称")
+        ts = now_str()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM kol_watchlist WHERE platform = ? AND handle = ?",
+                (plat, h),
+            ).fetchone()
+            if row:
+                new_disp = str(display_name or row["display_name"] or h)
+                new_note = str(note if note else row["note"])
+                new_score = int(last_trust_score) if last_trust_score is not None else int(row["last_trust_score"])
+                new_verdict = str(last_verdict) if last_verdict is not None else str(row["last_verdict"])
+                new_checked = ts if last_trust_score is not None else str(row["last_checked_at"])
+                self._conn.execute(
+                    """
+                    UPDATE kol_watchlist
+                    SET display_name=?, note=?, last_trust_score=?, last_verdict=?, last_checked_at=?
+                    WHERE id=?
+                    """,
+                    (new_disp, new_note, new_score, new_verdict, new_checked, int(row["id"])),
+                )
+                kol_id = int(row["id"])
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO kol_watchlist(
+                        platform, handle, display_name, note, last_trust_score, last_verdict, last_checked_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        plat,
+                        h,
+                        str(display_name or h),
+                        str(note or ""),
+                        int(last_trust_score or 0),
+                        str(last_verdict or ""),
+                        ts if last_trust_score is not None else "",
+                        ts,
+                    ),
+                )
+                kol_id = int(cur.lastrowid)
+            self._conn.commit()
+            saved = self._conn.execute("SELECT * FROM kol_watchlist WHERE id = ?", (kol_id,)).fetchone()
+            return dict(saved)
+
+    def list_kols(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM kol_watchlist ORDER BY last_checked_at DESC, id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_kol(self, kol_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM kol_watchlist WHERE id = ?", (int(kol_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_kol_call(self, call: dict[str, Any]) -> int:
+        plat = str(call.get("platform") or "x").strip().lower()
+        h = str(call.get("handle") or "").strip().lstrip("@")
+        code = str(call.get("code") or "").strip()
+        post_id = str(call.get("post_id") or "").strip()
+        post_time = str(call.get("post_time") or today_str()).strip()
+        post_date = post_time[:10] if len(post_time) >= 10 else today_str()
+        with self._lock:
+            if post_id:
+                dup = self._conn.execute(
+                    "SELECT id FROM kol_calls WHERE platform=? AND handle=? AND code=? AND post_id=?",
+                    (plat, h, code, post_id),
+                ).fetchone()
+            else:
+                dup = self._conn.execute(
+                    "SELECT id FROM kol_calls WHERE platform=? AND handle=? AND code=? AND substr(post_time,1,10)=? AND claimed_stance=?",
+                    (plat, h, code, post_date, str(call.get("claimed_stance") or "BULL")),
+                ).fetchone()
+            if dup:
+                return int(dup["id"])
+            cur = self._conn.execute(
+                """
+                INSERT INTO kol_calls(
+                    kol_id, platform, handle, post_id, post_time, post_url, post_text,
+                    code, name, is_etf, claimed_stance, claimed_price, ref_price,
+                    hindsight_flag, trust_score, audit_summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    call.get("kol_id"),
+                    plat,
+                    h,
+                    post_id,
+                    post_time,
+                    str(call.get("post_url") or ""),
+                    str(call.get("post_text") or "")[:400],
+                    code,
+                    str(call.get("name") or code),
+                    int(bool(call.get("is_etf", 0))),
+                    str(call.get("claimed_stance") or "BULL"),
+                    round(float(call.get("claimed_price") or 0.0), 4),
+                    round(float(call.get("ref_price") or 0.0), 4),
+                    int(bool(call.get("hindsight_flag", 0))),
+                    int(call.get("trust_score") or 50),
+                    str(call.get("audit_summary") or "")[:240],
+                    now_str(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_kol_calls(self, handle: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            if handle:
+                h = str(handle).strip().lstrip("@")
+                rows = self._conn.execute(
+                    "SELECT * FROM kol_calls WHERE handle = ? ORDER BY id DESC LIMIT ?",
+                    (h, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM kol_calls ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_etf"] = bool(d.get("is_etf"))
+                d["hindsight_flag"] = bool(d.get("hindsight_flag"))
+                out.append(d)
+            return out
+
+    def delete_kol_call(self, call_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM kol_calls WHERE id = ?", (int(call_id),))
             self._conn.commit()
             return cur.rowcount > 0

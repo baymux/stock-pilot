@@ -2147,9 +2147,16 @@ function renderDatasourceCards(ds) {
     tavily: { has: ds.has_tavily, masked: ds.tavily_api_key_masked },
     eastmoney_qgqp_bid: { has: ds.has_eastmoney_qgqp_bid, masked: ds.eastmoney_qgqp_bid_masked },
     iwencai_cookie: { has: ds.has_iwencai_cookie, masked: ds.iwencai_cookie_masked },
+    x_auth_token: { has: ds.has_x_auth_token, masked: ds.x_auth_token_masked },
+    x_ct0: { has: ds.has_x_ct0, masked: ds.x_ct0_masked },
+    x_bearer_token: { has: ds.has_x_bearer_token, masked: ds.x_bearer_token_masked },
+    x_rss_base_url: { has: ds.has_x_rss, masked: ds.x_rss_base_url, isUrl: true },
   };
   container.innerHTML = guide.map((g) => {
-    const st = stateMap[g.id] || { has: false, masked: "" };
+    const st = stateMap[g.id] || { has: false, masked: "", isUrl: false };
+    const inputType = st.isUrl ? "text" : "password";
+    const inputVal = st.isUrl && st.masked ? `value="${escapeHtml(st.masked)}"` : "";
+    const ph = st.has && !st.isUrl ? `已保存：${escapeHtml(st.masked)}（留空保持不变）` : escapeHtml(g.placeholder);
     return `
       <div class="guide-card">
         <div class="guide-card-head">
@@ -2163,7 +2170,7 @@ function renderDatasourceCards(ds) {
         <div class="small muted mt-6"><strong>免费额度：</strong>${escapeHtml(g.free_tier)}</div>
         <div class="small muted mt-6"><strong>获取步骤：</strong>${escapeHtml(g.steps)}</div>
         <div class="ds-input-row">
-          <input type="password" data-dsfield="${escapeHtml(g.field)}" placeholder="${st.has ? `已保存：${escapeHtml(st.masked)}（留空保持不变）` : escapeHtml(g.placeholder)}" />
+          <input type="${inputType}" data-dsfield="${escapeHtml(g.field)}" ${inputVal} placeholder="${ph}" />
           <button class="btn btn-secondary btn-sm btn-test-ds" data-source="${escapeHtml(g.id)}">测试连通</button>
         </div>
         <div class="small muted mt-6" id="dsTestMsg-${escapeHtml(g.id)}"></div>
@@ -2681,8 +2688,255 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
+    if (k === "kol_audit") loadKolCenter();
     if (k === "ai_history") loadAiPickHistory();
     if (k === "backtest") loadTrackedRecommendations();
+  });
+
+  // ==================== v0.8 X / 大V实盘鉴谎与体检 ====================
+  let lastKolAuditData = null;
+
+  const renderKolWatchChips = (kols) => {
+    const el = $("kolWatchlistChips");
+    if (!el) return;
+    if (!kols || !kols.length) {
+      el.innerHTML = '<span class="muted small">暂未收藏大V，可在上方输入 @账号 点「⭐ 收藏大V」方便一键复查。</span>';
+      return;
+    }
+    el.innerHTML = `<span class="small muted">已关注大V：</span>` + kols.map((k) => {
+      const sc = Number(k.last_trust_score || 0);
+      const cls = sc >= 72 ? "pill-buy" : (sc > 0 && sc < 45 ? "pill-forbid" : "tag-neutral");
+      return `
+        <span class="cand-chip">
+          <strong class="kol-pick-handle" data-handle="${escapeHtml(k.handle)}" style="cursor:pointer">@${escapeHtml(k.handle)}</strong>
+          ${sc > 0 ? `<span class="tag ${cls}">${sc}分</span>` : ""}
+          <button class="btn-kol-del-wl" data-id="${k.id}" title="取消收藏">×</button>
+        </span>
+      `;
+    }).join("");
+    el.querySelectorAll(".kol-pick-handle").forEach((b) => b.addEventListener("click", () => {
+      $("kolHandleInput").value = b.dataset.handle;
+      fetchAndAuditKol(b.dataset.handle);
+    }));
+    el.querySelectorAll(".btn-kol-del-wl").forEach((b) => b.addEventListener("click", async () => {
+      await apiDelete(`/api/kol/watchlist/${b.dataset.id}`);
+      loadKolCenter();
+    }));
+  };
+
+  const renderKolLedger = (ledger) => {
+    const lbEl = $("kolLeaderboard");
+    const body = $("kolCallsBody");
+    const lb = (ledger && ledger.leaderboard) || [];
+    const calls = (ledger && ledger.calls) || [];
+    if (lbEl) {
+      lbEl.innerHTML = lb.length
+        ? lb.map((x) => {
+            const cls = x.last_trust_score >= 72 ? "pill-buy" : x.last_trust_score < 45 ? "pill-forbid" : "pill-wait";
+            return `
+              <div class="kol-leader-card">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <strong>@${escapeHtml(x.handle)}</strong>
+                  <span class="pill ${cls}" style="font-size:11px;padding:1px 7px">可信 ${x.last_trust_score}</span>
+                </div>
+                <div class="small mt-4">喊单 <strong>${x.call_count}</strong> 次 ｜ 胜率 <strong>${Number(x.win_rate).toFixed(0)}%</strong> ｜ 均 <strong class="${pctClass(x.avg_return_pct)}">${fmtPct(x.avg_return_pct)}</strong>${x.hindsight_count ? ` ｜ <span style="color:#b91c1c">马后炮 ${x.hindsight_count}</span>` : ""}</div>
+              </div>
+            `;
+          }).join("")
+        : '<div class="muted small">暂无胜率排行数据。</div>';
+    }
+    if (body) {
+      body.innerHTML = calls.length
+        ? calls.map((c) => {
+            const etf = Boolean(c.is_etf);
+            const stLbl = c.claimed_stance === "BEAR" ? "看空/卖" : (c.claimed_stance === "BULL" ? "看多/买" : "提及");
+            return `
+              <tr>
+                <td class="small col-nowrap">${escapeHtml(String(c.post_time || "").slice(0, 10))}</td>
+                <td class="col-nowrap"><strong>@${escapeHtml(c.handle)}</strong><div class="muted small">可信 ${c.trust_score}分</div></td>
+                <td class="col-nowrap"><strong>${escapeHtml(c.name)}</strong><div class="muted small">${escapeHtml(c.code)}</div></td>
+                <td class="small col-nowrap">${stLbl}${c.claimed_price > 0 ? `<div class="muted">自称 ¥${fmtPrice(c.claimed_price, etf)}</div>` : ""}</td>
+                <td class="num small col-nowrap">¥${fmtPrice(c.ref_price, etf)} → <strong>¥${fmtPrice(c.current_price, etf)}</strong></td>
+                <td class="num col-nowrap ${pctClass(c.net_return_pct)}"><strong>${fmtPct(c.net_return_pct)}</strong></td>
+                <td class="reason-wrap">${c.hindsight_flag ? '<span class="tag pill-forbid">马后炮</span> ' : ""}${escapeHtml(c.audit_summary || "")}</td>
+                <td class="center action-cell">
+                  <button class="btn btn-secondary btn-sm btn-kc-view" data-code="${escapeHtml(c.code)}">看图</button>
+                  <button class="btn btn-ghost btn-sm btn-kc-del" data-id="${c.id}">删</button>
+                </td>
+              </tr>
+            `;
+          }).join("")
+        : '<tr><td colspan="8" class="center muted pad-lg">还没有大V鉴谎记录，输入 @账号 或粘贴一段帖子试试！</td></tr>';
+      body.querySelectorAll(".btn-kc-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+      body.querySelectorAll(".btn-kc-del").forEach((b) => b.addEventListener("click", async () => {
+        await apiDelete(`/api/kol/calls/${b.dataset.id}`);
+        loadKolCenter();
+      }));
+    }
+  };
+
+  const renderKolAuditResult = (d) => {
+    lastKolAuditData = d;
+    const area = $("kolResultArea");
+    if (!area) return;
+    area.classList.remove("hidden");
+    const checksHtml = (d.checks || []).map((c) => `
+      <div class="kol-check-item st-${escapeHtml(c.status)}">
+        <div class="kol-check-top">
+          <span>${escapeHtml(c.title)}</span>
+          <span class="small">${escapeHtml(c.badge)}</span>
+        </div>
+        <div class="muted">${escapeHtml(c.detail)}</div>
+      </div>
+    `).join("");
+    const syms = d.symbols || [];
+    const symRows = syms.length
+      ? syms.map((s, idx) => {
+          const etf = Boolean(s.is_etf);
+          const stanceTxt = s.claimed_stance === "BEAR" ? "看空/卖" : (s.claimed_stance === "BULL" ? "看多/买" : "观察");
+          return `
+            <tr>
+              <td><strong>${escapeHtml(s.name)}</strong> <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span><div class="muted small">${escapeHtml(s.code)} · ${stanceTxt}</div></td>
+              <td class="num col-nowrap"><strong>¥${fmtPrice(s.last_price, etf)}</strong><div class="small ${pctClass(s.last_pct)}">${fmtPct(s.last_pct)}</div></td>
+              <td class="num small col-nowrap"><strong>¥${Number(s.min_lot_cost || 0).toFixed(0)}</strong><div class="muted">近5日 ${fmtPct(s.ret_5d || 0)}</div></td>
+              <td class="col-nowrap"><span class="pill ${actionPillClass(s.action)}">${escapeHtml(s.badge)}</span></td>
+              <td class="col-nowrap"><span class="pill ${escapeHtml(s.follow_pill || "pill-wait")}">${escapeHtml(s.follow_verdict)}</span></td>
+              <td class="reason-wrap">${escapeHtml(s.follow_advice)}</td>
+              <td class="num small col-nowrap">止 ¥${fmtPrice(s.stop_loss, etf)}<div class="muted">标 ¥${fmtPrice(s.target_price, etf)}</div></td>
+              <td class="center action-cell">
+                <button class="btn btn-primary btn-sm btn-ks-buy" data-idx="${idx}">记买入</button>
+                <button class="btn btn-secondary btn-sm btn-ks-view" data-code="${escapeHtml(s.code)}">看图</button>
+              </td>
+            </tr>
+          `;
+        }).join("")
+      : '<tr><td colspan="8" class="center muted pad-lg">未从文本中识别到有效的 6 位 A 股/ETF 代码或常见 ETF 简称（可补上代码再试）。</td></tr>';
+
+    area.innerHTML = `
+      <div class="card pad-card">
+        <div class="kol-trust-banner level-${escapeHtml(d.trust_level)}">
+          <div style="display:flex;align-items:center;gap:12px">
+            <div class="kol-score-circle">${d.trust_score}<small>可信分</small></div>
+            <div>
+              <div style="font-size:15px;font-weight:800">@${escapeHtml(d.handle)} · ${escapeHtml(d.trust_verdict)}</div>
+              <div class="muted small mt-4">已审计 ${d.post_count} 条内容 ｜ 提取 ${syms.length} 只标的 ｜ ${d.saved_calls ? `已自动记入打假台账 ${d.saved_calls} 条` : "未产生新台账记录"}</div>
+            </div>
+          </div>
+          <button id="btnAiAuditKol" class="btn btn-ai btn-sm">🤖 叠加 AI 识破套路</button>
+        </div>
+        <div id="kolAiAuditBox" class="kol-ai-out hidden"></div>
+        <div class="kol-checks-grid">${checksHtml}</div>
+      </div>
+
+      <div class="card table-card mt-10">
+        <div class="card-head pad-card-head">
+          <h3>🩺 第二关：大V提及标的实时体检 & 反接盘建议</h3>
+          <span class="source-pill">自动校验：不追高 + 硬排雷 + 你当前剩余可用现金与仓位上限</span>
+        </div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>标的 / 立场</th>
+              <th class="num">现价 / 涨跌</th>
+              <th class="num">1手门槛 / 近5日</th>
+              <th>本机三关灯</th>
+              <th>跟单结论</th>
+              <th>大白话防接盘建议</th>
+              <th class="num">止损 / 目标</th>
+              <th class="center">操作</th>
+            </tr>
+          </thead>
+          <tbody>${symRows}</tbody>
+        </table>
+      </div>
+    `;
+    area.querySelectorAll(".btn-ks-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+    area.querySelectorAll(".btn-ks-buy").forEach((b) => b.addEventListener("click", () => {
+      const s = syms[Number(b.dataset.idx)];
+      openHoldingModal("BUY", { code: s.code, name: s.name, price: s.last_price, stop_loss: s.stop_loss || 0, qty: s.suggested_qty || 100 });
+    }));
+    const aiBtn = $("btnAiAuditKol");
+    if (aiBtn) {
+      aiBtn.addEventListener("click", async () => {
+        const out = $("kolAiAuditBox");
+        out.classList.remove("hidden");
+        out.textContent = "🤖 反诈鉴谎官正在深度拆解推文话术…";
+        const r = await apiPost("/api/llm/kol-audit", {
+          handle: d.handle,
+          posts_text: (d.raw_posts_preview || []).map((p) => `[${p.post_time}] ${p.text}`).join("\n---\n"),
+          audit_summary: `${d.trust_score}分 ${d.trust_verdict}；` + (d.checks || []).map((c) => `${c.title}:${c.badge}`).join("，"),
+          symbols_summary: (d.symbols || []).map((s) => `${s.name}(${s.code}) ${s.follow_verdict} ${s.follow_advice}`).join("\n"),
+          model_id: getSelectedModelId("quickModelPick"),
+        });
+        if (r.ok) out.textContent = r.content;
+        else { out.textContent = "❌ " + (r.error || "AI 鉴谎失败"); if (r.need_config) openConfigCenter("llm"); }
+      });
+    }
+  };
+
+  const loadKolCenter = async () => {
+    try {
+      const r = await apiGet("/api/kol/list");
+      const xs = r.x_status || {};
+      const pill = $("kolXStatusPill");
+      if (pill) {
+        pill.textContent = xs.connected ? `X：✅ 已连（${xs.mode}）` : "X：未连接（可用粘贴模式）";
+        pill.className = `tag ${xs.connected ? "pill-buy" : "tag-neutral"}`;
+      }
+      renderKolWatchChips(r.kols || []);
+      renderKolLedger(r.ledger || {});
+    } catch (err) {
+      showToast("加载大V鉴谎台账失败：" + err.message, "error");
+    }
+  };
+
+  const fetchAndAuditKol = async (handleArg) => {
+    const handle = (handleArg || ($("kolHandleInput") && $("kolHandleInput").value.trim()) || "").replace(/^@/, "");
+    if (!handle) { showToast("请先输入 X 账号（如 @handle）", "error"); return; }
+    const area = $("kolResultArea");
+    area.classList.remove("hidden");
+    area.innerHTML = `<div class="card pad-card muted center">📡 正在拉取 @${escapeHtml(handle)} 的近期推文并执行两关鉴谎与标的体检…</div>`;
+    const r = await apiPost("/api/kol/fetch-and-audit", { handle, limit: 12, save_watchlist: true });
+    if (!r.ok) {
+      area.innerHTML = `<div class="card pad-card" style="color:#b45309">⚠ ${escapeHtml(r.message || r.error || "拉取失败")}</div>`;
+      if (r.need_x_config) openConfigCenter("sources");
+      return;
+    }
+    renderKolAuditResult(r);
+    renderKolWatchChips(r.kols || []);
+    renderKolLedger(r.ledger || {});
+  };
+
+  if ($("btnOpenXConfig")) $("btnOpenXConfig").addEventListener("click", () => openConfigCenter("sources"));
+  if ($("btnFetchXKol")) $("btnFetchXKol").addEventListener("click", () => fetchAndAuditKol());
+  if ($("btnAddKolWatch")) $("btnAddKolWatch").addEventListener("click", async () => {
+    const h = $("kolHandleInput").value.trim().replace(/^@/, "");
+    if (!h) { showToast("请先输入大V账号", "error"); return; }
+    const r = await apiPost("/api/kol/watchlist", { platform: "x", handle: h });
+    showToast(r.ok ? r.message : (r.error || "收藏失败"), r.ok ? "ok" : "error");
+    if (r.ok) loadKolCenter();
+  });
+  if ($("btnRefreshKolLedger")) $("btnRefreshKolLedger").addEventListener("click", loadKolCenter);
+  if ($("btnAuditKolText")) $("btnAuditKolText").addEventListener("click", async () => {
+    const text = $("kolPasteText").value.trim();
+    if (!text) { showToast("请先粘贴大V的帖子或观点内容", "error"); return; }
+    const area = $("kolResultArea");
+    area.classList.remove("hidden");
+    area.innerHTML = '<div class="card pad-card muted center">🕵️ 正在执行 6 维真伪鉴谎与真实 K 线标的体检…</div>';
+    const r = await apiPost("/api/kol/audit-text", {
+      handle: $("kolPasteHandle").value.trim() || "匿名大V",
+      platform: $("kolPastePlatform").value || "x",
+      post_time: $("kolPasteDate").value || "",
+      text,
+      save_watchlist: Boolean($("kolPasteHandle").value.trim()),
+    });
+    if (!r.ok) {
+      area.innerHTML = `<div class="card pad-card price-up">❌ ${escapeHtml(r.error || r.message || "鉴谎失败")}</div>`;
+      return;
+    }
+    renderKolAuditResult(r);
+    renderKolWatchChips(r.kols || []);
+    renderKolLedger(r.ledger || {});
   });
   bindSubtabGroup("holdSubtabs", "htab", "htab-", (k) => {
     if (k === "coach") loadHoldingsCoach();

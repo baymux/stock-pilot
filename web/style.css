@@ -2019,3 +2019,135 @@ body {
 @media (max-width: 960px) {
   .cp-grid, .cp-foot-strip { grid-template-columns: 1fr; }
 }
+
+/* ==================== v0.8 X / 大V实盘鉴谎与体检 ==================== */
+.kol-fetch-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.kol-fetch-row input[type="text"] {
+  flex: 1 1 240px;
+  padding: 7px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.kol-watch-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.kol-paste-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.kol-paste-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.kol-paste-head input,
+.kol-paste-head select {
+  padding: 5px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  font-size: 12.5px;
+  background: #fff;
+}
+.kol-paste-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+.kol-trust-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+.kol-trust-banner.level-good { background: #f0fdf4; border-color: #86efac; }
+.kol-trust-banner.level-caution { background: #fffbeb; border-color: #fde68a; }
+.kol-trust-banner.level-danger { background: #fef2f2; border-color: #fca5a5; }
+.kol-score-circle {
+  min-width: 62px;
+  height: 62px;
+  border-radius: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #0f172a;
+  color: #fff;
+  font-weight: 800;
+  font-size: 20px;
+  line-height: 1.1;
+}
+.kol-score-circle small { font-size: 10px; font-weight: 500; opacity: 0.82; }
+.level-good .kol-score-circle { background: #15803d; }
+.level-caution .kol-score-circle { background: #b45309; }
+.level-danger .kol-score-circle { background: #b91c1c; }
+.kol-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.kol-check-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fff;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.kol-check-item.st-pass { border-color: #bbf7d0; background: #f0fdf4; }
+.kol-check-item.st-warn { border-color: #fde68a; background: #fffbeb; }
+.kol-check-item.st-fail { border-color: #fca5a5; background: #fef2f2; }
+.kol-check-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-weight: 700;
+}
+.kol-leader-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.kol-leader-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  padding: 9px 11px;
+  background: #f8fafc;
+  font-size: 12.5px;
+}
+.kol-ai-out {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 960px) {
+  .kol-checks-grid, .kol-leader-grid { grid-template-columns: 1fr; }
+}

@@ -30,6 +30,7 @@ PROMPT_META: list[dict[str, str]] = [
     {"key": "holding_coach", "title": "4. 持仓加减仓教练", "desc": "覆盖 6 种持仓状态 + 佣金磨损提醒，明确加/减/卖/止损/持有"},
     {"key": "news_impact", "title": "5. 新闻产业链拆解", "desc": "区分真利好/情绪/利空，关联 ETF 与代表股并防追高"},
     {"key": "post_close_review", "title": "6. 休市 AI 复盘教练", "desc": "3 分钟总结大盘冷暖、资金去向、明日具体关注与避坑"},
+    {"key": "kol_audit", "title": "7. 大V实盘鉴谎官", "desc": "识破 X/社区马后炮、拉群引流与接盘话术，给出大白话结论"},
 ]
 
 DEFAULT_PROMPTS: dict[str, str] = {
@@ -94,6 +95,14 @@ DEFAULT_PROMPTS: dict[str, str] = {
         "2. 【明日重点盯谁 / 避开谁】：给出明确名称与代码。\n"
         "3. 【最值得记住的 2 条消息】。\n"
         "4. 【明日一句话纪律】。"
+    ),
+    "kol_audit": (
+        "你是【反诈型 A 股大V鉴谎官】，专门帮小白识别 X(Twitter)/雪球/群聊里的股票“大神”到底是不是真水平。\n"
+        "严禁输出思考草稿，严禁客套废话，总字数 ≤ 260 字。\n"
+        "严格输出 3 块：\n"
+        "【大V可信度定性】：相对靠谱 / 真伪待考 / 高危疑假（给 1 句直白判断）\n"
+        "【话术拆解与风险点】：指出是否有马后炮、煽动情绪、推小盘接盘、隐性引流、回避止损等问题\n"
+        "【对小白最实在的一句建议】：结合标的体检结果，直接说“别跟 / 先放台账观察 / 只参考逻辑不追高”。"
     ),
 }
 
@@ -727,3 +736,22 @@ def ai_post_close_review(ctx: Any, model_id: str | None = None) -> dict[str, Any
         f"今日要闻：{[(n['sentiment_label'], n['title']) for n in news[:8]]}"
     )
     return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="fast")
+
+
+def ai_audit_kol(
+    ctx: Any,
+    handle: str,
+    posts_text: str,
+    audit_summary: str,
+    symbols_summary: str,
+    model_id: str | None = None,
+) -> dict[str, Any]:
+    if not str(posts_text or "").strip():
+        return {"ok": False, "error": "缺少推文内容，无法执行 AI 鉴谎"}
+    user_msg = (
+        f"大V账号：@{handle}\n"
+        f"本机规则初筛报告：{audit_summary}\n"
+        f"提及标的体检结果：{symbols_summary or '（未提取到具体 6 位 A 股/ETF 代码）'}\n"
+        f"原始推文摘录：\n{str(posts_text)[:1200]}"
+    )
+    return call_llm(ctx.db, "kol_audit", user_msg, model_id=model_id, role="bear", max_tokens=700)

@@ -27,9 +27,16 @@ from .datasources import (
 from .db import Database, today_str
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
+from .kol_verifier import (
+    evaluate_kol_ledger,
+    fetch_x_user_posts,
+    run_kol_audit_and_save,
+    split_pasted_posts,
+)
 from .llm import (
     DEFAULT_PROMPTS,
     ai_analyze_news,
+    ai_audit_kol,
     ai_debate_stock,
     ai_diagnose_stock,
     ai_dual_model_debate,
@@ -430,6 +437,21 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     style = qs.get("style", ["etf_rotation"])[0]
                     scr = screen_recommendations(ctx, style=style, asset_type="all", limit=12)
                     self._send_json({"ok": True, "capital_plan": scr.get("capital_plan"), "market_regime": scr.get("market_regime")})
+                    return
+
+                if path == "/api/kol/list":
+                    ds_masked = get_masked_datasource_config(ctx.db)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "kols": ctx.db.list_kols(limit=50),
+                            "ledger": evaluate_kol_ledger(ctx, limit=60),
+                            "x_status": {
+                                "connected": ds_masked.get("x_connected", False),
+                                "mode": ds_masked.get("x_connect_mode", "未连接"),
+                            },
+                        }
+                    )
                     return
 
                 if path == "/api/holdings":
@@ -980,6 +1002,84 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     )
                     return
 
+                if path == "/api/kol/watchlist":
+                    handle = str(body.get("handle") or "").strip().lstrip("@")
+                    if not handle:
+                        self._send_json({"ok": False, "error": "请输入大V账号名"}, status=400)
+                        return
+                    saved = ctx.db.upsert_kol(
+                        platform=str(body.get("platform") or "x"),
+                        handle=handle,
+                        display_name=str(body.get("display_name") or handle),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json({"ok": True, "kol": saved, "message": f"已收藏 @{saved['handle']}"})
+                    return
+
+                if path == "/api/kol/fetch-and-audit":
+                    handle = str(body.get("handle") or "").strip().lstrip("@")
+                    limit = max(3, min(20, int(body.get("limit") or 12)))
+                    save_wl = bool(body.get("save_watchlist", True))
+                    fetched = fetch_x_user_posts(ctx.db, handle, limit=limit, force_refresh=bool(body.get("force_refresh", False)))
+                    if not fetched.get("ok"):
+                        self._send_json(fetched, status=200)
+                        return
+                    posts = fetched.get("posts") or []
+                    if not posts:
+                        self._send_json({"ok": False, "message": f"未在 @{handle} 最近推文中找到原创内容。", "posts": []}, status=200)
+                        return
+                    res = run_kol_audit_and_save(
+                        ctx,
+                        handle=fetched.get("handle") or handle,
+                        posts=posts,
+                        platform="x",
+                        display_name=fetched.get("display_name") or handle,
+                        save_watchlist=save_wl,
+                        source_mode=fetched.get("source") or "x",
+                    )
+                    res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
+                    res["kols"] = ctx.db.list_kols(limit=50)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/kol/audit-text":
+                    handle = str(body.get("handle") or "匿名大V").strip().lstrip("@") or "匿名大V"
+                    platform = str(body.get("platform") or "x").strip().lower()
+                    post_time = str(body.get("post_time") or "").strip()
+                    raw_text = str(body.get("text") or "").strip()
+                    if not raw_text:
+                        self._send_json({"ok": False, "error": "请先粘贴至少 1 条大V推文或操作记录"}, status=400)
+                        return
+                    posts = split_pasted_posts(raw_text, default_date=post_time)
+                    if not posts:
+                        self._send_json({"ok": False, "error": "内容太短，请粘贴完整观点后再鉴谎"}, status=400)
+                        return
+                    res = run_kol_audit_and_save(
+                        ctx,
+                        handle=handle,
+                        posts=posts,
+                        platform=platform,
+                        display_name=handle,
+                        save_watchlist=bool(body.get("save_watchlist", False)),
+                        source_mode="paste",
+                    )
+                    res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
+                    res["kols"] = ctx.db.list_kols(limit=50)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/llm/kol-audit":
+                    res = ai_audit_kol(
+                        ctx,
+                        handle=str(body.get("handle") or ""),
+                        posts_text=str(body.get("posts_text") or ""),
+                        audit_summary=str(body.get("audit_summary") or ""),
+                        symbols_summary=str(body.get("symbols_summary") or ""),
+                        model_id=body.get("model_id") or None,
+                    )
+                    self._send_json(res, status=200)
+                    return
+
                 if path == "/api/screener/nl":
                     keyword = str(body.get("keyword") or "").strip()
                     engine = str(body.get("engine") or "eastmoney").lower()
@@ -1112,6 +1212,16 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_aph:
                 removed = ctx.db.delete_ai_pick_history(int(m_aph.group(1)))
                 self._send_json({"ok": removed, "message": "已删除该条 AI 精选记录"})
+                return
+            m_kol_del = re.fullmatch(r"/api/kol/watchlist/(\d+)", path)
+            if m_kol_del:
+                removed = ctx.db.delete_kol(int(m_kol_del.group(1)))
+                self._send_json({"ok": removed, "message": "已取消收藏"})
+                return
+            m_kcall_del = re.fullmatch(r"/api/kol/calls/(\d+)", path)
+            if m_kcall_del:
+                removed = ctx.db.delete_kol_call(int(m_kcall_del.group(1)))
+                self._send_json({"ok": removed, "message": "已删除该条喊单记录"})
                 return
             m_hdel = re.fullmatch(r"/api/holdings/(\d+)", path)
             if m_hdel:

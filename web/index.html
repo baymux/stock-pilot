@@ -105,10 +105,11 @@
       <!-- 紧凑 AI 精选横幅（不挤占下方列表！） -->
       <div id="aiPickBox" class="card ai-pick-compact hidden"></div>
 
-      <!-- 4 个整洁子标签 -->
+      <!-- 5 个整洁子标签 -->
       <div class="subtab-bar" id="recSubtabs">
         <button class="subtab-btn active" data-rtab="list">📋 全部候选清单</button>
         <button class="subtab-btn" data-rtab="nl_screen">🔍 全市场问句选股（东财妙想/问财）</button>
+        <button class="subtab-btn" data-rtab="kol_audit">🕵️ X/大V鉴谎与体检</button>
         <button class="subtab-btn" data-rtab="ai_history">📅 每日 AI 精选记录</button>
         <button class="subtab-btn" data-rtab="backtest">📊 120天回测与跟踪台账</button>
       </div>
@@ -187,6 +188,82 @@
               <tr><td colspan="8" class="center muted pad-lg">尚未执行问句选股。点击上方快捷条件试试看！</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- 子页 B1：X / 大V实盘鉴谎与跟单体检 -->
+      <div id="rtab-kol_audit" class="subtab-panel">
+        <div class="card pad-card">
+          <div class="card-head">
+            <div>
+              <h3>🕵️ X / 大V实盘鉴谎与标的体检（两关防杀猪盘）</h3>
+              <span class="muted small">第一关先验大V是不是马后炮/拉群骗子/P图假单；第二关对提到的 A 股/ETF 跑本机三关红绿灯 + 真实余额防接盘体检。</span>
+            </div>
+            <div class="toolbar">
+              <span id="kolXStatusPill" class="tag tag-neutral">X：未连接</span>
+              <button id="btnOpenXConfig" class="btn btn-secondary btn-sm">⚙ 配置 X 登录态</button>
+            </div>
+          </div>
+
+          <div class="kol-fetch-row mt-8">
+            <input id="kolHandleInput" type="text" placeholder="输入 X 账号（如 @handle 或 handle）" />
+            <button id="btnFetchXKol" class="btn btn-primary btn-sm">📡 拉取 X 操作并鉴谎</button>
+            <button id="btnAddKolWatch" class="btn btn-secondary btn-sm">⭐ 收藏大V</button>
+          </div>
+          <div id="kolWatchlistChips" class="kol-watch-chips mt-6"></div>
+
+          <div class="kol-paste-box mt-10">
+            <div class="kol-paste-head">
+              <strong class="small">📝 万能推文粘贴鉴谎（免登录 X 也能立刻用 · 支持 X / 雪球 / 淘股吧 / 群聊）</strong>
+              <div class="toolbar">
+                <input id="kolPasteHandle" type="text" placeholder="大V昵称/账号（如 @xxx）" style="width:170px" />
+                <select id="kolPastePlatform">
+                  <option value="x">X (Twitter)</option>
+                  <option value="xueqiu">雪球</option>
+                  <option value="taoguba">淘股吧</option>
+                  <option value="wechat">微信群/其他</option>
+                </select>
+                <input id="kolPasteDate" type="date" title="发帖日期（可选，用于K线时间戳核验）" />
+              </div>
+            </div>
+            <textarea id="kolPasteText" rows="4" placeholder="把你看到的 1 条或多条大V帖子粘贴到这里（多条之间用空行或 --- 分隔），例如：&#10;轻仓关注 159928 消费ETF，现价 0.733，严格止损 0.711，仓位不超过 20%，等企稳再加。"></textarea>
+            <div class="toolbar mt-6" style="justify-content:space-between">
+              <span class="muted small">提示：X 登录态 Cookie 仅存本机 SQLite，无需输入密码；遇到验证码或限流时请用粘贴模式。</span>
+              <button id="btnAuditKolText" class="btn btn-primary">🕵️ 一键鉴谎 + 标的体检</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="kolResultArea" class="hidden mt-10"></div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head">
+            <div>
+              <h3>📊 大V历史喊单打假台账 & 实时胜率榜</h3>
+              <span class="muted small">每次鉴谎自动记录当时参考价，后续自动算扣除手续费后的真实涨跌，谁真谁假跑两周就知道！</span>
+            </div>
+            <button id="btnRefreshKolLedger" class="btn btn-secondary btn-sm">↻ 刷新战绩</button>
+          </div>
+          <div id="kolLeaderboard" class="kol-leader-grid mt-8"></div>
+          <div class="table-card mt-10">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>发帖日</th>
+                  <th>大V</th>
+                  <th>标的</th>
+                  <th>立场 / 自称价</th>
+                  <th class="num">记录价 → 现价</th>
+                  <th class="num">净收益</th>
+                  <th>核验 / 建议</th>
+                  <th class="center">操作</th>
+                </tr>
+              </thead>
+              <tbody id="kolCallsBody">
+                <tr><td colspan="8" class="center muted pad-lg">还没有大V鉴谎记录，输入 @账号 或粘贴一段帖子试试！</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -823,7 +900,7 @@
           </div>
           <div class="divider"></div>
           <div class="card-head" style="margin-bottom:6px">
-            <h4 class="sub-h4" style="margin:0">📝 内置 6 套提示词（v0.6 已升级 ETF/个股分流 + 佣金检查 + 反幻觉）</h4>
+            <h4 class="sub-h4" style="margin:0">📝 内置 7 套提示词（含 ETF/个股分流 + 佣金检查 + 大V鉴谎）</h4>
             <button id="btnResetPrompts" class="btn btn-ghost btn-sm">一键升级/恢复 v0.6 默认</button>
           </div>
           <div class="btn-group mb-8" id="promptTabs"></div>

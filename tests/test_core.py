@@ -24,6 +24,12 @@ from backend.indicators import (
     detect_vcp_contraction,
 )
 from backend.kline_patterns import detect_kline_patterns, explain_single_bar
+from backend.kol_verifier import (
+    audit_kol_authenticity,
+    extract_a_share_mentions,
+    parse_rss_posts_xml,
+    split_pasted_posts,
+)
 from backend.llm import (
     _clean_model_output,
     _postprocess_ai_decision,
@@ -822,6 +828,65 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(parsed[0]["pe"], 5.6)
         self.assertEqual(parsed[1]["code"], "510300")
         self.assertTrue(parsed[1]["is_etf"])
+
+    def test_v08_kol_extractor_audit_rss_and_db_crud(self):
+        # 1. 提取 A股/ETF 代码、中文简称、立场与自称买价（红利低波ETF 优先于 红利ETF）
+        ms = extract_a_share_mentions(
+            "轻仓买入 $600519 成本1420元，另外关注红利低波ETF和 159928 消费ETF @0.733，严格止损。",
+            db=self.db,
+        )
+        codes = {m["code"] for m in ms}
+        self.assertIn("600519", codes)
+        self.assertIn("512890", codes)
+        self.assertIn("159928", codes)
+        self.assertNotIn("510880", codes)  # 不得误拆成红利ETF
+        by_code = {m["code"]: m for m in ms}
+        self.assertEqual(by_code["159928"]["claimed_stance"], "BULL")
+        self.assertAlmostEqual(by_code["159928"]["claimed_price"], 0.733, places=3)
+
+        # 2. RSS XML 解析
+        xml = """<?xml version="1.0" encoding="UTF-8"?><rss><channel>
+          <item><title>关注 159928</title><description>消费ETF轻仓观察，设止损</description><link>https://x.com/demo/status/123</link><pubDate>Tue, 22 Dec 2026 08:00:00 GMT</pubDate><guid>123</guid></item>
+        </channel></rss>"""
+        rposts = parse_rss_posts_xml(xml, "demo", limit=5)
+        self.assertEqual(len(rposts), 1)
+        self.assertEqual(rposts[0]["post_id"], "123")
+        self.assertIn("159928", rposts[0]["text"])
+
+        # 3. 6 维鉴谎评分：杀猪盘话术必须判定 danger；理性纪律 ETF 帖必须判定 good
+        class _DummyCtx:
+            def __init__(self, db):
+                self.db = db
+
+        dctx = _DummyCtx(self.db)
+        scam_posts = split_pasted_posts("昨天早说过满仓干 600519 吃大肉！私信加微信进会员群领明天必涨停翻倍牛股")
+        scam_audit = audit_kol_authenticity(dctx, "fake_guru", scam_posts, platform="x")
+        self.assertEqual(scam_audit["trust_level"], "danger")
+        self.assertLess(scam_audit["trust_score"], 45)
+
+        good_posts = split_pasted_posts("轻仓关注 159928 消费ETF，严格设止损，仓位不超过 20%，逻辑是消费企稳分批试错。")
+        good_audit = audit_kol_authenticity(dctx, "real_etf", good_posts, platform="x")
+        self.assertEqual(good_audit["trust_level"], "good")
+        self.assertGreaterEqual(good_audit["trust_score"], 72)
+
+        # 4. kol_watchlist 与 kol_calls CRUD 与去重
+        k = self.db.upsert_kol("x", "@real_etf", "理性ETF笔记", last_trust_score=85, last_verdict="靠谱")
+        self.assertEqual(k["handle"], "real_etf")
+        self.assertEqual(len(self.db.list_kols()), 1)
+        cid1 = self.db.add_kol_call({
+            "kol_id": k["id"], "platform": "x", "handle": "real_etf", "post_id": "p1",
+            "post_time": "2026-12-22", "code": "159928", "name": "消费ETF", "is_etf": True,
+            "claimed_stance": "BULL", "ref_price": 0.733, "trust_score": 85,
+        })
+        cid2 = self.db.add_kol_call({
+            "kol_id": k["id"], "platform": "x", "handle": "real_etf", "post_id": "p1",
+            "post_time": "2026-12-22", "code": "159928", "name": "消费ETF", "is_etf": True,
+            "claimed_stance": "BULL", "ref_price": 0.733, "trust_score": 85,
+        })
+        self.assertEqual(cid1, cid2)  # 同 post_id 去重
+        self.assertEqual(len(self.db.list_kol_calls()), 1)
+        self.assertTrue(self.db.delete_kol_call(cid1))
+        self.assertTrue(self.db.delete_kol(k["id"]))
 
 
 if __name__ == "__main__":
