@@ -21,6 +21,7 @@ from .datasources import (
 )
 from .db import Database
 from .hottrend import fetch_social_hot_trends
+from .intel_eval import check_and_consume_channel_budget, record_signal_audit
 from .kol_verifier import fetch_social_via_tavily
 from .news_analyzer import analyze_news_item
 from .news_review import fetch_market_news, fetch_market_overview
@@ -147,17 +148,22 @@ def _collect_5_channels(ctx: Any, force_refresh: bool = False) -> tuple[list[dic
         hi: list[dict[str, Any]] = []
         res_in: list[dict[str, Any]] = []
         has_tav = bool(str(ctx.db.get_datasource_config().get("tavily_api_key") or "").strip())
+        budget_msg = ""
         if has_tav:
-            rx = fetch_social_via_tavily(ctx.db, "A股 ETF 实盘 操作", platform="x", limit=5, force_refresh=force_refresh)
-            rw = fetch_social_via_tavily(ctx.db, "A股 热点 板块 ETF", platform="weibo", limit=5, force_refresh=force_refresh)
-            for src_lbl, r in (("X", rx), ("微博", rw)):
-                for p in (r.get("posts") or [])[:3]:
-                    txt = str(p.get("text") or "").strip()
-                    if not txt:
-                        continue
-                    posts.append(p)
-                    hi.append({"title": f"[{src_lbl}] {txt[:58]}", "tag": src_lbl, "url": p.get("post_url", "")})
-                    res_in.append({"channel_id": "social_kol", "channel_name": "X/微博动态", "title": txt[:120], "summary": "", "url": p.get("post_url", "")})
+            allowed_tav, budget_msg = check_and_consume_channel_budget(ctx.db, "tavily", est_cost_cny=0.0)
+            if allowed_tav:
+                rx = fetch_social_via_tavily(ctx.db, "A股 ETF 实盘 操作", platform="x", limit=5, force_refresh=force_refresh)
+                rw = fetch_social_via_tavily(ctx.db, "A股 热点 板块 ETF", platform="weibo", limit=5, force_refresh=force_refresh)
+                for src_lbl, r in (("X", rx), ("微博", rw)):
+                    for p in (r.get("posts") or [])[:3]:
+                        txt = str(p.get("text") or "").strip()
+                        if not txt:
+                            continue
+                        posts.append(p)
+                        hi.append({"title": f"[{src_lbl}] {txt[:58]}", "tag": src_lbl, "url": p.get("post_url", "")})
+                        res_in.append({"channel_id": "social_kol", "channel_name": "X/微博动态", "title": txt[:120], "summary": "", "url": p.get("post_url", "")})
+            else:
+                hi.append({"title": budget_msg, "tag": "配额降级", "url": ""})
         # 叠加本机已审计大V记录
         local_calls = ctx.db.list_kol_calls(limit=5)
         for c in local_calls:
@@ -449,5 +455,33 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
         "analyzed": analyzed,
         "leaves": leaves,
     }
+    # 静默记录每次决策树分析的信号审计（含被拦截项），便于 v1.5 A/B/C 情报归因对比
+    try:
+        branch_ch_map = {str(b.get("sector") or ""): set(b.get("channel_ids") or []) for b in branches}
+        for x in analyzed:
+            chs: set[str] = set()
+            for br in (x.get("source_branches") or []):
+                chs.update(branch_ch_map.get(br, set()))
+            if "social_kol" in chs:
+                cgroup = "tech_news_x"
+            elif "news_7x24" in chs or "social_hottrend" in chs:
+                cgroup = "tech_news"
+            else:
+                cgroup = "tech_only"
+            record_signal_audit(
+                ctx.db,
+                code=x["code"],
+                name=x.get("name") or x["code"],
+                is_etf=bool(x.get("is_etf")),
+                direction="BULL",
+                entry_price=float(x.get("last_price") or 0.0),
+                channel_group=cgroup,
+                decision_status=str(x.get("leaf_bucket") or "watch"),
+                block_reason=str(x.get("why") or "") if x.get("leaf_bucket") != "actionable" else "",
+                meta={"resonance_count": x.get("resonance_count", 1), "branches": x.get("source_branches", [])},
+            )
+    except Exception:
+        pass
+
     ctx.db.set_kline_cache(ck, out)
     return out

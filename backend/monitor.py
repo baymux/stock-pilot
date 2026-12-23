@@ -8,18 +8,10 @@ import time
 from datetime import datetime
 from typing import Any
 
+from .calendar_cn import is_cn_trading_time
 from .datasources import send_webhook_notification
 from .market import is_stale_quote
 from .strategy import evaluate_holding_coach
-
-
-def is_cn_trading_time(dt: datetime | None = None) -> bool:
-    """判断当前是否处于 A 股连续竞价交易时段（含前后 5 分钟缓冲）。"""
-    now = dt or datetime.now()
-    if now.weekday() >= 5:
-        return False
-    hm = now.hour * 100 + now.minute
-    return (925 <= hm <= 1135) or (1255 <= hm <= 1505)
 
 
 class HoldingMonitor:

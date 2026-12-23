@@ -1,0 +1,525 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""组合级逐日净值回测与小资金/费用/滑点对照实验引擎（v1.4）。
+
+核心保证：
+  1. 共享单一资金池：绝不会出现“5000 元本金同时成交两笔 3000 元”。
+  2. 确定性排序：同日候选按 (-score, code) 排序，倒序输入结果完全一致。
+  3. 无未来数据：收盘确认信号，最早在下一交易日开盘撮合（含滑点与实际券商费率）。
+  4. 完整逐日净值与回撤持续期 + 样本内/样本外（OOS）拆分。
+  5. 基准缺失时超额收益明确返回 None 与 "不可计算"。
+"""
+
+from datetime import datetime
+from typing import Any
+
+from .config import calc_fee
+from .indicators import compute_indicators
+from .market import fetch_klines
+
+
+def _eval_daily_entry_signal(
+    bars: list[dict[str, Any]],
+    ind: dict[str, Any],
+    i: int,
+    style: str,
+) -> tuple[bool, float]:
+    """统一规则判断第 i 根收盘是否触发买入信号，返回 (enter, score)。"""
+    ma20 = ind["ma20"]
+    ma60 = ind["ma60"]
+    bias20 = ind["bias20"]
+    m20 = ma20[i]
+    m20_p = ma20[i - 3] if i >= 3 else None
+    m60 = ma60[i]
+    b20 = bias20[i]
+    b = bars[i]
+    close = float(b["close"])
+    opn = float(b["open"])
+    pct = float(b.get("pct") or 0.0)
+
+    if m20 is None or m20_p is None or b20 is None or pct > 4.0:
+        return False, 0.0
+
+    if style == "mid":
+        enter = m60 is not None and m20 >= m60 and -2.0 <= b20 <= 3.8 and close > opn
+    elif style == "long":
+        enter = m60 is not None and close >= m60 * 0.99 and -3.0 <= b20 <= 3.0 and close >= float(bars[i - 1]["close"])
+    else:
+        enter = m20 >= m20_p * 0.998 and -1.5 <= b20 <= 3.2 and close > opn and pct >= 0.05
+
+    if not enter:
+        return False, 0.0
+    # 确定性评分：靠近均线（低乖离）+ 温和趋势更优先
+    slope_pct = (m20 - m20_p) / m20_p * 100.0 if m20_p > 0 else 0.0
+    score = round(60.0 + max(-10.0, min(20.0, slope_pct * 5.0)) - abs(b20) * 1.5, 4)
+    return True, score
+
+
+def _segment_stats(curve: list[dict[str, Any]], trades: list[dict[str, Any]]) -> dict[str, Any]:
+    if not curve:
+        return {"days": 0, "return_pct": 0.0, "max_drawdown_pct": 0.0, "trade_count": 0, "win_rate": 0.0}
+    start_eq = float(curve[0]["equity"])
+    end_eq = float(curve[-1]["equity"])
+    ret_pct = round((end_eq - start_eq) / start_eq * 100.0, 2) if start_eq > 0 else 0.0
+    peak = start_eq
+    max_dd = 0.0
+    for pt in curve:
+        eq = float(pt["equity"])
+        if eq > peak:
+            peak = eq
+        dd = (peak - eq) / peak * 100.0 if peak > 0 else 0.0
+        if dd > max_dd:
+            max_dd = dd
+    wins = sum(1 for t in trades if float(t["net_pnl"]) > 0)
+    win_rate = round(wins / len(trades) * 100.0, 1) if trades else 0.0
+    return {
+        "days": len(curve),
+        "start_date": curve[0]["date"],
+        "end_date": curve[-1]["date"],
+        "return_pct": ret_pct,
+        "max_drawdown_pct": round(max_dd, 2),
+        "trade_count": len(trades),
+        "win_rate": win_rate,
+    }
+
+
+def run_portfolio_backtest(
+    bars_by_code: dict[str, dict[str, Any]],
+    *,
+    initial_cash: float = 10000.0,
+    style: str = "short",
+    risk_cfg: dict[str, Any] | None = None,
+    slippage_bps: float = 0.0,
+    max_pos_pct: float = 0.25,
+    max_positions: int = 4,
+    benchmark_bars: list[dict[str, Any]] | None = None,
+    oos_ratio: float = 0.4,
+    warmup_bars: int = 60,
+) -> dict[str, Any]:
+    """共享资金池的组合级逐日净值回测（严格确定性、次日开盘成交、T+1、买费分摊）。"""
+    if style == "mid":
+        tp_pct, sl_pct, max_days = 0.06, 0.05, 25
+    elif style == "long":
+        tp_pct, sl_pct, max_days = 0.12, 0.07, 60
+    else:
+        tp_pct, sl_pct, max_days = 0.02, 0.03, 8
+
+    # 预处理并按代码排序保证完全确定性
+    sorted_codes = sorted(bars_by_code.keys())
+    ind_map: dict[str, dict[str, Any]] = {}
+    date_idx_map: dict[str, dict[str, int]] = {}
+    all_dates_set: set[str] = set()
+    for c in sorted_codes:
+        bars = bars_by_code[c].get("bars") or []
+        if len(bars) < max(20, warmup_bars + 2):
+            continue
+        ind_map[c] = compute_indicators(bars)
+        dim = {str(b["time"]): idx for idx, b in enumerate(bars)}
+        date_idx_map[c] = dim
+        for idx, b in enumerate(bars):
+            if idx >= warmup_bars:
+                all_dates_set.add(str(b["time"]))
+
+    dates = sorted(all_dates_set)
+    slip = max(0.0, float(slippage_bps)) / 10000.0
+    cash = round(float(initial_cash), 2)
+    positions: dict[str, dict[str, Any]] = {}
+    pending_entries: list[dict[str, Any]] = []
+    trades: list[dict[str, Any]] = []
+    equity_curve: list[dict[str, Any]] = []
+    total_fees = 0.0
+    signal_count = 0
+    rejections: dict[str, int] = {
+        "insufficient_cash": 0,
+        "max_positions": 0,
+        "already_held": 0,
+        "missing_bar": 0,
+    }
+    peak_eq = cash
+    max_dd = 0.0
+    cur_dd_days = 0
+    max_dd_days = 0
+    util_samples: list[float] = []
+
+    for d_i, d_str in enumerate(dates):
+        # 1. 先执行上一日收盘确认的挂单（严格 T+1：今天开盘买入，今天不可卖）
+        if pending_entries:
+            pending_entries.sort(key=lambda x: (-float(x["score"]), str(x["code"])))
+            for pe in pending_entries:
+                c = pe["code"]
+                if c in positions:
+                    rejections["already_held"] += 1
+                    continue
+                if max_positions > 0 and len(positions) >= max_positions:
+                    rejections["max_positions"] += 1
+                    continue
+                idx = date_idx_map[c].get(d_str)
+                if idx is None:
+                    rejections["missing_bar"] += 1
+                    continue
+                meta = bars_by_code[c]
+                is_etf = bool(meta.get("is_etf"))
+                bar = meta["bars"][idx]
+                raw_open = float(bar["open"])
+                if raw_open <= 0:
+                    rejections["missing_bar"] += 1
+                    continue
+                fill_price = round(raw_open * (1.0 + slip), 4)
+                # 估算当前组合权益（现金 + 持仓按今日开盘/昨收）
+                cur_mv = 0.0
+                for pc, pos in positions.items():
+                    pi = date_idx_map[pc].get(d_str)
+                    pv = float(bars_by_code[pc]["bars"][pi]["open"]) if pi is not None else float(pos["last_close"])
+                    cur_mv += pos["qty"] * pv
+                eq_now = cash + cur_mv
+                budget = min(cash, eq_now * float(max_pos_pct)) if max_pos_pct > 0 else cash
+                one_lot_fee = calc_fee(fill_price * 100.0, "BUY", is_etf, risk_cfg=risk_cfg)
+                one_lot_cost = fill_price * 100.0 + one_lot_fee
+                if budget < one_lot_cost:
+                    rejections["insufficient_cash"] += 1
+                    continue
+                lots = int(budget // one_lot_cost)
+                qty = lots * 100
+                while lots >= 1:
+                    amt = qty * fill_price
+                    fee = calc_fee(amt, "BUY", is_etf, risk_cfg=risk_cfg)
+                    if amt + fee <= cash + 1e-9:
+                        break
+                    lots -= 1
+                    qty = lots * 100
+                if qty < 100:
+                    rejections["insufficient_cash"] += 1
+                    continue
+                amt = round(qty * fill_price, 2)
+                fee = calc_fee(amt, "BUY", is_etf, risk_cfg=risk_cfg)
+                cash = round(cash - amt - fee, 2)
+                total_fees += fee
+                positions[c] = {
+                    "code": c,
+                    "name": str(meta.get("name") or c),
+                    "is_etf": is_etf,
+                    "qty": qty,
+                    "entry_price": fill_price,
+                    "entry_date": d_str,
+                    "entry_d_i": d_i,
+                    "buy_fee": fee,
+                    "last_close": float(bar["close"]),
+                }
+            pending_entries = []
+
+        # 2. 检查已有持仓是否触发卖出（严格 T+1：d_i - entry_d_i >= 1）
+        for c in sorted(list(positions.keys())):
+            pos = positions[c]
+            idx = date_idx_map[c].get(d_str)
+            if idx is None:
+                continue
+            bar = bars_by_code[c]["bars"][idx]
+            close = float(bar["close"])
+            pos["last_close"] = close
+            hold_days = d_i - int(pos["entry_d_i"])
+            if hold_days < 1:
+                continue
+            gross_ret = (close - pos["entry_price"]) / pos["entry_price"]
+            m5 = ind_map[c]["ma5"][idx]
+            m20 = ind_map[c]["ma20"][idx]
+            m60 = ind_map[c]["ma60"][idx]
+            exit_reason = ""
+            if gross_ret <= -sl_pct:
+                exit_reason = "硬止损"
+            elif gross_ret >= tp_pct:
+                exit_reason = "小目标止盈"
+            elif style in ("short", "news") and gross_ret > 0.005 and m5 is not None and close < m5:
+                exit_reason = "盈利破5日线落袋"
+            elif style == "mid" and m20 is not None and close < m20:
+                exit_reason = "破20日线离场"
+            elif style == "long" and m60 is not None and close < m60 * 0.985:
+                exit_reason = "破60日线离场"
+            elif hold_days >= max_days or d_i == len(dates) - 1:
+                exit_reason = "到期平仓"
+
+            if exit_reason:
+                fill_exit = round(close * (1.0 - slip), 4)
+                amt_sell = round(pos["qty"] * fill_exit, 2)
+                sell_fee = calc_fee(amt_sell, "SELL", pos["is_etf"], risk_cfg=risk_cfg)
+                amt_buy = round(pos["qty"] * pos["entry_price"], 2)
+                net_pnl = round(amt_sell - sell_fee - amt_buy - pos["buy_fee"], 2)
+                cost_tot = amt_buy + pos["buy_fee"]
+                net_ret_pct = round(net_pnl / cost_tot * 100.0, 2) if cost_tot > 0 else 0.0
+                cash = round(cash + amt_sell - sell_fee, 2)
+                total_fees += sell_fee
+                trades.append(
+                    {
+                        "code": c,
+                        "name": pos["name"],
+                        "is_etf": pos["is_etf"],
+                        "entry_date": pos["entry_date"],
+                        "exit_date": d_str,
+                        "entry_price": round(pos["entry_price"], 3 if pos["is_etf"] else 2),
+                        "exit_price": round(fill_exit, 3 if pos["is_etf"] else 2),
+                        "qty": pos["qty"],
+                        "hold_days": hold_days,
+                        "fee_total": round(pos["buy_fee"] + sell_fee, 2),
+                        "net_pnl": net_pnl,
+                        "net_return_pct": net_ret_pct,
+                        "exit_reason": exit_reason,
+                    }
+                )
+                del positions[c]
+
+        # 3. 收盘记录逐日净值、持仓利用率与最大回撤
+        holdings_mv = sum(pos["qty"] * float(pos["last_close"]) for pos in positions.values())
+        equity = round(cash + holdings_mv, 2)
+        if equity > peak_eq:
+            peak_eq = equity
+            cur_dd_days = 0
+        else:
+            cur_dd_days += 1
+        dd_pct = round((peak_eq - equity) / peak_eq * 100.0, 2) if peak_eq > 0 else 0.0
+        if dd_pct > max_dd:
+            max_dd = dd_pct
+        if cur_dd_days > max_dd_days:
+            max_dd_days = cur_dd_days
+        util_pct = (holdings_mv / equity * 100.0) if equity > 0 else 0.0
+        util_samples.append(util_pct)
+        equity_curve.append(
+            {
+                "date": d_str,
+                "cash": cash,
+                "holdings_mv": round(holdings_mv, 2),
+                "equity": equity,
+                "drawdown_pct": dd_pct,
+                "position_count": len(positions),
+            }
+        )
+
+        # 4. 收盘扫描下一日待撮合买入信号
+        if d_i < len(dates) - 1:
+            for c in sorted(ind_map.keys()):
+                if c in positions:
+                    continue
+                idx = date_idx_map[c].get(d_str)
+                if idx is None or idx < 3:
+                    continue
+                enter, score = _eval_daily_entry_signal(bars_by_code[c]["bars"], ind_map[c], idx, style)
+                if enter:
+                    signal_count += 1
+                    pending_entries.append({"code": c, "score": score})
+
+    final_eq = equity_curve[-1]["equity"] if equity_curve else float(initial_cash)
+    total_ret_pct = round((final_eq - float(initial_cash)) / float(initial_cash) * 100.0, 2) if initial_cash > 0 else 0.0
+    wins = sum(1 for t in trades if float(t["net_pnl"]) > 0)
+    win_rate = round(wins / len(trades) * 100.0, 1) if trades else 0.0
+    total_rejected = sum(rejections.values())
+    avg_util = round(sum(util_samples) / len(util_samples), 1) if util_samples else 0.0
+
+    # 基准对照
+    bench_ret: float | None = None
+    excess_ret: float | None = None
+    bench_status = "不可计算"
+    if benchmark_bars and dates:
+        bmap = {str(b["time"]): float(b["close"]) for b in benchmark_bars if float(b.get("close") or 0) > 0}
+        b_start = bmap.get(dates[0])
+        b_end = bmap.get(dates[-1])
+        if b_start and b_end and b_start > 0:
+            bench_ret = round((b_end - b_start) / b_start * 100.0, 2)
+            excess_ret = round(total_ret_pct - bench_ret, 2)
+            bench_status = "ok"
+
+    # 样本内 / 样本外拆分
+    split_idx = max(1, int(len(equity_curve) * (1.0 - max(0.1, min(0.6, float(oos_ratio)))))) if len(equity_curve) >= 4 else len(equity_curve)
+    is_curve = equity_curve[:split_idx]
+    oos_curve = equity_curve[split_idx:]
+    split_date = is_curve[-1]["date"] if is_curve else ""
+    is_trades = [t for t in trades if t["exit_date"] <= split_date]
+    oos_trades = [t for t in trades if t["exit_date"] > split_date]
+
+    return {
+        "style": style,
+        "initial_cash": round(float(initial_cash), 2),
+        "final_equity": round(final_eq, 2),
+        "total_return_pct": total_ret_pct,
+        "max_drawdown_pct": round(max_dd, 2),
+        "max_drawdown_days": max_dd_days,
+        "avg_utilization_pct": avg_util,
+        "trading_days": len(dates),
+        "date_range": f"{dates[0]} ~ {dates[-1]}" if dates else "--",
+        "signal_count": signal_count,
+        "trade_count": len(trades),
+        "win_count": wins,
+        "win_rate": win_rate,
+        "total_fees": round(total_fees, 2),
+        "fee_drag_pct": round(total_fees / float(initial_cash) * 100.0, 2) if initial_cash > 0 else 0.0,
+        "slippage_bps": slippage_bps,
+        "rejection_counts": rejections,
+        "rejected_total": total_rejected,
+        "fill_rate_pct": round(len(trades) / max(1, signal_count) * 100.0, 1) if signal_count > 0 else 0.0,
+        "benchmark_return_pct": bench_ret,
+        "excess_return_pct": excess_ret,
+        "benchmark_status": bench_status,
+        "in_sample": _segment_stats(is_curve, is_trades),
+        "out_of_sample": _segment_stats(oos_curve, oos_trades),
+        "equity_curve": equity_curve[-120:],
+        "trades": list(reversed(trades[-30:])),
+        "label": "固定样本组合级逐日回测（共享资金池 · 次日开盘成交 · T+1 · 确定性排序）",
+    }
+
+
+def run_small_capital_experiments(
+    bars_by_code: dict[str, dict[str, Any]],
+    *,
+    style: str = "short",
+    benchmark_bars: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """对照实验矩阵：本金规模 / 券商费率（大同免5 vs 国信）/ 滑点敏感性。"""
+    capitals = [1000.0, 5000.0, 10000.0, 100000.0]
+    rows: list[dict[str, Any]] = []
+
+    for cap in capitals:
+        res = run_portfolio_backtest(
+            bars_by_code,
+            initial_cash=cap,
+            style=style,
+            risk_cfg={"broker_fee_profile": "datong_etf_free5"},
+            slippage_bps=0.0,
+            max_pos_pct=0.40 if cap <= 5000 else 0.25,
+            benchmark_bars=benchmark_bars,
+        )
+        rows.append(
+            {
+                "experiment": f"本金 ¥{int(cap):,}（大同ETF免5）",
+                "group": "capital",
+                "initial_cash": int(cap),
+                "fee_profile": "datong_etf_free5",
+                "slippage_bps": 0,
+                "trade_count": res["trade_count"],
+                "insufficient_cash_rejects": res["rejection_counts"]["insufficient_cash"],
+                "avg_utilization_pct": res["avg_utilization_pct"],
+                "fee_drag_pct": res["fee_drag_pct"],
+                "total_return_pct": res["total_return_pct"],
+                "oos_return_pct": res["out_of_sample"]["return_pct"],
+                "max_drawdown_pct": res["max_drawdown_pct"],
+            }
+        )
+
+    # 费用敏感性对照（¥1,000 国信默认 vs 大同免 5）
+    r_gs = run_portfolio_backtest(
+        bars_by_code,
+        initial_cash=1000.0,
+        style=style,
+        risk_cfg={"broker_fee_profile": "guosen_default"},
+        slippage_bps=0.0,
+        max_pos_pct=0.40,
+        benchmark_bars=benchmark_bars,
+    )
+    rows.append(
+        {
+            "experiment": "费用对照 ¥1,000（国信默认·ETF最低¥0.5）",
+            "group": "fee",
+            "initial_cash": 1000,
+            "fee_profile": "guosen_default",
+            "slippage_bps": 0,
+            "trade_count": r_gs["trade_count"],
+            "insufficient_cash_rejects": r_gs["rejection_counts"]["insufficient_cash"],
+            "avg_utilization_pct": r_gs["avg_utilization_pct"],
+            "fee_drag_pct": r_gs["fee_drag_pct"],
+            "total_return_pct": r_gs["total_return_pct"],
+            "oos_return_pct": r_gs["out_of_sample"]["return_pct"],
+            "max_drawdown_pct": r_gs["max_drawdown_pct"],
+        }
+    )
+
+    # 滑点敏感性对照（¥10,000 15bps 滑点）
+    r_sl = run_portfolio_backtest(
+        bars_by_code,
+        initial_cash=10000.0,
+        style=style,
+        risk_cfg={"broker_fee_profile": "datong_etf_free5"},
+        slippage_bps=15.0,
+        max_pos_pct=0.25,
+        benchmark_bars=benchmark_bars,
+    )
+    rows.append(
+        {
+            "experiment": "滑点对照 ¥10,000（单边 15 bps 冲击）",
+            "group": "slippage",
+            "initial_cash": 10000,
+            "fee_profile": "datong_etf_free5",
+            "slippage_bps": 15,
+            "trade_count": r_sl["trade_count"],
+            "insufficient_cash_rejects": r_sl["rejection_counts"]["insufficient_cash"],
+            "avg_utilization_pct": r_sl["avg_utilization_pct"],
+            "fee_drag_pct": r_sl["fee_drag_pct"],
+            "total_return_pct": r_sl["total_return_pct"],
+            "oos_return_pct": r_sl["out_of_sample"]["return_pct"],
+            "max_drawdown_pct": r_sl["max_drawdown_pct"],
+        }
+    )
+
+    return {
+        "style": style,
+        "experiments": rows,
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "note": "全部实验使用完全相同的固定样本池与历史信号，仅改变本金/费率/滑点。",
+    }
+
+
+def _load_sample_bars(ctx: Any, pool: str = "etf") -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]] | None]:
+    if pool == "stock":
+        codes = ["601398", "601288", "600028", "601668", "600019", "601006", "000725", "600036"]
+    else:
+        codes = ["510300", "510500", "159915", "510880", "512890", "518880", "159928", "512010"]
+    bars_map: dict[str, dict[str, Any]] = {}
+    bench: list[dict[str, Any]] | None = None
+    for c in codes:
+        try:
+            m = fetch_klines(ctx.db, c, period="1d", limit=200, force_refresh=False)
+            if len(m.get("bars") or []) >= 65:
+                bars_map[c] = {"name": m.get("name") or c, "is_etf": bool(m.get("is_etf")), "bars": m["bars"]}
+                if c == "510300":
+                    bench = m["bars"]
+        except Exception:
+            continue
+    if bench is None:
+        try:
+            m_b = fetch_klines(ctx.db, "510300", period="1d", limit=200, force_refresh=False)
+            bench = m_b.get("bars")
+        except Exception:
+            bench = None
+    return bars_map, bench
+
+
+def run_portfolio_backtest_for_ctx(
+    ctx: Any,
+    *,
+    pool: str = "etf",
+    initial_cash: float = 10000.0,
+    style: str = "short",
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    bars_map, bench = _load_sample_bars(ctx, pool=pool)
+    if not bars_map:
+        return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
+    res = run_portfolio_backtest(
+        bars_map,
+        initial_cash=initial_cash,
+        style=style,
+        risk_cfg=ctx.db.get_risk_config(),
+        slippage_bps=slippage_bps,
+        max_pos_pct=0.40 if initial_cash <= 5000 else 0.25,
+        benchmark_bars=bench,
+    )
+    return {"ok": True, "pool": pool, "sample_codes": sorted(bars_map.keys()), **res}
+
+
+def run_small_capital_experiments_for_ctx(
+    ctx: Any,
+    *,
+    pool: str = "etf",
+    style: str = "short",
+) -> dict[str, Any]:
+    bars_map, bench = _load_sample_bars(ctx, pool=pool)
+    if not bars_map:
+        return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
+    res = run_small_capital_experiments(bars_map, style=style, benchmark_bars=bench)
+    return {"ok": True, "pool": pool, "sample_codes": sorted(bars_map.keys()), **res}

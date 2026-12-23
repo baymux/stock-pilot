@@ -13,6 +13,21 @@
 
 ---
 
+## 🚀 v1.3 – v1.6 全面演进（交易日历 / 三项对账 / 组合级回测 / 情报归因 / 模块化备份）
+
+> **本轮一次性落地**：
+> - **v1.3 运行与账务可靠性**：
+>   - [backend/calendar_cn.py](./backend/calendar_cn.py)：内置北京时间（`Asia/Shanghai`）与 2025–2027 年 A 股法定节假日休市集合；未知年份保守停止自动解锁与推进。
+>   - [backend/reconcile.py](./backend/reconcile.py)：每日三项账务恒等式对账（现金恒等式 / 持仓数量恒等式 / 清仓损益恒等式），出现差额自动阻断模拟盘新开买单并保留原始流水。
+>   - `iter_active_condition_orders()` 游标分页彻底消除 >100 条截断；新增 `autotrade_runs` 持久化每轮 `run_id`、覆盖率、过期/异常标的，重启不丢失。
+> - **v1.4 策略实验室（组合级逐日回测）**：
+>   - [backend/backtest.py](./backend/backtest.py)：共享单一资金池（绝不超用本金）、确定性 `(-score, code)` 排序、收盘信号次日开盘成交、严格 T+1、完整逐日净值与回撤持续天数、基准缺失显示「不可计算」、样本内/样本外（OOS）拆分。
+>   - 内置 `¥1,000 / ¥5,000 / ¥10,000 / ¥100,000` + `大同ETF免5 vs 国信默认` + `滑点 0 vs 15 bps` 6 组一键对照实验。
+> - **v1.5 AI 与 A/B/C 情报来源可追溯归因**：
+>   - [backend/intel_eval.py](./backend/intel_eval.py)：记录每次信号（含 `blocked` / `ai_opposed`）并追踪 1/3/5/10/20 日表现与 MAE；按 `tech_only` / `tech_news` / `tech_news_x` 对比情报增量价值；新增 `api_usage_daily` 渠道日配额降级与 `redact_sensitive()` 凭据脱敏。
+> - **v1.6 工作台文案收敛、前端模块化与在线热备**：
+>   - 拆分独立 [web/lab.js](./web/lab.js) 承载策略实验室、归因审计、对账与运行记录；品牌升级为 **Stock Pilot · 投资研究与盯盘助手 v1.6**；新增 SQLite WAL 一致性在线热备接口 `POST /api/db/backup` 与 `SCHEMA_VERSION = 16`。
+
 ## 🛠 v1.2.1 可靠性与账务修复（17 项专项审查全绿 · 51/51 回归通过）
 
 > **v1.2.1 关键修复**：

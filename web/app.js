@@ -2789,7 +2789,7 @@ function bindEvents() {
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
     if (k === "kol_audit") loadKolCenter();
     if (k === "ai_history") loadAiPickHistory();
-    if (k === "backtest") loadTrackedRecommendations();
+    if (k === "backtest") { loadTrackedRecommendations(); if (typeof window.loadStrategyLab === "function") window.loadStrategyLab(); }
   });
 
   // ==================== v0.8 X / 大V实盘鉴谎与体检 ====================
@@ -3642,6 +3642,7 @@ function renderAutoTradePanel(d) {
   const onTxt = d.enabled ? "运行中" : "已暂停";
   const lastTxt = d.last_run_at ? `｜上次执行：${d.last_run_at}` : "";
   $("atStatusLine").innerHTML = `状态：<strong>${onTxt}</strong> ｜ 引擎：<strong>${engLabel}</strong> ｜ ${tradingTxt} ｜ 模拟可用现金：<strong>¥${Number(d.account?.cash || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>（总资产 ¥${Number(d.paper_equity || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}）${escapeHtml(lastTxt)}`;
+  if (typeof window.refreshAutoTradeExtras === "function") window.refreshAutoTradeExtras(d);
 
   const btnT = $("btnAtToggle");
   if (btnT) {

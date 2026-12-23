@@ -14,9 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from .autotrade import AutoTradeEngine
+from .backtest import run_portfolio_backtest_for_ctx, run_small_capital_experiments_for_ctx
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
+from .calendar_cn import get_trading_phase
 from .chanlun import analyze_chanlun
-from .config import BROKER_FEE_PRESETS, WEB_DIR, calc_fee, is_etf_code, normalize_code
+from .config import BROKER_FEE_PRESETS, DATA_DIR, WEB_DIR, calc_fee, is_etf_code, normalize_code
+from .intel_eval import evaluate_signal_outcomes, record_signal_audit
+from .reconcile import reconcile_paper_account, reconcile_real_account
 from .datasources import (
     fetch_enriched_stock_intel,
     get_masked_datasource_config,
@@ -304,7 +308,29 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.2.1"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.6.0"})
+                    return
+
+                if path == "/api/calendar/status":
+                    self._send_json({"ok": True, "data": get_trading_phase()})
+                    return
+
+                if path == "/api/reconcile":
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "paper": reconcile_paper_account(ctx.db),
+                            "real": reconcile_real_account(ctx.db),
+                        }
+                    )
+                    return
+
+                if path == "/api/autotrade/runs":
+                    self._send_json({"ok": True, "items": ctx.db.list_autotrade_runs(limit=30)})
+                    return
+
+                if path == "/api/intel/eval":
+                    self._send_json({"ok": True, "data": evaluate_signal_outcomes(ctx, limit=200)})
                     return
 
                 if path == "/api/monitor/status":
@@ -1232,6 +1258,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         "auto_interval_sec",
                         "auto_max_daily_buys",
                         "auto_attach_conditions",
+                        "intel_channel_daily_limit",
+                        "reconcile_pause_on_mismatch",
                         "qmt_bridge_url",
                         "qmt_bridge_token",
                     }
@@ -1244,6 +1272,69 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         updates["stock_min_commission"] = preset["stock_min_commission"]
                     cfg = ctx.db.save_risk_config(updates)
                     self._send_json({"ok": True, "risk_config": cfg, "message": "风控与交易参数已保存"})
+                    return
+
+                if path == "/api/reconcile/run":
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "paper": reconcile_paper_account(ctx.db),
+                            "real": reconcile_real_account(ctx.db),
+                        }
+                    )
+                    return
+
+                if path == "/api/db/backup":
+                    from datetime import datetime as _dt
+                    ts = _dt.now().strftime("%Y%m%d_%H%M%S")
+                    dest = DATA_DIR / "backups" / f"stock_pilot_{ts}.db"
+                    ctx.db.backup_to(dest)
+                    size_kb = round(dest.stat().st_size / 1024.0, 1) if dest.exists() else 0.0
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "filename": dest.name,
+                            "size_kb": size_kb,
+                            "message": f"已完成一致性热备：{dest.name}（{size_kb} KB）",
+                        }
+                    )
+                    return
+
+                if path == "/api/backtest/portfolio":
+                    pool = str(body.get("pool") or "etf")
+                    cap = max(500.0, float(body.get("initial_cash") or 10000.0))
+                    style = str(body.get("style") or "short")
+                    slip = max(0.0, float(body.get("slippage_bps") or 0.0))
+                    res = run_portfolio_backtest_for_ctx(ctx, pool=pool, initial_cash=cap, style=style, slippage_bps=slip)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/backtest/experiments":
+                    pool = str(body.get("pool") or "etf")
+                    style = str(body.get("style") or "short")
+                    res = run_small_capital_experiments_for_ctx(ctx, pool=pool, style=style)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/intel/record":
+                    code = normalize_code(str(body.get("code") or ""))
+                    if not code or len(code) != 6:
+                        self._send_json({"ok": False, "error": "请输入有效的 6 位代码"}, status=400)
+                        return
+                    sid = record_signal_audit(
+                        ctx.db,
+                        code=code,
+                        name=str(body.get("name") or code),
+                        is_etf=bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code),
+                        direction=str(body.get("direction") or "BULL"),
+                        entry_price=float(body.get("entry_price") or 0.0),
+                        channel_group=str(body.get("channel_group") or "tech_only"),
+                        decision_status=str(body.get("decision_status") or "watch"),
+                        block_reason=str(body.get("block_reason") or ""),
+                        source_url=str(body.get("source_url") or ""),
+                        published_at=str(body.get("published_at") or ""),
+                    )
+                    self._send_json({"ok": True, "id": sid, "message": "已记录信号归因审计"})
                     return
 
                 if path == "/api/autotrade/toggle":

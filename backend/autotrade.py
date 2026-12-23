@@ -13,14 +13,16 @@ from __future__ import annotations
 
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Any, Callable
 
+from .calendar_cn import get_trading_phase, is_calendar_known, is_cn_trading_time, is_trading_day, now_cn
 from .config import BROKER_FEE_PRESETS, calc_fee, normalize_code, resolve_fee_rates
 from .datasources import send_webhook_notification
 from .db import today_str
 from .market import is_stale_quote
-from .monitor import is_cn_trading_time
+from .reconcile import reconcile_paper_account
 from .recommender import screen_recommendations
 
 
@@ -103,16 +105,19 @@ class AutoTradeEngine:
                 break
 
     def auto_unlock_t1_if_new_day(self) -> bool:
-        """若模拟盘日期落后于真实自然日且今天是工作日，自动解锁 T+1 锁仓。"""
+        """仅当北京时间处于已知交易日历的新交易日时，才自动解锁模拟盘 T+1 锁仓。"""
         acc = self.ctx.db.get_account()
-        today = today_str()
-        if str(acc.get("sim_date") or "") < today and datetime.now().weekday() < 5:
+        cn_today = now_cn().date()
+        if not is_calendar_known(cn_today) or not is_trading_day(cn_today):
+            return False
+        today = cn_today.strftime("%Y-%m-%d")
+        if str(acc.get("sim_date") or "") < today:
             self.ctx.db.update_account(float(acc["cash"]), sim_date=today)
             self.ctx.db.unlock_all_positions()
             self.ctx.db.add_autotrade_log(
                 event="UNLOCK",
                 mode="paper",
-                detail=f"进入新交易日 {today}，已自动解锁模拟盘所有 T+1 锁仓份额。",
+                detail=f"进入新交易日 {today}（A股交易日历核验通过），已自动解锁模拟盘 T+1 锁仓份额。",
             )
             return True
         return False
@@ -142,11 +147,10 @@ class AutoTradeEngine:
         if qty <= 0 or not bool(cfg.get("auto_attach_conditions", True)):
             return
         existing = [
-            o for o in self.ctx.db.list_condition_orders(
-                status="active",
-                limit=500,
+            o for o in self.ctx.db.iter_active_condition_orders(
                 broker_mode=broker_mode,
                 session_id=(session_id if broker_mode == "paper" else None),
+                page_size=100,
             )
             if o["code"] == code
         ]
@@ -208,11 +212,10 @@ class AutoTradeEngine:
         cur_session: int,
     ) -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
-        active_orders = self.ctx.db.list_condition_orders(
-            status="active",
-            limit=500,
+        active_orders = self.ctx.db.iter_active_condition_orders(
             broker_mode=mode,
             session_id=(cur_session if mode == "paper" else None),
+            page_size=100,
         )
         if not active_orders:
             return actions
@@ -637,21 +640,57 @@ class AutoTradeEngine:
         include_strategy: bool = True,
         analyze_fn: Callable[[str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """执行一轮自动托管（条件单检查 + 可选策略扫描）。"""
+        """执行一轮自动托管（对账门禁 + 分页条件单检查 + 可选策略扫描 + run_id 持久化）。"""
         with self._lock:
+            t0 = time.time()
+            run_id = f"run_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cfg = self.ctx.db.get_risk_config()
             mode, broker = self._active_broker(cfg)
-            ran_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            acc = self.ctx.db.get_account()
+            cur_session = int(acc.get("session_id") or 1)
+
             if bool(cfg.get("emergency_stop")):
                 msg = "🛑 「一键急停」已开启，本轮自动托管已中止，不会产生任何委托。"
                 self.ctx.db.add_autotrade_log(event="BLOCKED", mode=mode, detail=msg)
-                self._last_run_at = ran_at
+                self._last_run_at = started_at
                 self._last_run_summary = msg
                 self._last_actions = []
-                return {"ok": False, "ran_at": ran_at, "mode": mode, "message": msg, "actions": []}
+                self.ctx.db.insert_autotrade_run(
+                    {
+                        "run_id": run_id,
+                        "started_at": started_at,
+                        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "duration_ms": int((time.time() - t0) * 1000),
+                        "mode": mode,
+                        "session_id": cur_session,
+                        "status": "halted",
+                        "summary": msg,
+                    }
+                )
+                return {"ok": False, "run_id": run_id, "ran_at": started_at, "mode": mode, "message": msg, "actions": []}
 
             if mode == "paper":
                 self.auto_unlock_t1_if_new_day()
+                if bool(cfg.get("reconcile_pause_on_mismatch", True)):
+                    rec = reconcile_paper_account(self.ctx.db)
+                    if not rec["ok"]:
+                        msg = f"账务对账异常，已暂停本轮模拟盘自动执行：{rec['summary']}"
+                        self.ctx.db.add_autotrade_log(event="RECONCILE_BLOCK", mode=mode, detail=msg)
+                        self.ctx.db.insert_autotrade_run(
+                            {
+                                "run_id": run_id,
+                                "started_at": started_at,
+                                "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "duration_ms": int((time.time() - t0) * 1000),
+                                "mode": mode,
+                                "session_id": cur_session,
+                                "status": "reconcile_blocked",
+                                "error_count": len(rec["discrepancies"]),
+                                "summary": msg,
+                            }
+                        )
+                        return {"ok": False, "run_id": run_id, "ran_at": started_at, "mode": mode, "message": msg, "actions": [], "reconcile": rec}
 
             acc = self.ctx.db.get_account()
             cur_session = int(acc.get("session_id") or 1)
@@ -689,13 +728,46 @@ class AutoTradeEngine:
                     )
                 )
 
-            summary = f"已完成一轮自动托管（模式：{'QMT桥接' if mode == 'qmt' else '模拟盘'}，产生 {len(actions)} 条动作记录）。"
-            self._last_run_at = ran_at
+            finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            stale_cnt = sum(1 for a in actions if a.get("event") == "STALE")
+            err_cnt = sum(1 for a in actions if a.get("event") in ("ERROR", "UNCERTAIN"))
+            filled_cnt = sum(1 for a in actions if a.get("event") in ("BUY", "SELL"))
+            blocked_cnt = sum(1 for a in actions if a.get("event") == "BLOCKED")
+            sig_cnt = sum(1 for a in actions if a.get("event") in ("BUY", "SELL", "SUBMITTED", "DRY_RUN", "BLOCKED", "UNCERTAIN"))
+            failed_syms = [f"{a.get('code') or a.get('name')}({a.get('event')})" for a in actions if a.get("event") in ("STALE", "ERROR", "UNCERTAIN")]
+            run_status = "partial" if (stale_cnt > 0 or err_cnt > 0) else "ok"
+            summary = (
+                f"[{run_id}] 完成（{'QMT' if mode == 'qmt' else '模拟盘'}）："
+                f"信号 {sig_cnt}，成交 {filled_cnt}，拦截 {blocked_cnt}，过期 {stale_cnt}，异常 {err_cnt}。"
+            )
+            self.ctx.db.insert_autotrade_run(
+                {
+                    "run_id": run_id,
+                    "started_at": started_at,
+                    "finished_at": finished_at,
+                    "duration_ms": int((time.time() - t0) * 1000),
+                    "mode": mode,
+                    "session_id": cur_session,
+                    "status": run_status,
+                    "planned_count": len(price_map) + len(failed_syms),
+                    "ok_count": len(price_map),
+                    "stale_count": stale_cnt,
+                    "error_count": err_cnt,
+                    "signal_count": sig_cnt,
+                    "filled_count": filled_cnt,
+                    "blocked_count": blocked_cnt,
+                    "failed_symbols": failed_syms[:20],
+                    "summary": summary,
+                }
+            )
+            self._last_run_at = finished_at
             self._last_run_summary = summary
             self._last_actions = actions
             return {
                 "ok": True,
-                "ran_at": ran_at,
+                "run_id": run_id,
+                "status_code": run_status,
+                "ran_at": finished_at,
                 "mode": mode,
                 "message": summary,
                 "actions": actions,
@@ -721,11 +793,18 @@ class AutoTradeEngine:
         realized_today = self.ctx.db.get_daily_realized_pnl(acc["sim_date"])
         equity = self.ctx.paper._estimate_total_equity()
         max_loss_yuan = round(equity * float(cfg.get("max_daily_loss_pct", 0.02)), 2)
+        last_run_db = self.ctx.db.get_last_autotrade_run()
+        rec = reconcile_paper_account(self.ctx.db)
+        cal = get_trading_phase()
 
         return {
             "enabled": bool(cfg.get("auto_pilot_enabled", False)),
             "emergency_stop": bool(cfg.get("emergency_stop", False)),
-            "in_trading_time": is_cn_trading_time(),
+            "in_trading_time": bool(cal["in_trading_session"]),
+            "calendar": cal,
+            "reconcile": rec,
+            "last_run": last_run_db,
+            "recent_runs": self.ctx.db.list_autotrade_runs(limit=15),
             "broker_mode": str(cfg.get("broker_mode") or "paper"),
             "active_engine": mode,
             "session_id": cur_session,
@@ -741,8 +820,8 @@ class AutoTradeEngine:
             "auto_attach_conditions": bool(cfg.get("auto_attach_conditions", True)),
             "condition_check_sec": self.CONDITION_CHECK_SEC,
             "active_condition_count": active_cnt,
-            "last_run_at": self._last_run_at,
-            "last_run_summary": self._last_run_summary,
+            "last_run_at": self._last_run_at or (last_run_db["finished_at"] if last_run_db else ""),
+            "last_run_summary": self._last_run_summary or (last_run_db["summary"] if last_run_db else ""),
             "last_actions": self._last_actions,
             "account": acc,
             "paper_equity": equity,

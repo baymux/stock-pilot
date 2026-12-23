@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>稳赚小助手 · Stock Pilot v1.2.1</title>
+  <title>Stock Pilot · 投资研究与盯盘助手 v1.6</title>
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">稳</div>
       <div>
-        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.2.1</span></div>
+        <div class="brand-title">Stock Pilot · 投资研究与盯盘 <span class="brand-sub">v1.6</span></div>
         <div class="brand-desc">选好标 · 看全网 · 守纪律</div>
       </div>
     </div>
@@ -308,9 +308,51 @@
         </div>
       </div>
 
-      <!-- 子页 C：120天回测 & 推荐台账 -->
+      <!-- 子页 C：策略实验室（组合级逐日回测 + 对照实验 + A/B/C 情报归因）& 跟踪台账 -->
       <div id="rtab-backtest" class="subtab-panel">
         <div class="card pad-card">
+          <div class="card-head">
+            <div>
+              <h3>🧪 策略实验室：组合级逐日回测 &amp; 小资金对照实验（v1.4）</h3>
+              <span class="source-pill">共享单一资金池 · 收盘信号次日开盘成交 · 严格 T+1 · 确定性排序 · 样本内/外拆分</span>
+            </div>
+            <div class="toolbar">
+              <select id="labPool" class="btn-secondary btn-sm">
+                <option value="etf">ETF 固定样本池（8只）</option>
+                <option value="stock">低价蓝筹样本池（8只）</option>
+              </select>
+              <select id="labStyle" class="btn-secondary btn-sm">
+                <option value="short">短线（止盈2% / 止损3%）</option>
+                <option value="mid">中线（止盈6% / 止损5%）</option>
+                <option value="long">长线（止盈12% / 止损7%）</option>
+              </select>
+              <select id="labCash" class="btn-secondary btn-sm">
+                <option value="1000">¥1,000</option>
+                <option value="5000">¥5,000</option>
+                <option value="10000" selected>¥10,000</option>
+                <option value="100000">¥100,000</option>
+              </select>
+              <input id="labSlip" type="number" min="0" max="50" step="5" value="0" style="width:76px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" title="单边滑点 bps" />
+              <button id="btnRunPortfolioBt" class="btn btn-primary btn-sm">▶ 跑组合回测</button>
+              <button id="btnRunCapExp" class="btn btn-secondary btn-sm">📊 小资金对照矩阵</button>
+            </div>
+          </div>
+          <div id="labBtSummary" class="mt-8 muted small">点击「跑组合回测」查看逐日净值、最大回撤持续天数、样本内外（OOS）表现与资金拒单统计。</div>
+          <div id="labExpWrap" class="mt-8"></div>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head">
+            <div>
+              <h3>🔬 A/B/C 情报来源归因与拦截效果审计（v1.5）</h3>
+              <span class="source-pill">对比纯技术 / +公告新闻 / +X社交 的 5 日后真实收益与最大不利变动（含被拦截标的）</span>
+            </div>
+            <button id="btnRefreshIntelEval" class="btn btn-secondary btn-sm">↻ 刷新归因统计</button>
+          </div>
+          <div id="labIntelEvalWrap" class="mt-8 muted small">点击「刷新归因统计」或切换至本页签自动加载。</div>
+        </div>
+
+        <div class="card pad-card mt-10">
           <div class="card-head">
             <div>
               <h3>📊 历史策略回归检验（近 120 个交易日 · 无未来数据）</h3>
@@ -629,6 +671,29 @@
               <tr><td colspan="5" class="center muted pad-lg">暂无托管日志。</td></tr>
             </tbody>
           </table>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">🧮 每日三项账务恒等式对账 &amp; 一致性备份（v1.3 / v1.6）</h3>
+              <span id="atCalendarLine" class="muted small">交易日历状态加载中…</span>
+            </div>
+            <div class="toolbar">
+              <button id="btnRunReconcile" class="btn btn-secondary btn-sm">🔍 立即对账</button>
+              <button id="btnDbBackup" class="btn btn-primary btn-sm">💾 热备数据库</button>
+            </div>
+          </div>
+          <div id="atReconcileBox" class="small muted">正在加载账务恒等式核对结果…</div>
+          <details class="tech-details mt-8">
+            <summary>展开最近 15 轮自动托管运行记录（含重启后持久化 run_id 与失败标的）</summary>
+            <div class="table-card mt-8">
+              <table class="data-table">
+                <thead><tr><th>时间 / Run ID</th><th>引擎 / 周期</th><th>状态</th><th class="num">成功/过期/异常</th><th>摘要 / 失败标的</th></tr></thead>
+                <tbody id="atRunsBody"><tr><td colspan="5" class="center muted pad-lg">暂无运行记录。</td></tr></tbody>
+              </table>
+            </div>
+          </details>
         </div>
 
         <details class="card pad-card mt-10 at-roadmap">
@@ -1340,6 +1405,7 @@
 
   <div id="toast" class="toast hidden"></div>
   <script src="/app.js"></script>
+  <script src="/lab.js"></script>
   <script src="/guide.js"></script>
 </body>
 </html>

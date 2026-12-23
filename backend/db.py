@@ -32,6 +32,9 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
+SCHEMA_VERSION = 16
+
+
 class Database:
     def __init__(self, db_path: Path | str = DB_PATH):
         self.db_path = Path(db_path)
@@ -384,6 +387,73 @@ class Database:
                     detail TEXT NOT NULL DEFAULT ''
                 )
                 """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autotrade_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT UNIQUE NOT NULL,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    mode TEXT NOT NULL DEFAULT 'paper',
+                    session_id INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    planned_count INTEGER NOT NULL DEFAULT 0,
+                    ok_count INTEGER NOT NULL DEFAULT 0,
+                    stale_count INTEGER NOT NULL DEFAULT 0,
+                    error_count INTEGER NOT NULL DEFAULT 0,
+                    signal_count INTEGER NOT NULL DEFAULT 0,
+                    filled_count INTEGER NOT NULL DEFAULT 0,
+                    blocked_count INTEGER NOT NULL DEFAULT 0,
+                    failed_symbols_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS signal_eval_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    signal_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    direction TEXT NOT NULL DEFAULT 'BULL',
+                    entry_price REAL NOT NULL DEFAULT 0,
+                    channel_group TEXT NOT NULL DEFAULT 'tech_only',
+                    decision_status TEXT NOT NULL DEFAULT 'watch',
+                    block_reason TEXT NOT NULL DEFAULT '',
+                    strategy_version TEXT NOT NULL DEFAULT 'v1.6',
+                    model_version TEXT NOT NULL DEFAULT '',
+                    source_url TEXT NOT NULL DEFAULT '',
+                    published_at TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL DEFAULT '',
+                    discovery_lag_min REAL NOT NULL DEFAULT 0,
+                    api_cost_est REAL NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_usage_daily (
+                    usage_date TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    call_count INTEGER NOT NULL DEFAULT 0,
+                    est_cost_cny REAL NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (usage_date, channel_id)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO kv_settings(key, value) VALUES ('schema_version', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (str(SCHEMA_VERSION),),
             )
 
             # 兼容旧库平滑增量迁移（v1.2.1）
@@ -1994,3 +2064,213 @@ class Database:
                 (sim_date,),
             ).fetchone()
             return int(row["cnt"]) if row else 0
+
+    # ---------- 一致性在线备份与分页遍历（v1.3） ----------
+    def backup_to(self, dest_path: Path | str) -> Path:
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            dst = sqlite3.connect(str(dest))
+            try:
+                self._conn.backup(dst)
+                dst.commit()
+            finally:
+                dst.close()
+        return dest
+
+    def iter_active_condition_orders(
+        self,
+        *,
+        broker_mode: str | None = None,
+        session_id: int | None = None,
+        page_size: int = 100,
+    ) -> list[dict[str, Any]]:
+        """按键游标分页拉取全部 active 条件单，彻底避免 >100 条截断。"""
+        out: list[dict[str, Any]] = []
+        last_id = 0
+        ps = max(10, int(page_size))
+        with self._lock:
+            while True:
+                clauses = ["status = 'active'", "id > ?"]
+                params: list[Any] = [last_id]
+                if broker_mode is not None:
+                    clauses.append("broker_mode = ?")
+                    params.append(str(broker_mode).lower())
+                if session_id is not None:
+                    clauses.append("session_id = ?")
+                    params.append(int(session_id))
+                params.append(ps)
+                rows = self._conn.execute(
+                    f"SELECT * FROM condition_orders WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+                if not rows:
+                    break
+                for r in rows:
+                    d = dict(r)
+                    out.append(d)
+                    last_id = int(d["id"])
+                if len(rows) < ps:
+                    break
+        return out
+
+    # ---------- 自动托管运行记录（v1.3） ----------
+    def insert_autotrade_run(self, run: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO autotrade_runs(
+                    run_id, started_at, finished_at, duration_ms, mode, session_id, status,
+                    planned_count, ok_count, stale_count, error_count, signal_count,
+                    filled_count, blocked_count, failed_symbols_json, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(run["run_id"]),
+                    str(run.get("started_at") or now_str()),
+                    str(run.get("finished_at") or now_str()),
+                    int(run.get("duration_ms") or 0),
+                    str(run.get("mode") or "paper"),
+                    int(run.get("session_id") or 1),
+                    str(run.get("status") or "ok"),
+                    int(run.get("planned_count") or 0),
+                    int(run.get("ok_count") or 0),
+                    int(run.get("stale_count") or 0),
+                    int(run.get("error_count") or 0),
+                    int(run.get("signal_count") or 0),
+                    int(run.get("filled_count") or 0),
+                    int(run.get("blocked_count") or 0),
+                    json.dumps(run.get("failed_symbols") or [], ensure_ascii=False),
+                    str(run.get("summary") or "")[:400],
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM autotrade_runs WHERE id NOT IN (SELECT id FROM autotrade_runs ORDER BY id DESC LIMIT 200)"
+            )
+            self._commit_if_outer()
+
+    def _row_to_run(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["failed_symbols"] = json.loads(d.get("failed_symbols_json") or "[]")
+        except Exception:
+            d["failed_symbols"] = []
+        return d
+
+    def list_autotrade_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM autotrade_runs ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_run(r) for r in rows]
+
+    def get_last_autotrade_run(self) -> dict[str, Any] | None:
+        rows = self.list_autotrade_runs(limit=1)
+        return rows[0] if rows else None
+
+    # ---------- 信号可追溯归因与渠道配额（v1.5） ----------
+    def add_signal_eval(self, item: dict[str, Any]) -> int:
+        sdate = str(item.get("signal_date") or today_str())
+        code = str(item.get("code") or "").strip()
+        cgroup = str(item.get("channel_group") or "tech_only")
+        dstat = str(item.get("decision_status") or "watch")
+        with self._lock:
+            exists = self._conn.execute(
+                """
+                SELECT id FROM signal_eval_log
+                WHERE signal_date = ? AND code = ? AND channel_group = ? AND decision_status = ?
+                ORDER BY id DESC LIMIT 1
+                """,
+                (sdate, code, cgroup, dstat),
+            ).fetchone()
+            if exists:
+                return int(exists["id"])
+            cur = self._conn.execute(
+                """
+                INSERT INTO signal_eval_log(
+                    created_at, signal_date, code, name, is_etf, direction, entry_price,
+                    channel_group, decision_status, block_reason, strategy_version, model_version,
+                    source_url, published_at, first_seen_at, discovery_lag_min, api_cost_est, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_str(),
+                    sdate,
+                    code,
+                    str(item.get("name") or code),
+                    int(bool(item.get("is_etf", 0))),
+                    str(item.get("direction") or "BULL"),
+                    round(float(item.get("entry_price") or 0.0), 4),
+                    cgroup,
+                    dstat,
+                    str(item.get("block_reason") or "")[:240],
+                    str(item.get("strategy_version") or "v1.6"),
+                    str(item.get("model_version") or ""),
+                    str(item.get("source_url") or "")[:300],
+                    str(item.get("published_at") or "")[:32],
+                    str(item.get("first_seen_at") or now_str()),
+                    round(float(item.get("discovery_lag_min") or 0.0), 1),
+                    round(float(item.get("api_cost_est") or 0.0), 4),
+                    json.dumps(item.get("meta") or {}, ensure_ascii=False),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM signal_eval_log WHERE id NOT IN (SELECT id FROM signal_eval_log ORDER BY id DESC LIMIT 1000)"
+            )
+            self._commit_if_outer()
+            return int(cur.lastrowid)
+
+    def list_signal_evals(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM signal_eval_log ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_etf"] = bool(d.get("is_etf"))
+                try:
+                    d["meta"] = json.loads(d.get("meta_json") or "{}")
+                except Exception:
+                    d["meta"] = {}
+                out.append(d)
+            return out
+
+    def get_channel_usage(self, usage_date: str, channel_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT call_count FROM api_usage_daily WHERE usage_date = ? AND channel_id = ?",
+                (str(usage_date), str(channel_id)),
+            ).fetchone()
+            return int(row["call_count"]) if row else 0
+
+    def increment_channel_usage(self, usage_date: str, channel_id: str, est_cost_cny: float = 0.0) -> int:
+        ts = now_str()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO api_usage_daily(usage_date, channel_id, call_count, est_cost_cny, updated_at)
+                VALUES (?, ?, 1, ?, ?)
+                ON CONFLICT(usage_date, channel_id) DO UPDATE SET
+                    call_count = call_count + 1,
+                    est_cost_cny = ROUND(est_cost_cny + excluded.est_cost_cny, 4),
+                    updated_at = excluded.updated_at
+                """,
+                (str(usage_date), str(channel_id), float(est_cost_cny or 0.0), ts),
+            )
+            row = self._conn.execute(
+                "SELECT call_count FROM api_usage_daily WHERE usage_date = ? AND channel_id = ?",
+                (str(usage_date), str(channel_id)),
+            ).fetchone()
+            self._commit_if_outer()
+            return int(row["call_count"]) if row else 1
+
+    def list_channel_usage_today(self, usage_date: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT usage_date, channel_id, call_count, est_cost_cny, updated_at FROM api_usage_daily WHERE usage_date = ? ORDER BY channel_id ASC",
+                (str(usage_date),),
+            ).fetchall()
+            return [dict(r) for r in rows]

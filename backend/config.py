@@ -103,6 +103,8 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "auto_interval_sec": 300,        # 自动策略扫描间隔（秒）
     "auto_max_daily_buys": 2,        # 每日自动新开仓最多笔数
     "auto_attach_conditions": True,  # 自动买入后自动挂载止损与回撤止盈条件单
+    "intel_channel_daily_limit": 50, # 单情报渠道每日请求上限（0 为不限）
+    "reconcile_pause_on_mismatch": True,  # 账务对账发现差额时暂停新增模拟买单
     "qmt_bridge_url": "",            # 券商 MiniQMT/PTrade HTTP 网关地址
     "qmt_bridge_token": "",          # 桥接鉴权 Token
 }
