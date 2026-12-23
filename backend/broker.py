@@ -163,6 +163,7 @@ class PaperBroker(BrokerAdapter):
         ignore_gate: bool = False,
         source: str = "manual",
         price_map: dict[str, float] | None = None,
+        expected_session_id: int | None = None,
     ) -> dict[str, Any]:
         code = normalize_code(code)
         side_u = side.upper()
@@ -198,6 +199,8 @@ class PaperBroker(BrokerAdapter):
             total_need = round(amount + fee, 2)
             with self.db.transaction():
                 acc = self.db.get_account()
+                if expected_session_id is not None and int(acc.get("session_id") or 1) != int(expected_session_id):
+                    return {"ok": False, "error": "模拟周期已重置，原委托作废。"}
                 pos = self.db.get_position(code)
                 if float(acc["cash"]) < total_need:
                     return {
@@ -297,6 +300,8 @@ class PaperBroker(BrokerAdapter):
         # SELL 分支
         with self.db.transaction():
             acc = self.db.get_account()
+            if expected_session_id is not None and int(acc.get("session_id") or 1) != int(expected_session_id):
+                return {"ok": False, "error": "模拟周期已重置，原委托作废。"}
             pos = self.db.get_position(code)
             if not pos:
                 return {"ok": False, "error": f"当前未持有 {code}，无法卖出。"}

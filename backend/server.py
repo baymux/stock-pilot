@@ -16,7 +16,7 @@ from typing import Any
 from .autotrade import AutoTradeEngine
 from .backtest import run_portfolio_backtest_for_ctx, run_small_capital_experiments_for_ctx
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
-from .calendar_cn import get_trading_phase
+from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, now_cn
 from .chanlun import analyze_chanlun
 from .config import BROKER_FEE_PRESETS, DATA_DIR, WEB_DIR, calc_fee, is_etf_code, normalize_code
 from .intel_eval import evaluate_signal_outcomes, record_signal_audit
@@ -56,7 +56,7 @@ from .llm import (
     get_masked_llm_config,
     test_llm_connection,
 )
-from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, is_stale_quote, search_symbols
+from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, fetch_suspension_list, is_stale_quote, search_symbols
 from .monitor import HoldingMonitor
 from .news_review import (
     build_post_close_review,
@@ -116,8 +116,8 @@ class AppContext:
         if wl_item and (wl_item["name"] == norm) and market_data["name"] != norm:
             self.db.add_watchlist(norm, market_data["name"], market_data["is_etf"], wl_item.get("note", ""))
 
-        # 更新持仓峰值（仅在日K或当前价更高时记录）
-        if pos and decision.get("last_price"):
+        # 更新持仓峰值（严禁使用旧缓存/过期行情污染峰值！）
+        if pos and decision.get("last_price") and not is_stale_quote(market_data):
             lp = float(decision["last_price"])
             if lp > float(pos.get("peak_price") or 0):
                 self.db.upsert_position({**pos, "peak_price": lp})
@@ -308,11 +308,23 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.6.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.7.0"})
                     return
 
                 if path == "/api/calendar/status":
                     self._send_json({"ok": True, "data": get_trading_phase()})
+                    return
+
+                if path == "/api/calendar/verify":
+                    now_d = now_cn().date()
+                    y = int(qs.get("year", [now_d.year])[0])
+                    m = int(qs.get("month", [now_d.month])[0])
+                    self._send_json(fetch_szse_month_calendar(y, m))
+                    return
+
+                if path == "/api/market/suspensions":
+                    d_str = qs.get("date", [None])[0]
+                    self._send_json(fetch_suspension_list(ctx.db, trade_date=d_str))
                     return
 
                 if path == "/api/reconcile":
@@ -534,7 +546,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
                             coach = evaluate_holding_coach(h, ana, usable_budget=max(float(real_acc.get("cash") or 0), budget), risk_cfg=risk_cfg)
-                            if coach["last_price"] > float(h.get("peak_price") or 0):
+                            if not is_stale_quote(ana) and coach["last_price"] > float(h.get("peak_price") or 0):
                                 ctx.db.update_holding_stop_loss(h["id"], float(h.get("stop_loss") or 0), peak_price=coach["last_price"])
                         except Exception:
                             coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": h["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": h["avg_cost"], "stop_loss": h["stop_loss"], "add_ref_price": h["avg_cost"], "trim_ref_price": h["avg_cost"], "suggest_raise_be": False}

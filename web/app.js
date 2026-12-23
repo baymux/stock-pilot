@@ -3707,6 +3707,7 @@ function renderAutoTradePanel(d) {
     const typeLbl = { STOP_LOSS: "🔴 硬止损", TRAIL_PROFIT: "📈 回落止盈", BUY_LIMIT: "🟢 低吸买入" };
     const statusLbl = {
       active: "⏳ 监控中",
+      partial: "🟡 部分成交·余量在途",
       submitted: "📤 已报单·待成交回报",
       triggered: "✅ 已成交触发",
       dry_run: "🧪 演练成功·未报单",
@@ -3748,7 +3749,7 @@ function renderAutoTradePanel(d) {
     logsBody.innerHTML = logs.length ? logs.map((l) => `
       <tr>
         <td class="col-nowrap small muted">${escapeHtml(l.created_at)}</td>
-        <td><span class="tag ${l.event === "BUY" ? "tag-etf" : (["BLOCKED", "ERROR", "UNCERTAIN", "STALE"].includes(l.event) ? "tag-risk" : "tag-neutral")}">${escapeHtml(l.event)}</span></td>
+        <td><span class="tag ${l.event === "BUY" ? "tag-etf" : (["BLOCKED", "ERROR", "UNCERTAIN", "STALE", "RECONCILE_BLOCK"].includes(l.event) ? "tag-risk" : "tag-neutral")}">${escapeHtml(l.event)}</span></td>
         <td class="col-nowrap">${escapeHtml(l.name || l.code || "-")}</td>
         <td class="col-nowrap small">${escapeHtml(l.mode === "qmt" ? "QMT" : "模拟盘")}</td>
         <td class="reason-wrap">${escapeHtml(l.detail)}</td>

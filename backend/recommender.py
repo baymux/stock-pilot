@@ -20,7 +20,7 @@ from .config import (
 from .datasources import HARD_RISK_TERMS, fetch_tushare_basic, search_eastmoney_smart_tag
 from .db import Database
 from .indicators import calc_quality_momentum, compute_indicators, detect_sequoia_signals
-from .market import fetch_batch_quotes, fetch_klines
+from .market import fetch_batch_quotes, fetch_klines, is_stale_quote
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
 from .strategy import evaluate_holding_coach
@@ -368,12 +368,21 @@ def _score_candidate(
         score += 6
         reasons.append(f"高股息 {ts_basic['dv_ttm']}%（Tushare）")
 
-    # 代码级硬排雷封顶 ≤ 35
+    # 代码级硬排雷封顶 ≤ 35，且强制覆写 action='FORBID' 严禁任何下游买入
     hard_veto, veto_reasons = _check_hard_veto(ana["name"], boost_info, ts_basic)
     score_int = max(0, min(99, int(round(score))))
+    action_out = dec["action"]
+    badge_out = dec["badge"]
     if hard_veto:
         score_int = min(score_int, 35)
+        action_out = "FORBID"
+        badge_out = "⛔ 硬排雷禁入"
         reasons.insert(0, f"⛔ 代码硬排雷封顶：{ '、'.join(veto_reasons) }")
+
+    stale_flag = bool(ana.get("is_stale") or is_stale_quote(ana))
+    quality_out = "stale" if stale_flag else str(ana.get("quote_quality") or "fresh")
+    bars_list = ana.get("bars") or []
+    last_bar_date = str(ana.get("last_bar_date") or (bars_list[-1].get("time") if bars_list else ""))[:10]
 
     plan = dec.get("plan") or {}
     sl_price = float(plan.get("stop_loss") or round(close * 0.97, 3 if is_etf else 2))
@@ -409,8 +418,8 @@ def _score_candidate(
         "veto_reasons": veto_reasons,
         "pe_ttm": ts_basic.get("pe_ttm") if ts_basic else None,
         "dv_ttm": ts_basic.get("dv_ttm") if ts_basic else None,
-        "action": dec["action"],
-        "badge": dec["badge"],
+        "action": action_out,
+        "badge": badge_out,
         "headline": dec["headline"],
         "reasons": reasons[:3] if reasons else [dec["headline"]],
         "stop_loss": sl_price,
@@ -419,6 +428,9 @@ def _score_candidate(
         "news_direction": boost_info["direction"] if boost_info else "",
         "news_summary": boost_info["news_title"] if boost_info else "",
         "source": ana["source"],
+        "is_stale": stale_flag,
+        "quote_quality": quality_out,
+        "last_bar_date": last_bar_date,
     }
 
 

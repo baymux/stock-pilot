@@ -136,3 +136,61 @@ def get_trading_phase(dt: datetime | None = None) -> dict[str, Any]:
 def is_cn_trading_time(dt: datetime | None = None) -> bool:
     """判断当前是否处于 A 股连续竞价交易时段（含前后 5 分钟缓冲，避开周末与法定节假日）。"""
     return bool(get_trading_phase(dt)["in_trading_session"])
+
+
+def fetch_szse_month_calendar(year: int, month: int, timeout: int = 8) -> dict[str, Any]:
+    """只读校验深交所官方月历（与内置 CN_HOLIDAYS 逐日对比，缺月绝不覆盖或推断）。"""
+    import json
+    import urllib.request
+
+    ym = f"{int(year):04d}-{int(month):02d}"
+    url = f"https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month={ym}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.szse.cn/"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = payload.get("data") or []
+        if not rows:
+            return {
+                "ok": False,
+                "month": ym,
+                "open_days": 0,
+                "total_days": 0,
+                "diff": [],
+                "error": "深交所尚未返回该月日历；不能推断全月休市或全月照常交易。",
+            }
+        diffs: list[dict[str, Any]] = []
+        open_cnt = 0
+        for r in rows:
+            jyrq = str(r.get("jyrq") or "")[:10]
+            jybz = str(r.get("jybz") or "")
+            if not jyrq:
+                continue
+            remote_open = (jybz == "1")
+            if remote_open:
+                open_cnt += 1
+            d = datetime.strptime(jyrq, "%Y-%m-%d").date()
+            if is_calendar_known(d):
+                local_open = is_trading_day(d)
+                if local_open != remote_open:
+                    diffs.append({"date": jyrq, "szse_open": remote_open, "local_open": local_open})
+        return {
+            "ok": True,
+            "month": ym,
+            "total_days": len(rows),
+            "open_days": open_cnt,
+            "diff": diffs,
+            "error": "",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "month": ym,
+            "open_days": 0,
+            "total_days": 0,
+            "diff": [],
+            "error": f"深交所月历校验失败：{exc}",
+        }

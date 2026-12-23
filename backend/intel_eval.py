@@ -48,9 +48,9 @@ def check_and_consume_channel_budget(
     return True, f"渠道 {channel_id} 今日已用 {new_cnt}" + (f"/{limit}" if limit > 0 else "（不限）")
 
 
-def _calc_lag_minutes(published_at: str, first_seen_at: str) -> float:
+def _calc_lag_minutes(published_at: str, first_seen_at: str) -> float | None:
     if not published_at or not first_seen_at:
-        return 0.0
+        return None
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             p_dt = datetime.strptime(published_at[: len(fmt) + 2].strip(), fmt)
@@ -58,7 +58,7 @@ def _calc_lag_minutes(published_at: str, first_seen_at: str) -> float:
             return round(max(0.0, (s_dt - p_dt).total_seconds() / 60.0), 1)
         except Exception:
             continue
-    return 0.0
+    return None
 
 
 def record_signal_audit(
@@ -127,9 +127,20 @@ def evaluate_signal_outcomes(
             except Exception:
                 kline_cache[code] = []
         bars = kline_cache[code]
-        start_idx = next((i for i, b in enumerate(bars) if str(b["time"]) >= signal_date), None)
+        if not bars:
+            return {"window_status": "missing_bars"}
+        sd = str(signal_date or "")[:10]
+        start_idx = next((i for i, b in enumerate(bars) if str(b["time"])[:10] >= sd), None)
         if start_idx is None:
-            return {}
+            return {"window_status": "outside_window"}
+        # 若信号日早于行情窗口起点（超过 10 个自然日），严禁拿最早可见日冒充信号日
+        try:
+            sd_d = datetime.strptime(sd, "%Y-%m-%d").date()
+            bar_d = datetime.strptime(str(bars[start_idx]["time"])[:10], "%Y-%m-%d").date()
+            if (bar_d - sd_d).days > 10:
+                return {"window_status": "outside_window"}
+        except Exception:
+            return {"window_status": "invalid_date"}
         base = float(bars[start_idx]["close"])
         if base <= 0:
             return {}
@@ -160,6 +171,7 @@ def evaluate_signal_outcomes(
     def _agg(items: list[dict[str, Any]]) -> dict[str, Any]:
         r5s = [float(x["outcomes"]["r5d"]) for x in items if "r5d" in x["outcomes"] and x["outcomes"]["r5d"] is not None]
         maes = [float(x["outcomes"]["mae_pct"]) for x in items if "mae_pct" in x["outcomes"] and x["outcomes"]["mae_pct"] is not None]
+        lags = [float(x["discovery_lag_min"]) for x in items if x.get("discovery_lag_min") is not None]
         avg_r5 = round(sum(r5s) / len(r5s), 2) if r5s else None
         win_5d = round(sum(1 for v in r5s if v > 0) / len(r5s) * 100.0, 1) if r5s else None
         avg_mae = round(sum(maes) / len(maes), 2) if maes else None
@@ -169,7 +181,8 @@ def evaluate_signal_outcomes(
             "avg_r5d_pct": avg_r5,
             "win_rate_5d": win_5d,
             "avg_mae_pct": avg_mae,
-            "avg_lag_min": round(sum(float(x.get("discovery_lag_min") or 0.0) for x in items) / len(items), 1) if items else 0.0,
+            "avg_lag_min": round(sum(lags) / len(lags), 1) if lags else None,
+            "lag_coverage_pct": round(len(lags) / len(items) * 100.0, 1) if items else 0.0,
             "total_api_cost_cny": round(sum(float(x.get("api_cost_est") or 0.0) for x in items), 4),
         }
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 """
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -404,7 +405,12 @@ def fetch_tushare_daily_klines(db: Database, code: str, limit: int = 240) -> dic
         return None
 
 
-def fetch_eastmoney_announcements(db: Database, code: str, limit: int = 5) -> list[dict[str, Any]]:
+def fetch_eastmoney_announcements(
+    db: Database,
+    code: str,
+    limit: int = 5,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any]]:
     """免费获取东方财富 A 股官方公司公告列表，直接扫雷。"""
     c = normalize_code(code)
     if is_etf_code(c):
@@ -428,15 +434,95 @@ def fetch_eastmoney_announcements(db: Database, code: str, limit: int = 5) -> li
             risk_hits = [kw for kw in (*HARD_RISK_TERMS, *SOFT_RISK_TERMS) if kw in title]
             out.append(
                 {
+                    "id": art_code,
                     "title": title,
                     "date": dt,
                     "url": f"https://data.eastmoney.com/notices/detail/{c}/{art_code}.html" if art_code else "",
+                    "source": "eastmoney",
                     "risk_hits": risk_hits[:3],
                 }
             )
         db.set_kline_cache(cache_key, out)
         return out
     except Exception:
+        if raise_on_error:
+            raise
+        return []
+
+
+def fetch_cninfo_announcements(
+    db: Database,
+    code: str,
+    limit: int = 5,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any]]:
+    """巨潮资讯（CNINFO）官方 A 股公告独立适配器，补充东财公告排雷。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return []
+    ck = f"cninfo_ann:{c}"
+    cached = _cache_get(db, ck, ttl=1800)
+    if cached is not None:
+        return cached
+    url = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+    form = urllib.parse.urlencode(
+        {
+            "pageNum": "1",
+            "pageSize": str(max(1, min(20, int(limit)))),
+            "column": "sse" if c.startswith("6") else "szse",
+            "tabName": "fulltext",
+            "stock": "",
+            "searchkey": c,
+            "secid": "",
+            "plate": "",
+            "category": "",
+            "trade": "",
+            "isHLtitle": "true",
+        }
+    ).encode("utf-8")
+    try:
+        req = urllib.request.Request(
+            url,
+            data=form,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Referer": "https://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = payload.get("announcements") or []
+        out: list[dict[str, Any]] = []
+        fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for r in rows[:limit]:
+            sec_code = str(r.get("secCode") or "")
+            if sec_code and sec_code != c:
+                continue
+            title = re.sub(r"<[^>]+>", "", str(r.get("announcementTitle") or "")).strip()
+            adj_url = str(r.get("adjunctUrl") or "").strip()
+            ts_ms = r.get("announcementTime")
+            dt_str = ""
+            if isinstance(ts_ms, (int, float)) and ts_ms > 0:
+                dt_str = datetime.fromtimestamp(ts_ms / 1000.0).strftime("%Y-%m-%d")
+            risk_hits = [kw for kw in (*HARD_RISK_TERMS, *SOFT_RISK_TERMS) if kw in title]
+            out.append(
+                {
+                    "id": str(r.get("announcementId") or ""),
+                    "title": title,
+                    "date": dt_str,
+                    "url": f"https://static.cninfo.com.cn/{adj_url.lstrip('/')}" if adj_url else "",
+                    "source": "cninfo",
+                    "fetched_at": fetched_at,
+                    "risk_hits": risk_hits[:3],
+                }
+            )
+        db.set_kline_cache(ck, out)
+        return out
+    except Exception:
+        if raise_on_error:
+            raise
         return []
 
 
@@ -674,7 +760,12 @@ def parse_eastmoney_longhubang(resp: dict[str, Any], limit: int = 5) -> list[dic
     return out
 
 
-def fetch_eastmoney_longhubang(db: Database, code: str, limit: int = 5) -> list[dict[str, Any]]:
+def fetch_eastmoney_longhubang(
+    db: Database,
+    code: str,
+    limit: int = 5,
+    raise_on_error: bool = False,
+) -> list[dict[str, Any]]:
     """东方财富免费龙虎榜历史记录（借鉴 jcp/longhubang_service.go）。"""
     c = normalize_code(code)
     if is_etf_code(c):
@@ -696,6 +787,8 @@ def fetch_eastmoney_longhubang(db: Database, code: str, limit: int = 5) -> list[
         db.set_kline_cache(ck, items)
         return items
     except Exception:
+        if raise_on_error:
+            raise
         return []
 
 

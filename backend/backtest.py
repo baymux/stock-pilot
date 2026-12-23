@@ -56,17 +56,21 @@ def _eval_daily_entry_signal(
     return True, score
 
 
-def _segment_stats(curve: list[dict[str, Any]], trades: list[dict[str, Any]]) -> dict[str, Any]:
+def _segment_stats(
+    curve: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    start_equity: float | None = None,
+) -> dict[str, Any]:
     if not curve:
         return {"days": 0, "return_pct": 0.0, "max_drawdown_pct": 0.0, "trade_count": 0, "win_rate": 0.0}
-    start_eq = float(curve[0]["equity"])
+    start_eq = float(start_equity) if (start_equity is not None and start_equity > 0) else float(curve[0]["equity"])
     end_eq = float(curve[-1]["equity"])
     ret_pct = round((end_eq - start_eq) / start_eq * 100.0, 2) if start_eq > 0 else 0.0
     peak = start_eq
     max_dd = 0.0
     for pt in curve:
         eq = float(pt["equity"])
-        if eq > peak:
+        if eq >= peak:
             peak = eq
         dd = (peak - eq) / peak * 100.0 if peak > 0 else 0.0
         if dd > max_dd:
@@ -126,10 +130,12 @@ def run_portfolio_backtest(
     cash = round(float(initial_cash), 2)
     positions: dict[str, dict[str, Any]] = {}
     pending_entries: list[dict[str, Any]] = []
+    pending_exits: dict[str, str] = {}
     trades: list[dict[str, Any]] = []
     equity_curve: list[dict[str, Any]] = []
     total_fees = 0.0
     signal_count = 0
+    entry_filled_count = 0
     rejections: dict[str, int] = {
         "insufficient_cash": 0,
         "max_positions": 0,
@@ -143,7 +149,51 @@ def run_portfolio_backtest(
     util_samples: list[float] = []
 
     for d_i, d_str in enumerate(dates):
-        # 1. 先执行上一日收盘确认的挂单（严格 T+1：今天开盘买入，今天不可卖）
+        # 1a. 先在开盘执行上一日收盘确认的卖出挂单（严格避免同收盘偷看成交）
+        if pending_exits:
+            for c in sorted(list(pending_exits.keys())):
+                exit_reason = pending_exits.pop(c)
+                pos = positions.get(c)
+                if not pos:
+                    continue
+                idx = date_idx_map[c].get(d_str)
+                if idx is None:
+                    # 停牌/缺 bar，顺延到下一个可交易日开盘
+                    pending_exits[c] = exit_reason
+                    continue
+                raw_open = float(bars_by_code[c]["bars"][idx]["open"])
+                if raw_open <= 0:
+                    pending_exits[c] = exit_reason
+                    continue
+                fill_exit = round(raw_open * (1.0 - slip), 4)
+                amt_sell = round(pos["qty"] * fill_exit, 2)
+                sell_fee = calc_fee(amt_sell, "SELL", pos["is_etf"], risk_cfg=risk_cfg)
+                amt_buy = round(pos["qty"] * pos["entry_price"], 2)
+                net_pnl = round(amt_sell - sell_fee - amt_buy - pos["buy_fee"], 2)
+                cost_tot = amt_buy + pos["buy_fee"]
+                net_ret_pct = round(net_pnl / cost_tot * 100.0, 2) if cost_tot > 0 else 0.0
+                cash = round(cash + amt_sell - sell_fee, 2)
+                total_fees += sell_fee
+                trades.append(
+                    {
+                        "code": c,
+                        "name": pos["name"],
+                        "is_etf": pos["is_etf"],
+                        "entry_date": pos["entry_date"],
+                        "exit_date": d_str,
+                        "entry_price": round(pos["entry_price"], 3 if pos["is_etf"] else 2),
+                        "exit_price": round(fill_exit, 3 if pos["is_etf"] else 2),
+                        "qty": pos["qty"],
+                        "hold_days": d_i - int(pos["entry_d_i"]),
+                        "fee_total": round(pos["buy_fee"] + sell_fee, 2),
+                        "net_pnl": net_pnl,
+                        "net_return_pct": net_ret_pct,
+                        "exit_reason": exit_reason,
+                    }
+                )
+                del positions[c]
+
+        # 1b. 再执行上一日收盘确认的买入挂单（严格 T+1：今天开盘买入，今天不可卖）
         if pending_entries:
             pending_entries.sort(key=lambda x: (-float(x["score"]), str(x["code"])))
             for pe in pending_entries:
@@ -166,7 +216,6 @@ def run_portfolio_backtest(
                     rejections["missing_bar"] += 1
                     continue
                 fill_price = round(raw_open * (1.0 + slip), 4)
-                # 估算当前组合权益（现金 + 持仓按今日开盘/昨收）
                 cur_mv = 0.0
                 for pc, pos in positions.items():
                     pi = date_idx_map[pc].get(d_str)
@@ -195,6 +244,7 @@ def run_portfolio_backtest(
                 fee = calc_fee(amt, "BUY", is_etf, risk_cfg=risk_cfg)
                 cash = round(cash - amt - fee, 2)
                 total_fees += fee
+                entry_filled_count += 1
                 positions[c] = {
                     "code": c,
                     "name": str(meta.get("name") or c),
@@ -208,7 +258,7 @@ def run_portfolio_backtest(
                 }
             pending_entries = []
 
-        # 2. 检查已有持仓是否触发卖出（严格 T+1：d_i - entry_d_i >= 1）
+        # 2. 收盘评估已有持仓退出信号 -> 排队到下一交易日开盘成交（严格 T+1）
         for c in sorted(list(positions.keys())):
             pos = positions[c]
             idx = date_idx_map[c].get(d_str)
@@ -217,6 +267,8 @@ def run_portfolio_backtest(
             bar = bars_by_code[c]["bars"][idx]
             close = float(bar["close"])
             pos["last_close"] = close
+            if c in pending_exits:
+                continue
             hold_days = d_i - int(pos["entry_d_i"])
             if hold_days < 1:
                 continue
@@ -235,42 +287,16 @@ def run_portfolio_backtest(
                 exit_reason = "破20日线离场"
             elif style == "long" and m60 is not None and close < m60 * 0.985:
                 exit_reason = "破60日线离场"
-            elif hold_days >= max_days or d_i == len(dates) - 1:
+            elif hold_days >= max_days:
                 exit_reason = "到期平仓"
 
-            if exit_reason:
-                fill_exit = round(close * (1.0 - slip), 4)
-                amt_sell = round(pos["qty"] * fill_exit, 2)
-                sell_fee = calc_fee(amt_sell, "SELL", pos["is_etf"], risk_cfg=risk_cfg)
-                amt_buy = round(pos["qty"] * pos["entry_price"], 2)
-                net_pnl = round(amt_sell - sell_fee - amt_buy - pos["buy_fee"], 2)
-                cost_tot = amt_buy + pos["buy_fee"]
-                net_ret_pct = round(net_pnl / cost_tot * 100.0, 2) if cost_tot > 0 else 0.0
-                cash = round(cash + amt_sell - sell_fee, 2)
-                total_fees += sell_fee
-                trades.append(
-                    {
-                        "code": c,
-                        "name": pos["name"],
-                        "is_etf": pos["is_etf"],
-                        "entry_date": pos["entry_date"],
-                        "exit_date": d_str,
-                        "entry_price": round(pos["entry_price"], 3 if pos["is_etf"] else 2),
-                        "exit_price": round(fill_exit, 3 if pos["is_etf"] else 2),
-                        "qty": pos["qty"],
-                        "hold_days": hold_days,
-                        "fee_total": round(pos["buy_fee"] + sell_fee, 2),
-                        "net_pnl": net_pnl,
-                        "net_return_pct": net_ret_pct,
-                        "exit_reason": exit_reason,
-                    }
-                )
-                del positions[c]
+            if exit_reason and d_i < len(dates) - 1:
+                pending_exits[c] = exit_reason
 
-        # 3. 收盘记录逐日净值、持仓利用率与最大回撤
+        # 3. 收盘记录逐日净值、持仓利用率与最大回撤（净值 == 前高时重置回撤天数）
         holdings_mv = sum(pos["qty"] * float(pos["last_close"]) for pos in positions.values())
         equity = round(cash + holdings_mv, 2)
-        if equity > peak_eq:
+        if equity >= peak_eq:
             peak_eq = equity
             cur_dd_days = 0
         else:
@@ -345,7 +371,21 @@ def run_portfolio_backtest(
         "trading_days": len(dates),
         "date_range": f"{dates[0]} ~ {dates[-1]}" if dates else "--",
         "signal_count": signal_count,
+        "entry_filled_count": entry_filled_count,
         "trade_count": len(trades),
+        "open_position_count": len(positions),
+        "open_positions": [
+            {
+                "code": p["code"],
+                "name": p["name"],
+                "qty": p["qty"],
+                "entry_date": p["entry_date"],
+                "entry_price": p["entry_price"],
+                "last_close": p["last_close"],
+                "market_value": round(p["qty"] * float(p["last_close"]), 2),
+            }
+            for p in positions.values()
+        ],
         "win_count": wins,
         "win_rate": win_rate,
         "total_fees": round(total_fees, 2),
@@ -353,12 +393,16 @@ def run_portfolio_backtest(
         "slippage_bps": slippage_bps,
         "rejection_counts": rejections,
         "rejected_total": total_rejected,
-        "fill_rate_pct": round(len(trades) / max(1, signal_count) * 100.0, 1) if signal_count > 0 else 0.0,
+        "fill_rate_pct": round(entry_filled_count / max(1, signal_count) * 100.0, 1) if signal_count > 0 else 0.0,
         "benchmark_return_pct": bench_ret,
         "excess_return_pct": excess_ret,
         "benchmark_status": bench_status,
-        "in_sample": _segment_stats(is_curve, is_trades),
-        "out_of_sample": _segment_stats(oos_curve, oos_trades),
+        "in_sample": _segment_stats(is_curve, is_trades, start_equity=float(initial_cash)),
+        "out_of_sample": _segment_stats(
+            oos_curve,
+            oos_trades,
+            start_equity=(float(is_curve[-1]["equity"]) if is_curve else float(initial_cash)),
+        ),
         "equity_curve": equity_curve[-120:],
         "trades": list(reversed(trades[-30:])),
         "label": "固定样本组合级逐日回测（共享资金池 · 次日开盘成交 · T+1 · 确定性排序）",
