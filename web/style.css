@@ -2151,3 +2151,84 @@ body {
 @media (max-width: 960px) {
   .kol-checks-grid, .kol-leader-grid { grid-template-columns: 1fr; }
 }
+
+/* ==================== v0.9 脱敏防弹窗 / 全网热搜 / 研报龙虎榜 / AI记忆 ==================== */
+.secret-mask {
+  -webkit-text-security: disc;
+  text-security: disc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.secret-mask:focus {
+  -webkit-text-security: none;
+  text-security: none;
+}
+
+.kol-quick-drawer {
+  background: #f8fafc;
+  border: 1px solid #bfdbfe;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.memory-mini-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.memory-row {
+  padding: 4px 0;
+  border-bottom: 1px dashed #ddd6fe;
+}
+.memory-row:last-child { border-bottom: none; padding-bottom: 0; }
+
+.ht-fin-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ht-fin-card {
+  border: 1px solid #fde68a;
+  background: #fffbeb;
+  border-radius: 9px;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.hottrend-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.ht-plat-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fff;
+}
+.ht-plat-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 12.5px;
+}
+.ht-plat-item:last-child { border-bottom: none; }
+.ht-plat-item a { color: #0f172a; text-decoration: none; }
+.ht-plat-item a:hover { color: #1d4ed8; text-decoration: underline; }
+.ht-rank {
+  display: inline-block;
+  min-width: 18px;
+  font-weight: 700;
+  color: #64748b;
+}
+.ht-rank.top3 { color: #dc2626; }
+
+@media (max-width: 960px) {
+  .ht-fin-grid, .hottrend-grid { grid-template-columns: 1fr; }
+}

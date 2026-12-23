@@ -425,6 +425,24 @@ def test_llm_connection(db: Database, model_id: str | None = None) -> dict[str, 
     return res
 
 
+def format_stock_memory_block(db: Database, code: str, current_price: float) -> str:
+    """按股票隔离召回最近 3 条 AI 历史记忆（借鉴 jcp/internal/memory）。"""
+    rows = db.list_stock_memory(code, limit=3)
+    if not rows:
+        return ""
+    lines = ["【该股历史 AI 记忆（供连续复盘对比，切勿无故自相矛盾）】"]
+    for r in rows:
+        old_p = float(r.get("price_at_time") or 0.0)
+        delta_s = ""
+        if old_p > 0 and current_price > 0:
+            chg = (current_price - old_p) / old_p * 100.0
+            delta_s = f"（¥{old_p}→现¥{current_price}，{chg:+.2f}%）"
+        lines.append(
+            f"- {str(r.get('created_at') or '')[:10]} [{r.get('mode')}] 结论：{r.get('verdict') or '未知'}{delta_s}；摘要：{str(r.get('summary') or '')[:90]}"
+        )
+    return "\n".join(lines)
+
+
 def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, Any], bool, list[str], list[str]]:
     ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
     dec = ana["decision"]
@@ -458,9 +476,13 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
     mf = intel.get("moneyflow_info")
     mf_txt = f"近1日={mf['net_1d_wan']}万, 近5日={mf['net_5d_wan']}万" if mf else "未核验"
     anns = [f"[{a['date']}]{a['title']}" for a in (intel.get("announcements") or [])[:4]]
+    reps = [f"[{r['publish_date']}{r['org_name']}·{r['rating'] or '研报'}]{r['title']}" for r in (intel.get("reports") or [])[:3]]
+    lhbs = [f"[{l['trade_date']} 净额{l['net_amt_wan']:+.0f}万]{l['explanation'][:24]}" for l in (intel.get("longhubang") or [])[:2]]
     news_parts = [f"[东财]{x.get('title', '')}" for x in (intel.get("base_news") or [])[:4]]
     for en in (intel.get("extra_news") or [])[:3]:
         news_parts.append(f"[{en.get('source', '全网')}]{en.get('title', '')}")
+
+    mem_block = format_stock_memory_block(ctx.db, ana["code"], float(dec["last_price"]))
 
     fee_warn = "1手金额偏低（<¥300），最低佣金磨损高，建议凑单" if op_plan["lot_cost"] < 300 else "佣金磨损正常"
     budget_txt = f"¥{budget:.0f}（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）" if budget > 0 else f"不限（买1手约¥{op_plan['lot_cost']:.0f}，{fee_warn}）"
@@ -474,7 +496,10 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
         f"基本面：{funda_txt}｜财务：{fina_txt}｜主力资金流：{mf_txt}\n"
         f"限售解禁：{float_txt}｜硬排雷：{hard_hits or '无'}\n"
         f"官方公告：{'；'.join(anns) or '暂无/ETF无公告'}\n"
+        f"券商研报：{'；'.join(reps) or '暂无/ETF无个股研报'}\n"
+        f"龙虎榜：{'；'.join(lhbs) or '近期未上榜'}\n"
         f"多源新闻：{'；'.join(news_parts) or '暂无'}"
+        + (f"\n{mem_block}" if mem_block else "")
     )
     return user_msg, op_plan, bool(hard_hits), hard_hits, sources_used
 
@@ -494,6 +519,15 @@ def ai_diagnose_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[
         res.update(meta)
         res["sources_used"] = sources_used
         res["plan"] = op_plan
+        try:
+            ctx.db.add_stock_memory(
+                code=op_plan["code"], name=op_plan["name"], mode="diagnose",
+                verdict=str(meta.get("verdict") or ""), confidence=int(meta.get("confidence") or 0),
+                price_at_time=float(op_plan.get("current_price") or 0.0), stop_loss=float(op_plan.get("stop_loss") or 0.0),
+                summary=re.sub(r"\s+", " ", str(res.get("content") or ""))[:140],
+            )
+        except Exception:
+            pass
     return res
 
 
@@ -510,6 +544,15 @@ def ai_debate_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[st
         res.update(meta)
         res["sources_used"] = sources_used
         res["plan"] = op_plan
+        try:
+            ctx.db.add_stock_memory(
+                code=op_plan["code"], name=op_plan["name"], mode="debate",
+                verdict=str(meta.get("verdict") or ""), confidence=int(meta.get("confidence") or 0),
+                price_at_time=float(op_plan.get("current_price") or 0.0), stop_loss=float(op_plan.get("stop_loss") or 0.0),
+                summary=re.sub(r"\s+", " ", str(res.get("content") or ""))[:140],
+            )
+        except Exception:
+            pass
     return res
 
 
@@ -551,6 +594,16 @@ def ai_dual_model_debate(
     bull_txt = bull_res.get("content") or "【正方表态：谨慎】模型思考超时或未返回正文。"
     bear_txt = bear_res.get("content") or "【反方表态：否决】模型思考超时或未返回正文，保守按否决处理。"
     consensus = synthesize_dual_consensus(bull_txt, bear_txt, hard_veto=hard_veto, veto_reasons=veto_reasons)
+    try:
+        ctx.db.add_stock_memory(
+            code=op_plan["code"], name=op_plan["name"], mode="dual_debate",
+            verdict=str(consensus.get("consensus_badge") or consensus.get("consensus_action") or ""),
+            confidence=0, price_at_time=float(op_plan.get("current_price") or 0.0),
+            stop_loss=float(op_plan.get("stop_loss") or 0.0),
+            summary=re.sub(r"\s+", " ", f"{consensus.get('consensus_summary', '')}｜反方：{bear_txt[:60]}")[:160],
+        )
+    except Exception:
+        pass
     return {
         "ok": True,
         **consensus,
@@ -697,6 +750,7 @@ def ai_holding_coach(
     risk_cfg = ctx.db.get_risk_config()
     budget = float(risk_cfg.get("usable_budget", 0) or 0)
     coach = evaluate_holding_coach(holding, ana, usable_budget=budget, risk_cfg=risk_cfg)
+    mem_block = format_stock_memory_block(ctx.db, code, float(coach["last_price"]))
     user_msg = (
         f"我的持仓：{holding['name']}（{code}）｜{'ETF' if holding.get('is_etf') else 'A股'}\n"
         f"持仓股数：{holding['qty']} 股｜成本价：¥{holding['avg_cost']}｜现价：¥{coach['last_price']}\n"
@@ -705,12 +759,22 @@ def ai_holding_coach(
         f"本机量化教练判定：{coach['coach_badge']} — {coach['coach_headline']}\n"
         f"当前日线信号：{ana['decision']['badge']}｜BIAS20：{ana['decision']['bias20']}%\n"
         f"可用加仓预算：¥{budget:.0f}"
+        + (f"\n{mem_block}" if mem_block else "")
     )
     res = call_llm(ctx.db, "holding_coach", user_msg, model_id=model_id, role="deep", max_tokens=800)
     if res.get("ok"):
         if res.get("truncated_reasoning") or not res["content"]:
             res["content"] = f"【持仓建议：{coach['coach_badge'].split(' ', 1)[-1]}】\n{coach['coach_headline']}\n{coach['coach_detail']}"
         res["coach"] = coach
+        try:
+            ctx.db.add_stock_memory(
+                code=code, name=holding["name"], mode="holding_coach",
+                verdict=str(coach.get("coach_badge") or ""), confidence=0,
+                price_at_time=float(coach["last_price"]), stop_loss=float(coach.get("stop_loss") or 0.0),
+                summary=re.sub(r"\s+", " ", str(res.get("content") or ""))[:140],
+            )
+        except Exception:
+            pass
     return res
 
 

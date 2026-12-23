@@ -244,6 +244,8 @@ DEFAULT_DATASOURCE_CONFIG: dict[str, Any] = {
     "x_ct0": "",
     "x_bearer_token": "",
     "x_rss_base_url": "",
+    "weibo_cookie": "",
+    "xueqiu_cookie": "",
     "notify_type": "feishu",         # feishu / wecom / dingtalk
     "notify_webhook_url": "",
     "notify_enabled": False,
@@ -349,6 +351,28 @@ DATASOURCE_GUIDE: list[dict[str, str]] = [
         "signup_url": "https://docs.rsshub.app/",
         "steps": "填写类似 https://your-rsshub.example/twitter/user/{handle} 的地址保存即可。",
         "placeholder": "例如 https://rsshub.app/twitter/user/{handle}",
+    },
+    {
+        "id": "weibo_cookie",
+        "field": "weibo_cookie",
+        "name": "新浪微博 Cookie（直拉 A 股实盘博主）",
+        "badge": "选填 · 仅存本机",
+        "what_it_does": "在「🕵️ 大V鉴谎与体检」输入微博博主 UID 或主页链接，自动拉取近期原创微博并鉴谎+体检。不填也可使用全网微博热搜雷达。",
+        "free_tier": "使用你本人的微博登录态，不存密码",
+        "signup_url": "https://weibo.com/",
+        "steps": "1. 浏览器登录 weibo.com；2. 按 F12 → Network(网络) 点任意 ajax 请求 → 复制 Request Headers 中的 Cookie 粘贴到下方。",
+        "placeholder": "选填：粘贴 weibo.com 请求头中的 Cookie 字符串",
+    },
+    {
+        "id": "xueqiu_cookie",
+        "field": "xueqiu_cookie",
+        "name": "雪球 Cookie（可选增强社区参考）",
+        "badge": "选填 · 仅存本机",
+        "what_it_does": "用于预留直连雪球大V观点与热股榜（当前也可直接复制雪球帖子到「🕵️ 大V鉴谎」粘贴模式立即分析）。",
+        "free_tier": "使用你本人的雪球登录态，不存密码",
+        "signup_url": "https://xueqiu.com/",
+        "steps": "1. 浏览器登录 xueqiu.com；2. 按 F12 → Network 点任意请求 → 复制 Request Headers 中的 Cookie 粘贴到下方。",
+        "placeholder": "选填：粘贴 xueqiu.com 请求头中的 Cookie 字符串",
     },
 ]
 

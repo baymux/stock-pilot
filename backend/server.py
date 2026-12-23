@@ -27,8 +27,10 @@ from .datasources import (
 from .db import Database, today_str
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
+from .hottrend import fetch_social_hot_trends
 from .kol_verifier import (
     evaluate_kol_ledger,
+    fetch_weibo_user_posts,
     fetch_x_user_posts,
     run_kol_audit_and_save,
     split_pasted_posts,
@@ -439,6 +441,29 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "capital_plan": scr.get("capital_plan"), "market_regime": scr.get("market_regime")})
                     return
 
+                if path == "/api/hottrend":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    self._send_json({"ok": True, "data": fetch_social_hot_trends(ctx.db, force_refresh=refresh)})
+                    return
+
+                m_mem = re.fullmatch(r"/api/memory/([0-9a-zA-Z]{6})", path)
+                if m_mem:
+                    code = normalize_code(m_mem.group(1))
+                    items = ctx.db.list_stock_memory(code, limit=10)
+                    cur_p = 0.0
+                    try:
+                        sid = f"{'1' if code.startswith(('5', '6', '9')) else '0'}.{code}"
+                        qm = fetch_batch_quotes([sid], timeout=5)
+                        cur_p = float((qm.get(code) or {}).get("price") or 0.0)
+                    except Exception:
+                        pass
+                    for it in items:
+                        op = float(it.get("price_at_time") or 0.0)
+                        it["current_price"] = cur_p or op
+                        it["change_pct"] = round((it["current_price"] - op) / op * 100.0, 2) if (op > 0 and it["current_price"] > 0) else 0.0
+                    self._send_json({"ok": True, "code": code, "items": items})
+                    return
+
                 if path == "/api/kol/list":
                     ds_masked = get_masked_datasource_config(ctx.db)
                     self._send_json(
@@ -450,6 +475,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                                 "connected": ds_masked.get("x_connected", False),
                                 "mode": ds_masked.get("x_connect_mode", "未连接"),
                             },
+                            "weibo_connected": bool(ds_masked.get("has_weibo_cookie")),
                         }
                     )
                     return
@@ -1017,25 +1043,31 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/kol/fetch-and-audit":
+                    platform = str(body.get("platform") or "x").strip().lower()
                     handle = str(body.get("handle") or "").strip().lstrip("@")
                     limit = max(3, min(20, int(body.get("limit") or 12)))
                     save_wl = bool(body.get("save_watchlist", True))
-                    fetched = fetch_x_user_posts(ctx.db, handle, limit=limit, force_refresh=bool(body.get("force_refresh", False)))
+                    force_r = bool(body.get("force_refresh", False))
+                    if platform == "weibo":
+                        fetched = fetch_weibo_user_posts(ctx.db, handle, limit=limit, force_refresh=force_r)
+                    else:
+                        platform = "x"
+                        fetched = fetch_x_user_posts(ctx.db, handle, limit=limit, force_refresh=force_r)
                     if not fetched.get("ok"):
                         self._send_json(fetched, status=200)
                         return
                     posts = fetched.get("posts") or []
                     if not posts:
-                        self._send_json({"ok": False, "message": f"未在 @{handle} 最近推文中找到原创内容。", "posts": []}, status=200)
+                        self._send_json({"ok": False, "message": f"未在 {handle} 最近内容中找到原创观点。", "posts": []}, status=200)
                         return
                     res = run_kol_audit_and_save(
                         ctx,
                         handle=fetched.get("handle") or handle,
                         posts=posts,
-                        platform="x",
+                        platform=platform,
                         display_name=fetched.get("display_name") or handle,
                         save_watchlist=save_wl,
-                        source_mode=fetched.get("source") or "x",
+                        source_mode=fetched.get("source") or platform,
                     )
                     res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
                     res["kols"] = ctx.db.list_kols(limit=50)
@@ -1212,6 +1244,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_aph:
                 removed = ctx.db.delete_ai_pick_history(int(m_aph.group(1)))
                 self._send_json({"ok": removed, "message": "已删除该条 AI 精选记录"})
+                return
+            m_mem_del = re.fullmatch(r"/api/memory/([0-9a-zA-Z]{6})", path)
+            if m_mem_del:
+                code = normalize_code(m_mem_del.group(1))
+                cnt = ctx.db.clear_stock_memory(code)
+                self._send_json({"ok": True, "deleted": cnt, "message": f"已清空 {code} 的历史 AI 记忆"})
                 return
             m_kol_del = re.fullmatch(r"/api/kol/watchlist/(\d+)", path)
             if m_kol_del:

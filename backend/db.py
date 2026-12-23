@@ -303,6 +303,22 @@ class Database:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stock_ai_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'diagnose',
+                    verdict TEXT NOT NULL DEFAULT '',
+                    confidence INTEGER NOT NULL DEFAULT 0,
+                    price_at_time REAL NOT NULL DEFAULT 0,
+                    stop_loss REAL NOT NULL DEFAULT 0,
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -1345,6 +1361,8 @@ class Database:
                 "x_auth_token",
                 "x_ct0",
                 "x_bearer_token",
+                "weibo_cookie",
+                "xueqiu_cookie",
                 "notify_webhook_url",
             )
             for field in secret_fields:
@@ -1639,3 +1657,65 @@ class Database:
             cur = self._conn.execute("DELETE FROM kol_calls WHERE id = ?", (int(call_id),))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ---------- 单股隔离 AI 长期记忆（借鉴 jcp/internal/memory） ----------
+    def add_stock_memory(
+        self,
+        *,
+        code: str,
+        name: str = "",
+        mode: str = "diagnose",
+        verdict: str = "",
+        confidence: int = 0,
+        price_at_time: float = 0.0,
+        stop_loss: float = 0.0,
+        summary: str = "",
+    ) -> int:
+        c = str(code or "").strip()
+        if not c:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO stock_ai_memory(
+                    code, name, mode, verdict, confidence, price_at_time, stop_loss, summary, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    c,
+                    str(name or c),
+                    str(mode or "diagnose"),
+                    str(verdict or "")[:40],
+                    int(confidence or 0),
+                    round(float(price_at_time or 0.0), 4),
+                    round(float(stop_loss or 0.0), 4),
+                    str(summary or "")[:240],
+                    now_str(),
+                ),
+            )
+            # 每只股票最多保留最近 15 条记忆，自动压缩防膨胀
+            self._conn.execute(
+                """
+                DELETE FROM stock_ai_memory
+                WHERE code = ? AND id NOT IN (
+                    SELECT id FROM stock_ai_memory WHERE code = ? ORDER BY id DESC LIMIT 15
+                )
+                """,
+                (c, c),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_stock_memory(self, code: str, limit: int = 6) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM stock_ai_memory WHERE code = ? ORDER BY id DESC LIMIT ?",
+                (str(code or "").strip(), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def clear_stock_memory(self, code: str) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM stock_ai_memory WHERE code = ?", (str(code or "").strip(),))
+            self._conn.commit()
+            return cur.rowcount

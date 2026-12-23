@@ -190,7 +190,8 @@ async function refreshConfigBadge() {
       $("ovLlmText").className = "cfg-ov-status" + (modelCnt > 0 ? " ok" : "");
     }
     if ($("ovSourcesText")) {
-      $("ovSourcesText").textContent = `${dsCnt} / 3 已开启`;
+      const totalDs = (dsR.data.guide || []).length || 11;
+      $("ovSourcesText").textContent = `${dsCnt} / ${totalDs} 已开启`;
       $("ovSourcesText").className = "cfg-ov-status" + (dsCnt > 0 ? " ok" : "");
     }
     if ($("ovNotifyText")) {
@@ -692,6 +693,29 @@ async function loadStockNews(code, name, forceRefresh = false) {
         annEl.classList.add("hidden");
       }
     }
+
+    const repEl = $("intelReportsBox");
+    if (repEl) {
+      const reps = d.reports || [];
+      if (reps.length) {
+        repEl.classList.remove("hidden");
+        repEl.innerHTML = `<strong>📑 券商最新研报（东财免费）</strong>` + reps.slice(0, 3).map((r) => `<a href="${escapeHtml(r.url || "#")}" target="_blank" rel="noopener noreferrer">[${escapeHtml((r.publish_date || "").slice(5))} · ${escapeHtml(r.org_name)}${r.rating ? "·" + escapeHtml(r.rating) : ""}] ${escapeHtml(r.title)}</a>`).join("");
+      } else {
+        repEl.classList.add("hidden");
+      }
+    }
+
+    const lhbEl = $("intelLhbBox");
+    if (lhbEl) {
+      const lhbs = d.longhubang || [];
+      if (lhbs.length) {
+        lhbEl.classList.remove("hidden");
+        lhbEl.innerHTML = `<strong>🐉 近 10 日龙虎榜（防游资一日游）</strong>` + lhbs.slice(0, 3).map((l) => `<div class="small mt-4">${escapeHtml(l.trade_date)} · 净额 <strong class="${pctClass(l.net_amt_wan)}">${Number(l.net_amt_wan) >= 0 ? "+" : ""}${Number(l.net_amt_wan).toFixed(0)}万</strong> · <span class="muted">${escapeHtml((l.explanation || "").slice(0, 26))}</span></div>`).join("");
+      } else {
+        lhbEl.classList.add("hidden");
+      }
+    }
+    loadStockMemory(code);
 
     const hardHits = d.hard_risk_hits || [];
     const softHits = d.risk_alerts || [];
@@ -2151,18 +2175,20 @@ function renderDatasourceCards(ds) {
     x_ct0: { has: ds.has_x_ct0, masked: ds.x_ct0_masked },
     x_bearer_token: { has: ds.has_x_bearer_token, masked: ds.x_bearer_token_masked },
     x_rss_base_url: { has: ds.has_x_rss, masked: ds.x_rss_base_url, isUrl: true },
+    weibo_cookie: { has: ds.has_weibo_cookie, masked: ds.weibo_cookie_masked },
+    xueqiu_cookie: { has: ds.has_xueqiu_cookie, masked: ds.xueqiu_cookie_masked },
   };
   container.innerHTML = guide.map((g) => {
     const st = stateMap[g.id] || { has: false, masked: "", isUrl: false };
-    const inputType = st.isUrl ? "text" : "password";
+    const maskCls = st.isUrl ? "" : "secret-mask";
     const inputVal = st.isUrl && st.masked ? `value="${escapeHtml(st.masked)}"` : "";
     const ph = st.has && !st.isUrl ? `已保存：${escapeHtml(st.masked)}（留空保持不变）` : escapeHtml(g.placeholder);
     return `
-      <div class="guide-card">
+      <div class="guide-card" id="dsCard-${escapeHtml(g.id)}">
         <div class="guide-card-head">
           <div>
             <strong>${escapeHtml(g.name)}</strong>
-            <span class="tag ${st.has ? "pill-buy" : "tag-neutral"}">${st.has ? "✅ 已配置" : escapeHtml(g.badge)}</span>
+            <span class="tag ${st.has ? "pill-buy" : "tag-neutral"}" id="dsBadge-${escapeHtml(g.id)}">${st.has ? "✅ 已配置" : escapeHtml(g.badge)}</span>
           </div>
           <a class="guide-link" href="${escapeHtml(g.signup_url)}" target="_blank" rel="noopener noreferrer">↗ 去哪里获取？</a>
         </div>
@@ -2170,31 +2196,105 @@ function renderDatasourceCards(ds) {
         <div class="small muted mt-6"><strong>免费额度：</strong>${escapeHtml(g.free_tier)}</div>
         <div class="small muted mt-6"><strong>获取步骤：</strong>${escapeHtml(g.steps)}</div>
         <div class="ds-input-row">
-          <input type="${inputType}" data-dsfield="${escapeHtml(g.field)}" ${inputVal} placeholder="${ph}" />
-          <button class="btn btn-secondary btn-sm btn-test-ds" data-source="${escapeHtml(g.id)}">测试连通</button>
+          <input type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="${maskCls}" data-dsfield="${escapeHtml(g.field)}" ${inputVal} placeholder="${ph}" />
+          <button type="button" class="btn btn-primary btn-sm btn-save-ds" data-source="${escapeHtml(g.id)}" data-field="${escapeHtml(g.field)}">保存</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-test-ds" data-source="${escapeHtml(g.id)}" data-field="${escapeHtml(g.field)}">测试连通</button>
         </div>
         <div class="small muted mt-6" id="dsTestMsg-${escapeHtml(g.id)}"></div>
       </div>
     `;
   }).join("");
+
+  const saveOneIfTyped = async (sid, field) => {
+    const inp = container.querySelector(`input[data-dsfield="${field}"]`);
+    const val = inp ? inp.value.trim() : "";
+    if (!val) return null;
+    const r = await apiPost("/api/datasources/config", { [field]: val });
+    if (r.ok) {
+      state.dsConfig = r.data;
+      const badge = $(`dsBadge-${sid}`);
+      if (badge) { badge.textContent = "✅ 已配置"; badge.className = "tag pill-buy"; }
+      const freshMasked = r.data[`${field}_masked`] || (field === "x_rss_base_url" ? r.data.x_rss_base_url : "");
+      if (inp && field !== "x_rss_base_url") {
+        inp.value = "";
+        inp.placeholder = `已保存：${freshMasked}（留空保持不变）`;
+      }
+      refreshConfigBadge();
+    }
+    return r;
+  };
+
+  container.querySelectorAll(".btn-save-ds").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const sid = btn.dataset.source;
+      const field = btn.dataset.field;
+      const msgEl = $(`dsTestMsg-${sid}`);
+      const r = await saveOneIfTyped(sid, field);
+      if (!r) {
+        if (msgEl) { msgEl.textContent = "输入框为空（已有配置保持不变）"; msgEl.className = "small mt-6 muted"; }
+        return;
+      }
+      if (msgEl) {
+        msgEl.textContent = r.ok ? "✅ 已保存到本机 SQLite！" : ("❌ " + (r.error || "保存失败"));
+        msgEl.className = "small mt-6 " + (r.ok ? "price-down" : "price-up");
+      }
+    });
+  });
+
   container.querySelectorAll(".btn-test-ds").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const sid = btn.dataset.source;
+      const field = btn.dataset.field;
+      // 如果用户在当前输入框里刚粘贴了新值，先静默保存但不销毁 DOM！
+      await saveOneIfTyped(sid, field);
       const msgEl = $(`dsTestMsg-${sid}`);
-      await saveDatasourcesFromInputs();
-      if (msgEl) msgEl.textContent = "正在测试连通性…";
+      if (msgEl) { msgEl.textContent = "正在测试连通性…"; msgEl.className = "small mt-6 muted"; }
       const r = await apiPost("/api/datasources/test", { source_id: sid });
-      if (msgEl) {
+      const liveMsg = $(`dsTestMsg-${sid}`);
+      if (liveMsg) {
         const caps = r.capabilities || [];
         const capHtml = caps.length
           ? `<div class="cap-matrix">${caps.map((c) => `<span class="cap-chip ${c.ok ? "ok" : ""}">${escapeHtml(c.status)} ${escapeHtml(c.label)}</span>`).join("")}</div>`
           : "";
-        msgEl.innerHTML = `${r.ok ? escapeHtml(r.message) : ("❌ " + escapeHtml(r.error || "连接失败"))}${capHtml}`;
-        msgEl.className = "small mt-6 " + (r.ok ? "price-down" : "price-up");
+        liveMsg.innerHTML = `${r.ok ? escapeHtml(r.message) : ("❌ " + escapeHtml(r.error || "连接失败"))}${capHtml}`;
+        liveMsg.className = "small mt-6 " + (r.ok ? "price-down" : "price-up");
       }
       refreshConfigBadge();
     });
   });
+}
+
+async function loadStockMemory(code) {
+  const el = $("stockMemoryBox");
+  if (!el || !code) return;
+  try {
+    const r = await apiGet(`/api/memory/${code}`);
+    const items = r.items || [];
+    if (!items.length) { el.classList.add("hidden"); return; }
+    el.classList.remove("hidden");
+    const rowsHtml = items.slice(0, 4).map((m) => `
+      <div class="memory-row">
+        <strong>${escapeHtml(String(m.created_at || "").slice(5, 16))}</strong>
+        <span class="tag tag-neutral">${escapeHtml(m.mode)}</span>
+        <strong>${escapeHtml(m.verdict || "")}</strong>
+        <span class="small ${pctClass(m.change_pct)}">¥${Number(m.price_at_time || 0).toFixed(2)}→¥${Number(m.current_price || 0).toFixed(2)} (${fmtPct(m.change_pct)})</span>
+        <div class="muted small">${escapeHtml(String(m.summary || "").slice(0, 80))}</div>
+      </div>
+    `).join("");
+    el.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+        <strong>🧠 该股 AI 长期记忆（最近 ${items.length} 条，下次体检自动引用）</strong>
+        <button class="btn btn-ghost btn-sm" id="btnClearStockMem" style="padding:1px 6px;font-size:11px">清空</button>
+      </div>
+      ${rowsHtml}
+    `;
+    const cb = $("btnClearStockMem");
+    if (cb) cb.addEventListener("click", async () => {
+      await apiDelete(`/api/memory/${code}`);
+      el.classList.add("hidden");
+      showToast("已清空该股历史 AI 记忆", "ok");
+    });
+  } catch (e) { el.classList.add("hidden"); }
 }
 
 async function saveDatasourcesFromInputs() {
@@ -2425,7 +2525,7 @@ function bindEvents() {
     box.classList.remove("hidden");
     box.textContent = "🤖 正在结合多源情报与你的预算进行模拟体检，请稍候…";
     const res = await apiPost(`/api/llm/diagnose/${state.currentCode}`, { model_id: getSelectedModelId("quickModelChart") });
-    if (res.ok) renderAiDecisionBox(box, res, res.model_alias || "AI模拟体检");
+    if (res.ok) { renderAiDecisionBox(box, res, res.model_alias || "AI模拟体检"); loadStockMemory(state.currentCode); }
     else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
   });
   $("btnAiDebate").addEventListener("click", async () => {
@@ -2434,6 +2534,7 @@ function bindEvents() {
     box.textContent = "🔴🔵 正在并发召集「正方多头」与「反方毒舌排雷官」双模型背靠背投票…";
     const res = await apiPost(`/api/llm/dual-debate/${state.currentCode}`, {});
     if (res.ok) {
+      loadStockMemory(state.currentCode);
       box.innerHTML = `
         <div class="ai-verdict-head">
           <span class="pill ${escapeHtml(res.consensus_pill || "pill-wait")}">${escapeHtml(res.consensus_badge || "")}</span>
@@ -2890,16 +2991,62 @@ function bindEvents() {
     }
   };
 
+  let kolFetchPlatform = "x";
+  document.querySelectorAll("#kolPlatformGroup .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#kolPlatformGroup .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    kolFetchPlatform = c.dataset.plat;
+    if ($("kolHandleInput")) {
+      $("kolHandleInput").placeholder = kolFetchPlatform === "weibo" ? "输入微博数字 UID 或主页链接（如 weibo.com/u/1638782947）" : "输入 X 账号（如 @handle）";
+    }
+  }));
+  if ($("btnToggleKolAuth")) $("btnToggleKolAuth").addEventListener("click", () => $("kolQuickAuthDrawer").classList.toggle("hidden"));
+  const saveKolQuickAuth = async () => {
+    const p = {};
+    if ($("kaXAuth").value.trim()) p.x_auth_token = $("kaXAuth").value.trim();
+    if ($("kaXCt0").value.trim()) p.x_ct0 = $("kaXCt0").value.trim();
+    if ($("kaXBearer").value.trim()) p.x_bearer_token = $("kaXBearer").value.trim();
+    if ($("kaWeiboCk").value.trim()) p.weibo_cookie = $("kaWeiboCk").value.trim();
+    if (!Object.keys(p).length) return null;
+    const r = await apiPost("/api/datasources/config", p);
+    if (r.ok) {
+      ["kaXAuth", "kaXCt0", "kaXBearer", "kaWeiboCk"].forEach((id) => { if ($(id)) $(id).value = ""; });
+      refreshConfigBadge();
+      loadKolCenter();
+    }
+    return r;
+  };
+  if ($("btnSaveKolAuth")) $("btnSaveKolAuth").addEventListener("click", async () => {
+    const r = await saveKolQuickAuth();
+    const m = $("kolAuthMsg");
+    if (!r) { if (m) m.textContent = "输入框为空（已有配置保持不变）"; return; }
+    if (m) { m.textContent = r.ok ? "✅ 已保存到本机 SQLite！" : ("❌ " + (r.error || "失败")); m.className = "small " + (r.ok ? "price-down" : "price-up"); }
+  });
+  if ($("btnTestKolX")) $("btnTestKolX").addEventListener("click", async () => {
+    await saveKolQuickAuth();
+    const m = $("kolAuthMsg");
+    if (m) { m.textContent = "测试 X 中…"; m.className = "small muted"; }
+    const r = await apiPost("/api/datasources/test", { source_id: "x_auth_token" });
+    if (m) { m.textContent = r.ok ? r.message : ("❌ " + (r.error || "失败")); m.className = "small " + (r.ok ? "price-down" : "price-up"); }
+  });
+  if ($("btnTestKolWeibo")) $("btnTestKolWeibo").addEventListener("click", async () => {
+    await saveKolQuickAuth();
+    const m = $("kolAuthMsg");
+    if (m) { m.textContent = "测试微博中…"; m.className = "small muted"; }
+    const r = await apiPost("/api/datasources/test", { source_id: "weibo_cookie" });
+    if (m) { m.textContent = r.ok ? r.message : ("❌ " + (r.error || "失败")); m.className = "small " + (r.ok ? "price-down" : "price-up"); }
+  });
+
   const fetchAndAuditKol = async (handleArg) => {
     const handle = (handleArg || ($("kolHandleInput") && $("kolHandleInput").value.trim()) || "").replace(/^@/, "");
-    if (!handle) { showToast("请先输入 X 账号（如 @handle）", "error"); return; }
+    if (!handle) { showToast(kolFetchPlatform === "weibo" ? "请输入微博 UID 或主页链接" : "请先输入 X 账号（如 @handle）", "error"); return; }
     const area = $("kolResultArea");
     area.classList.remove("hidden");
-    area.innerHTML = `<div class="card pad-card muted center">📡 正在拉取 @${escapeHtml(handle)} 的近期推文并执行两关鉴谎与标的体检…</div>`;
-    const r = await apiPost("/api/kol/fetch-and-audit", { handle, limit: 12, save_watchlist: true });
+    area.innerHTML = `<div class="card pad-card muted center">📡 正在拉取 ${escapeHtml(handle)} 的近期原创观点并执行两关鉴谎与标的体检…</div>`;
+    const r = await apiPost("/api/kol/fetch-and-audit", { platform: kolFetchPlatform, handle, limit: 12, save_watchlist: true });
     if (!r.ok) {
       area.innerHTML = `<div class="card pad-card" style="color:#b45309">⚠ ${escapeHtml(r.message || r.error || "拉取失败")}</div>`;
-      if (r.need_x_config) openConfigCenter("sources");
+      if (r.need_x_config || r.need_weibo_cookie) $("kolQuickAuthDrawer").classList.remove("hidden");
       return;
     }
     renderKolAuditResult(r);
@@ -2943,7 +3090,80 @@ function bindEvents() {
     if (k === "plans") loadOperationPlans();
     if (k === "paper") loadBrokerState();
   });
+  // 全网社交热搜雷达（微博 / 百度 / 头条 / B站 / 抖音）
+  let htData = null;
+  let htPid = "all";
+  const renderHotTrends = () => {
+    if (!htData) return;
+    if ($("htMeta")) $("htMeta").textContent = `已连通 ${htData.ok_platforms}/${htData.total_platforms} 个平台 ｜ 更新于 ${htData.updated_at}（免登录直连，5 分钟缓存）`;
+    const finEl = $("htFinanceTopics");
+    const fins = htData.finance_topics || [];
+    if (finEl) {
+      finEl.innerHTML = fins.length
+        ? `<div class="ht-fin-grid">` + fins.map((t) => {
+            const cands = [];
+            (t.impacts || []).forEach((imp) => (imp.candidates || []).forEach((c) => {
+              if (!cands.some((x) => x.code === c.code)) cands.push({ ...c, sector: imp.sector });
+            }));
+            return `
+              <div class="ht-fin-card">
+                <div style="display:flex;justify-content:space-between;gap:6px;align-items:flex-start">
+                  <a href="${escapeHtml(t.url)}" target="_blank" rel="noopener noreferrer" style="color:#0f172a;font-weight:700;text-decoration:none">${escapeHtml(t.title)}</a>
+                  <span class="tag tag-neutral col-nowrap">${escapeHtml(t.platforms.join("·"))}</span>
+                </div>
+                <div class="muted small mt-4">${escapeHtml(t.anti_chase_tip)}</div>
+                <div class="impact-cands mt-6">
+                  ${cands.slice(0, 3).map((c) => `<span class="cand-chip"><strong>${escapeHtml(c.name)}</strong><span class="muted">${escapeHtml(c.code)}</span><button class="btn-ht-view" data-code="${escapeHtml(c.code)}">体检</button></span>`).join("")}
+                </div>
+              </div>
+            `;
+          }).join("") + `</div>`
+        : '<div class="muted small">当前各平台热搜暂无明显 A 股产业链热词。</div>';
+      finEl.querySelectorAll(".btn-ht-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+    }
+    const listEl = $("htPlatformList");
+    const onlyFin = $("htOnlyFinance") ? $("htOnlyFinance").checked : false;
+    if (listEl) {
+      const plats = (htData.platforms || []).filter((p) => htPid === "all" || p.id === htPid);
+      listEl.innerHTML = plats.map((p) => {
+        const rows = (p.items || []).filter((it) => !onlyFin || it.is_finance).slice(0, 12);
+        return `
+          <div class="ht-plat-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+              <strong>${escapeHtml(p.name)}</strong>
+              <span class="tag ${p.ok ? "pill-buy" : "tag-neutral"}">${p.ok ? `${p.count} 条` : "暂不可用"}</span>
+            </div>
+            ${rows.length ? rows.map((it) => `
+              <div class="ht-plat-item">
+                <div><span class="ht-rank ${it.rank <= 3 ? "top3" : ""}">${it.rank}</span> <a href="${escapeHtml(it.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(it.title)}</a>${it.is_finance ? ' <span class="tag pill-buy">财经</span>' : ""}</div>
+                <span class="muted small col-nowrap">${it.hot_val > 0 ? (it.hot_val >= 10000 ? `${(it.hot_val / 10000).toFixed(0)}w` : it.hot_val) : ""}</span>
+              </div>
+            `).join("") : `<div class="muted small">${p.ok ? "该筛选下暂无热词" : escapeHtml(p.error || "接口暂未返回")}</div>`}
+          </div>
+        `;
+      }).join("");
+    }
+  };
+  const loadSocialHotTrends = async (forceRefresh = false) => {
+    try {
+      const r = await apiGet(`/api/hottrend${forceRefresh ? "?refresh=1" : ""}`);
+      htData = r.data;
+      renderHotTrends();
+    } catch (err) {
+      if ($("htFinanceTopics")) $("htFinanceTopics").textContent = "加载热搜失败：" + err.message;
+    }
+  };
+  document.querySelectorAll("#htPlatformTabs .chip").forEach((c) => c.addEventListener("click", () => {
+    document.querySelectorAll("#htPlatformTabs .chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    htPid = c.dataset.pid;
+    renderHotTrends();
+  }));
+  if ($("htOnlyFinance")) $("htOnlyFinance").addEventListener("change", renderHotTrends);
+  if ($("btnRefreshHottrend")) $("btnRefreshHottrend").addEventListener("click", () => loadSocialHotTrends(true));
+
   bindSubtabGroup("revSubtabs", "vtab", "vtab-", (k) => {
+    if (k === "hottrend") loadSocialHotTrends(false);
     if (k === "hot") { loadWatchlist(false); loadHotStocks(state.hotMode, false); }
     if (k === "news") renderMarketNews();
   });

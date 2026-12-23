@@ -107,6 +107,8 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
     x_ct0_raw = str(cfg.get("x_ct0") or "")
     x_bearer_raw = str(cfg.get("x_bearer_token") or "")
     x_rss_raw = str(cfg.get("x_rss_base_url") or "")
+    wb_cookie_raw = str(cfg.get("weibo_cookie") or "")
+    xq_cookie_raw = str(cfg.get("xueqiu_cookie") or "")
     webhook_raw = str(cfg.get("notify_webhook_url") or "")
     x_connected = bool((x_auth_raw and x_ct0_raw) or x_bearer_raw or x_rss_raw)
     if x_bearer_raw:
@@ -117,7 +119,7 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         x_mode = "RSSHub 镜像"
     else:
         x_mode = "未连接"
-    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, iwc_cookie_raw) if x) + (1 if x_connected else 0)
+    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, iwc_cookie_raw, wb_cookie_raw, xq_cookie_raw) if x) + (1 if x_connected else 0)
     return {
         "has_tushare": bool(tushare_raw),
         "tushare_token_masked": _mask_secret(tushare_raw),
@@ -138,6 +140,10 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "x_bearer_token_masked": _mask_secret(x_bearer_raw),
         "has_x_rss": bool(x_rss_raw),
         "x_rss_base_url": x_rss_raw,
+        "has_weibo_cookie": bool(wb_cookie_raw),
+        "weibo_cookie_masked": _mask_secret(wb_cookie_raw),
+        "has_xueqiu_cookie": bool(xq_cookie_raw),
+        "xueqiu_cookie_masked": _mask_secret(xq_cookie_raw),
         "x_connected": x_connected,
         "x_connect_mode": x_mode,
         "has_notify": bool(webhook_raw),
@@ -547,6 +553,14 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
     if moneyflow_info:
         sources_used.append("Tushare 资金流")
 
+    reports = fetch_eastmoney_reports(db, c, limit=4)
+    if reports:
+        sources_used.append("东财券商研报")
+
+    longhubang = fetch_eastmoney_longhubang(db, c, limit=5)
+    if longhubang:
+        sources_used.append("东财龙虎榜")
+
     extra_news: list[dict[str, Any]] = []
     bocha_items = search_bocha_news(db, f"{nm} {c} A股 最新消息 公告", count=4)
     if bocha_items:
@@ -571,6 +585,10 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
         soft_hits.append("亏损股(PE为负)")
     if float_info and float_info.get("risk_flag"):
         soft_hits.append(f"未来60天有限售解禁({float_info['count']}笔)")
+    for lhb in (longhubang or [])[:2]:
+        if float(lhb.get("net_amt_wan") or 0.0) <= -2000.0:
+            soft_hits.append(f"近10日龙虎榜净卖出 {abs(float(lhb['net_amt_wan'])):.0f} 万元（防游资出货）")
+            break
 
     return {
         "code": c,
@@ -581,11 +599,115 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
         "fina_info": fina_info,
         "moneyflow_info": moneyflow_info,
         "announcements": announcements,
+        "reports": reports,
+        "longhubang": longhubang,
         "base_news": base_news,
         "extra_news": extra_news,
         "risk_alerts": list(dict.fromkeys([*base_risk_alerts, *soft_hits]))[:6],
         "hard_risk_hits": list(dict.fromkeys(hard_hits))[:6],
     }
+
+
+def parse_eastmoney_reports(resp: dict[str, Any], limit: int = 4) -> list[dict[str, Any]]:
+    rows = resp.get("data") or []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "").strip()
+        if not title:
+            continue
+        ic = str(r.get("infoCode") or "").strip()
+        out.append(
+            {
+                "title": title,
+                "org_name": str(r.get("orgSName") or r.get("orgName") or "券商").strip(),
+                "rating": str(r.get("emRatingName") or r.get("sRatingName") or "").strip(),
+                "publish_date": str(r.get("publishDate") or "")[:10],
+                "eps_this": r.get("predictThisYearEps"),
+                "eps_next": r.get("predictNextYearEps"),
+                "url": f"https://data.eastmoney.com/report/zw_stock.jshtml?infocode={ic}" if ic else "",
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4) -> list[dict[str, Any]]:
+    """东方财富免费券商研报摘要（借鉴 jcp/research_report_service.go）。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return []
+    ck = f"em_reports:{c}"
+    cached = _cache_get(db, ck, ttl=6 * 3600)
+    if cached is not None:
+        return cached
+    begin = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
+    end = datetime.now().strftime("%Y-%m-%d")
+    url = (
+        f"https://reportapi.eastmoney.com/report/list?industryCode=*&pageSize={max(1, min(10, limit))}"
+        f"&industry=*&rating=&ratingChange=&beginTime={begin}&endTime={end}"
+        f"&pageNo=1&fields=&qType=0&orgCode=&code={c}&rcode="
+    )
+    try:
+        resp = _get_json(url, timeout=8)
+        items = parse_eastmoney_reports(resp, limit=limit)
+        db.set_kline_cache(ck, items)
+        return items
+    except Exception:
+        return []
+
+
+def parse_eastmoney_longhubang(resp: dict[str, Any], limit: int = 5) -> list[dict[str, Any]]:
+    rows = ((resp.get("result") or {}).get("data") or [])
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        tdate = str(r.get("TRADE_DATE") or "")[:10]
+        if not tdate:
+            continue
+        net_raw = float(r.get("BILLBOARD_NET_AMT") or 0.0)
+        buy_raw = float(r.get("BILLBOARD_BUY_AMT") or 0.0)
+        sell_raw = float(r.get("BILLBOARD_SELL_AMT") or 0.0)
+        out.append(
+            {
+                "trade_date": tdate,
+                "explanation": str(r.get("EXPLANATION") or "").strip(),
+                "net_amt_wan": round(net_raw / 10000.0, 1),
+                "buy_amt_wan": round(buy_raw / 10000.0, 1),
+                "sell_amt_wan": round(sell_raw / 10000.0, 1),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fetch_eastmoney_longhubang(db: Database, code: str, limit: int = 5) -> list[dict[str, Any]]:
+    """东方财富免费龙虎榜历史记录（借鉴 jcp/longhubang_service.go）。"""
+    c = normalize_code(code)
+    if is_etf_code(c):
+        return []
+    ck = f"em_lhb:{c}"
+    cached = _cache_get(db, ck, ttl=3 * 3600)
+    if cached is not None:
+        return cached
+    flt = urllib.parse.quote(f'(SECURITY_CODE="{c}")')
+    url = (
+        "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        "?reportName=RPT_DAILYBILLBOARD_DETAILSNEW"
+        "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,EXPLANATION,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT"
+        f"&pageNumber=1&pageSize={max(1, min(10, limit))}&sortTypes=-1&sortColumns=TRADE_DATE&filter={flt}"
+    )
+    try:
+        resp = _get_json(url, timeout=8)
+        items = parse_eastmoney_longhubang(resp, limit=limit)
+        db.set_kline_cache(ck, items)
+        return items
+    except Exception:
+        return []
 
 
 def send_webhook_notification(db: Database, title: str, content_text: str) -> dict[str, Any]:
@@ -704,7 +826,8 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
             return {"ok": False, "error": f"连接 Tavily 失败：{exc}"}
 
     if sid == "eastmoney_qgqp_bid":
-        res = search_eastmoney_smart_tag(db, "股价小于10元 且 成交额大于1亿", page_size=5)
+        # 用「股价小于10元」作为 7x24 全时段探针（避开开盘前成交额=0导致空结果）
+        res = search_eastmoney_smart_tag(db, "股价小于10元", page_size=5, force_refresh=True)
         if res.get("ok"):
             has_bid = bool(str(cfg.get("eastmoney_qgqp_bid") or "").strip())
             mode_txt = "已携带 QgqpBId" if has_bid else "免登录直连成功（未填 QgqpBId 也可用）"
@@ -723,6 +846,16 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
     if sid in ("x_auth_token", "x_ct0", "x_bearer_token", "x_rss_base_url"):
         from .kol_verifier import test_x_connection
         return test_x_connection(db)
+
+    if sid == "weibo_cookie":
+        from .kol_verifier import test_weibo_connection
+        return test_weibo_connection(db)
+
+    if sid == "xueqiu_cookie":
+        ck = str(cfg.get("xueqiu_cookie") or "").strip()
+        if not ck:
+            return {"ok": False, "error": "请先粘贴并保存雪球 Cookie（当前也可直接复制雪球帖子到「🕵️ 大V鉴谎」粘贴模式分析）。"}
+        return {"ok": True, "message": "✅ 雪球 Cookie 已安全保存本机（待后续社区直连扩展启用）。"}
 
     if sid == "notify":
         return send_webhook_notification(db, "连接测试", "🎉 恭喜！你的稳赚小助手通知推送已连通，后续可接收持仓体检与告警提醒。")

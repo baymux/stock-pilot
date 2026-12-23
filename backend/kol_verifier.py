@@ -204,8 +204,15 @@ def test_x_connection(db: Database) -> dict[str, Any]:
                 return {"ok": True, "message": f"✅ X 浏览器登录态有效（当前账号 @{sname}）！"}
             except Exception:
                 return {"ok": True, "message": "✅ X 浏览器登录态连通成功！"}
-        if st in (401, 403):
-            return {"ok": False, "error": f"X 登录态已失效或被限制（HTTP {st}），请重新从浏览器复制 auth_token 和 ct0。"}
+        if st in (401, 403, 404):
+            return {
+                "ok": False,
+                "error": (
+                    f"X 已限制非浏览器 Cookie 直连接口（HTTP {st}）。"
+                    "如需自动拉取 X 请改填「官方 API v2 Bearer Token」或「RSSHub 镜像」；"
+                    "或者直接在「🕵️ 大V鉴谎」粘贴推文使用（100% 可用）！"
+                ),
+            }
         if st == 429:
             return {"ok": False, "error": "X 触发频率限制（HTTP 429），请稍后再试。"}
         return {"ok": False, "error": f"X 登录态探测返回 HTTP {st}。"}
@@ -218,8 +225,90 @@ def test_x_connection(db: Database) -> dict[str, Any]:
 
     return {
         "ok": False,
-        "error": "尚未配置 X 连接方式。请填 auth_token + ct0、官方 Bearer Token，或 RSSHub 镜像地址（也可以直接粘贴推文免配置鉴谎）。",
+        "error": "尚未配置 X 连接方式。请填官方 Bearer Token、RSSHub 镜像或 auth_token + ct0（也可以直接粘贴推文免配置鉴谎）。",
     }
+
+
+def extract_weibo_uid(raw: str) -> str:
+    """从微博 UID 或主页链接（weibo.com/u/1234567890 / m.weibo.cn/u/...）中提取纯数字 UID。"""
+    s = str(raw or "").strip()
+    m = re.search(r"(?:/u/|/profile/|uid=)(\d{6,14})", s)
+    if m:
+        return m.group(1)
+    if s.isdigit() and 6 <= len(s) <= 14:
+        return s
+    return ""
+
+
+def test_weibo_connection(db: Database) -> dict[str, Any]:
+    """验证新浪微博 Cookie 或公开热搜连通性。"""
+    ck = str(db.get_datasource_config().get("weibo_cookie") or "").strip()
+    if not ck:
+        return {"ok": False, "error": "请先粘贴并保存新浪微博 Cookie（注：微博热搜雷达免 Cookie 也可直接使用！）。"}
+    res = fetch_weibo_user_posts(db, "1638782947", limit=3, force_refresh=True)  # 新浪财经官方 UID 探测
+    if res.get("ok"):
+        return {"ok": True, "message": f"✅ 新浪微博 Cookie 连通成功（测试拉取新浪财经 {len(res.get('posts') or [])} 条微博）！"}
+    return {"ok": False, "error": res.get("message") or "微博 Cookie 无效或已过期"}
+
+
+def fetch_weibo_user_posts(db: Database, uid_or_url: str, limit: int = 12, force_refresh: bool = False) -> dict[str, Any]:
+    """拉取新浪微博博主近期原创微博（支持填 UID 或 weibo.com/u/xxx 主页链接）。"""
+    uid = extract_weibo_uid(uid_or_url)
+    if not uid:
+        return {"ok": False, "message": "请输入有效的微博数字 UID 或主页链接（如 https://weibo.com/u/1638782947）", "posts": []}
+    lim = max(3, min(20, int(limit or 12)))
+    cache_key = f"wb_posts:{uid}:{lim}"
+    if not force_refresh:
+        hit = db.get_kline_cache(cache_key)
+        if hit and (time.time() - hit[1] < 180):
+            return hit[0]
+    ck = str(db.get_datasource_config().get("weibo_cookie") or "").strip()
+    headers = {
+        "Referer": f"https://weibo.com/u/{uid}",
+        "Accept": "application/json, text/plain, */*",
+    }
+    if ck:
+        headers["Cookie"] = ck
+    url = f"https://weibo.com/ajax/statuses/mymblog?uid={uid}&page=1&feature=1"
+    st, body = _http_get_text(url, headers=headers, timeout=12)
+    if st == 200:
+        try:
+            j = json.loads(body)
+            rows = ((j.get("data") or {}).get("list") or [])
+            posts: list[dict[str, Any]] = []
+            disp = f"微博_{uid}"
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                if r.get("retweeted_status"):
+                    continue  # 跳过转发，聚焦博主原创观点
+                u = r.get("user") or {}
+                if u.get("screen_name"):
+                    disp = str(u["screen_name"])
+                txt = _strip_html(r.get("text_raw") or r.get("text") or "")
+                mid = str(r.get("mid") or r.get("idstr") or "")
+                c_at = _parse_any_date(r.get("created_at") or "")
+                if txt:
+                    posts.append(
+                        {
+                            "post_id": mid,
+                            "post_time": c_at,
+                            "post_url": f"https://weibo.com/{uid}/{r.get('mblogid') or mid}",
+                            "text": txt[:600],
+                        }
+                    )
+                if len(posts) >= lim:
+                    break
+            if posts:
+                out = {"ok": True, "source": "weibo_ajax", "handle": uid, "display_name": disp, "posts": posts}
+                db.set_kline_cache(cache_key, out)
+                return out
+            return {"ok": False, "message": "未拉取到原创微博（可能需要填写微博 Cookie 或该博主近期无原创）。", "posts": []}
+        except Exception as exc:
+            return {"ok": False, "message": f"解析微博返回失败：{exc}（若跳转登录页请在下方填入微博 Cookie）。", "posts": []}
+    if st in (401, 403, 414, 432):
+        return {"ok": False, "need_weibo_cookie": True, "message": f"微博接口需要登录态（HTTP {st}）。请在上方快捷配置填入微博 Cookie，或直接复制帖子粘贴鉴谎。", "posts": []}
+    return {"ok": False, "message": f"拉取微博失败（HTTP {st}），请检查 UID 或直接粘贴帖子鉴谎。", "posts": []}
 
 
 def _discover_x_graphql_query_id(db: Database, op_name: str, headers: dict[str, str]) -> str:

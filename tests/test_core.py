@@ -15,8 +15,20 @@ from backend.chanlun import (
     standardize_klines,
 )
 from backend.config import calc_fee, calc_min_lot_cost
-from backend.datasources import _parse_eastmoney_smart_tag_rows, get_masked_datasource_config
+from backend.datasources import (
+    _parse_eastmoney_smart_tag_rows,
+    get_masked_datasource_config,
+    parse_eastmoney_longhubang,
+    parse_eastmoney_reports,
+)
 from backend.db import Database
+from backend.hottrend import (
+    parse_baidu_hot,
+    parse_bilibili_hot,
+    parse_douyin_hot,
+    parse_toutiao_hot,
+    parse_weibo_hot,
+)
 from backend.indicators import (
     calc_quality_momentum,
     compute_indicators,
@@ -27,12 +39,14 @@ from backend.kline_patterns import detect_kline_patterns, explain_single_bar
 from backend.kol_verifier import (
     audit_kol_authenticity,
     extract_a_share_mentions,
+    extract_weibo_uid,
     parse_rss_posts_xml,
     split_pasted_posts,
 )
 from backend.llm import (
     _clean_model_output,
     _postprocess_ai_decision,
+    format_stock_memory_block,
     get_masked_llm_config,
     resolve_model_for_role,
     synthesize_dual_consensus,
@@ -887,6 +901,39 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(len(self.db.list_kol_calls()), 1)
         self.assertTrue(self.db.delete_kol_call(cid1))
         self.assertTrue(self.db.delete_kol(k["id"]))
+
+    def test_v09_memory_hottrend_reports_lhb_and_weibo_uid(self):
+        # 1. 单股 AI 长期记忆 CRUD + 召回格式化
+        mid = self.db.add_stock_memory(
+            code="159928", name="消费ETF", mode="diagnose",
+            verdict="等回踩再买", confidence=65, price_at_time=0.733, stop_loss=0.711,
+            summary="均线走平，等待放量站稳",
+        )
+        self.assertGreater(mid, 0)
+        blk = format_stock_memory_block(self.db, "159928", 0.750)
+        self.assertIn("等回踩再买", blk)
+        self.assertIn("0.733", blk)
+        self.assertEqual(self.db.clear_stock_memory("159928"), 1)
+        self.assertEqual(format_stock_memory_block(self.db, "159928", 0.750), "")
+
+        # 2. 5 大平台热搜解析
+        self.assertEqual(parse_weibo_hot({"data": {"realtime": [{"word": "芯片大涨", "num": 500000}]}})[0]["title"], "芯片大涨")
+        self.assertEqual(parse_baidu_hot({"data": {"cards": [{"content": [{"content": [{"word": "黄金新高", "hotScore": 12345}]}]}]}})[0]["title"], "黄金新高")
+        self.assertEqual(parse_toutiao_hot({"data": [{"Title": "央行降准", "HotValue": "99999"}]})[0]["title"], "央行降准")
+        self.assertEqual(parse_bilibili_hot({"list": [{"show_name": "AI算力解析", "score": 888}]})[0]["title"], "AI算力解析")
+        self.assertEqual(parse_douyin_hot({"data": {"word_list": [{"word": "新能源车", "hot_value": 77777}]}})[0]["title"], "新能源车")
+
+        # 3. 东财券商研报与龙虎榜解析
+        reps = parse_eastmoney_reports({"data": [{"title": "盈利筑底", "orgName": "中邮证券", "emRatingName": "买入", "publishDate": "2026-12-20 00:00:00", "infoCode": "AP123"}]})
+        self.assertEqual(reps[0]["org_name"], "中邮证券")
+        self.assertEqual(reps[0]["rating"], "买入")
+        lhbs = parse_eastmoney_longhubang({"result": {"data": [{"TRADE_DATE": "2026-12-20 00:00:00", "EXPLANATION": "日换手达20%", "BILLBOARD_NET_AMT": -35000000}]}})
+        self.assertAlmostEqual(lhbs[0]["net_amt_wan"], -3500.0, places=1)
+
+        # 4. 微博 UID 提取
+        self.assertEqual(extract_weibo_uid("https://weibo.com/u/1638782947"), "1638782947")
+        self.assertEqual(extract_weibo_uid("https://m.weibo.cn/profile/1234567890"), "1234567890")
+        self.assertEqual(extract_weibo_uid("1638782947"), "1638782947")
 
 
 if __name__ == "__main__":
