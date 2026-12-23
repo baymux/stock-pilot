@@ -41,11 +41,19 @@ class HoldingMonitor:
         while not self._stop_evt.is_set():
             cfg = self.ctx.db.get_risk_config()
             interval = max(60, int(cfg.get("monitor_interval_sec") or 180))
-            if bool(cfg.get("monitor_enabled", True)) and is_cn_trading_time():
-                try:
-                    self.run_checkup(push_webhook=True, only_new_alerts=True)
-                except Exception:
-                    pass
+            from .operations import observe
+            fault = ""
+            try:
+                if bool(cfg.get("monitor_enabled", True)) and is_cn_trading_time():
+                    self.run_checkup(push_webhook=bool(self.ctx.db.get_datasource_config().get("notify_enabled")),
+                                     only_new_alerts=True)
+            except Exception as exc:
+                fault = type(exc).__name__
+            try:
+                observe(self.ctx.db, fault)
+            except Exception as exc:
+                with self._lock:
+                    self._last_checkup = {"error": type(exc).__name__, "summary_text": "本地观测记录失败"}
             if self._stop_evt.wait(interval):
                 break
 
@@ -109,6 +117,10 @@ class HoldingMonitor:
                     raise RuntimeError(exec_reason or qf.get("reason") or "行情为旧缓存/过期或非当日数据")
                 # H10：后台巡检独立记录有效峰值，保证不开持仓页也能给出一致止盈建议
                 lp_now = float((ana.get("decision") or {}).get("last_price") or 0.0)
+                if qf.get("quote_time", "") < self.ctx.db.read_state("holding_evidence").get(identity, ""):
+                    failed.add(identity)
+                    items.append(dict(h, quote_freshness=qf, coach_badge="忽略乱序报价", coach_action="UNKNOWN"))
+                    continue
                 if lp_now > float(h.get("peak_price") or 0.0):
                     if h["source_kind"] == "实盘" and h.get("id"):
                         self.ctx.db.update_holding_stop_loss(

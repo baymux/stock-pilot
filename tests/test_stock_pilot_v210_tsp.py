@@ -264,7 +264,11 @@ class TestV210TspModules(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        c1 = llm.parse_ai_pick_contract(txt_pick, cands)
+        self.assertFalse(llm.parse_ai_pick_contract(txt_pick, cands)["selected_items"])
+        for it in cands:
+            it.update(as_of="2026-12-23 13:34", evidence_id=f"{it['code']}:score{it['score']}")
+        with patch("backend.market.now_cn", return_value=NOW_TRADING):
+            c1 = llm.parse_ai_pick_contract(txt_pick, cands)
         self.assertEqual(c1["parse_status"], "structured_ok")
         self.assertEqual([x["code"] for x in c1["selected_items"]], ["159928"])
         self.assertEqual([x["code"] for x in c1["excluded_items"]], ["600036"])
@@ -354,12 +358,19 @@ class TestV210TspModules(unittest.TestCase):
             self.assertEqual(first_it["rps"], 50)  # 同分全部中性 50
 
             # 模拟基线变更后产生 POOL_ENTER / POOL_EXIT
-            self.db.save_pool_baseline("etf_rotation:etf", {"999999": "旧标的"})
+            # 仅实测且信号失效才出池，未覆盖的旧标的保留。
+            old = first_it["code"]
+            self.db.save_pool_baseline("etf_rotation:etf", {old: "卖出样本", "999999": "未覆盖"})
+            scorer = rec._score_candidate.side_effect
+            rec._score_candidate.side_effect = lambda *a, **kw: dict(
+                scorer(*a, **kw), action="SELL" if a[3]["code"] == old else "BUY")
             r2 = rec.screen_recommendations(ctx, style="etf_rotation", max_budget=5000, limit=3)
             self.assertTrue(r2["pool_changes"]["exited"])
             self.assertTrue(r2["pool_changes"]["entered"])
             exit_evs = self.db.list_alert_events(event_type="POOL_EXIT", source_kind="screener")
             self.assertEqual(len(exit_evs), 1)
+            self.assertEqual(exit_evs[0]["code"], old)
+            self.assertIn("999999", self.db.get_pool_baseline("etf_rotation:etf"))
 
     # ---------- 5. 回测指纹、防未来数据自检 & Walk-Forward ----------
     def test_backtest_credibility_anti_lookahead_and_walkforward(self) -> None:

@@ -269,3 +269,21 @@ summary {cursor:pointer;font-weight:550;color:var(--primary)}
   .topbar .tab-btn b {display:inline}
   .topbar .tab-btn {min-width:0;padding:0}
 }
+
+/* 成交对账 */
+.journal-meta { margin:12px 0 8px; background:linear-gradient(110deg,#e4f8f8,#edf1ff); border-radius:12px; padding:12px 16px; color:#16476a; line-height:1.8; font-size:14px; }
+.journal-meta b { font-variant-numeric:tabular-nums; color:#143779; }
+.journal-row { padding:12px 2px; border-bottom:1px solid #e7edf6; line-height:1.8; }
+.journal-row summary,.plan-trace summary { cursor:pointer; color:#315ec4; }
+.journal-row summary span { display:inline-block; width:30%; font-variant-numeric:tabular-nums; }
+.journal-row[open] summary { font-weight:650; }
+.journal-row .small,.plan-trace,.ai-hist-card { overflow-wrap:anywhere; white-space:normal; }
+.plan-trace { max-width:220px; }
+#holdingModal .modal-dialog { max-height:92dvh; overflow:auto; }
+#hmDeviationWrap input { width:auto; }
+#holdingModal [readonly] { color:#405474; background:#f1f5fb; }
+@media(max-width:640px) {
+  .journal-row summary span { width:auto; margin-right:10px; }
+  .journal-meta { font-size:13px; padding:10px; }
+  #plansBody .btn { margin:2px; }
+}

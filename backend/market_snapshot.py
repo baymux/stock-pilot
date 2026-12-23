@@ -10,19 +10,21 @@ from __future__ import annotations
   3. 分层筛选仅用于研究与人工核对，绝不直接触发任何自动交易委托。
 """
 
+import http.client
 import json
 import math
 import time
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from .calendar_cn import now_cn
 from .config import calc_min_lot_cost, is_etf_code, normalize_code
 from .db import Database
 from .market import HEADERS, fetch_suspension_list, record_data_capability
+from .market_universe import SOURCE as BACKUP_SOURCE, expected_day, fetch_backup
 
 _SCOPE_FS: dict[str, str] = {
     "ashare": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
@@ -33,10 +35,26 @@ _COMPLETE_KEY = "market_snapshot:complete:v1:{scope}"
 _LAST_ATTEMPT_KEY = "market_snapshot:last_attempt:v1:{scope}"
 
 
-def _http_get_json(url: str, timeout: int = 8) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=HEADERS)
+def _http_get_json(url: str, timeout: int = 8, *, headers=None, fmt="json"):
+    """主备共用这一网络入口，离线替换它即可阻断所有快照请求。"""
+    req = urllib.request.Request(url, headers=headers or HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = resp.read(8*1024*1024+1)
+    if len(raw) > 8*1024*1024:
+        raise ValueError("快照响应超出大小限制")
+    if fmt == "bytes":
+        return raw
+    if fmt == "gbk":
+        return raw.decode("gbk")
+    payload = json.loads(raw.decode("utf-8"))
+    # 东财接口已请求 f124；源端若省略该列，不能把本地请求时刻当成行情时间。
+    if "push2.eastmoney.com/api/qt/clist/" in url and isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, dict) and isinstance(data.get("diff"), list):
+            for row in data["diff"]:
+                if isinstance(row, dict):
+                    row.setdefault("f124", None)
+    return payload
 
 
 def _safe_num(val: Any) -> float | None:
@@ -78,6 +96,19 @@ def _normalize_row(raw: dict[str, Any], scope: str) -> dict[str, Any] | None:
     }
 
 
+def _cache_current(meta, now):
+    # TTL 内也不能把今早取得的昨收价格带进开盘后的新一轮筛选。
+    finished = meta.get("finished_at") or ""
+    if not meta.get("complete") or finished[:10] != now.date().isoformat():
+        return False
+    try:
+        if now.strftime("%H:%M") >= "09:30" and finished[11:16] < "09:30":
+            return False
+        return not meta.get("price_dates") or meta["price_dates"] == [expected_day(now)]
+    except ValueError:
+        return False
+
+
 def fetch_market_snapshot(
     db: Database,
     *,
@@ -92,7 +123,9 @@ def fetch_market_snapshot(
     ck_complete = _COMPLETE_KEY.format(scope=sc)
     ck_attempt = _LAST_ATTEMPT_KEY.format(scope=sc)
     cached = db.get_kline_cache(ck_complete)
-    if cached and not force_refresh and (time.time() - cached[1] < ttl_sec):
+    started = now_cn()
+    if (cached and not force_refresh and 0 <= time.time()-cached[1] < ttl_sec
+            and _cache_current(cached[0].get("meta", {}), started)):
         payload = dict(cached[0])
         payload["from_cache"] = True
         return payload
@@ -100,7 +133,10 @@ def fetch_market_snapshot(
     fs = _SCOPE_FS[sc]
     ps = max(20, min(100, int(page_size)))
     batch_id = f"snap_{sc}_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-    started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    batch_seq = time.time_ns()
+    started_at = started.strftime("%Y-%m-%d %H:%M:%S")
+    seen = set()
+    dates = set()
     rows_by_code: dict[str, dict[str, Any]] = {}
     declared_total = 0
     raw_count = 0
@@ -122,11 +158,11 @@ def fetch_market_snapshot(
                 "https://push2.eastmoney.com/api/qt/clist/get"
                 f"?pn={page}&pz={ps}&po=0&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
                 f"&fltt=2&invt=2&fid=f12&fs={urllib.parse.quote(fs)}"
-                "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23"
+                "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23,f124"
             )
             try:
                 payload = _http_get_json(url, timeout=8)
-            except (ConnectionError, TimeoutError):
+            except (ConnectionError, TimeoutError, http.client.HTTPException):
                 # 同页最多补拉一次，每批最多两次，不混入上一轮结果。
                 if retries >= 2:
                     raise
@@ -148,7 +184,7 @@ def fetch_market_snapshot(
                 pages_expected = max(1, math.ceil(declared_total / float(ps)))
             else:
                 page_total = int(data.get("total") or 0)
-                if page_total > 0 and page_total != declared_total:
+                if page_total != declared_total:
                     error_msg = f"第 {page} 页总数漂移（{page_total} != {declared_total}），拒绝覆盖完整快照"
                     break
             diff = data["diff"]
@@ -156,10 +192,20 @@ def fetch_market_snapshot(
                 error_msg = f"第 {page}/{pages_expected} 页返回空列表，批次不完整"
                 break
             raw_count += len(diff)
+            if len(diff) != min(ps, declared_total - (page-1)*ps):
+                error_msg = f"第 {page} 页行数异常"
             for raw in diff:
                 if not isinstance(raw, dict):
                     invalid_count += 1
                     continue
+                raw_code = str(raw.get("f12") or "").strip()
+                if len(raw_code) != 6 or not raw_code.isdigit():
+                    invalid_count += 1
+                    continue
+                if raw_code in seen:
+                    duplicate_count += 1
+                    continue
+                seen.add(raw_code)
                 norm = _normalize_row(raw, sc)
                 if not norm:
                     if normalize_code(str(raw.get("f12") or "")):
@@ -167,16 +213,38 @@ def fetch_market_snapshot(
                     else:
                         invalid_count += 1
                     continue
-                if norm["code"] in rows_by_code:
-                    duplicate_count += 1
+                stamp = ""
+                if "f124" in raw:
+                    try:
+                        if int(raw["f124"]) <= 0:
+                            raise ValueError
+                        stamp = datetime.fromtimestamp(int(raw["f124"]), timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+                        dates.add(stamp[:10])
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        invalid_count += 1
+                        continue
+                if norm["price"] <= 0:
+                    invalid_count += 1
                     continue
+                norm.update(market_time=stamp, price_date=stamp[:10], source="eastmoney_clist",
+                            currency="CNY", price_unit="元", volume_unit="手", adjust="none")
                 rows_by_code[norm["code"]] = norm
             pages_fetched = page
             page += 1
     except Exception as exc:
-        error_msg = f"分页拉取失败（第 {pages_fetched + 1} 页）：{exc}"
+        error_msg = f"分页拉取失败（第 {pages_fetched + 1} 页）：{type(exc).__name__}"
 
-    finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    finished = now_cn()
+    finished_at = finished.strftime("%Y-%m-%d %H:%M:%S")
+    if started_at[:10] != finished_at[:10]:
+        error_msg = "快照跨日，拒绝替换"
+    if dates:
+        try:
+            if (dates != {expected_day(finished)}
+                    or any(not r["market_time"] or r["market_time"] > finished_at for r in rows_by_code.values())):
+                error_msg = "快照时点异常或日期不一致，拒绝替换"
+        except ValueError as exc:
+            error_msg = str(exc)
     unique_count = len(rows_by_code)
     complete = (
         (not error_msg)
@@ -195,7 +263,9 @@ def fetch_market_snapshot(
             error_msg = "快照批次完整性校验未通过"
 
     batch_meta = {
-        "batch_id": batch_id,
+        "batch_id": batch_id, "sequence": batch_seq, "price_dates": sorted(dates),
+        "priced_count": sum(bool(row["market_time"] and row["price"]) for row in rows_by_code.values()),
+        "coverage_pct": round(100*unique_count/declared_total, 2) if declared_total else None,
         "scope": sc,
         "scope_label": "场内ETF" if sc == "etf" else "沪深A股（不含北交所）",
         "started_at": started_at,
@@ -213,25 +283,43 @@ def fetch_market_snapshot(
         "source": "eastmoney_clist",
         "error": error_msg,
     }
-    db.set_kline_cache(ck_attempt, batch_meta)
-
+    rows = list(rows_by_code.values())
+    if pages_fetched == 0 and error_msg and max_pages > 0:
+        # 首屏不可用时切换，主源残缺分页不能拼入备用结果。
+        try:
+            backup, rows = fetch_backup(sc, started, _http_get_json, now_cn)
+        except Exception as exc:
+            # 上游返回非预期格式或连接提前中断，仍需持久化本轮失败，保护上一完整批次。
+            backup, rows = dict(source=BACKUP_SOURCE, complete=False, error=f"备用源异常（{type(exc).__name__}）"), []
+        batch_meta.update(backup, primary_error=error_msg, primary_retries=retries,
+                          finished_at=now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+        if batch_meta["complete"] and not _cache_current(batch_meta, now_cn()):
+            batch_meta.update(complete=False, error="行情批次跨越交易日或开盘，请刷新")
+        complete = batch_meta["complete"]
+        error_msg = batch_meta["error"]
+    with db.transaction(immediate=True):
+        latest = db.get_kline_cache(ck_attempt)
+        cached = db.get_kline_cache(ck_complete)
+        if latest and latest[0].get("sequence", 0) > batch_seq:
+            batch_meta.update(complete=False, error="较新批次已结束，忽略乱序响应")
+            db.record_review("snapshot", sc, batch_meta)
+            return dict(ok=False, meta=batch_meta, rows=[], error=batch_meta["error"])
+        db.set_kline_cache(ck_attempt, batch_meta)
+        db.record_review("snapshot", sc, batch_meta)
+        if complete:
+            result = dict(ok=True, from_cache=False, using_last_complete=False,
+                          meta=batch_meta, rows=rows)
+            db.set_kline_cache(ck_complete, result)
     if complete:
-        result = {
-            "ok": True,
-            "from_cache": False,
-            "using_last_complete": False,
-            "meta": batch_meta,
-            "rows": list(rows_by_code.values()),
-        }
-        db.set_kline_cache(ck_complete, result)
         record_data_capability(
             "market_snapshot",
-            status="ready",
-            source="eastmoney_clist",
-            effective_date=now_cn().strftime("%Y-%m-%d"),
-            ok_count=len(rows_by_code),
-            fail_count=0,
-            detail=f"{sc} 完整快照 {len(rows_by_code)} 条（{pages_fetched}/{pages_expected} 页）",
+            status="ready" if batch_meta["priced_count"] == len(rows) else "degraded",
+            source=batch_meta["source"],
+            effective_date=", ".join(batch_meta["price_dates"]),
+            ok_count=batch_meta["priced_count"],
+            fail_count=len(rows)-batch_meta["priced_count"],
+            detail=(f"{sc} 有价且有源时间 {batch_meta['priced_count']}/{len(rows)} 条"
+                    f"（{batch_meta['pages_fetched']}/{batch_meta['pages_expected']} 批）"),
         )
         return result
 
@@ -240,8 +328,8 @@ def fetch_market_snapshot(
     record_data_capability(
         "market_snapshot",
         status="degraded" if last_complete_meta else "unavailable",
-        source="eastmoney_clist",
-        effective_date=str((last_complete_meta or {}).get("ended_at") or "")[:10],
+        source=batch_meta["source"],
+        effective_date=", ".join((last_complete_meta or {}).get("price_dates") or []),
         ok_count=0,
         fail_count=1,
         detail=error_msg or "快照批次不完整，已保留上次完整快照",
@@ -273,6 +361,7 @@ def filter_market_snapshot(
     susp_set = {normalize_code(c) for c in (suspended_codes or []) if normalize_code(c)}
     excluded = {
         "invalid_price": 0,
+        "out_of_scope": 0,
         "st_or_delist": 0,
         "suspended": 0,
         "zero_volume": 0,
@@ -291,14 +380,17 @@ def filter_market_snapshot(
         if price <= 0:
             excluded["invalid_price"] += 1
             continue
+        if raw.get("instrument") == "cdr" or code.startswith("689"):
+            excluded["out_of_scope"] += 1
+            continue
+        if code in susp_set or raw.get("suspended"):
+            excluded["suspended"] += 1
+            continue
         if exclude_st and ("ST" in name.upper() or "退" in name):
             excluded["st_or_delist"] += 1
             continue
-        if code in susp_set:
-            excluded["suspended"] += 1
-            continue
         vol = raw.get("volume")
-        if vol is not None and float(vol) <= 0:
+        if vol is None or float(vol) <= 0:
             excluded["zero_volume"] += 1
             continue
         amt = float(raw.get("amount") or 0.0)
@@ -349,7 +441,10 @@ def get_layered_market_screener(
     risk_cfg = ctx.db.get_risk_config()
     budget = float(risk_cfg.get("usable_budget") or 0.0) if max_budget is None else max(0.0, float(max_budget))
     snap = fetch_market_snapshot(ctx.db, scope=scope, force_refresh=force_refresh)
-    susp = fetch_suspension_list(ctx.db)
+    try:
+        susp = fetch_suspension_list(ctx.db) if snap.get("ok") else {"ok": False, "error": "快照不完整"}
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        susp = {"ok": False, "error": f"停复牌接口异常（{type(exc).__name__}）"}
     susp_codes = susp.get("codes") or []
     susp_note = (
         f"已结合当日停复牌核验（{len(susp_codes)} 只停牌）"

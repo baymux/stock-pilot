@@ -1364,7 +1364,9 @@ def evaluate_holding_coach(
     prec = 3 if is_etf else 2
     qty = int(holding.get("qty") or 0)
     avg_cost = float(holding.get("avg_cost") or 0.0)
-    close = float(dec.get("last_price") or avg_cost)
+    close = float(dec.get("last_price") or 0)
+    if not close > 0:
+        raise ValueError("持仓报价无效，无法估算盈亏")
     bias20 = float(dec.get("bias20") or 0.0)
     ma5 = ind["ma5"][-1] if ind.get("ma5") else None
     ma20 = ind["ma20"][-1] if ind.get("ma20") else None
@@ -1377,8 +1379,8 @@ def evaluate_holding_coach(
     stop_loss = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
     peak_price = max(float(holding.get("peak_price") or avg_cost), close, avg_cost)
 
-    buy_amt = qty * avg_cost
-    buy_fee = calc_fee(buy_amt, "BUY", is_etf, risk_cfg=cfg)
+    buy_amt = holding.get("open_principal", qty * avg_cost)
+    buy_fee = holding.get("open_buy_fee", calc_fee(buy_amt, "BUY", is_etf, risk_cfg=cfg))
     mv = qty * close
     sell_fee = calc_fee(mv, "SELL", is_etf, risk_cfg=cfg)
     cost_total = buy_amt + buy_fee

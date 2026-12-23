@@ -831,12 +831,17 @@ def send_webhook_notification(db: Database, title: str, content_text: str) -> di
         else:
             payload = {"msg_type": "text", "content": {"text": full_text}}
         resp = _post_json(webhook, payload, timeout=8)
-        errcode = resp.get("errcode", resp.get("code", 0))
-        if errcode not in (0, None, "0"):
-            return {"ok": False, "error": f"推送接口返回异常：{resp}"}
-        return {"ok": True, "message": f"✅ 已推送到{NOTIFY_GUIDE.get(ntype, {}).get('name', ntype)}"}
-    except Exception as exc:
-        return {"ok": False, "error": f"推送失败：{exc}"}
+        # 空响应、布尔值或互相冲突的状态码不能证实接收端已确认。
+        if not isinstance(resp, dict):
+            return {"ok": False, "error": "通知接收端回执格式异常"}
+        codes = [resp[k] for k in ("errcode", "code", "StatusCode") if k in resp]
+        if not codes or any(not (type(v) is int and v == 0 or v == "0") for v in codes):
+            return {"ok": False, "error": "未收到明确的通知成功回执，请核对渠道状态"}
+        return {"ok": True, "message": f"{NOTIFY_GUIDE.get(ntype, {}).get('name', ntype)}接口已确认接收"}
+    except Exception:
+        # 原始异常可能带有含令牌的完整地址，不能写入投递记录。
+        return {"ok": False, "error": "通知请求失败，请核对地址、网络与渠道状态"}
+
 
 
 def test_datasource(db: Database, source_id: str) -> dict[str, Any]:

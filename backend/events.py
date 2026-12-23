@@ -20,9 +20,8 @@ def record_pool(db, key, label, items, batch):
         changes["initialized"] = cold
         members = dict(old or {})
         # 有效范围只包括本轮实际完成判断的代码。兼容旧版仅存成员名的基线。
-        retired = set(members) - set(previous) - set(valid) if previous else set()
-        for code in sorted(set(valid) | retired):
-            row = valid.get(code, {})
+        changes["unobserved"] = sorted(set(members) - set(valid))
+        for code, row in sorted(valid.items()):
             qf = row.get("quote_freshness", {})
             prior = previous.get(code, {})
             if qf.get("quote_time", "") < prior.get("quote_time", ""):
@@ -62,6 +61,16 @@ def record_risks(db, alerts, checked, failed, now, channel, only_new):
     due = []
     with db.transaction(immediate=True):
         cycles = db.read_state("holding_cycles")
+        latest = db.read_state("holding_evidence")
+        ignored = set()
+        for identity, item in checked.items():
+            stamp = item.get("quote_freshness", {}).get("quote_time", "")
+            if stamp < latest.get(identity, "") or ("quote_freshness" in item and not stamp):
+                ignored.add(identity)
+            else:
+                latest[identity] = stamp
+        db.save_state("holding_evidence", latest)
+        failed = set(failed) | ignored
         for key, cycle in cycles.items():
             if not cycle["active"] or key in current or cycle["holding"] in failed:
                 continue
@@ -73,6 +82,8 @@ def record_risks(db, alerts, checked, failed, now, channel, only_new):
                                quote_time=evidence.get("quote_freshness", {}).get("quote_time", ""),
                                meta={"trigger_id": cycle["id"]})
         for a in alerts:
+            if a["holding"] in ignored:
+                continue
             key = a["key"]
             cycle = cycles.get(key, {})
             if not cycle.get("active"):

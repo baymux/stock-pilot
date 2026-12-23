@@ -12,7 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import uuid
 from datetime import datetime
-from . import market
+from . import market, profiles
+from .calendar_cn import next_trading_day
 import re
 import urllib.error
 import urllib.request
@@ -671,12 +672,20 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
         except Exception:
             continue
 
+    if parsed_json is None and "{" in txt:
+        return parse_ai_pick_contract("", candidates)
     if parsed_json is not None:
         dec_val = str(parsed_json.get("decision") or "").upper().strip()
         as_of = str(parsed_json.get("as_of") or "").strip()
         ev_raw = parsed_json.get("evidence_ids")
         if isinstance(ev_raw, list):
-            evidence_ids = [str(e) for e in ev_raw[:12] if e]
+            evidence_ids = [str(e) for e in ev_raw if e]
+        for field in ("selected", "excluded"):
+            if not isinstance(parsed_json.get(field, []), list):
+                parsed_json["decision"] = dec_val = "INVALID"
+                parsed_json[field] = []
+        if dec_val in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY") and parsed_json.get("selected"):
+            dec_val = "INVALID"
         for ex in parsed_json.get("excluded") or []:
             ex_c = normalize_code(str(ex.get("code") if isinstance(ex, dict) else ex))
             ex_r = str(ex.get("reason") if isinstance(ex, dict) else "未通过AI复核")
@@ -693,6 +702,9 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 "as_of": as_of,
                 "overlap_detected": False,
             }
+        if dec_val in ("OBSERVE", "WATCH") and not parsed_json.get("selected"):
+            return dict(parse_status="observe", decision_enum="OBSERVE", selected_items=[],
+                        excluded_items=excluded_items, evidence_ids=[], as_of=as_of, overlap_detected=False)
         if dec_val not in ("PICK", "BUY", "SELECT"):
             return {
                 "parse_status": "unverified",
@@ -712,18 +724,19 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 continue
             if sel_c not in selected_codes and not cmap[sel_c].get("hard_veto"):
                 selected_codes.append(sel_c)
-            if len(selected_codes) >= 3:
-                break
-        valid_ids = {it.get("evidence_id", f"{code}:score{it.get('score')}") for code, it in cmap.items()}
-        expected = {cmap[c].get("evidence_id", f"{c}:score{cmap[c].get('score')}") for c in selected_codes}
-        invalid = (not selected_codes or not expected.issubset(evidence_ids) or not set(evidence_ids).issubset(valid_ids)
+        valid_ids = [it.get("evidence_id") for it in candidates]
+        expected = {cmap[c].get("evidence_id") for c in selected_codes}
+        invalid = (not selected_codes or len(selected_codes) != len(parsed_json.get("selected", []))
+                   or not all(isinstance(x, str) and x for x in valid_ids)
+                   or len(set(valid_ids)) != len(valid_ids) or set(evidence_ids) != expected
+                   or len({it.get("snapshot_id") for it in candidates}) != 1
                    or any(normalize_code(str(x.get("code") if isinstance(x, dict) else x)) not in cmap
-                          for x in [*(parsed_json.get("selected") or []), *(parsed_json.get("excluded") or [])]))
+                          for x in parsed_json.get("excluded", [])))
         try:
             stamp = datetime.fromisoformat(as_of)
-            invalid |= any(it.get("as_of", as_of) != as_of for it in candidates)
-            if any(it.get("as_of") for it in candidates):
-                invalid |= not 0 <= (market.now_cn().replace(tzinfo=None) - stamp).total_seconds() <= 300
+            invalid |= any(it.get("as_of") != as_of or (it.get("snapshot_id") and
+                           it.get("evidence_id") != f"{it['snapshot_id']}:{it['code']}") for it in candidates)
+            invalid |= not 0 <= (market.now_cn().replace(tzinfo=None) - stamp).total_seconds() < 300
         except (TypeError, ValueError):
             invalid = True
         if overlap_detected or invalid:
@@ -736,18 +749,19 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 "as_of": as_of,
                 "overlap_detected": overlap_detected,
             }
+        selected_codes = selected_codes[:3]
         parse_status = "structured_ok"
         decision_enum = "PICK" if selected_codes else "ABSTAIN"
     else:
         # 2. 非 JSON 文本：按子句识别排除/否定/空仓语境
-        abstain_terms = ("空仓", "无合格", "今日无", "建议观望", "暂不买", "不建议买入", "放弃本次")
+        abstain_terms = ("空仓", "无合格", "没有合适", "今日无", "建议观望", "暂不买", "不建议买入", "放弃本次")
         exclude_terms = ("排除", "剔除", "放弃", "不选", "不建议", "规避", "否决", "淘汰", "禁止", "空仓", "无合格", "不考虑", "不推荐")
         has_abstain_only = any(t in txt for t in abstain_terms)
-        for clause in re.split(r"[。；;\n]+", txt):
+        for clause in re.split(r"[。，,；;！!?？\n]+", txt):
             cl = clause.strip()
             if not cl:
                 continue
-            codes_in_clause = [m.group(1) for m in re.finditer(r"\b(\d{6})\b", cl)]
+            codes_in_clause = [m.group(1) for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", cl)]
             if not codes_in_clause:
                 continue
             if any(t in cl for t in exclude_terms):
@@ -756,16 +770,28 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                         excluded_codes.add(c)
                         excluded_items.append({"code": c, "name": cmap[c]["name"], "reason": "正文子句明确排除"})
                 continue
-            if has_abstain_only or re.search(r"仅供观察|等待确认|观察|假设|如果|若|不入选|未入选|并非|暂缓|备选", cl):
+            if has_abstain_only or re.search(r"相比|对比|相较|优于|没有|未曾|未选|非选|不予|不应|不会|不宜|不入|不作|并未|未推荐|仅供观察|等待确认|观察|假设|如果|若|不入选|未入选|并非|暂缓|备选", cl):
                 continue
             if not re.search(r"入选|选中|首选|明确推荐|推荐买入|选择", cl):
                 continue
+            if len(codes_in_clause) != 1 or re.search("如果|假设|若|一旦|才会", txt):
+                continue
             for c in codes_in_clause:
-                if c in cmap and c not in excluded_codes and c not in selected_codes and not cmap[c].get("hard_veto"):
+                if c in cmap and c not in selected_codes and not cmap[c].get("hard_veto"):
                     selected_codes.append(c)
                 if len(selected_codes) >= 3:
                     break
-        selected_codes = [c for c in selected_codes if c not in excluded_codes]
+        overlap_detected = bool(set(selected_codes) & excluded_codes)
+        selected_codes = [] if overlap_detected else selected_codes[:3]
+        if any(it.get("as_of") for it in candidates):
+            try:
+                times = {it.get("as_of") for it in candidates}
+                as_of = candidates[0]["as_of"]
+                age = (market.now_cn().replace(tzinfo=None)-datetime.fromisoformat(as_of)).total_seconds()
+                if len(times) != 1 or not 0 <= age < 300:
+                    selected_codes = []
+            except (KeyError, TypeError, ValueError):
+                selected_codes = []
         if selected_codes:
             parse_status = "text_verified"
             decision_enum = "PICK"
@@ -786,7 +812,8 @@ def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> di
                 "code": c,
                 "name": it["name"],
                 "is_etf": bool(it["is_etf"]),
-                "entry_price": it["last_price"],
+                "entry_price": it["last_price"], "decision_contract": it.get("decision_contract", {}),
+                "evidence_id": it.get("evidence_id"), "quote_time": it.get("market_time"),
                 "stop_loss": it["stop_loss"],
                 "target_price": it["target_price"],
                 "lot_cost": it.get("lot_cost"),
@@ -821,10 +848,10 @@ def ai_pick_recommendations(
     profile: str = "",
 ) -> dict[str, Any]:
     scr = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget, profile=profile)
-    budget = float(scr.get("usable_budget") or 0.0)
+    budget = min(float(scr.get("usable_budget") or 0), profiles.effective_budget(ctx.db.get_risk_config(), max_budget))
     snapshot_id = str(scr.get("snapshot_id") or uuid.uuid4().hex)
     as_of = market.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-    cand_items = [dict(it, as_of=as_of, evidence_id=f"{snapshot_id}:{it['code']}") for it in scr["items"][:8]]
+    cand_items = [dict(it, as_of=as_of, snapshot_id=snapshot_id, evidence_id=f"{snapshot_id}:{it['code']}") for it in scr["items"][:8]]
     brief_items = [
         {
             "代码": it["code"], "evidence_id": it["evidence_id"],
@@ -836,6 +863,9 @@ def ai_pick_recommendations(
             "允许股数": it.get("decision_contract", {}).get("allowed_qty", 0),
             "报价时间": it.get("quote_freshness", {}).get("quote_time"),
             "报价状态": it.get("quote_freshness", {}).get("state"),
+            "行情来源": it.get("source"), "首次见于": as_of, "批次": snapshot_id,
+            "限制": it.get("decision_contract", {}).get("blocked_reason", ""),
+            "指标": it.get("indicators", {}),
             "偏好检查": it.get("profile_check", {}).get("reason"),
             "风险": it.get("opposing_reasons", []),
             "信号灯": it["badge"],
@@ -852,13 +882,18 @@ def ai_pick_recommendations(
         f"仅返回 JSON，decision 为 PICK 或 ABSTAIN，selected 和 excluded 为代码数组，evidence_ids 引用所选证据，as_of 原样填写 {as_of}。\n"
         f"候选清单（禁止编造代码）：{json.dumps(brief_items, ensure_ascii=False)}"
     )
-    res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, role="fast", max_tokens=900)
+    try:
+        res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, role="fast", max_tokens=900)
+    except (TimeoutError, OSError):
+        res = {"ok": False, "error": "模型连接超时"}
     if not res.get("ok"):
-        return res
+        ctx.db.record_review("ai", snapshot_id, dict(status="unavailable", model_id=model_id,
+                             as_of=as_of, candidates=brief_items))
+        return dict(res, picked_items=[], parse_status="unavailable", origin="unavailable")
 
     content = str(res.get("content") or "").strip()
     original = content
-    fallback = bool(res.get("truncated_reasoning") or not content)
+    fallback = bool(res.get("truncated_reasoning") or res.get("finish_reason") == "length" or not content)
     if fallback:
         top3 = [it for it in cand_items if not it.get("hard_veto")][:3]
         lines = [f"今日定调：{scr.get('market_regime', {}).get('label', '')}（注：推理模型思考超时，已自动按量化评分生成精简精选）"]
@@ -876,13 +911,29 @@ def ai_pick_recommendations(
     origin = "quant" if fallback else "model"
     res["origin"] = origin
     picked_items = contract["selected_items"]
+    current_account = ctx.db.get_real_account()
+    current_cfg = ctx.db.get_risk_config()
+    checked = market.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    for pick in picked_items:
+        dc = pick.get("decision_contract") or {}
+        if (dc.get("account_version") != current_account["account_version"] or
+                dc.get("risk_version") != profiles.fingerprint(current_cfg) or
+                checked >= (dc.get("valid_until") or "")):
+            pick["decision_contract"] = dict(dc, allow_new_buy=False, allowed_qty=0, max_amount_yuan=0,
+                                             fee_yuan=0, allowed_direction="WAIT", blocked_reason="请重新核验计划")
     parse_status = contract["parse_status"]
 
     # v2.1：仅在结构化或文本明确校验通过（PICK/ABSTAIN）时写入历史；无法确认（unverified）保留原文但不污染 AI 入选历史
+    audit = {"origin": origin, "status": parse_status, "snapshot_id": snapshot_id,
+             "as_of": as_of, "candidates": brief_items, "raw": original, "profile": profile,
+             "model_id": model_id or res.get("model") or res.get("model_alias") or "未标识",
+             "selected": picked_items, "overlap": contract["overlap_detected"],
+             "excluded": contract["excluded_items"], "evidence": contract["evidence_ids"]}
+    ctx.db.record_review("ai", snapshot_id, audit)
     if parse_status in ("structured_ok", "text_verified", "abstain", "observe", "quant_fallback"):
         saved = ctx.db.add_ai_pick_history(
             {
-                "style": scr["style"],
+                "pick_date": as_of[:10], "style": scr["style"],
                 "style_label": scr["style_label"],
                 "asset_type": scr["asset_type"],
                 "budget_yuan": budget,
@@ -890,9 +941,7 @@ def ai_pick_recommendations(
                 "model_name": res.get("model", ""),
                 "market_regime": scr.get("market_regime", {}).get("label", ""),
                 "picks": picked_items,
-                "audit": {"origin": origin, "status": parse_status, "snapshot_id": snapshot_id,
-                          "as_of": as_of, "candidates": brief_items, "raw": original,
-                          "excluded": contract["excluded_items"], "evidence": contract["evidence_ids"]},
+                "audit": audit,
                 "content": content,
             }
         )
@@ -917,6 +966,46 @@ def ai_pick_recommendations(
     return res
 
 
+def _horizon(db, row, pick, now):
+    """第 5 个后续交易日收盘表现，使用本地已获取的完整同口径日线。"""
+    if row.get("origin") != "model":
+        return {"state": "excluded"}
+    try:
+        day = datetime.fromisoformat(row["pick_date"]).date()
+        for _ in range(5):
+            day = next_trading_day(day)
+            if day is None:
+                return {"state": "unknown"}
+    except (ValueError, TypeError, KeyError):
+        return {"state": "unknown"}
+    result = {"end": day.isoformat(), "state": "pending"}
+    if day > now.date() or (day == now.date() and now.hour < 15):
+        return result
+    key = f"model_day5:{row['id']}:{pick['code']}"
+    settled = db.read_state(key)
+    if settled:
+        return settled
+    result["state"] = "missing"
+    dc = pick.get("decision_contract") or {}
+    for n in (240, 200, 120):
+        cached = db.get_kline_cache(f"{pick['code']}:1d:{n}")
+        if not cached:
+            continue
+        series = cached[0]
+        bars = series.get("bars") or []
+        if not profiles.valid_window(bars) or series.get("adjust") != dc.get("adjust") or dc.get("adjust") not in ("qfq","none"):
+            continue
+        if bars[-1]["time"][:10] == result["end"] and (series.get("market_time") or "") < result["end"]+" 15:00:00":
+            continue
+        closing = next((b.get("close") for b in bars if b["time"][:10] == result["end"]), None)
+        if closing and closing > 0 and pick.get("entry_price", 0) > 0:
+            result.update(state="valued", close=closing, source=series.get("source"),
+                          change_pct=round((closing/pick["entry_price"]-1)*100, 2))
+            db.save_state(key, result)
+            break
+    return result
+
+
 def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
     rows = ctx.db.list_ai_pick_history(limit=limit)
     secids: list[str] = []
@@ -938,6 +1027,7 @@ def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
                 continue
     for r in rows:
         for p in r.get("picks") or []:
+            p["day5"] = _horizon(ctx.db, r, p, market.now_cn())
             ep = float(p.get("entry_price") or 0.0)
             q_obj = quotes.get(p.get("code", "")) or {}
             raw_cur = q_obj.get("price")
@@ -946,7 +1036,11 @@ def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
             except Exception:
                 cur_val = None
             # H17：报价缺失时严禁用 entry_price 回填伪造 0% 收益
-            if cur_val is None or cur_val <= 0:
+            qf = market.evaluate_quote_freshness(q_obj)
+            p.update(quote_freshness=qf, market_time=qf["quote_time"], price_date=qf["price_date"],
+                     source=qf["source"], valuation_state=qf["state"])
+            if cur_val is None or cur_val <= 0 or not qf["quote_time"] or qf["state"] not in ("live", "closed"):
+                p["historical_price"] = cur_val if qf["state"] == "historical" else None
                 p["current_price"] = None
                 p["change_pct"] = None
                 p["quote_missing"] = True
@@ -955,6 +1049,32 @@ def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
                 p["change_pct"] = round((cur_val - ep) / ep * 100.0, 2) if ep > 0 else None
                 p["quote_missing"] = False
     return rows
+
+
+def model_performance(rows):
+    groups = {}
+    for row in rows:
+        audit = row.get("audit", {})
+        if row.get("origin") != "model":
+            continue
+        model = audit.get("model_id", "未标识")
+        group = groups.setdefault(model, dict(model=model, picked=0, valued=0, positive=0, abstain=0, pending=0, day5_count=0, day5_up=0, missing=0))
+        group["abstain"] += int(audit.get("status") == "abstain")
+        for pick in row["picks"]:
+            group["picked"] += 1
+            horizon = pick.get("day5", {})
+            if horizon.get("state") == "valued":
+                group["day5_count"] += 1
+                group["day5_up"] += int(horizon["change_pct"] > 0)
+            elif horizon.get("state") == "pending":
+                group["pending"] += 1
+            else:
+                group["missing"] += 1
+            if pick.get("change_pct") is not None:
+                group["valued"] += 1
+                group["positive"] += int(pick["change_pct"] > 0)
+    return [dict(g, positive_pct=round(100*g["positive"]/g["valued"], 1) if g["valued"] else None)
+            for g in groups.values()]
 
 
 def ai_holding_coach(

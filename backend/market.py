@@ -510,7 +510,7 @@ def fetch_csi_index_klines(db: Database, index_code: str = "000300", limit: int 
             "volume": float(row[5]),
         }
     ordered = [by_date[k] for k in sorted(by_date.keys())][-max(10, int(limit)):]
-    res = {"code": c, "name": "沪深300指数" if c == "000300" else c, "bars": ordered, "source": "tencent_index"}
+    res = {"code": c, "name": {"000300":"沪深300指数", "000905":"中证500指数"}.get(c, c), "bars": ordered, "source": "tencent_index"}
     db.set_kline_cache(ck, res)
     return res
 
@@ -792,7 +792,10 @@ def _infer_adjust_label(obj: dict[str, Any], source: str) -> str:
 
 def _extract_price_value(obj: dict[str, Any]) -> float | None:
     dec = obj.get("decision") if isinstance(obj.get("decision"), dict) else {}
-    for cand in (obj.get("last_price"), obj.get("price"), dec.get("last_price")):
+    for data, field in ((obj, "price"), (obj, "last_price"), (dec, "last_price")):
+        if field not in data:
+            continue
+        cand = data[field]
         if cand not in (None, "", "-"):
             try:
                 val = float(cand)
@@ -800,6 +803,7 @@ def _extract_price_value(obj: dict[str, Any]) -> float | None:
                     return val
             except Exception:
                 pass
+        return None
     bars = obj.get("bars")
     if isinstance(bars, list) and bars:
         last_b = bars[-1] or {}
@@ -879,6 +883,7 @@ def evaluate_quote_freshness(
             "reason": reason,
             "tradable_for_signal": tradable_for_signal,
             "research_usable": research_usable,
+            "currency": "CNY", "price_unit": "元",
         }
 
     if not isinstance(quote_or_analysis, dict):
@@ -1166,7 +1171,7 @@ def evaluate_quote_freshness(
     # 连续竞价时段（09:30–11:30 或 13:00–15:00）
     lag_sec = max(0.0, (cur_dt - qt_dt).total_seconds())
     live_thresh = max(60, min(int(poll_interval_sec), max_intraday_lag_min * 60))
-    if lag_sec <= live_thresh:
+    if lag_sec < live_thresh:
         return _pack(
             "live",
             "实时有效",
@@ -1225,6 +1230,17 @@ def fetch_klines(
         bars = data.get("bars") or []
         if bars:
             data["last_bar_date"] = str(bars[-1].get("time") or "")[:10]
+        if period == "1d":
+            data["adjust"] = _infer_adjust_label(data, str(data.get("source") or ""))
+            data.update(currency="CNY", price_unit="元", window_size=len(bars))
+            if cached:
+                prior = cached[0]
+                if (prior.get("source"), prior.get("adjust")) != (data.get("source"), data["adjust"]):
+                    data["source_change"] = dict(previous=prior.get("source"), current=data.get("source"),
+                        before=len(prior.get("bars", [])), after=len(bars), old_date=prior.get("last_bar_date"),
+                        date=data.get("last_bar_date"), old_adjust=prior.get("adjust"), adjust=data["adjust"])
+                    if hasattr(db, "record_review"):
+                        db.record_review("source", norm_code, data["source_change"])
         stale_by_age = is_stale_quote({**data, "is_stale": False, "quote_quality": "fresh"})
         data["is_stale"] = bool(stale_by_age)
         data["quote_quality"] = "stale" if stale_by_age else "fresh"
@@ -1387,7 +1403,7 @@ def quote_deadline(qf):
 
 def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[str, Any]]:
     """批量拉取东财实时快照（现价、涨跌幅、成交额、涨跌家数等）。"""
-    clean = [s for s in secids if s]
+    clean = list(dict.fromkeys(s for s in secids if s))
     if not clean:
         return {}
     joined = ",".join(clean)
@@ -1403,14 +1419,31 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
         raise
     rows = ((payload.get("data") or {}).get("diff")) or []
     out: dict[str, dict[str, Any]] = {}
-    for row in rows:
+    requested = {s.split(".")[-1] for s in clean}
+    duplicates = set()
+    for raw in rows:
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
         code = str(row.get("f12") or "").strip()
-        if not code:
+        if code in out:
+            duplicates.add(code)
+            out[code]["is_stale"] = True
+            continue
+        if code not in requested:
             continue
         try:
+            if int(row["f124"]) <= 0:
+                raise ValueError("无源时间")
             stamp = datetime.fromtimestamp(int(row["f124"]), timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             stamp = ""
+        for key in ("f2", "f3", "f4", "f6", "f8", "f104", "f105", "f106"):
+            try:
+                val = float(row.get(key))
+                row[key] = val if math.isfinite(val) else None
+            except (ValueError, TypeError, OverflowError):
+                row[key] = None
         out[code] = {
             "source": "eastmoney", "market_time": stamp, "price_date": stamp[:10],
             "adjust": "none", "fetched_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1425,13 +1458,14 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
             "down_count": int(row["f105"]) if row.get("f105") not in (None, "-") else 0,
             "flat_count": int(row["f106"]) if row.get("f106") not in (None, "-") else 0,
         }
-    valid = [q for q in out.values() if q["price"] and q["price"] > 0 and q["market_time"]]
+    valid = [q for q in out.values() if q["market_time"] and
+             evaluate_quote_freshness(q)["state"] in ("live", "closed")]
     dates = sorted({q["price_date"] for q in valid})
     record_data_capability(
         "realtime_quote", status="ready" if len(valid) == len(clean) and len(dates) == 1 else "degraded" if valid else "unavailable",
         source="eastmoney", adjust="none", effective_date=", ".join(dates),
         ok_count=len(valid), fail_count=max(0, len(clean)-len(valid)),
-        detail=f"含价格和源时间 {len(valid)}/{len(clean)} 只",
+        detail=f"返回 {len(rows)} 行，重复 {len(duplicates)}，有效报价 {len(valid)}/{len(clean)} 只",
     )
     return out
 

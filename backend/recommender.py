@@ -603,6 +603,7 @@ def build_daily_capital_plan(
     real_holdings_evaluated: list[dict[str, Any]] | None = None,
     *,
     budget_cap: float | None = None,
+    continuation=None,
 ) -> dict[str, Any]:
     """根据真实账户剩余现金、现有持仓、大盘仓位上限与佣金损耗，生成今日明确可执行操作方案。"""
     regime = market_regime or {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
@@ -691,7 +692,8 @@ def build_daily_capital_plan(
     prev_snaps = ctx.db.list_real_equity_snapshots(limit=1) if hasattr(ctx.db, "list_real_equity_snapshots") else []
     last_valid_snapshot = prev_snaps[0] if prev_snaps else None
 
-    regime_max_pos_pct = float(regime.get("max_pos_pct", 40) or 40)
+    regime_max_pos_pct = profiles.limits(regime, "")["max_pos_pct"]
+    budget_cap = profiles.effective_budget(risk_cfg, budget_cap)
     if valuation_incomplete:
         holdings_mv_out: float | None = None
         total_assets_out: float | None = None
@@ -745,7 +747,7 @@ def build_daily_capital_plan(
             continue
         c_it = str(it.get("code") or "")
         # H04：同代码已持有时严格遵守「只赢加、绝不亏补」
-        if c_it in held_map:
+        if c_it in held_map and c_it != continuation:
             hinfo = held_map[c_it]
             if hinfo["net_pnl"] is None or hinfo["net_pnl"] <= 0 or hinfo["coach_action"] != "ADD_POSITION":
                 continue
@@ -821,7 +823,7 @@ def build_daily_capital_plan(
                 if len(suggested_buys) >= max_picks:
                     break
                 bkt = str(cand.get("bucket") or "")
-                if bkt and bkt in used_buckets:
+                if any(b["code"] == cand["code"] for b in suggested_buys) or (bkt and bkt in used_buckets):
                     continue
                 price = float(cand["last_price"])
                 etf = bool(cand.get("is_etf"))
@@ -857,6 +859,8 @@ def build_daily_capital_plan(
                         "quote_freshness": evaluate_quote_freshness(cand),
                         "suggested_qty": qty,
                         "lots": lots,
+                        "available": dict(cash=real_cash, budget=rem_budget, single=round(single_pos_room, 2),
+                                          order=max_single_order_yuan, total=round(target_max_invest-holdings_mv, 2)),
                         "est_cost": est_cost,
                         "buy_fee": buy_fee,
                         "roundtrip_fee": rt_fee,
@@ -911,11 +915,17 @@ def build_daily_capital_plan(
             "blocked_reason": "" if not valuation_incomplete else hold_cash_reason,
             "account_version": real_acc.get("account_version"),
             "budget_cap": budget_cap, "regime_cap": regime_max_pos_pct,
+            "available": b["available"], "held_qty": held_map.get(b["code"], {}).get("qty", 0),
+            "principal": round(b["price"]*b["suggested_qty"], 2),
+            "stop_loss": b["stop_loss"], "target_price": b["target_price"], "signal": "BUY",
+            "source": b["quote_freshness"]["source"], "adjust": b["quote_freshness"]["adjust"],
+            "checked_at": b["quote_freshness"]["checked_at"], "price_date": b["quote_freshness"]["price_date"],
             "price": b["price"], "reason_code": "", "profile": regime.get("profile", ""),
             "quote_time": b["quote_freshness"]["quote_time"],
             "quote_state": b["quote_freshness"]["state"],
             "valid_until": quote_deadline(b["quote_freshness"]),
         }
+        profiles.identify(b["decision_contract"], b["code"], risk_cfg)
 
     return {
         "profile": regime.get("profile", ""),
@@ -963,18 +973,7 @@ def screen_recommendations(
     else:
         at = asset_type if asset_type in ("all", "etf", "stock") else "all"
 
-    if max_budget is None:
-        real_acc = ctx.db.get_real_account()
-        open_real = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
-        raw_cash = real_acc.get("cash")
-        if open_real and raw_cash is not None:
-            budget = max(0.0, float(raw_cash))
-        elif raw_cash is not None and float(raw_cash) == 0.0:
-            budget = 0.0
-        else:
-            budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or (raw_cash or 0))
-    else:
-        budget = max(0.0, float(max_budget or 0))
+    budget = profiles.effective_budget(ctx.db.get_risk_config(), max_budget)
 
     regime = _detect_market_regime(ctx.db)
     ctx.db.set_kline_cache("market_regime", regime)
@@ -1178,7 +1177,7 @@ def screen_recommendations(
         ctx,
         final_items,
         regime,
-        budget_cap=(budget if max_budget is not None else None),
+        budget_cap=budget,
     )
     # H19：全部候选分析失败时明确提示数据异常，不误称「今日无绿灯信号」
     if len(raw_items) == 0 and len(failed_codes) > 0:
@@ -1196,6 +1195,14 @@ def screen_recommendations(
             "blocked_reason": capital_plan.get("hold_cash_reason") or "未获资金分配",
         })
 
+        dc = it["decision_contract"]
+        if not dc.get("decision_id"):
+            qf = it.get("quote_freshness") or evaluate_quote_freshness(it)
+            dc.update(price=it.get("last_price"), quote_state=qf["state"], quote_time=qf["quote_time"],
+                      signal=it.get("action"), profile=profile, budget_cap=budget, reason_code="BLOCKED",
+                      max_amount_yuan=0, fee_yuan=0, account_version=ctx.db.get_real_account()["account_version"])
+            profiles.identify(dc, it["code"], ctx.db.get_risk_config())
+        dc.update(snapshot_id=str(batch), pool_key=pool_key, style=st)
     if profile:
         final_items.sort(key=lambda x: x["code"] not in allocations)
     vetoed_count = sum(1 for x in raw_items if x.get("hard_veto"))
@@ -1240,6 +1247,8 @@ def screen_recommendations(
         "id": snapshot_id, "items": final_items, "budget": budget, "regime": regime,
         "risk_flags": {x["code"]: x.get("veto_reasons") for x in raw_items if x.get("hard_veto")},
     }
+    ctx.db.record_review("screen", snapshot_id, dict(snapshot, coverage=coverage_summary, pool=pool_key,
+                         universe=[x.get("code") for x in candidates], changes=pool_changes))
     if profile:
         cache_key = "manual_screen:" + pool_key
         with ctx.db.transaction(immediate=True):

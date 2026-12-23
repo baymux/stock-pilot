@@ -28,6 +28,7 @@ ALLOWED_RULE_FIELDS: dict[str, dict[str, Any]] = {
     "ret_60d": {"label": "60日涨幅", "min": -90.0, "max": 300.0, "unit": "%"},
     "score": {"label": "综合得分", "min": 0.0, "max": 100.0, "unit": "分"},
     "is_etf": {"label": "是否ETF", "min": 0.0, "max": 1.0, "unit": ""},
+    "is_live": {"label": "实时行情", "min": 0.0, "max": 1.0, "unit": ""},
     "is_stale": {"label": "是否过期", "min": 0.0, "max": 1.0, "unit": ""},
 }
 
@@ -217,7 +218,9 @@ def _parse_deterministic_cn(text: str) -> dict[str, Any]:
         conds.append(dict(field="bias20", op="<=", value=4, label="20 日乖离率 ≤ 4%（默认）"))
 
     # 排除过期行情
-    if any(k in t for k in ("排除过期", "不要过期", "排除行情过期", "有效行情", "新鲜行情")):
+    if t in ("有效行情", "新鲜行情"):
+        conds.append(dict(field="is_live", op="==", value=1, label="仅实时行情"))
+    elif any(k in t for k in ("排除过期", "不要过期", "排除行情过期")):
         conds.append({"field": "is_stale", "op": "==", "value": 0, "label": "排除过期/异常行情"})
 
     short_name = t[:20] + ("…" if len(t) > 20 else "")
@@ -304,6 +307,9 @@ def _extract_field_value(item: dict[str, Any], field: str) -> float | None:
         val = item.get("last_pct", item.get("pct_1d"))
     elif field == "is_etf":
         return 1.0 if bool(item.get("is_etf")) else 0.0
+    elif field == "is_live":
+        from .market import evaluate_quote_freshness
+        return float(evaluate_quote_freshness(item)["state"] == "live")
     elif field == "is_stale":
         qf = item.get("quote_freshness") if isinstance(item.get("quote_freshness"), dict) else {}
         stale = bool(item.get("is_stale")) or (qf.get("state") in ("stale", "missing"))

@@ -10,7 +10,8 @@ function expireQuotes(scope, rows, invalidate) {
     const parse = s => Date.parse(s.replace(" ", "T") + "+08:00");
     if (!q.checked_at || !q.quote_time) return 0;
     const sessionEnd = q.quote_time.slice(0,11) + (q.quote_time.slice(11,13) < "12" ? "11:30:00" : "15:00:00");
-    return Math.min(parse(sessionEnd), parse(q.quote_time) + 300000) - parse(q.checked_at);
+    const until = r.decision_contract?.valid_until;
+    return Math.min(until ? parse(until) : Infinity, parse(sessionEnd), parse(q.quote_time) + 300000) - parse(q.checked_at);
   });
   if (lifetimes.length) expiryTimers.set(scope, setTimeout(invalidate, Math.max(0,Math.min(...lifetimes))));
 }
@@ -177,28 +178,36 @@ function openPlan(code) {
 async function checkPlan(save) {
   const code = $("planCode").value.trim(), out = $("planResult");
   if (!/^\d{6}$/.test(code)) {out.textContent = "请输入 6 位证券代码"; return;}
+  const expected = save && desk.preview?.code === code ? desk.preview.decision_id : undefined;
   const rev = ++desk.planRev;
   out.textContent = "核对中…";
   $("planSave").disabled = true;
   try {
-    const res = await apiPost("/api/plans/generate", {code,budget:state.usableBudget,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,save});
+    const res = await apiPost("/api/plans/generate", {code,budget:state.usableBudget,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,save,expected_id:expected});
     if (save && res.ok) loadOperationPlans();
     if (rev !== desk.planRev) return;
     if (!res.ok) throw new Error(res.error);
     const p = res.plan, dc = p.decision_contract;
+    desk.preview = dc;
     expireQuotes("single", [p], () => {
       if (rev === desk.planRev) out.textContent = "报价到期，请重新核验";
     });
-    out.textContent = (save ? "已保存 · " : "") + p.name + " · " + (dc?.allow_new_buy === true ?
+    out.textContent = (save ? `已保存 #${p.id} · ` : "") + p.name + " · " + (dc?.allow_new_buy === true ?
       `上限 ${dc.allowed_qty} 股 · 手续费 ${fmtMoney(dc.fee_yuan)} · 合计 ${fmtMoney(dc.max_amount_yuan)} · 有效至 ${dc.valid_until}` :
       `允许 0 股 · ${dc?.blocked_reason || "未通过核验"}`);
-  } catch (e) {out.textContent = "无法核验 · " + e.message;}
-  finally { $("planSave").disabled = false; }
+    if (dc.available) {
+      const small = document.createElement("div");
+      small.className = "small muted";
+      small.textContent = `预算 ${fmtMoney(dc.budget_cap)} · 总仓余量 ${fmtMoney(dc.available.total)} · 单票余量 ${fmtMoney(dc.available.single)} · 单笔限制 ${fmtMoney(dc.available.order)} · 核验 ${dc.decision_id.slice(0,8)}`;
+      out.append(small);
+    }
+  } catch (e) {if (rev === desk.planRev) {desk.preview = null; out.textContent = "无法核验 · " + e.message;}}
+  finally { if (rev === desk.planRev) $("planSave").disabled = false; }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   desk.planRev = 0;
-  $("planCode").oninput = () => { ++desk.planRev; $("planResult").textContent = "请重新核验"; };
+  $("planCode").oninput = () => { ++desk.planRev; desk.preview = null; $("planSave").disabled = false; $("planResult").textContent = "请重新核验"; };
   $("planPreview").onclick = () => checkPlan(false);
   $("planSave").onclick = () => checkPlan(true);
   $("deskHoldings").onclick = () => switchTab("holdings","coach");
@@ -271,18 +280,88 @@ document.addEventListener("DOMContentLoaded", () => {
   $("planProfile").onchange = e => {chooseProfile(e.target.value); $("btnRefreshPlanHub").click();};
 });
 
+function registerPlan(p) {
+  const dc = p.decision_contract;
+  if (!dc.allow_new_buy) return showToast(dc.blocked_reason,"error");
+  openHoldingModal("BUY", {code:p.code,name:p.name,price:dc.price,stop_loss:p.stop_loss,
+    qty:dc.allowed_qty,plan:p});
+  expireQuotes("register", [p], () => {
+    if ($("holdingModal").dataset.plan) {
+      $("btnSubmitHolding").disabled = true;
+      $("hmContext").textContent = "报价已到期，请关闭后重新核验计划。";
+    }
+  });
+}
+
 async function verifyHolding(pick) {
-  const r = await apiPost("/api/plans/generate", {code:pick.code,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,budget:state.usableBudget,save:false});
+  const r = await apiPost("/api/plans/generate", {code:pick.code,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,budget:state.usableBudget,save:true,expected_id:pick.decision_contract.decision_id});
   const dc = r.plan?.decision_contract;
   if (!r.ok || dc?.allow_new_buy !== true || dc.allowed_qty !== pick.suggested_qty || dc.price !== pick.price || dc.max_amount_yuan !== pick.est_cost || dc.fee_yuan !== pick.buy_fee) {
-    showToast(dc?.blocked_reason || "额度或价格已变化，请重新核对","error");
+    showToast(r.error || dc?.blocked_reason || "额度或价格已变化，请重新核对","error");
     $("btnRefreshPlanHub").click();
     return;
   }
-  openHoldingModal("BUY", {code:pick.code,name:pick.name,price:dc.price,stop_loss:pick.stop_loss,qty:dc.allowed_qty,fromPlan:true});
+  loadOperationPlans();
+  registerPlan(r.plan);
 }
 
 async function loadHistorical() {
   try {renderBacktest((await apiGet("/api/recommend/backtest?" + screenParams())).data);}
   catch { $("btSourcePill").textContent = "历史行情不足，请稍后重试"; }
 }
+
+let journalRequest = 0;
+async function loadJournal() {
+  const el = $("fillJournal"), request = ++journalRequest;
+  try {
+    const data = await apiGet("/api/review/journal");
+    if (request !== journalRequest) return;
+    const labels = {BUY:"买入",SELL:"清仓",TRIM:"减仓",ADD:"加仓"};
+    const rows = data.logs.map(l => {
+      const plan = data.plans.find(p => p.id === l.plan_id);
+      const source = l.plan_id ? "计划 #"+l.plan_id : l.source_kind === "deviation" ? "偏差补录" : "独立登记";
+      const notes = data.corrections.filter(c => c.ref === String(l.id));
+      return `<details class="journal-row">
+        <summary><span>${escapeHtml(l.name)} · ${labels[l.action]} ${l.qty} 股</span>
+        <span>¥${Number(l.price).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:4})} / 股</span>
+        <span>${l.net_pnl == null ? source : "净收益 "+fmtSignedMoney(l.net_pnl)}</span></summary>
+        <div class="small muted">${escapeHtml(l.filled_at || l.trade_date)} · ${source} · 成交费 ${fmtMoney(l.fee)}
+          ${l.buy_fee_part == null ? "" : " · 分摊买费 "+fmtMoney(l.buy_fee_part)}
+          ${plan ? " · 原计划 "+plan.suggested_qty+" 股，参考价 "+"¥"+fmtPrice(plan.current_price,plan.is_etf) : ""}
+          <br>${escapeHtml(l.reason || "无备注")}
+          ${notes.map(n => `<br>更正说明 · ${escapeHtml(n.payload.reason)}`).join("")}
+        </div>
+        <button class="btn btn-ghost btn-sm" data-correction="${l.id}">补充更正说明</button>
+      </details>`;
+    });
+    el.innerHTML = `<div class="journal-meta">可用现金 <b>${fmtMoney(data.account.cash)}</b> · 已实现净收益 <b>${fmtSignedMoney(data.realized)}</b> · 成交费用 ${fmtMoney(data.fees)}</div>
+      <div class="small muted">共 ${data.total} 笔实际登记，展示最近 ${rows.length} 笔 · 不含存取款与模拟成交${data.unknown ? " · "+data.unknown+" 笔成本未知，已排除" : ""}</div>
+      ${rows.join("") || '<div class="muted mt-8">尚无成交。保存计划不会扣款，实际成交后再登记。</div>'}
+      <details class="journal-row"><summary>计划执行记录 · ${data.plans.length} 条</summary>
+      ${data.plans.map(p => `<div class="small">#${p.id} · ${escapeHtml(p.name)} · ${({done:"已完成",cancelled:"已取消"})[p.status] || (p.progress.qty ? "部分登记" : "未登记")} · 已登记 ${p.progress.qty} / 原定 ${p.suggested_qty} 股 · ${fmtMoney(p.progress.amount)}</div>`).join("")}</details>`;
+    el.querySelectorAll("[data-correction]").forEach(b => b.onclick = async () => {
+      const reason = prompt("补充更正说明，保留原始记录和金额。");
+      if (!reason?.trim()) return;
+      const r = await apiPost("/api/review/correction", {log_id:Number(b.dataset.correction), reason});
+      if (r.ok) loadJournal();
+      else showToast(r.error,"error");
+    });
+  } catch { if (request === journalRequest) el.textContent = "流水读取失败，请点击刷新流水。"; }
+}
+$("refreshJournal").onclick = loadJournal;
+
+function resumeReview() {
+  if (document.hidden) return;
+  if (state.activeTab === "plan") $("btnRefreshPlanHub").click();
+  if (state.activeTab === "recommend" && $("rtab-rules")?.classList.contains("active") !== true) loadScreener();
+  if (state.activeTab === "desk") loadDesk(true);
+  if (state.activeTab === "holdings") loadHoldingsCoach();
+  if (state.activeTab === "chart" && state.currentCode) switchTab("chart");
+}
+document.addEventListener("visibilitychange", resumeReview);
+window.addEventListener("pageshow", event => { if (event.persisted) resumeReview(); });
+window.addEventListener("online", resumeReview);
+window.addEventListener("storage", event => {
+  if (event.key === "pilotProfile") chooseProfile(event.newValue);
+  if (event.key === "pilotProfile" || event.key === "accountUpdated") resumeReview();
+});
