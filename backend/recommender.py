@@ -17,7 +17,7 @@ from .config import (
     is_etf_code,
     normalize_code,
 )
-from .datasources import HARD_RISK_TERMS, fetch_tushare_basic
+from .datasources import HARD_RISK_TERMS, fetch_tushare_basic, search_eastmoney_smart_tag
 from .db import Database
 from .indicators import calc_quality_momentum, compute_indicators, detect_sequoia_signals
 from .market import fetch_batch_quotes, fetch_klines
@@ -27,6 +27,7 @@ from .strategy import evaluate_holding_coach
 
 STYLE_LABELS: dict[str, str] = {
     "etf_rotation": "🏆 稳健ETF轮动（首选）",
+    "ashare_steady": "🏛️ 稳健A股精选",
     "sequoia": "🌊 红杉放量·RPS（Sequoia）",
     "short": "短线赚小钱（1~8天）",
     "mid": "中线波段（1~5周）",
@@ -119,6 +120,32 @@ def _collect_candidates(
             _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
         return list(pool_map.values())[:19], news_opp
 
+    if style == "ashare_steady":
+        for item in LOW_PRICE_BLUECHIP_POOL:
+            _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
+        for item in DEFAULT_WATCHLIST:
+            if not item.get("is_etf"):
+                _add(item["code"], item["name"], False, "指数权重", "权重龙头")
+        for w in db.list_watchlist():
+            if not bool(w.get("is_etf")) and not is_etf_code(w.get("code", "")):
+                _add(w["code"], w["name"], False, "我的自选")
+        # 叠加东财妙想全市场盈利低价 A 股（免登录直连）
+        try:
+            if 0 < max_budget <= 1200:
+                max_p = max(3, int(max_budget // 100))
+                em_q = f"股价小于{max_p}元 且 市盈率大于0小于25"
+            else:
+                em_q = "市盈率大于0小于25 且 股息率大于2%"
+            em_res = search_eastmoney_smart_tag(db, em_q, page_size=10)
+            for it in (em_res.get("items") or []):
+                nm = str(it.get("name") or "")
+                if it.get("is_etf") or "ST" in nm.upper() or "退" in nm:
+                    continue
+                _add(it["code"], nm, False, "东财稳健A股", "全市场精选")
+        except Exception:
+            pass
+        return list(pool_map.values())[:22], news_opp
+
     if style == "news":
         for info in sorted(code_boost.values(), key=lambda x: x["score"], reverse=True)[:10]:
             if info["score"] > 0:
@@ -208,7 +235,7 @@ def _score_candidate(
     score = 50.0
     reasons: list[str] = []
 
-    if style == "etf_rotation":
+    if style in ("etf_rotation", "ashare_steady"):
         # 质量动量分：-50~+100 映射加减分
         mom_contrib = max(-22.0, min(32.0, qm["score"] * 0.45))
         score += mom_contrib
@@ -222,14 +249,19 @@ def _score_candidate(
         if vcp.get("is_vcp"):
             score += 8
             reasons.append("缩量企稳（VCP），抛压较轻")
-        role = cand_meta.get("role", "offense")
-        if regime.get("mode") == "defense":
-            if role == "defense":
-                score += 22
-                reasons.insert(0, "🛡️ 当前大盘防守模式，防守资产加权优先")
-            else:
-                score -= 14
-                reasons.append("当前大盘偏弱，进攻型ETF建议轻仓或等企稳")
+        if style == "etf_rotation":
+            role = cand_meta.get("role", "offense")
+            if regime.get("mode") == "defense":
+                if role == "defense":
+                    score += 22
+                    reasons.insert(0, "🛡️ 当前大盘防守模式，防守资产加权优先")
+                else:
+                    score -= 14
+                    reasons.append("当前大盘偏弱，进攻型ETF建议轻仓或等企稳")
+        else:
+            if seq.get("ma_volume") or seq.get("turtle_yang"):
+                score += 8
+                reasons.append("🌊 触发红杉稳健放量/突破信号")
         if dec["action"] == "FORBID":
             score -= 18
         elif dec["action"] == "BUY":
@@ -755,7 +787,12 @@ def screen_recommendations(
 ) -> dict[str, Any]:
     """按风格、资产类型与用户可用资金预算筛选推荐 A 股与 ETF。"""
     st = style if style in STYLE_LABELS else "etf_rotation"
-    at = "etf" if st == "etf_rotation" else (asset_type if asset_type in ("all", "etf", "stock") else "all")
+    if st == "etf_rotation":
+        at = "etf"
+    elif st == "ashare_steady":
+        at = "stock"
+    else:
+        at = asset_type if asset_type in ("all", "etf", "stock") else "all"
 
     if max_budget is None:
         real_acc = ctx.db.get_real_account()
@@ -1098,9 +1135,14 @@ def run_historical_backtest(
     if st == "etf_rotation":
         return _run_etf_rotation_backtest(ctx)
 
-    at = asset_type if asset_type in ("all", "etf", "stock") else "all"
-    candidates, _ = _collect_candidates(ctx, st, at)
-    sample = candidates[:10]
+    if st == "ashare_steady":
+        at = "stock"
+        sample_codes = ["601398", "601288", "600028", "601668", "600019", "601006", "000725", "600036"]
+        sample = [{"code": c, "name": _BLUECHIP_META.get(c, {}).get("name", c), "is_etf": False} for c in sample_codes]
+    else:
+        at = asset_type if asset_type in ("all", "etf", "stock") else "all"
+        candidates, _ = _collect_candidates(ctx, st, at)
+        sample = candidates[:10]
 
     all_trades: list[dict[str, Any]] = []
 

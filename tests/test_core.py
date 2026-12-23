@@ -970,6 +970,11 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(branches[0]["resonance_count"], 3)
         self.assertEqual(branches[0]["direction"], "利好")
 
+    def test_v101_ashare_steady_style_registered(self):
+        from backend.recommender import STYLE_LABELS
+        self.assertIn("ashare_steady", STYLE_LABELS)
+        self.assertIn("A股", STYLE_LABELS["ashare_steady"])
+
 
 if __name__ == "__main__":
     unittest.main()

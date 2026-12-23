@@ -3346,6 +3346,13 @@ function bindEvents() {
     document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.remove("active"));
     c.classList.add("active");
     state.recStyle = c.dataset.style;
+    if (state.recStyle === "ashare_steady") {
+      state.recAsset = "stock";
+      document.querySelectorAll("#recAssetGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.asset === "stock"));
+    } else if (state.recStyle === "etf_rotation") {
+      state.recAsset = "etf";
+      document.querySelectorAll("#recAssetGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.asset === "etf"));
+    }
     loadScreenerAndBacktest();
   }));
   document.querySelectorAll("#recAssetGroup .chip").forEach((c) => c.addEventListener("click", () => {
@@ -3353,9 +3360,13 @@ function bindEvents() {
     c.classList.add("active");
     state.recAsset = c.dataset.asset;
     if (state.recAsset === "stock" && state.recStyle === "etf_rotation") {
-      state.recStyle = "short";
-      document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.style === "short"));
-      showToast("已为你切换到「短线赚小钱」模式以筛选 A 股", "ok");
+      state.recStyle = "ashare_steady";
+      document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.style === "ashare_steady"));
+      showToast("已为你切换到「🏛️ 稳健A股精选」", "ok");
+    } else if (state.recAsset === "etf" && state.recStyle === "ashare_steady") {
+      state.recStyle = "etf_rotation";
+      document.querySelectorAll("#recStyleGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.style === "etf_rotation"));
+      showToast("已为你切换到「🏆 稳健ETF轮动」", "ok");
     }
     loadScreenerAndBacktest();
   }));
