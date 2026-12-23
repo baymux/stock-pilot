@@ -15,6 +15,7 @@ import json
 import math
 import urllib.error
 import urllib.request
+import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -165,6 +166,7 @@ class PaperBroker(BrokerAdapter):
         source: str = "manual",
         price_map: dict[str, float] | None = None,
         expected_session_id: int | None = None,
+        expected_position_id: str | None = None,
     ) -> dict[str, Any]:
         code = normalize_code(code)
         side_u = side.upper()
@@ -238,6 +240,8 @@ class PaperBroker(BrokerAdapter):
                             "peak_price": max(float(pos["peak_price"]), price),
                             "bought_date": sim_date,
                             "plan_note": reason or pos.get("plan_note", ""),
+                            "position_id": str(pos.get("position_id") or f"pos_{uuid.uuid4().hex[:12]}"),
+                            "version": int(pos.get("version") or 1) + 1,
                         }
                     )
                 else:
@@ -256,6 +260,8 @@ class PaperBroker(BrokerAdapter):
                             "peak_price": price,
                             "bought_date": sim_date,
                             "plan_note": reason,
+                            "position_id": f"pos_{uuid.uuid4().hex[:12]}",
+                            "version": 1,
                         }
                     )
 
@@ -306,6 +312,9 @@ class PaperBroker(BrokerAdapter):
             pos = self.db.get_position(code)
             if not pos:
                 return {"ok": False, "error": f"当前未持有 {code}，无法卖出。"}
+            cur_pid = str(pos.get("position_id") or "")
+            if expected_position_id is not None and str(expected_position_id) != cur_pid:
+                return {"ok": False, "error": "持仓已清仓重建（持仓代次已变化），原卖出委托作废。"}
             total_qty = int(pos["qty"])
             locked_qty = int(pos["locked_qty"])
             avail_qty = max(0, total_qty - locked_qty)
@@ -345,6 +354,8 @@ class PaperBroker(BrokerAdapter):
             remain = total_qty - qty
             if remain <= 0:
                 self.db.delete_position(code)
+                # 同一事务内自动撤销旧仓代次关联的活动保护单（修复 E20）
+                self.db.cancel_position_protection_orders(code, cur_pid)
             else:
                 self.db.upsert_position(
                     {
@@ -352,6 +363,7 @@ class PaperBroker(BrokerAdapter):
                         "qty": remain,
                         "locked_qty": min(locked_qty, remain),
                         "remaining_buy_fee": next_rem_buy_fee,
+                        "version": int(pos.get("version") or 1) + 1,
                     }
                 )
 
@@ -410,7 +422,12 @@ class PaperBroker(BrokerAdapter):
         return {"ok": True, "sim_date": new_date, "message": f"已推进到下一交易日：{new_date}，所有 T+1 锁仓份额已解锁可卖。"}
 
     def raise_stop_loss_to_breakeven(
-        self, code: str, price: float, *, expected_session_id: int | None = None
+        self,
+        code: str,
+        price: float,
+        *,
+        expected_session_id: int | None = None,
+        expected_position_id: str | None = None,
     ) -> dict[str, Any]:
         """将某持仓止损线抬升至保本价（传入 expected_session_id 时禁止跨周期写回复活旧持仓）。"""
         norm_code = normalize_code(code)
@@ -432,7 +449,11 @@ class PaperBroker(BrokerAdapter):
         new_sl = max(float(pos["stop_loss"]), be_price)
         if expected_session_id is not None:
             updated = self.db.update_position_stop_loss_if_session(
-                norm_code, new_sl, max(float(pos["peak_price"]), price), int(expected_session_id)
+                norm_code,
+                new_sl,
+                max(float(pos["peak_price"]), price),
+                int(expected_session_id),
+                expected_position_id=expected_position_id,
             )
             if not updated:
                 return {"ok": False, "error": "模拟周期已重置或持仓已清空，跳过抬保本。"}
@@ -693,9 +714,10 @@ class AutoPilot:
             if not pm:
                 continue
             price = float(dec["last_price"])
-            # 顺便更新持仓最高价峰值（严格校验模拟周期，绝不跨周期写回）
+            pid = str(pos.get("position_id") or "")
+            # 顺便更新持仓最高价峰值（严格校验模拟周期与持仓代次，绝不跨周期/跨仓位写回）
             if price > float(pos.get("peak_price") or 0):
-                self.db.update_position_peak_if_session(code, price, cur_session)
+                self.db.update_position_peak_if_session(code, price, cur_session, expected_position_id=pid or None)
 
             if pm["avail_qty"] <= 0:
                 results.append(
@@ -722,6 +744,7 @@ class AutoPilot:
                     source="autopilot",
                     price_map=price_map,
                     expected_session_id=cur_session,
+                    expected_position_id=pid or None,
                 )
                 results.append(
                     {
@@ -745,6 +768,7 @@ class AutoPilot:
                     source="autopilot",
                     price_map=price_map,
                     expected_session_id=cur_session,
+                    expected_position_id=pid or None,
                 )
                 results.append(
                     {
@@ -755,7 +779,9 @@ class AutoPilot:
                     }
                 )
             elif pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 1.0)) and pm["suggest_raise_be"]:
-                r = self.broker.raise_stop_loss_to_breakeven(code, price, expected_session_id=cur_session)
+                r = self.broker.raise_stop_loss_to_breakeven(
+                    code, price, expected_session_id=cur_session, expected_position_id=pid or None
+                )
                 results.append(
                     {
                         "code": code,

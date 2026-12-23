@@ -119,12 +119,15 @@ class AppContext:
         if wl_item and (wl_item["name"] == norm) and market_data["name"] != norm:
             self.db.add_watchlist(norm, market_data["name"], market_data["is_etf"], wl_item.get("note", ""))
 
-        # 更新持仓峰值（严禁使用旧缓存/非当日行情污染峰值，且严禁跨周期写回）
+        # 更新持仓峰值（严禁使用旧缓存/非当日行情污染峰值，且严禁跨周期/跨持仓代次写回）
         if pos and decision.get("last_price") and is_executable_quote(market_data)[0]:
             lp = float(decision["last_price"])
             if lp > float(pos.get("peak_price") or 0):
-                self.db.update_position_peak_if_session(norm, lp, acc_session)
+                self.db.update_position_peak_if_session(
+                    norm, lp, acc_session, expected_position_id=str(pos.get("position_id") or "") or None
+                )
 
+        last_bar_date = str(market_data.get("last_bar_date") or (bars[-1].get("time") if bars else ""))[:10]
         return {
             "code": norm,
             "name": market_data["name"],
@@ -132,6 +135,7 @@ class AppContext:
             "decimal": market_data["decimal"],
             "period": market_data["period"],
             "source": market_data["source"],
+            "last_bar_date": last_bar_date,
             "is_stale": bool(market_data.get("is_stale", False)),
             "quote_quality": str(market_data.get("quote_quality") or ("stale" if is_stale_quote(market_data) else "fresh")),
             "fetched_at": market_data["fetched_at"],
@@ -311,7 +315,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.3"})
                     return
 
                 if path == "/api/calendar/status":
@@ -1420,7 +1424,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/autotrade/run-now":
                     include_strat = bool(body.get("include_strategy", True))
-                    res = ctx.autotrade.run_tick(include_strategy=include_strat)
+                    allow_after_hours = bool(body.get("allow_after_hours", False))
+                    res = ctx.autotrade.run_tick(
+                        include_strategy=include_strat,
+                        enforce_trading_hours=not allow_after_hours,
+                    )
                     self._send_json({**res, "status": ctx.autotrade.get_status()})
                     return
 

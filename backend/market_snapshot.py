@@ -103,6 +103,10 @@ def fetch_market_snapshot(
     started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows_by_code: dict[str, dict[str, Any]] = {}
     declared_total = 0
+    raw_count = 0
+    duplicate_count = 0
+    excluded_scope_count = 0
+    invalid_count = 0
     pages_expected = 1
     pages_fetched = 0
     error_msg = ""
@@ -115,8 +119,8 @@ def fetch_market_snapshot(
                 break
             url = (
                 "https://push2.eastmoney.com/api/qt/clist/get"
-                f"?pn={page}&pz={ps}&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
-                f"&fltt=2&invt=2&fid=f6&fs={urllib.parse.quote(fs)}"
+                f"?pn={page}&pz={ps}&po=0&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
+                f"&fltt=2&invt=2&fid=f12&fs={urllib.parse.quote(fs)}"
                 "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23"
             )
             payload = _http_get_json(url, timeout=8)
@@ -133,16 +137,31 @@ def fetch_market_snapshot(
                     error_msg = "接口声明 total<=0，视为异常空快照"
                     break
                 pages_expected = max(1, math.ceil(declared_total / float(ps)))
+            else:
+                page_total = int(data.get("total") or 0)
+                if page_total > 0 and page_total != declared_total:
+                    error_msg = f"第 {page} 页总数漂移（{page_total} != {declared_total}），拒绝覆盖完整快照"
+                    break
             diff = data["diff"]
-            if not diff and page < pages_expected:
-                error_msg = f"第 {page}/{pages_expected} 页提前返回空列表，批次不完整"
+            if not diff:
+                error_msg = f"第 {page}/{pages_expected} 页返回空列表，批次不完整"
                 break
+            raw_count += len(diff)
             for raw in diff:
                 if not isinstance(raw, dict):
+                    invalid_count += 1
                     continue
                 norm = _normalize_row(raw, sc)
-                if norm and norm["code"] not in rows_by_code:
-                    rows_by_code[norm["code"]] = norm
+                if not norm:
+                    if normalize_code(str(raw.get("f12") or "")):
+                        excluded_scope_count += 1
+                    else:
+                        invalid_count += 1
+                    continue
+                if norm["code"] in rows_by_code:
+                    duplicate_count += 1
+                    continue
+                rows_by_code[norm["code"]] = norm
             pages_fetched = page
             page += 1
     except Exception as exc:
@@ -150,18 +169,32 @@ def fetch_market_snapshot(
 
     finished_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     unique_count = len(rows_by_code)
-    complete = (not error_msg) and (pages_fetched == pages_expected) and (unique_count > 0)
-    # 若声明总数远大于去重数（例如严重缺页），仍视为不完整
-    if complete and declared_total > 0 and unique_count < max(1, int(declared_total * 0.7)):
-        complete = False
-        error_msg = f"去重覆盖率异常：{unique_count}/{declared_total}（不足 70%），拒绝覆盖完整快照"
+    complete = (
+        (not error_msg)
+        and (pages_fetched == pages_expected)
+        and (raw_count >= declared_total)
+        and (duplicate_count == 0)
+        and (unique_count > 0)
+    )
+    if not complete and not error_msg:
+        if duplicate_count > 0:
+            error_msg = f"快照存在重复代码 {duplicate_count} 条，批次降级为不完整"
+        elif raw_count < declared_total:
+            error_msg = f"快照实收行数不足：{raw_count}/{declared_total}，拒绝覆盖完整快照"
+        else:
+            error_msg = "快照批次完整性校验未通过"
 
     batch_meta = {
         "batch_id": batch_id,
         "scope": sc,
+        "scope_label": "场内ETF" if sc == "etf" else "沪深A股（不含北交所）",
         "started_at": started_at,
         "finished_at": finished_at,
         "declared_total": declared_total,
+        "raw_count": raw_count,
+        "duplicate_count": duplicate_count,
+        "excluded_scope_count": excluded_scope_count,
+        "invalid_count": invalid_count,
         "unique_count": unique_count,
         "pages_fetched": pages_fetched,
         "pages_expected": pages_expected,

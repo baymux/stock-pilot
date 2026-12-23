@@ -34,12 +34,16 @@ class EngineReview(TestCase):
         )
 
     def tick(self):
+        from datetime import datetime
+        today = datetime.now().strftime("%Y-%m-%d")
+
         def quote(code):
             return dict(
                 code=code,
                 name="测试",
                 is_etf=True,
                 source=self.source,
+                last_bar_date=today,
                 decision=dict(last_price=3.95, action="BUY", headline="测试"),
             )
 

@@ -593,5 +593,6 @@ class V17Review(TestCase):
         migrated = Database(legacy_path)
         self.addCleanup(migrated.close)
         co = migrated.get_condition_order(1)
+        self.assertEqual(co["status"], "needs_review")
         self.assertIn("缺少峰值实测时间", co["result_msg"])
         self.assertEqual(co["activated"], 0)

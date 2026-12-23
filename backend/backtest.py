@@ -586,6 +586,16 @@ def _load_sample_bars(
             continue
 
     bench_code = str(benchmark or "000300").strip()
+    supported_benchmarks = {"000300", "510300"}
+    if bench_code not in supported_benchmarks:
+        return bars_map, None, {
+            "code": bench_code,
+            "name": f"不支持的基准代码({bench_code})",
+            "source": "unsupported",
+            "status": "unsupported",
+            "return_basis": "close_to_close_price_return",
+            "error": f"当前仅支持基准 {', '.join(sorted(supported_benchmarks))}，不支持 {bench_code}",
+        }
     bench_bars: list[dict[str, Any]] | None = None
     bench_info: dict[str, Any] = {
         "code": bench_code,
@@ -627,6 +637,8 @@ def run_portfolio_backtest_for_ctx(
     benchmark: str = "000300",
 ) -> dict[str, Any]:
     bars_map, bench, bench_info = _load_sample_bars(ctx, pool=pool, benchmark=benchmark)
+    if bench_info.get("status") == "unsupported":
+        return {"ok": False, "error": bench_info.get("error") or "不支持的基准代码", "benchmark_meta": bench_info}
     if not bars_map:
         return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
     res = run_portfolio_backtest(
@@ -652,6 +664,8 @@ def run_small_capital_experiments_for_ctx(
     benchmark: str = "000300",
 ) -> dict[str, Any]:
     bars_map, bench, bench_info = _load_sample_bars(ctx, pool=pool, benchmark=benchmark)
+    if bench_info.get("status") == "unsupported":
+        return {"ok": False, "error": bench_info.get("error") or "不支持的基准代码", "benchmark_meta": bench_info}
     if not bars_map:
         return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
     res = run_small_capital_experiments(bars_map, style=style, benchmark_bars=bench)

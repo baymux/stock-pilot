@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""ETF 每日份额规模与 PCF 申赎篮子重合度模块（Stock Pilot v1.9）。
+"""ETF 每日份额规模与 PCF 申赎篮子重合度模块（Stock Pilot v1.9.3）。
 
 参考 simonlin1212/a-stock-data (Apache-2.0) 公开接口形态，纯 Python 标准库实现。
 口径与风险声明：
   1. 份额单位保留原始「万份」，且明确提示：份额增减 ≠ 资金净流入/净申购金额。
-  2. 上交所（SH）与深交所（SZ）按各自真实日期分别返回，日期不一致时绝不强行合并成全市场口径。
-  3. 深交所仅提供最新快照日期；若用户请求不匹配的历史日期，明确拒绝返回而非拿最新快照冒充历史。
-  4. PCF 为申购赎回清单篮子，已剔除现金占位行并保留现金替代标志，不等同于基金实时持仓或实时净值。
+  2. 上交所（SH）与深交所（SZ）按各自真实日期与分页完整性分别返回，日期不一致时绝不强行合并成全市场口径。
+  3. 无论上交所还是深交所，请求指定历史日期若与实得数据日期不符，一律拒绝返回且不写入目标日缓存（E12 / E13）。
+  4. PCF 使用真实交易所公开路径，同时兼容上交所（InstrumentID / Quantity / SubstitutionFlag / SubstitutionCashAmount）
+     与深交所（UnderlyingSecurityID / ComponentShare / SubstituteFlag / CreationCashSubstitute / RedemptionCashSubstitute）。
+  5. 重合度严格校验权重范围（非负、有限、单只 <= 100、总和 <= 105、无重复），跨日比较显式标 warning 并默认不计算权重重合（E14 / E16）。
 """
 
 import json
+import math
 import re
 import time
 import urllib.parse
@@ -57,7 +60,8 @@ def _safe_float(val: Any) -> float | None:
     if val in (None, "", "-", "--"):
         return None
     try:
-        return float(str(val).replace(",", "").strip())
+        v = float(str(val).replace(",", "").strip())
+        return v if math.isfinite(v) else None
     except Exception:
         return None
 
@@ -73,96 +77,149 @@ def _norm_date(raw: Any) -> str:
     return ""
 
 
-def fetch_etf_shares_sh(db: Database, trade_date: str | None = None, *, limit: int = 300) -> dict[str, Any]:
-    """查询上交所公开 ETF 每日份额规模（单位：万份）。"""
+def _strip_html(val: Any) -> str:
+    return re.sub(r"<[^>]+>", "", str(val or "")).strip()
+
+
+def fetch_etf_shares_sh(
+    db: Database,
+    trade_date: str | None = None,
+    *,
+    page_size: int = 300,
+    max_pages: int = 20,
+) -> dict[str, Any]:
+    """分页查询上交所公开 ETF 每日份额规模（单位：万份；严格校验请求日期与实得日期一致性）。"""
     req_d = _norm_date(trade_date) if trade_date else ""
-    ck = f"etf_shares:sh:v1:{req_d or 'latest'}"
+    ck = f"etf_shares:sh:v2:{req_d or 'latest'}"
     cached = db.get_kline_cache(ck)
     if cached and (time.time() - cached[1] < 1800):
-        return cached[0]
+        c_res = cached[0]
+        if isinstance(c_res, dict) and c_res.get("ok") and (not req_d or c_res.get("trade_date") == req_d):
+            return c_res
 
-    params = {
-        "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
-        "isPagination": "true",
-        "pageHelp.pageSize": str(max(20, min(500, int(limit)))),
-        "pageHelp.pageNo": "1",
-        "pageHelp.beginPage": "1",
-        "pageHelp.cacheSize": "1",
-        "pageHelp.endPage": "1",
-    }
-    if req_d:
-        params["STAT_DATE"] = req_d
-    url = "https://query.sse.com.cn/commonQuery.do?" + urllib.parse.urlencode(params)
+    ps = max(50, min(500, int(page_size)))
+    items_by_code: dict[str, dict[str, Any]] = {}
+    actual_dates: set[str] = set()
+    page_count = 1
+    declared_total = 0
+    pages_fetched = 0
     try:
-        text = _http_get_text(url, _SSE_HEADERS, timeout=8)
-        payload = json.loads(text)
-        rows = payload.get("result") if isinstance(payload, dict) else None
-        if not isinstance(rows, list):
-            return {
-                "ok": False,
-                "exchange": "SH",
-                "trade_date": req_d,
-                "unit": "万份",
-                "data_kind": "confirmed_official",
-                "items": [],
-                "error": "上交所 ETF 份额接口响应缺少 result 列表",
-                "source": "sse",
+        page = 1
+        while page <= page_count:
+            if page > max_pages:
+                break
+            params = {
+                "sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L",
+                "isPagination": "true",
+                "pageHelp.pageSize": str(ps),
+                "pageHelp.pageNo": str(page),
+                "pageHelp.beginPage": str(page),
+                "pageHelp.cacheSize": "1",
+                "pageHelp.endPage": str(page),
             }
-        items: list[dict[str, Any]] = []
-        actual_date = req_d
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            code = normalize_code(str(r.get("SEC_CODE") or ""))
-            if not code:
-                continue
-            sd = _norm_date(r.get("STAT_DATE"))
-            if sd and not actual_date:
-                actual_date = sd
-            shares = _safe_float(r.get("TOT_VOL"))
-            if shares is None:
-                continue
-            items.append(
-                {
+            if req_d:
+                params["STAT_DATE"] = req_d
+            url = "https://query.sse.com.cn/commonQuery.do?" + urllib.parse.urlencode(params)
+            payload = json.loads(_http_get_text(url, _SSE_HEADERS, timeout=8))
+            rows = payload.get("result") if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                return {
+                    "ok": False,
+                    "exchange": "SH",
+                    "requested_date": req_d,
+                    "trade_date": "",
+                    "unit": "万份",
+                    "data_kind": "confirmed_official",
+                    "items": [],
+                    "error": f"上交所 ETF 份额第 {page} 页响应缺少 result 列表",
+                    "source": "sse",
+                }
+            ph = payload.get("pageHelp") if isinstance(payload.get("pageHelp"), dict) else {}
+            if page == 1:
+                declared_total = int(ph.get("total") or len(rows))
+                page_count = max(1, int(ph.get("pageCount") or math.ceil(max(1, declared_total) / float(ps))))
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                code = normalize_code(str(r.get("SEC_CODE") or ""))
+                if not code:
+                    continue
+                sd = _norm_date(r.get("STAT_DATE"))
+                if sd:
+                    actual_dates.add(sd)
+                    # E12：请求指定日期但返回了不同日期记录，立即拒绝且不缓存
+                    if req_d and sd != req_d:
+                        return {
+                            "ok": False,
+                            "exchange": "SH",
+                            "requested_date": req_d,
+                            "trade_date": sd,
+                            "unit": "万份",
+                            "data_kind": "confirmed_official",
+                            "items": [],
+                            "error": f"上交所返回日期（{sd}）与请求日期（{req_d}）不一致，已拒绝返回及缓存",
+                            "source": "sse",
+                        }
+                shares = _safe_float(r.get("TOT_VOL"))
+                if shares is None:
+                    continue
+                items_by_code[code] = {
                     "code": code,
                     "name": str(r.get("SEC_NAME") or code).strip(),
                     "shares_wan": round(shares, 2),
-                    "trade_date": sd or actual_date,
+                    "trade_date": sd,
                     "exchange": "SH",
                     "data_kind": "confirmed_official",
                 }
-            )
-        if not items:
+            pages_fetched = page
+            if not rows:
+                break
+            page += 1
+
+        if not items_by_code:
             return {
                 "ok": False,
                 "exchange": "SH",
-                "trade_date": req_d,
+                "requested_date": req_d,
+                "trade_date": "",
                 "unit": "万份",
                 "data_kind": "confirmed_official",
                 "items": [],
                 "error": "上交所未返回指定日期的 ETF 份额数据",
                 "source": "sse",
             }
-        items.sort(key=lambda x: -float(x["shares_wan"]))
+        actual_date = sorted(actual_dates)[-1] if actual_dates else req_d
+        complete = (pages_fetched >= page_count) and (len(items_by_code) >= declared_total if declared_total > 0 else True)
+        items = sorted(items_by_code.values(), key=lambda x: -float(x["shares_wan"]))
         res = {
             "ok": True,
             "exchange": "SH",
             "trade_date": actual_date,
+            "mixed_dates": len(actual_dates) > 1,
             "unit": "万份",
             "data_kind": "confirmed_official",
+            "declared_total": declared_total,
             "count": len(items),
+            "pages_fetched": pages_fetched,
+            "pages_expected": page_count,
+            "complete": complete,
             "items": items,
             "error": "",
             "source": "sse",
-            "note": "仅反映上交所公开 ETF 份额规模（单位：万份），份额增减不等同于资金净流入/净申购。",
+            "note": (
+                "仅反映上交所公开 ETF 份额规模（单位：万份），份额增减不等同于资金净流入/净申购。"
+                + ("" if complete else f"（提示：当前仅加载 {len(items)}/{declared_total} 条，未拉全）")
+            ),
         }
-        db.set_kline_cache(ck, res)
+        if complete and not res["mixed_dates"]:
+            db.set_kline_cache(ck, res)
         return res
     except Exception as exc:
         return {
             "ok": False,
             "exchange": "SH",
-            "trade_date": req_d,
+            "requested_date": req_d,
+            "trade_date": "",
             "unit": "万份",
             "data_kind": "confirmed_official",
             "items": [],
@@ -171,10 +228,15 @@ def fetch_etf_shares_sh(db: Database, trade_date: str | None = None, *, limit: i
         }
 
 
-def fetch_etf_shares_sz(db: Database, trade_date: str | None = None) -> dict[str, Any]:
-    """查询深交所公开 ETF 份额快照（单位：万份；若指定历史日期与快照不符则明确拒绝）。"""
+def fetch_etf_shares_sz(
+    db: Database,
+    trade_date: str | None = None,
+    *,
+    max_pages: int = 12,
+) -> dict[str, Any]:
+    """查询深交所公开 ETF 份额快照（单位：万份；修复中文名称解析并支持分页与严格日期校验）。"""
     req_d = _norm_date(trade_date) if trade_date else ""
-    ck = "etf_shares:sz:v1:latest"
+    ck = "etf_shares:sz:v2:latest"
     cached = db.get_kline_cache(ck)
     if cached and (time.time() - cached[1] < 1800):
         res_cached = dict(cached[0])
@@ -192,43 +254,73 @@ def fetch_etf_shares_sz(db: Database, trade_date: str | None = None) -> dict[str
             }
         return res_cached
 
-    url = "https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1&PAGENO=1&PAGESIZE=300"
+    # 使用深交所基金列表（CATALOGID=1105&selectJjlb=ETF，每页 20 条，含完整中文名与规模）
+    items_by_code: dict[str, dict[str, Any]] = {}
+    snap_date = ""
+    declared_total = 0
+    page_count = 1
+    pages_fetched = 0
     try:
-        text = _http_get_text(url, _SZSE_HEADERS, timeout=8)
-        payload = json.loads(text)
-        block = payload[0] if (isinstance(payload, list) and payload and isinstance(payload[0], dict)) else None
-        if not block or not isinstance(block.get("data"), list):
-            return {
-                "ok": False,
-                "exchange": "SZ",
-                "requested_date": req_d,
-                "trade_date": "",
-                "unit": "万份",
-                "data_kind": "latest_snapshot",
-                "items": [],
-                "error": "深交所基金规模接口响应结构异常",
-                "source": "szse",
-            }
-        meta = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
-        subname = str(meta.get("subname") or meta.get("title") or "")
-        snap_date = _norm_date(subname) or _norm_date(meta.get("date") or "")
-
-        items: list[dict[str, Any]] = []
-        for r in block["data"]:
-            if not isinstance(r, dict):
-                continue
-            raw_code = str(r.get("sys_key") or r.get("jjdm") or r.get("zqdm") or "")
-            m_code = re.search(r"(\d{6})", raw_code)
-            if not m_code:
-                continue
-            code = m_code.group(1)
-            raw_name = re.sub(r"<[^>]+>", "", str(r.get("jjjc") or r.get("zqjc") or code)).strip()
-            shares = _safe_float(r.get("dqgm") or r.get("jjgm") or r.get("fe"))
-            if shares is None:
-                continue
-            # 深交所公开报表 1945 的 dqgm 为份/万份；若无明确单位标记按原值保留并在备注标注口径
-            items.append(
-                {
+        page = 1
+        while page <= page_count and page <= max_pages:
+            url = (
+                "https://www.szse.cn/api/report/ShowReport/data"
+                f"?SHOWTYPE=JSON&CATALOGID=1105&TABKEY=tab1&selectJjlb=ETF&PAGENO={page}"
+            )
+            payload = json.loads(_http_get_text(url, _SZSE_HEADERS, timeout=8))
+            block = payload[0] if (isinstance(payload, list) and payload and isinstance(payload[0], dict)) else None
+            if not block or not isinstance(block.get("data"), list):
+                # 回退 1945 报表第一页
+                if page == 1:
+                    url_fb = "https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=1945&TABKEY=tab1&PAGENO=1"
+                    payload = json.loads(_http_get_text(url_fb, _SZSE_HEADERS, timeout=8))
+                    block = payload[0] if (isinstance(payload, list) and payload and isinstance(payload[0], dict)) else None
+                if not block or not isinstance(block.get("data"), list):
+                    return {
+                        "ok": False,
+                        "exchange": "SZ",
+                        "requested_date": req_d,
+                        "trade_date": "",
+                        "unit": "万份",
+                        "data_kind": "latest_snapshot",
+                        "items": [],
+                        "error": "深交所基金规模接口响应结构异常",
+                        "source": "szse",
+                    }
+            meta = block.get("metadata") if isinstance(block.get("metadata"), dict) else {}
+            if page == 1:
+                subname = str(meta.get("subname") or meta.get("title") or "")
+                snap_date = _norm_date(subname) or _norm_date(meta.get("date") or "")
+                if req_d and snap_date and snap_date != req_d:
+                    return {
+                        "ok": False,
+                        "exchange": "SZ",
+                        "requested_date": req_d,
+                        "trade_date": snap_date,
+                        "unit": "万份",
+                        "data_kind": "latest_snapshot",
+                        "items": [],
+                        "error": f"深交所仅提供最新快照（{snap_date}），不能用它冒充历史日期 {req_d}",
+                        "source": "szse",
+                    }
+                declared_total = int(meta.get("recordcount") or len(block["data"]))
+                page_count = max(1, int(meta.get("pagecount") or 1))
+            rows = block["data"]
+            if not rows:
+                break
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                raw_code = str(r.get("sys_key") or r.get("jjdm") or r.get("zqdm") or "")
+                m_code = re.search(r"(\d{6})", raw_code)
+                if not m_code:
+                    continue
+                code = m_code.group(1)
+                raw_name = _strip_html(r.get("jjjcurl") or r.get("jjjc") or r.get("zqjc") or "")
+                shares = _safe_float(r.get("dqgm") or r.get("jjgm") or r.get("fe"))
+                if shares is None:
+                    continue
+                items_by_code[code] = {
                     "code": code,
                     "name": raw_name or code,
                     "shares_wan": round(shares, 2),
@@ -236,8 +328,10 @@ def fetch_etf_shares_sz(db: Database, trade_date: str | None = None) -> dict[str
                     "exchange": "SZ",
                     "data_kind": "latest_snapshot",
                 }
-            )
-        if not items:
+            pages_fetched = page
+            page += 1
+
+        if not items_by_code:
             return {
                 "ok": False,
                 "exchange": "SZ",
@@ -249,32 +343,29 @@ def fetch_etf_shares_sz(db: Database, trade_date: str | None = None) -> dict[str
                 "error": "深交所基金规模列表为空",
                 "source": "szse",
             }
-        items.sort(key=lambda x: -float(x["shares_wan"]))
+        complete = (pages_fetched >= page_count) and (len(items_by_code) >= declared_total if declared_total > 0 else True)
+        items = sorted(items_by_code.values(), key=lambda x: -float(x["shares_wan"]))
         res = {
             "ok": True,
             "exchange": "SZ",
             "trade_date": snap_date,
             "unit": "万份",
             "data_kind": "latest_snapshot",
+            "declared_total": declared_total,
             "count": len(items),
+            "pages_fetched": pages_fetched,
+            "pages_expected": page_count,
+            "complete": complete,
             "items": items,
             "error": "",
             "source": "szse",
-            "note": "深交所公开报表仅提供最新快照，份额增减不等同于资金净流入/净申购。",
+            "note": (
+                "深交所公开报表仅提供最新快照，份额增减不等同于资金净流入/净申购。"
+                + ("" if complete else f"（提示：受分页预算限制，当前仅搜索已加载 {len(items)}/{declared_total} 条）")
+            ),
         }
-        db.set_kline_cache(ck, res)
-        if req_d and snap_date and snap_date != req_d:
-            return {
-                "ok": False,
-                "exchange": "SZ",
-                "requested_date": req_d,
-                "trade_date": snap_date,
-                "unit": "万份",
-                "data_kind": "latest_snapshot",
-                "items": [],
-                "error": f"深交所仅提供最新快照（{snap_date}），不能用它冒充历史日期 {req_d}",
-                "source": "szse",
-            }
+        if complete:
+            db.set_kline_cache(ck, res)
         return res
     except Exception as exc:
         return {
@@ -296,11 +387,13 @@ def fetch_etf_shares_overview(db: Database, trade_date: str | None = None, query
     sz = fetch_etf_shares_sz(db, trade_date=trade_date)
     q = str(query or "").strip().upper()
     if q:
-        sh = {**sh, "items": [x for x in (sh.get("items") or []) if q in x["code"] or q in x["name"].upper()][:60]}
-        sz = {**sz, "items": [x for x in (sz.get("items") or []) if q in x["code"] or q in x["name"].upper()][:60]}
+        sh_matched = [x for x in (sh.get("items") or []) if q in x["code"] or q in x["name"].upper()]
+        sz_matched = [x for x in (sz.get("items") or []) if q in x["code"] or q in x["name"].upper()]
+        sh = {**sh, "matched_count": len(sh_matched), "items": sh_matched[:60]}
+        sz = {**sz, "matched_count": len(sz_matched), "items": sz_matched[:60]}
     else:
-        sh = {**sh, "items": (sh.get("items") or [])[:40]}
-        sz = {**sz, "items": (sz.get("items") or [])[:40]}
+        sh = {**sh, "matched_count": len(sh.get("items") or []), "items": (sh.get("items") or [])[:40]}
+        sz = {**sz, "matched_count": len(sz.get("items") or []), "items": (sz.get("items") or [])[:40]}
     d_sh = str(sh.get("trade_date") or "")
     d_sz = str(sz.get("trade_date") or "")
     dates_aligned = bool(sh.get("ok") and sz.get("ok") and d_sh and d_sz and d_sh == d_sz)
@@ -332,19 +425,30 @@ def _is_cash_placeholder(code: str, name: str) -> bool:
 
 
 def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
-    """解析上交所/深交所标准 PCF XML 申赎清单，自动清洗现金占位行并保留现金替代标志。"""
+    """解析上交所（InstrumentID）与深交所（UnderlyingSecurityID）标准 PCF XML 申赎清单。"""
     root = ET.fromstring(xml_text.strip())
+    want_code = normalize_code(etf_code)
 
     def _strip_tag(tag: str) -> str:
         return tag.split("}", 1)[-1] if "}" in tag else tag
 
     meta: dict[str, str] = {}
     constituents: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
     cash_excluded = 0
 
     for elem in root.iter():
         t = _strip_tag(elem.tag)
-        if t in ("TradingDay", "PreTradingDay", "CreationRedemptionUnit", "FundID", "FundID1", "Symbol"):
+        if t in (
+            "TradingDay",
+            "PreTradingDay",
+            "CreationRedemptionUnit",
+            "FundID",
+            "FundID1",
+            "FundInstrumentID",
+            "SecurityID",
+            "Symbol",
+        ):
             txt = (elem.text or "").strip()
             if txt and t not in meta:
                 meta[t] = txt
@@ -352,14 +456,27 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
             fields: dict[str, str] = {}
             for ch in elem:
                 fields[_strip_tag(ch.tag)] = (ch.text or "").strip()
-            sec_id = normalize_code(fields.get("UnderlyingSecurityID") or "")
-            sec_nm = fields.get("UnderlyingSymbol") or sec_id
+            # 上交所 XML 中 UnderlyingSecurityID 为市场编号（如 102），真实 6 位股票代码在 InstrumentID；
+            # 深交所 XML 中真实 6 位代码在 UnderlyingSecurityID。
+            cand_inst = normalize_code(fields.get("InstrumentID") or "")
+            cand_under = normalize_code(fields.get("UnderlyingSecurityID") or "")
+            if re.fullmatch(r"\d{6}", cand_inst):
+                sec_id = cand_inst
+            elif re.fullmatch(r"\d{6}", cand_under):
+                sec_id = cand_under
+            else:
+                sec_id = cand_inst or cand_under
+            sec_nm = (fields.get("UnderlyingSymbol") or fields.get("InstrumentName") or sec_id).strip()
             if _is_cash_placeholder(sec_id, sec_nm):
                 cash_excluded += 1
                 continue
-            qty = _safe_float(fields.get("ComponentShare")) or 0.0
-            sub_flag = str(fields.get("SubstituteFlag") or "")
-            est_amt = _safe_float(fields.get("CreationCashSubstitute") or fields.get("CashSubstitute"))
+            if sec_id in seen_codes:
+                continue
+            seen_codes.add(sec_id)
+            qty = _safe_float(fields.get("ComponentShare") or fields.get("Quantity")) or 0.0
+            sub_flag = str(fields.get("SubstituteFlag") or fields.get("SubstitutionFlag") or "")
+            create_cash = _safe_float(fields.get("CreationCashSubstitute") or fields.get("SubstitutionCashAmount"))
+            redeem_cash = _safe_float(fields.get("RedemptionCashSubstitute"))
             weight = _safe_float(fields.get("Weight") or fields.get("WeightPct"))
             constituents.append(
                 {
@@ -367,16 +484,20 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
                     "name": sec_nm,
                     "quantity": int(qty) if qty.is_integer() else round(qty, 2),
                     "substitute_flag": sub_flag,
-                    "est_cash_substitute": est_amt,
+                    "creation_cash_substitute": create_cash,
+                    "redemption_cash_substitute": redeem_cash,
                     "weight_pct": round(weight, 4) if weight is not None else None,
                 }
             )
 
+    file_fund_id = normalize_code(meta.get("FundInstrumentID") or meta.get("SecurityID") or meta.get("FundID") or meta.get("FundID1") or "")
+    if file_fund_id and file_fund_id != want_code:
+        raise ValueError(f"PCF 文件基金代码（{file_fund_id}）与请求代码（{want_code}）不匹配")
     if not constituents:
         raise ValueError("PCF XML 中未解析到有效股票成份（剔除现金占位行后为空）")
 
     return {
-        "code": normalize_code(etf_code),
+        "code": want_code,
         "trade_date": _norm_date(meta.get("TradingDay") or ""),
         "creation_unit": meta.get("CreationRedemptionUnit") or "",
         "constituent_count": len(constituents),
@@ -388,24 +509,28 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
 
 
 def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
-    """解析 JSON 形态 PCF 申赎清单（如东财/交易所包装接口）。"""
+    """解析 JSON 形态 PCF 申赎清单。"""
     rows = payload.get("constituents") or payload.get("components") or (
         ((payload.get("data") or {}).get("list")) if isinstance(payload.get("data"), dict) else None
     )
     if not isinstance(rows, list):
         raise ValueError("PCF JSON 缺少成份列表")
     constituents: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
     cash_excluded = 0
     for r in rows:
         if not isinstance(r, dict):
             continue
-        sec_id = normalize_code(str(r.get("code") or r.get("UnderlyingSecurityID") or r.get("SECURITY_CODE") or ""))
-        sec_nm = str(r.get("name") or r.get("UnderlyingSymbol") or r.get("SECURITY_NAME_ABBR") or sec_id).strip()
+        sec_id = normalize_code(str(r.get("code") or r.get("UnderlyingSecurityID") or r.get("InstrumentID") or r.get("SECURITY_CODE") or ""))
+        sec_nm = str(r.get("name") or r.get("UnderlyingSymbol") or r.get("InstrumentName") or r.get("SECURITY_NAME_ABBR") or sec_id).strip()
         if _is_cash_placeholder(sec_id, sec_nm):
             cash_excluded += 1
             continue
-        qty = _safe_float(r.get("quantity") if "quantity" in r else r.get("ComponentShare")) or 0.0
-        sub_flag = str(r.get("substitute_flag") if "substitute_flag" in r else (r.get("SubstituteFlag") or ""))
+        if sec_id in seen_codes:
+            continue
+        seen_codes.add(sec_id)
+        qty = _safe_float(r.get("quantity") if "quantity" in r else (r.get("ComponentShare") or r.get("Quantity"))) or 0.0
+        sub_flag = str(r.get("substitute_flag") if "substitute_flag" in r else (r.get("SubstituteFlag") or r.get("SubstitutionFlag") or ""))
         weight = _safe_float(r.get("weight_pct") if "weight_pct" in r else r.get("Weight"))
         constituents.append(
             {
@@ -431,48 +556,65 @@ def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
 
 
 def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> dict[str, Any]:
-    """获取单只 ETF 的最新公开申赎清单（PCF 篮子），失败直接明确报错。"""
+    """获取单只 ETF 的最新公开申赎清单（PCF 篮子），使用真实交易所路径并严格校验实得日期（E13）。"""
     c = normalize_code(code)
     if not c or len(c) != 6:
         return {"ok": False, "code": c, "error": "请输入有效的 6 位 ETF 代码"}
-    d_str = _norm_date(trade_date) if trade_date else datetime.now().strftime("%Y-%m-%d")
+    req_d = _norm_date(trade_date) if trade_date else ""
+    d_str = req_d or datetime.now().strftime("%Y-%m-%d")
     d_compact = d_str.replace("-", "")
-    ck = f"etf_pcf:v1:{c}:{d_compact}"
-    cached = db.get_kline_cache(ck)
-    if cached and (time.time() - cached[1] < 6 * 3600):
-        return cached[0]
+    if req_d:
+        ck_check = f"etf_pcf:v2:{c}:{req_d}"
+        cached = db.get_kline_cache(ck_check)
+        if cached and (time.time() - cached[1] < 6 * 3600):
+            c_res = cached[0]
+            if isinstance(c_res, dict) and c_res.get("ok") and c_res.get("trade_date") == req_d:
+                return c_res
 
     errors: list[str] = []
     if c.startswith(("15", "16")):
-        # 深交所公开 PCF XML 下载地址
+        # 深交所官方公开 PCF XML 下载路径（ETFDown/pcf_{code}_{YYYYMMDD}.xml）
         urls = [
-            f"https://reportdocs.static.szse.cn/files/text/etf/ETF{c}{d_compact}.xml",
-            f"https://reportdocs.static.szse.cn/files/text/etf/ETF{c}.xml",
+            f"https://reportdocs.static.szse.cn/files/text/ETFDown/pcf_{c}_{d_compact}.xml",
         ]
         headers = _SZSE_HEADERS
+        src_name = "szse_pcf"
     else:
-        # 上交所公开 PCF XML 路径
+        # 上交所官方公开 PCF XML 下载路径（downloadETF2Bulletin.do）
         urls = [
-            f"https://query.sse.com.cn/etfInfo/downloadPcfFile.do?fundId={c}",
-            f"https://www.sse.com.cn/disclosure/fund/etflist/pcf/pcf_{c}_{d_compact}.xml",
+            f"https://query.sse.com.cn/etfDownload/downloadETF2Bulletin.do?fundCode={c}",
         ]
         headers = _SSE_HEADERS
+        src_name = "sse_pcf"
 
     for url in urls:
         try:
-            text = _http_get_text(url, headers, timeout=8).strip()
+            text = _http_get_text(url, headers, timeout=10).strip()
             if text.startswith("<"):
                 parsed = parse_pcf_xml(text, c)
-                res = {"ok": True, "source": "szse_pcf" if c.startswith(("15", "16")) else "sse_pcf", **parsed}
-                db.set_kline_cache(ck, res)
-                return res
-            if text.startswith("{"):
-                obj = json.loads(text)
-                parsed = parse_pcf_json(obj, c)
-                res = {"ok": True, "source": "szse_pcf" if c.startswith(("15", "16")) else "sse_pcf", **parsed}
-                db.set_kline_cache(ck, res)
-                return res
-            errors.append(f"{url}: 非 XML/JSON 内容")
+            elif text.startswith("{"):
+                parsed = parse_pcf_json(json.loads(text), c)
+            else:
+                errors.append(f"{url}: 非 XML/JSON 内容")
+                continue
+
+            got_date = str(parsed.get("trade_date") or "")
+            # E13：请求了指定历史日期但收到其他日期文件，严格拒答且不写入请求日缓存
+            if req_d and got_date != req_d:
+                return {
+                    "ok": False,
+                    "code": c,
+                    "requested_date": req_d,
+                    "trade_date": got_date,
+                    "data_kind": "pcf_creation_redemption_basket",
+                    "error": f"PCF 文件日期（{got_date or '未知'}）与请求日期（{req_d}）不一致，已拒绝返回及缓存",
+                    "disclaimer": "此接口仅查询申购赎回清单（PCF 篮子），不会用其他日期文件冒充历史清单。",
+                }
+
+            res = {"ok": True, "source": src_name, **parsed}
+            cache_date = got_date or d_str
+            db.set_kline_cache(f"etf_pcf:v2:{c}:{cache_date}", res)
+            return res
         except Exception as exc:
             errors.append(f"{url}: {exc}")
 
@@ -480,13 +622,44 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
         "ok": False,
         "code": c,
         "data_kind": "pcf_creation_redemption_basket",
-        "error": f"未能获取到 {c} 的公开 PCF 申赎清单（交易所可能仅开放当日或需盘前更新）：{' | '.join(errors[:2])}",
+        "error": f"未能获取到 {c} 的公开 PCF 申赎清单（{' | '.join(errors[:2])}）",
         "disclaimer": "此接口仅查询申购赎回清单（PCF 篮子），不会用旧数据或持仓季报冒充。",
     }
 
 
-def calc_etf_basket_overlap(pcf_a: dict[str, Any], pcf_b: dict[str, Any]) -> dict[str, Any]:
-    """计算两只股票 ETF 申赎篮子的成份股重合度与权重重合度。"""
+def _validate_basket_weights(items: list[dict[str, Any]]) -> tuple[bool, str]:
+    """校验单篮子权重是否合法：完整存在、非负有限、单项 <= 100、无重复代码、总和 <= 105%。"""
+    if not items:
+        return False, "篮子为空"
+    seen: set[str] = set()
+    total_w = 0.0
+    for x in items:
+        c = normalize_code(str(x.get("code") or ""))
+        if not c or c in seen:
+            return False, "存在缺失或重复成份代码"
+        seen.add(c)
+        w = x.get("weight_pct")
+        if w is None:
+            return False, "交易所 PCF 篮子未提供完整成份权重，仅统计成份股数量重合度"
+        try:
+            wf = float(w)
+        except Exception:
+            return False, "存在非法权重值"
+        if not math.isfinite(wf) or wf < 0 or wf > 100.0:
+            return False, f"成份 {c} 权重超出合法范围（{wf}%）"
+        total_w += wf
+    if total_w > 105.0:
+        return False, f"篮子权重总和异常超限（{total_w:.2f}% > 105%），已拒算权重重合度"
+    return True, ""
+
+
+def calc_etf_basket_overlap(
+    pcf_a: dict[str, Any],
+    pcf_b: dict[str, Any],
+    *,
+    allow_cross_day_weights: bool = False,
+) -> dict[str, Any]:
+    """计算两只股票 ETF 申赎篮子的成份股重合度与权重重合度（含 E14 权重合法性与 E16 跨日校验）。"""
     list_a = pcf_a.get("constituents") or []
     list_b = pcf_b.get("constituents") or []
     map_a = {normalize_code(str(x["code"])): x for x in list_a if normalize_code(str(x.get("code") or ""))}
@@ -501,16 +674,25 @@ def calc_etf_basket_overlap(pcf_a: dict[str, Any], pcf_b: dict[str, Any]) -> dic
     jaccard_pct = round(len(shared) / len(union) * 100.0, 2) if union else 0.0
     overlap_min_pct = round(len(shared) / min_sz * 100.0, 2) if min_sz > 0 else 0.0
 
-    # 权重重合仅在两只篮子都具备完整正权重时计算
-    has_weights_a = bool(map_a) and all(map_a[c].get("weight_pct") is not None for c in codes_a)
-    has_weights_b = bool(map_b) and all(map_b[c].get("weight_pct") is not None for c in codes_b)
+    date_a = str(pcf_a.get("trade_date") or "")
+    date_b = str(pcf_b.get("trade_date") or "")
+    dates_aligned = bool(date_a and date_b and date_a == date_b)
+    warning = ""
+    if not dates_aligned:
+        warning = f"跨日比较警告：A 篮子日期为 {date_a or '未知'}，B 篮子日期为 {date_b or '未知'}，请勿直接视作同日口径。"
+
     weight_overlap_pct: float | None = None
     weight_note = ""
-    if has_weights_a and has_weights_b:
-        w_ov = sum(min(float(map_a[c]["weight_pct"]), float(map_b[c]["weight_pct"])) for c in shared)
-        weight_overlap_pct = round(w_ov, 2)
+    if not dates_aligned and not allow_cross_day_weights:
+        weight_note = "两篮子日期不一致，已默认关闭跨日权重重合度计算"
     else:
-        weight_note = "交易所 PCF 篮子未提供完整成份权重，仅统计成份股数量重合度"
+        ok_wa, msg_wa = _validate_basket_weights(list_a)
+        ok_wb, msg_wb = _validate_basket_weights(list_b)
+        if ok_wa and ok_wb:
+            w_ov = sum(min(float(map_a[c]["weight_pct"]), float(map_b[c]["weight_pct"])) for c in shared)
+            weight_overlap_pct = round(w_ov, 2)
+        else:
+            weight_note = msg_wa if not ok_wa else msg_wb
 
     shared_rows: list[dict[str, Any]] = []
     for c in shared:
@@ -542,8 +724,10 @@ def calc_etf_basket_overlap(pcf_a: dict[str, Any], pcf_b: dict[str, Any]) -> dic
         "ok": True,
         "code_a": str(pcf_a.get("code") or ""),
         "code_b": str(pcf_b.get("code") or ""),
-        "date_a": str(pcf_a.get("trade_date") or ""),
-        "date_b": str(pcf_b.get("trade_date") or ""),
+        "date_a": date_a,
+        "date_b": date_b,
+        "dates_aligned": dates_aligned,
+        "warning": warning,
         "count_a": len(codes_a),
         "count_b": len(codes_b),
         "shared_count": len(shared),

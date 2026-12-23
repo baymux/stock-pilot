@@ -162,10 +162,12 @@ class AutoTradeEngine:
             if o["code"] == code
         ]
         target_qty = int(qty)
+        pos_id = ""
         if broker_mode == "paper":
             pos = self.ctx.db.get_position(code)
             if pos:
                 target_qty = max(target_qty, int(pos.get("qty") or 0))
+                pos_id = str(pos.get("position_id") or "")
         prec = 3 if is_etf else 2
         sl_existing = [o for o in existing if o["order_type"] == "STOP_LOSS"]
         if sl_existing:
@@ -174,7 +176,12 @@ class AutoTradeEngine:
                 first_sl = sl_existing[0]
                 self.ctx.db.update_condition_order(
                     first_sl["id"],
-                    {"qty": int(first_sl.get("qty") or 0) + (target_qty - cur_sum), "note": "增仓后自动同步扩容硬止损数量"},
+                    {
+                        "qty": int(first_sl.get("qty") or 0) + (target_qty - cur_sum),
+                        "remaining_qty": int(first_sl.get("remaining_qty") or first_sl.get("qty") or 0) + (target_qty - cur_sum),
+                        "position_id": pos_id or str(first_sl.get("position_id") or ""),
+                        "note": "增仓后自动同步扩容硬止损数量",
+                    },
                 )
         else:
             default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
@@ -188,11 +195,13 @@ class AutoTradeEngine:
                     "side": "SELL",
                     "trigger_price": sl,
                     "qty": target_qty,
+                    "remaining_qty": target_qty,
                     "stop_loss": sl,
                     "note": "确认成交后自动挂载的硬止损单",
                     "source": "auto_attach",
                     "broker_mode": broker_mode,
                     "session_id": session_id,
+                    "position_id": pos_id,
                 }
             )
         tp_existing = [o for o in existing if o["order_type"] == "TRAIL_PROFIT"]
@@ -202,10 +211,16 @@ class AutoTradeEngine:
                 first_tp = tp_existing[0]
                 self.ctx.db.update_condition_order(
                     first_tp["id"],
-                    {"qty": int(first_tp.get("qty") or 0) + (target_qty - cur_tp_sum), "note": "增仓后自动同步扩容回落止盈数量"},
+                    {
+                        "qty": int(first_tp.get("qty") or 0) + (target_qty - cur_tp_sum),
+                        "remaining_qty": int(first_tp.get("remaining_qty") or first_tp.get("qty") or 0) + (target_qty - cur_tp_sum),
+                        "position_id": pos_id or str(first_tp.get("position_id") or ""),
+                        "note": "增仓后自动同步扩容回落止盈数量",
+                    },
                 )
         else:
             trail_pct = max(0.8, round(float(cfg.get("min_take_profit_pct", 1.0)) * 0.8, 2))
+            now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.ctx.db.add_condition_order(
                 {
                     "code": code,
@@ -216,11 +231,15 @@ class AutoTradeEngine:
                     "trigger_price": round(entry_price * (1.0 + max(0.012, float(cfg.get("min_take_profit_pct", 1.0)) / 100.0)), prec),
                     "trail_pct": trail_pct,
                     "peak_price": entry_price,
+                    "peak_at": now_s,
+                    "activated": 0,
                     "qty": target_qty,
+                    "remaining_qty": target_qty,
                     "note": f"达标盈利后从高点回落 {trail_pct}% 自动落袋",
                     "source": "auto_attach",
                     "broker_mode": broker_mode,
                     "session_id": session_id,
+                    "position_id": pos_id,
                 }
             )
 
@@ -257,6 +276,35 @@ class AutoTradeEngine:
 
         for co in active_orders:
             code = normalize_code(co["code"])
+            otype = str(co["order_type"]).upper()
+            side = str(co.get("side") or "SELL").upper()
+            co_pos_id = str(co.get("position_id") or "")
+
+            # E20 防线：模拟盘卖出保护单在触发评估前先校验对应持仓代次是否仍存在
+            if side == "SELL" and mode == "paper":
+                cur_pos_pre = self.ctx.db.get_position(code)
+                if not cur_pos_pre:
+                    self.ctx.db.update_condition_order(
+                        co["id"],
+                        {"status": "cancelled", "result_msg": "持仓已清空，卖出保护单自动撤销"},
+                    )
+                    continue
+                if co_pos_id and str(cur_pos_pre.get("position_id") or "") != co_pos_id:
+                    self.ctx.db.update_condition_order(
+                        co["id"],
+                        {"status": "cancelled", "result_msg": "原持仓已清仓重建，旧代次保护单自动撤销"},
+                    )
+                    continue
+
+            # M01 兜底防线：缺少峰值实测时间证据的活动回落止盈单暂停自动执行，标记待复核
+            if otype == "TRAIL_PROFIT" and not bool(co.get("activated")) and not str(co.get("peak_at") or "") and float(co.get("peak_price") or 0.0) > 0:
+                self.ctx.db.update_condition_order(
+                    co["id"],
+                    {"status": "needs_review", "result_msg": "缺少峰值实测时间证据，已暂停自动执行并标记待复核"},
+                )
+                actions.append({"code": code, "name": co.get("name") or code, "event": "SKIP", "detail": "回落单缺少峰值实测时间，已置待复核"})
+                continue
+
             try:
                 ana = analyze_fn(code)
             except Exception as exc:
@@ -278,12 +326,16 @@ class AutoTradeEngine:
             price = float(ana["decision"]["last_price"])
             price_map[code] = price
             is_etf = bool(co.get("is_etf") or ana.get("is_etf"))
-            otype = str(co["order_type"]).upper()
             trigger_p = float(co.get("trigger_price") or 0.0)
             old_peak = float(co.get("peak_price") or 0.0)
             peak_p = max(old_peak, price)
             trail_pct = float(co.get("trail_pct") or 0.0)
-            qty = max(100, (int(co.get("qty") or 100) // 100) * 100)
+            target_qty = max(100, (int(co.get("qty") or 100) // 100) * 100)
+            prev_filled = int(co.get("filled_qty") or 0)
+            rem_to_cover = int(co.get("remaining_qty") or 0)
+            if rem_to_cover <= 0:
+                rem_to_cover = max(0, target_qty - prev_filled)
+            qty = max(100, rem_to_cover) if rem_to_cover > 0 else target_qty
             activated = bool(co.get("activated"))
             activated_at = str(co.get("activated_at") or "")
             peak_at = str(co.get("peak_at") or "")
@@ -301,7 +353,6 @@ class AutoTradeEngine:
 
             triggered = False
             reason = ""
-            side = str(co.get("side") or "SELL").upper()
             strategy_action = "SELL" if side == "SELL" else "BUY"
 
             if otype == "BUY_LIMIT":
@@ -341,7 +392,9 @@ class AutoTradeEngine:
                 actions.append({"code": code, "name": co.get("name") or ana["name"], "event": "BLOCKED", "detail": cap_msg})
                 continue
 
-            # 若为卖出条件单，检查模拟盘是否处于 T+1 锁定
+            # 若为卖出条件单，检查模拟盘是否处于 T+1 锁定与持仓代次
+            send_qty = qty
+            sell_pos_id = co_pos_id
             if side == "SELL" and mode == "paper":
                 pos = self.ctx.db.get_position(code)
                 if not pos:
@@ -350,6 +403,13 @@ class AutoTradeEngine:
                         {"status": "cancelled", "result_msg": "持仓已清空，条件单自动撤销"},
                     )
                     continue
+                if co_pos_id and str(pos.get("position_id") or "") != co_pos_id:
+                    self.ctx.db.update_condition_order(
+                        co["id"],
+                        {"status": "cancelled", "result_msg": "原持仓已清仓重建，旧保护单自动撤销"},
+                    )
+                    continue
+                sell_pos_id = str(pos.get("position_id") or "")
                 avail = max(0, int(pos["qty"]) - int(pos["locked_qty"]))
                 if avail <= 0:
                     self.ctx.db.update_condition_order(
@@ -357,7 +417,7 @@ class AutoTradeEngine:
                         {"result_msg": "已触达条件价，但受 T+1 限制今日不可卖（明日解锁后自动执行）"},
                     )
                     continue
-                qty = min(qty, avail)
+                send_qty = min(qty, avail)
 
             # 原子认领复核：防止取价期间发生模拟重置 / 条件取消 / 双执行者竞争（D04 / D05）
             exec_sess = cur_session if mode == "paper" else 0
@@ -375,28 +435,45 @@ class AutoTradeEngine:
             nm = co.get("name") or ana["name"]
             acc_now = self.ctx.db.get_account()
             date_key = str(acc_now["sim_date"]) if mode == "paper" else today_str()
-            cond_intent_key = f"cond:{mode}:{exec_sess}:{co['id']}:{side}"
-            # 发送前先原子落盘 pending 意图（彻底防止双实例交错或发送后写盘失败导致重复提交：D03 / D24）
-            ok_resv, blocker = self.ctx.db.reserve_order_intent(
-                {
-                    "intent_key": cond_intent_key,
-                    "broker_mode": mode,
-                    "session_id": exec_sess,
-                    "code": code,
-                    "name": nm,
-                    "side": side,
-                    "strategy": otype,
-                    "signal_date": date_key,
-                    "qty": qty,
-                    "condition_order_id": co["id"],
-                    "result_msg": "条件单已原子认领并预留发送锁（pending），等待网关回报",
-                }
-            )
+            attempt_no = int(claimed.get("attempt_no") or co.get("attempt_no") or 0)
+            cond_intent_key = f"cond:{mode}:{exec_sess}:{co['id']}:{side}:a{attempt_no}"
+            # 发送前先原子落盘 pending 意图并复核全账户日上限（E02/E03/E04）
+            try:
+                ok_resv, blocker = self.ctx.db.reserve_order_intent(
+                    {
+                        "intent_key": cond_intent_key,
+                        "broker_mode": mode,
+                        "session_id": exec_sess,
+                        "code": code,
+                        "name": nm,
+                        "side": side,
+                        "strategy": otype,
+                        "signal_date": date_key,
+                        "qty": send_qty,
+                        "condition_order_id": co["id"],
+                        "result_msg": "条件单已原子认领并预留发送锁（pending），等待网关回报",
+                    },
+                    max_daily_buys=max_daily_buys,
+                )
+            except Exception as exc:
+                self.ctx.db.release_claimed_condition_order(co["id"], f"预留委托意图失败（确认未发送）：{exc}")
+                err_msg = f"预留委托意图写入失败，已释放条件单且未发送委托：{exc}"
+                self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=err_msg)
+                actions.append({"code": code, "name": nm, "event": "ERROR", "detail": err_msg})
+                continue
+
             if not ok_resv:
-                self.ctx.db.release_claimed_condition_order(co["id"], "存在在途/已提交意图，放弃重复触发")
-                dup_msg = f"存在未结/已提交委托意图（{(blocker or {}).get('status', 'pending')}），拒绝重复提交。"
-                self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=nm, mode=mode, detail=dup_msg)
-                actions.append({"code": code, "name": nm, "event": "SKIP", "detail": dup_msg})
+                b_stat = str((blocker or {}).get("status") or "pending")
+                if b_stat == "daily_cap_reached":
+                    cap_msg = f"已达每日自动新开仓上限（{blocker.get('today_buys')}/{blocker.get('max_daily_buys')} 笔），并发复核已拦截"
+                    self.ctx.db.release_claimed_condition_order(co["id"], cap_msg)
+                    self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=nm, mode=mode, detail=cap_msg)
+                    actions.append({"code": code, "name": nm, "event": "BLOCKED", "detail": cap_msg})
+                else:
+                    self.ctx.db.release_claimed_condition_order(co["id"], "存在在途/已提交意图，放弃重复触发")
+                    dup_msg = f"存在未结/已提交委托意图（{b_stat}），拒绝重复提交。"
+                    self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=nm, mode=mode, detail=dup_msg)
+                    actions.append({"code": code, "name": nm, "event": "SKIP", "detail": dup_msg})
                 continue
 
             order_kwargs: dict[str, Any] = dict(
@@ -404,7 +481,7 @@ class AutoTradeEngine:
                 name=nm,
                 is_etf=is_etf,
                 side=side,
-                qty=qty,
+                qty=send_qty,
                 price=price,
                 reason=reason,
                 signal_type=f"cond_{otype.lower()}",
@@ -415,8 +492,10 @@ class AutoTradeEngine:
             )
             if mode == "paper":
                 order_kwargs["expected_session_id"] = exec_sess
+                if side == "SELL" and sell_pos_id:
+                    order_kwargs["expected_position_id"] = sell_pos_id
             res = self._safe_place_order(broker, **order_kwargs)
-            outcome = _classify_order_outcome(res, mode, requested_qty=qty)
+            outcome = _classify_order_outcome(res, mode, requested_qty=send_qty)
             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             detail_obj = res.get("detail") if isinstance(res.get("detail"), dict) else {}
             ext_id = str(detail_obj.get("order_id") or res.get("order_id") or "")
@@ -425,23 +504,33 @@ class AutoTradeEngine:
                 try:
                     self.ctx.db.update_condition_order(co["id"], updates)
                 except Exception as exc:
-                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=f"后置更新条件单失败（pending意图仍保护防重）：{exc}")
+                    emsg = f"后置更新条件单失败（pending意图仍保护防重）：{exc}"
+                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=emsg)
+                    actions.append({"code": code, "name": nm, "event": "ERROR", "detail": emsg})
                 try:
                     self.ctx.db.upsert_order_intent(intent_item)
                 except Exception as exc:
-                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=f"后置更新意图失败（pending意图仍保护防重）：{exc}")
+                    emsg = f"后置更新意图失败（pending意图仍保护防重）：{exc}"
+                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=emsg)
+                    actions.append({"code": code, "name": nm, "event": "ERROR", "detail": emsg})
 
             if outcome == "filled":
-                filled_qty = int(res.get("filled_qty") or detail_obj.get("filled_qty") or qty)
+                filled_qty = int(res.get("filled_qty") or detail_obj.get("filled_qty") or send_qty)
+                cum_filled = prev_filled + filled_qty
+                uncovered_rem = max(0, target_qty - cum_filled) if side == "SELL" else 0
+                next_status = "active" if (side == "SELL" and uncovered_rem > 0) else "triggered"
                 msg = res.get("message") or reason
+                if side == "SELL" and uncovered_rem > 0:
+                    msg = f"{msg}（剩余 {uncovered_rem} 股仍待保护，如 T+1 锁仓解锁后继续执行）"
                 if side == "BUY":
                     daily_state["today_buys"] += 1
                 _persist_cond(
                     {
-                        "status": "triggered",
+                        "status": next_status,
                         "triggered_at": now_s,
-                        "filled_qty": filled_qty,
-                        "remaining_qty": 0,
+                        "filled_qty": cum_filled,
+                        "remaining_qty": uncovered_rem,
+                        "attempt_no": attempt_no + 1 if next_status == "active" else attempt_no,
                         "result_msg": msg,
                         "last_price": price,
                     },
@@ -454,7 +543,7 @@ class AutoTradeEngine:
                         "side": side,
                         "strategy": otype,
                         "signal_date": date_key,
-                        "qty": qty,
+                        "qty": send_qty,
                         "filled_qty": filled_qty,
                         "remaining_qty": 0,
                         "status": "filled",
@@ -608,7 +697,7 @@ class AutoTradeEngine:
             else:
                 err = res.get("error") or "风控拦截"
                 _persist_cond(
-                    {"status": "active", "result_msg": f"触发但未成交：{err}"},
+                    {"status": "active", "attempt_no": attempt_no + 1, "result_msg": f"触发但未成交：{err}"},
                     {
                         "intent_key": cond_intent_key,
                         "broker_mode": mode,
@@ -618,7 +707,7 @@ class AutoTradeEngine:
                         "side": side,
                         "strategy": otype,
                         "signal_date": date_key,
-                        "qty": qty,
+                        "qty": send_qty,
                         "filled_qty": 0,
                         "remaining_qty": 0,
                         "status": "rejected",
@@ -672,9 +761,10 @@ class AutoTradeEngine:
                 pm = dec.get("position_metrics")
                 if not pm:
                     continue
-                # 严格按周期条件更新峰值，绝不允许用旧快照复活已重置持仓（D09）
+                pos_pid = str(pos.get("position_id") or "")
+                # 严格按周期与持仓代次更新峰值，绝不允许用旧快照复活已重置/已换仓持仓（D09 / E21）
                 if price > float(pos.get("peak_price") or 0):
-                    self.ctx.db.update_position_peak_if_session(code, price, exec_sess)
+                    self.ctx.db.update_position_peak_if_session(code, price, exec_sess, expected_position_id=pos_pid or None)
                 if pm["avail_qty"] <= 0:
                     continue
                 if pm["hit_stop"] or (dec["action"] == "SELL" and pm["net_pnl"] > 0) or pm.get("hit_trail"):
@@ -698,6 +788,7 @@ class AutoTradeEngine:
                         source="autopilot",
                         price_map=price_map,
                         expected_session_id=exec_sess,
+                        expected_position_id=pos_pid or None,
                     )
                     outcome = _classify_order_outcome(res, mode)
                     ev = "SELL" if outcome == "filled" else outcome.upper()
@@ -707,7 +798,9 @@ class AutoTradeEngine:
                     if outcome == "filled":
                         self._notify("Stock Pilot 自动卖出", f"[{mode.upper()}] {msg}")
                 elif pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 1.0)) and pm.get("suggest_raise_be"):
-                    r = self.ctx.paper.raise_stop_loss_to_breakeven(code, price, expected_session_id=exec_sess)
+                    r = self.ctx.paper.raise_stop_loss_to_breakeven(
+                        code, price, expected_session_id=exec_sess, expected_position_id=pos_pid or None
+                    )
                     msg = r.get("message") or r.get("error") or "已抬升保本止损线"
                     self.ctx.db.add_autotrade_log(event="PROTECT", code=code, name=pos["name"], mode=mode, detail=msg)
                     actions.append({"code": code, "name": pos["name"], "event": "PROTECT", "detail": msg})
@@ -745,8 +838,9 @@ class AutoTradeEngine:
                 return actions
             for it in scr.get("items") or []:
                 c_it = normalize_code(str(it.get("code") or ""))
-                if is_stale_quote(it):
-                    smsg = f"选股结果行情已过期/为旧缓存，拒绝自动买入：{it.get('name', c_it)}"
+                exec_ok, exec_reason = is_executable_quote(it)
+                if not exec_ok:
+                    smsg = f"选股结果不可执行（{exec_reason or '行情过期/非当日'}），拒绝自动买入：{it.get('name', c_it)}"
                     self.ctx.db.add_autotrade_log(event="STALE", code=c_it, name=str(it.get("name") or c_it), mode=mode, detail=smsg)
                     actions.append({"code": c_it, "name": str(it.get("name") or c_it), "event": "STALE", "detail": smsg})
                     continue
@@ -850,7 +944,7 @@ class AutoTradeEngine:
 
             date_key = str(acc_now["sim_date"]) if mode == "paper" else today_str()
             strat_intent_key = f"strat:{mode}:{exec_sess}:{strategy}:{date_key}:{code}:BUY"
-            # 发送前先原子预留 pending 意图（彻底防止双实例交错或发送后写盘失败导致重复提交：D02 / D03 / D20 / D24）
+            # 发送前先原子预留 pending 意图并同事务复核全账户日上限（E02 / D02 / D03 / D20 / D24）
             ok_resv, blocker = self.ctx.db.reserve_order_intent(
                 {
                     "intent_key": strat_intent_key,
@@ -863,10 +957,17 @@ class AutoTradeEngine:
                     "signal_date": date_key,
                     "qty": qty,
                     "result_msg": "策略信号已预留发送锁（pending），等待网关回报",
-                }
+                },
+                max_daily_buys=max_daily_buys,
             )
             if not ok_resv:
-                skip_msg = f"同一策略信号已存在委托意图（{(blocker or {}).get('status', 'pending')}），拒绝重复提交。"
+                b_stat = str((blocker or {}).get("status") or "pending")
+                if b_stat == "daily_cap_reached":
+                    cap_msg = f"已达每日自动新开仓上限（{blocker.get('today_buys')}/{blocker.get('max_daily_buys')} 笔），并发复核已拦截"
+                    self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=cand["name"], mode=mode, detail=cap_msg)
+                    actions.append({"code": code, "name": cand["name"], "event": "BLOCKED", "detail": cap_msg})
+                    break
+                skip_msg = f"同一策略信号已存在委托意图（{b_stat}），拒绝重复提交。"
                 self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=cand["name"], mode=mode, detail=skip_msg)
                 actions.append({"code": code, "name": cand["name"], "event": "SKIP", "detail": skip_msg})
                 continue
@@ -897,7 +998,9 @@ class AutoTradeEngine:
                 try:
                     self.ctx.db.upsert_order_intent(intent_item)
                 except Exception as exc:
-                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=cand["name"], mode=mode, detail=f"后置更新策略意图失败（pending意图仍保护防重）：{exc}")
+                    emsg = f"后置更新策略意图失败（pending意图仍保护防重）：{exc}"
+                    self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=cand["name"], mode=mode, detail=emsg)
+                    actions.append({"code": code, "name": cand["name"], "event": "ERROR", "detail": emsg})
 
             if outcome == "filled":
                 filled_qty = int(res.get("filled_qty") or detail_obj.get("filled_qty") or qty)
@@ -1059,8 +1162,9 @@ class AutoTradeEngine:
         *,
         include_strategy: bool = True,
         analyze_fn: Callable[[str], dict[str, Any]] | None = None,
+        enforce_trading_hours: bool = False,
     ) -> dict[str, Any]:
-        """执行一轮自动托管（对账门禁 + 分页条件单检查 + 可选策略扫描 + run_id 持久化）。"""
+        """执行一轮自动托管（可选交易时段门禁 + 对账门禁 + 分页条件单检查 + 可选策略扫描 + run_id 持久化）。"""
         with self._lock:
             t0 = time.time()
             run_id = f"run_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -1069,6 +1173,26 @@ class AutoTradeEngine:
             mode, broker = self._active_broker(cfg)
             acc = self.ctx.db.get_account()
             cur_session = int(acc.get("session_id") or 1)
+
+            if enforce_trading_hours and not is_cn_trading_time():
+                msg = "当前非 A 股交易时段，已阻止执行委托（盘后仅允许预览或显式指定演练参数）。"
+                self.ctx.db.add_autotrade_log(event="SKIP", mode=mode, detail=msg)
+                self._last_run_at = started_at
+                self._last_run_summary = msg
+                self._last_actions = []
+                self.ctx.db.insert_autotrade_run(
+                    {
+                        "run_id": run_id,
+                        "started_at": started_at,
+                        "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "duration_ms": int((time.time() - t0) * 1000),
+                        "mode": mode,
+                        "session_id": cur_session,
+                        "status": "outside_trading_hours",
+                        "summary": msg,
+                    }
+                )
+                return {"ok": False, "run_id": run_id, "status_code": "outside_trading_hours", "ran_at": started_at, "mode": mode, "message": msg, "actions": []}
 
             if bool(cfg.get("emergency_stop")):
                 msg = "🛑 「一键急停」已开启，本轮自动托管已中止，不会产生任何委托。"

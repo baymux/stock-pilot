@@ -121,9 +121,10 @@ class TestV13ToV16(unittest.TestCase):
         # 验证 run_tick 持久化 run_id，且新建 Engine 实例（模拟重启）仍能看到 last_run
         eng1 = AutoTradeEngine(self.ctx)
         self.db.save_risk_config({"auto_max_daily_buys": 0, "duplicate_cooldown_sec": 0})
+        today_d = date.today().strftime("%Y-%m-%d")
         res = eng1.run_tick(
             include_strategy=False,
-            analyze_fn=lambda c: {"code": c, "name": "测试", "is_etf": True, "source": "fixture", "decision": {"last_price": 4.5, "action": "WAIT", "headline": "ok"}},
+            analyze_fn=lambda c: {"code": c, "name": "测试", "is_etf": True, "source": "fixture", "last_bar_date": today_d, "decision": {"last_price": 4.5, "action": "WAIT", "headline": "ok"}},
         )
         self.assertTrue(res["ok"])
         eng2 = AutoTradeEngine(self.ctx)

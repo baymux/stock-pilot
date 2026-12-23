@@ -260,8 +260,11 @@
       const r = await reqJson(`/api/market/snapshot?scope=${encodeURIComponent(scope)}${budget}&limit=25`);
       if (!r || !r.ok) {
         const m = (r && r.meta) || {};
+        const keepMsg = r && r.last_complete_meta
+          ? `（已保留上次完整快照 ${esc(r.last_complete_meta.batch_id || "")}）`
+          : "（当前暂无可用的历史完整快照）";
         if (wrap) {
-          wrap.innerHTML = `<div class="small" style="color:#b91c1c">❌ ${esc((r && r.error) || "快照拉取失败")}（已保留上次完整快照，未覆盖）｜批次 ${esc(m.batch_id || "")}：${m.pages_fetched || 0}/${m.pages_expected || 0} 页</div>`;
+          wrap.innerHTML = `<div class="small" style="color:#b91c1c">❌ ${esc((r && r.error) || "快照拉取失败")}${keepMsg}｜批次 ${esc(m.batch_id || "")}：${m.pages_fetched || 0}/${m.pages_expected || 0} 页</div>`;
         }
         return;
       }
@@ -310,10 +313,13 @@
       }
       const mkTable = (title, obj) => {
         if (!obj || !obj.ok) return `<div class="small muted" style="color:#b91c1c">${esc(title)}：${esc((obj && obj.error) || "暂不可用")}</div>`;
+        const covTxt = obj.declared_total
+          ? ` ｜ 已加载 ${obj.count}/${obj.declared_total}${obj.complete === false ? "（仅搜索已加载部分）" : ""}`
+          : "";
         const trs = (obj.items || []).slice(0, 10)
           .map((x) => `<tr><td><strong>${esc(x.name)}</strong> <span class="muted small">${esc(x.code)}</span></td><td class="num">${Number(x.shares_wan).toLocaleString()} 万份</td><td class="small muted">${esc(x.trade_date || "--")}</td></tr>`)
           .join("");
-        return `<div class="table-card mt-8"><div class="small muted" style="padding:6px 8px"><strong>${esc(title)}</strong>（日期：${esc(obj.trade_date || "未知")} ｜ ${esc(obj.data_kind)}）</div><table class="data-table"><thead><tr><th>ETF</th><th class="num">份额规模（万份）</th><th>日期</th></tr></thead><tbody>${trs || `<tr><td colspan="3" class="center muted pad-lg">无匹配项</td></tr>`}</tbody></table></div>`;
+        return `<div class="table-card mt-8"><div class="small muted" style="padding:6px 8px"><strong>${esc(title)}</strong>（日期：${esc(obj.trade_date || "未知")} ｜ ${esc(obj.data_kind)}${covTxt}）</div><table class="data-table"><thead><tr><th>ETF</th><th class="num">份额规模（万份）</th><th>日期</th></tr></thead><tbody>${trs || `<tr><td colspan="3" class="center muted pad-lg">无匹配项</td></tr>`}</tbody></table></div>`;
       };
       if (wrap) {
         wrap.innerHTML = `
@@ -340,11 +346,15 @@
         return;
       }
       const wTxt = r.weight_overlap_pct == null ? `--（${esc(r.weight_note || "无完整权重")}）` : `${r.weight_overlap_pct}%`;
+      const warnHtml = r.warning
+        ? `<div class="small" style="color:#b45309;margin-bottom:4px">⚠️ ${esc(r.warning)}</div>`
+        : "";
       const trs = (r.shared_constituents || []).slice(0, 15)
         .map((s) => `<tr><td><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.code)}</span></td><td class="num">${s.qty_a == null ? "--" : s.qty_a}</td><td class="num">${s.qty_b == null ? "--" : s.qty_b}</td><td class="small muted">${esc(s.sub_flag_a || "-")} / ${esc(s.sub_flag_b || "-")}</td></tr>`)
         .join("");
       if (wrap) {
         wrap.innerHTML = `
+          ${warnHtml}
           <div class="small" style="margin-bottom:6px">
             <strong>${esc(r.code_a)}</strong>（${r.count_a}只，${esc(r.date_a || "未知")}） vs <strong>${esc(r.code_b)}</strong>（${r.count_b}只，${esc(r.date_b || "未知")}）：
             重合 <strong>${r.shared_count}</strong> 只 ｜ Jaccard <strong>${r.jaccard_pct}%</strong> ｜ 占小篮子 <strong>${r.overlap_by_min_pct}%</strong> ｜ 权重重合：${wTxt}

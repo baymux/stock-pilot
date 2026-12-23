@@ -13,6 +13,22 @@
 
 ---
 
+## 🛡 v1.9.3（v1.9.0 复审 E01–E24 与 M01 全量闭环：执行校验 · 原子额度 · 故障恢复 · 真实 PCF 适配）
+
+> **继续暂停扩展自动交易新功能**：本版按建议顺序完成 v1.9.1 / v1.9.2 / v1.9.3 全部整改，不新增无人值守策略。
+>
+> - **v1.9.1 执行校验与持仓生命周期（E05–E08、E19–E23、M01）**：
+>   - `is_executable_quote()` 强制要求有效市场日期与当日匹配（移除缺日期放行例外），携带 `market_time` 时校验盘中延迟；`ashare_steady` / `etf_rotation` 选股托管统一接入该门禁；手动 `run-now` 默认遵守交易时段（除非显式传入 `allow_after_hours=true`）。
+>   - `positions` 新增 `position_id` 与 `version`（Schema v19），`PaperBroker` 清仓同一事务内自动撤销旧仓保护单，策略与条件单卖出均校验 `expected_position_id`。
+>   - 部分可卖卖出保护单保留 `remaining_qty` 并维持 `active`，待锁仓份额解锁后继续保护；升级迁移时缺少 `peak_at` 证据的活动回落止盈单自动置为 `needs_review`（不再用无来源旧峰值卖出）。
+> - **v1.9.2 订单原子额度与故障恢复（E01–E04、E17、E24）**：
+>   - `reserve_order_intent()` 在同一 `BEGIN IMMEDIATE` 写锁事务内复核并预留全账户每日新开仓上限，杜绝双实例争抢不同代码超限。
+>   - 认领后预留异常自动释放 `claimed`；重启时自动恢复孤立 `claimed` 单据；显式 `rejected` 自动递增 `attempt_no` 保留历史并允许下轮正常复检；后置写盘异常同步计入 `autotrade_runs`。
+> - **v1.9.3 数据完整性与真实交易所 PCF（E09–E16、E18）**：
+>   - 停复牌校核原始 `count`；全市场快照改按代码 `fid=f12` 稳定排序、严检空末页/总数漂移/零重复代码；回测基准白名单拒绝不支持的基准代码。
+>   - 沪市 ETF 份额按 `pageHelp` 全分页并拒绝日期不匹配响应；深市 ETF 份额改用 `CATALOGID=1105&selectJjlb=ETF` 提取中文名与分页状态。
+>   - PCF 对接真实上交所（`downloadETF2Bulletin.do`）与深交所（`ETFDown/pcf_{code}_{YYYYMMDD}.xml`）公开路径，双市字段全解析、严检实得日期、权重范围/总和校验与跨日警告。
+
 ## 🚀 v1.9.0（D01–D30 增量复审闭环 + 全市场分层快筛 + 沪深300基准 + ETF 份额/PCF 篮子重合度）
 
 > **暂停扩展自动交易功能**：本版本仅修复 v1.7.0 增量复审发现的 25 项安全/正确性缺陷，不新增任何自动交易策略或实盘自动化提交功能。

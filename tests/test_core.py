@@ -1030,8 +1030,10 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         eng = AutoTradeEngine(dctx)
 
         def _make_ana(price: float, action: str = "BUY"):
+            from datetime import datetime as _dt
             return {
                 "code": "159928", "name": "消费ETF", "is_etf": True,
+                "last_bar_date": _dt.now().strftime("%Y-%m-%d"),
                 "decision": {"last_price": price, "action": action, "badge": "🟢 买" if action == "BUY" else "🟡 观", "headline": "ok"},
             }
 

@@ -8,7 +8,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from .calendar_cn import now_cn
@@ -295,6 +295,7 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
     seen_codes: set[str] = set()
     items: list[dict[str, Any]] = []
     total_pages = 1
+    declared_count: int | None = None
     try:
         page = 1
         while page <= total_pages:
@@ -370,6 +371,11 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
                     total_pages = max(1, int(res_obj.get("pages") or 1))
                 except Exception:
                     total_pages = 1
+                if res_obj.get("count") not in (None, ""):
+                    try:
+                        declared_count = int(res_obj["count"])
+                    except Exception:
+                        declared_count = None
             all_rows.extend(rows)
             for r in rows:
                 if not isinstance(r, dict):
@@ -396,6 +402,18 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
                     }
                 )
             page += 1
+        if declared_count is not None and len(all_rows) < declared_count:
+            return {
+                "ok": False,
+                "date": d_str,
+                "codes": [],
+                "items": [],
+                "pages": total_pages,
+                "raw_count": len(all_rows),
+                "declared_count": declared_count,
+                "error": f"停复牌记录不完整：接口声明 {declared_count} 条，实际仅收到 {len(all_rows)} 条",
+                "source": "eastmoney",
+            }
         res = {
             "ok": True,
             "date": d_str,
@@ -403,6 +421,7 @@ def fetch_suspension_list(db: Database, trade_date: str | None = None, *, max_pa
             "items": items,
             "pages": total_pages,
             "raw_count": len(all_rows),
+            "declared_count": declared_count if declared_count is not None else len(all_rows),
             "error": "",
             "source": "eastmoney",
         }
@@ -447,7 +466,27 @@ def fetch_csi_index_klines(db: Database, index_code: str = "000300", limit: int 
     return res
 
 
+def _extract_market_time(obj: dict[str, Any]) -> str:
+    """提取带时分秒的完整市场时间（YYYY-MM-DD HH:MM[:SS]）。"""
+    candidates = [obj.get("market_time")]
+    dec = obj.get("decision")
+    if isinstance(dec, dict):
+        candidates.append(dec.get("market_time"))
+    for raw in candidates:
+        s = str(raw or "").strip()
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)", s)
+        if m:
+            t_part = m.group(2)
+            if len(t_part) == 5:
+                t_part += ":00"
+            return f"{m.group(1)} {t_part}"
+    return ""
+
+
 def _extract_market_date(obj: dict[str, Any]) -> str:
+    mt = _extract_market_time(obj)
+    if mt:
+        return mt[:10]
     for key in ("last_bar_date", "market_date"):
         val = str(obj.get(key) or "").strip()
         if len(val) >= 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", val[:10]):
@@ -499,30 +538,53 @@ def is_stale_quote(
 def is_executable_quote(
     quote_or_source: Any,
     *,
+    ref_dt: datetime | None = None,
     ref_date: date | None = None,
+    max_intraday_lag_min: int = 15,
 ) -> tuple[bool, str]:
-    """严格判断行情是否允许用于盘中条件单触发或持仓峰值刷新。
+    """严格判断行情是否允许用于委托触发、选股自动买入或持仓峰值刷新。
 
-    规则：
+    规则（v1.9.1 收紧）：
       1. 过期/旧缓存/未来日期一律拒绝；
-      2. 若带有实际市场日期，必须等于当前北京时间日期（绝不用前一日收盘价直接触发今天条件单）。
-      3. 未带任何日期字段且未被标记 stale 的旧测试替身保持兼容放行。
+      2. 必须携带合法市场日期（取消缺日期放行例外，修复 E07），且等于当前北京时间日期；
+      3. 若携带完整市场时间（market_time），校验盘中延迟不超过 max_intraday_lag_min 分钟（修复 E08）。
     """
-    if is_stale_quote(quote_or_source, ref_date=ref_date):
-        return False, "行情为旧缓存/过期或未来日期数据，拒绝触发条件单或刷新峰值"
-    if isinstance(quote_or_source, dict):
-        mkt_date_str = _extract_market_date(quote_or_source)
-        if mkt_date_str:
-            try:
-                mkt_d = datetime.strptime(mkt_date_str, "%Y-%m-%d").date()
-                today_d = ref_date or now_cn().date()
-                if mkt_d != today_d:
-                    return (
-                        False,
-                        f"行情日期（{mkt_date_str}）非当前交易日（{today_d.strftime('%Y-%m-%d')}），拒绝用历史收盘价触发委托或刷新峰值",
-                    )
-            except Exception:
-                return False, f"行情日期格式异常（{mkt_date_str}），拒绝执行委托"
+    cur_dt_raw = ref_dt or now_cn()
+    cur_dt = cur_dt_raw.replace(tzinfo=None) if cur_dt_raw.tzinfo is not None else cur_dt_raw
+    today_d = ref_date or cur_dt.date()
+
+    if is_stale_quote(quote_or_source, ref_date=today_d):
+        return False, "行情为旧缓存/过期或未来日期数据，拒绝触发委托或刷新峰值"
+    if not isinstance(quote_or_source, dict):
+        return False, "行情缺少市场日期/时间戳对象，拒绝执行委托"
+
+    mkt_date_str = _extract_market_date(quote_or_source)
+    if not mkt_date_str:
+        return False, "行情缺少有效市场日期/时间戳，拒绝执行委托或刷新峰值"
+    try:
+        mkt_d = datetime.strptime(mkt_date_str, "%Y-%m-%d").date()
+    except Exception:
+        return False, f"行情日期格式异常（{mkt_date_str}），拒绝执行委托"
+    if mkt_d != today_d:
+        return (
+            False,
+            f"行情日期（{mkt_date_str}）非当前交易日（{today_d.strftime('%Y-%m-%d')}），拒绝用历史收盘价触发委托或刷新峰值",
+        )
+
+    mkt_time_str = _extract_market_time(quote_or_source)
+    if mkt_time_str:
+        try:
+            mkt_dt = datetime.strptime(mkt_time_str, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return False, f"行情时间戳格式异常（{mkt_time_str}），拒绝执行委托"
+        if mkt_dt > cur_dt + timedelta(minutes=2):
+            return False, f"行情市场时间异常超前（{mkt_time_str}），拒绝执行委托"
+        lag_sec = (cur_dt - mkt_dt).total_seconds()
+        if max_intraday_lag_min > 0 and lag_sec > max_intraday_lag_min * 60:
+            return (
+                False,
+                f"盘中行情已滞后 {int(lag_sec // 60)} 分钟（市场时间 {mkt_time_str}，上限 {max_intraday_lag_min} 分钟），拒绝触发委托",
+            )
     return True, ""
 
 
