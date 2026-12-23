@@ -27,6 +27,7 @@ from .datasources import (
 from .db import Database, today_str
 from .indicators import compute_indicators
 from .kline_patterns import detect_kline_patterns
+from .decision_tree import build_decision_tree
 from .hottrend import fetch_social_hot_trends
 from .kol_verifier import (
     evaluate_kol_ledger,
@@ -45,6 +46,7 @@ from .llm import (
     ai_holding_coach,
     ai_pick_recommendations,
     ai_post_close_review,
+    ai_summarize_decision_tree,
     evaluate_ai_pick_history,
     get_masked_llm_config,
     test_llm_connection,
@@ -439,6 +441,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     style = qs.get("style", ["etf_rotation"])[0]
                     scr = screen_recommendations(ctx, style=style, asset_type="all", limit=12)
                     self._send_json({"ok": True, "capital_plan": scr.get("capital_plan"), "market_regime": scr.get("market_regime")})
+                    return
+
+                if path == "/api/decision-tree":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    self._send_json({"ok": True, "data": build_decision_tree(ctx, force_refresh=refresh)})
                     return
 
                 if path == "/api/hottrend":
@@ -1098,6 +1105,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
                     res["kols"] = ctx.db.list_kols(limit=50)
                     self._send_json(res)
+                    return
+
+                if path == "/api/llm/decision-tree":
+                    tree_data = body.get("tree") or build_decision_tree(ctx, force_refresh=False)
+                    res = ai_summarize_decision_tree(ctx, tree_data, model_id=body.get("model_id") or None)
+                    self._send_json(res, status=200)
                     return
 
                 if path == "/api/llm/kol-audit":

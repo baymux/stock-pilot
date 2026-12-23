@@ -819,3 +819,31 @@ def ai_audit_kol(
         f"原始推文摘录：\n{str(posts_text)[:1200]}"
     )
     return call_llm(ctx.db, "kol_audit", user_msg, model_id=model_id, role="bear", max_tokens=700)
+
+
+def ai_summarize_decision_tree(ctx: Any, tree_data: dict[str, Any], model_id: str | None = None) -> dict[str, Any]:
+    """基于 4 阶段全渠道情报决策树输出简洁清晰的执行总评（≤240字）。"""
+    cap = tree_data.get("capital") or {}
+    brs = [
+        f"{b['sector']}({b['direction']}·{b['resonance_count']}渠道)"
+        for b in (tree_data.get("branches") or [])[:5]
+    ]
+    leaves = tree_data.get("leaves") or {}
+    acts = [f"{x['name']}({x['code']})现¥{x['last_price']}/止¥{x['stop_loss']}" for x in (leaves.get("actionable") or [])[:4]]
+    watches = [f"{x['name']}({x['code']}):{x['why']}" for x in (leaves.get("watch") or [])[:4]]
+    blocks = [f"{x['name']}({x['code']}):{x['why']}" for x in (leaves.get("blocked") or [])[:3]]
+    user_msg = (
+        f"大盘环境：{(tree_data.get('market_regime') or {}).get('label', '震荡')}，仓位上限 {cap.get('max_pos_pct', 40)}%\n"
+        f"用户真实资金：可用现金 ¥{cap.get('real_cash', 0)}，今日可新增 ¥{cap.get('deployable_cash', 0)}\n"
+        f"跨渠道共振行业：{'；'.join(brs) or '无'}\n"
+        f"可执行叶子：{'；'.join(acts) or '无'}\n"
+        f"观察叶子：{'；'.join(watches) or '无'}\n"
+        f"拦截叶子：{'；'.join(blocks) or '无'}"
+    )
+    sys_p = (
+        "你是【A股/ETF 决策树总指挥】，只用大白话输出 ≤240 字，禁输出思考草稿：\n"
+        "1. 【今天定调】：一句话说明大盘+仓位+该不该动；\n"
+        "2. 【最值得关注】：点名共振最强且过关的 1~2 只标的与止损价（没有就写“今日空仓等待”）；\n"
+        "3. 【必须避开的坑】：1 句提醒最该远离的被拦截标的或高潮热搜。"
+    )
+    return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="deep", system_override=sys_p, max_tokens=700)

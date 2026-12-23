@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>稳赚小助手 · Stock Pilot v0.6</title>
+  <title>稳赚小助手 · Stock Pilot v1.0</title>
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -12,13 +12,14 @@
     <div class="brand">
       <div class="brand-logo">稳</div>
       <div>
-        <div class="brand-title">稳赚小助手 <span class="brand-sub">v0.6</span></div>
-        <div class="brand-desc">选好标 · 管持仓 · 守纪律</div>
+        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.0</span></div>
+        <div class="brand-desc">选好标 · 看全网 · 守纪律</div>
       </div>
     </div>
 
     <nav class="tabs" aria-label="主导航">
       <button class="tab-btn active" data-tab="recommend">① 选什么买</button>
+      <button class="tab-btn" data-tab="tree">🌳 情报决策树</button>
       <button class="tab-btn" data-tab="holdings">② 我买了怎么管</button>
       <button class="tab-btn" data-tab="chart">③ 看图与体检</button>
       <button class="tab-btn" data-tab="review">④ 复盘与新闻</button>
@@ -141,18 +142,15 @@
         </div>
       </div>
 
-      <!-- 子页 B0：全市场自然语言问句选股（东财妙想 / 同花顺问财） -->
+      <!-- 子页 B0：全市场自然语言问句选股（东财妙想免登录直连） -->
       <div id="rtab-nl_screen" class="subtab-panel">
         <div class="card pad-card">
           <div class="card-head">
             <div>
-              <h3>🔍 全市场问句选股（覆盖 5,000+ A股与 ETF · 自动叠加买得起 + 三关排雷）</h3>
-              <span class="muted small">东方财富妙想/智能选股<strong>免登录直连可用</strong>；如需更稳定额度或使用同花顺问财，可在「⚙ 配置中心 → ③ 增强数据源」选填 QgqpBId / Cookie。</span>
+              <h3>🔍 全市场问句选股（东财妙想 · 覆盖 5,500+ A股与 ETF · 自动叠加买得起 + 三关排雷）</h3>
+              <span class="muted small">已默认直连东方财富智能选股（免登录可用）；如需更高稳定性可在「⚙ 配置中心 → ③ 增强数据源」选填东财 `QgqpBId`。</span>
             </div>
-            <div class="btn-group" id="nlEngineGroup">
-              <button class="chip active" data-engine="eastmoney">东财妙想（免登录）</button>
-              <button class="chip" data-engine="iwencai">同花顺问财</button>
-            </div>
+            <span class="tag pill-buy col-nowrap">✅ 东财妙想直连</span>
           </div>
 
           <div class="nl-chips mt-8" id="nlPresetChips">
@@ -208,25 +206,30 @@
           <div class="kol-fetch-row mt-8">
             <div class="btn-group" id="kolPlatformGroup">
               <button class="chip active" data-plat="x">X (Twitter)</button>
-              <button class="chip" data-plat="weibo">新浪微博 UID</button>
+              <button class="chip" data-plat="weibo">新浪微博</button>
             </div>
-            <input id="kolHandleInput" type="text" placeholder="输入 X 账号（如 @handle）" />
-            <button id="btnFetchXKol" class="btn btn-primary btn-sm">📡 拉取并鉴谎</button>
-            <button id="btnAddKolWatch" class="btn btn-secondary btn-sm">⭐ 收藏大V</button>
-            <button id="btnToggleKolAuth" class="btn btn-ghost btn-sm">🔑 快捷填登录态</button>
+            <input id="kolHandleInput" type="text" placeholder="输入 X 账号（如 @handle）或关键词（如 A股 ETF 实盘）" />
+            <button id="btnFetchXKol" class="btn btn-primary btn-sm">📡 自动拉取并鉴谎</button>
+            <button id="btnAddKolWatch" class="btn btn-secondary btn-sm">⭐ 收藏</button>
+            <button id="btnToggleKolAuth" class="btn btn-ghost btn-sm">🔑 进阶配置</button>
+          </div>
+          <div class="nl-chips mt-6">
+            <span class="small muted">一键自动搜（免复制粘贴）：</span>
+            <button type="button" class="chip btn-kol-quick-search" data-plat="x" data-q="A股 ETF 实盘 操作">🐦 搜 X「A股 ETF 实盘」</button>
+            <button type="button" class="chip btn-kol-quick-search" data-plat="x" data-q="A股 复盘 止损 仓位">🐦 搜 X「A股 复盘 止损」</button>
+            <button type="button" class="chip btn-kol-quick-search" data-plat="weibo" data-q="A股 ETF 实盘 操作">📢 搜微博「A股 ETF 实盘」</button>
           </div>
           <div id="kolQuickAuthDrawer" class="kol-quick-drawer hidden mt-8">
-            <div class="small muted mb-8">仅存本机 SQLite，无需输入账号密码（不触发浏览器“保存密码”弹窗）。点「保存」只保存；点「测试连通」会先保存当前框内内容再测。</div>
+            <div class="small muted mb-8">已移除失效的 X auth_token/ct0！现在默认用你已连通的 <strong>Tavily</strong> 自动检索 X 和微博；如想直拉指定 @账号 的完整时间线，只需选填下面可用通道之一：</div>
             <div class="form-grid">
-              <label><span>X auth_token</span><input id="kaXAuth" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="从 x.com Cookies 复制 auth_token" /></label>
-              <label><span>X ct0</span><input id="kaXCt0" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="从 x.com Cookies 复制 ct0" /></label>
               <label><span>X 官方 API v2 Bearer Token（最稳）</span><input id="kaXBearer" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="选填：developer.x.com 获取" /></label>
-              <label><span>新浪微博 Cookie（直拉微博博主）</span><input id="kaWeiboCk" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="选填：weibo.com 请求头 Cookie" /></label>
+              <label><span>RSSHub 自建/镜像地址</span><input id="kaXRss" type="text" autocomplete="off" spellcheck="false" placeholder="选填：https://域名/twitter/user/{handle}" /></label>
+              <label class="full-span"><span>新浪微博 Cookie（仅按单个微博 UID 直拉时选填）</span><input id="kaWeiboCk" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="选填：weibo.com 请求头 Cookie" /></label>
             </div>
             <div class="toolbar mt-8">
-              <button id="btnSaveKolAuth" class="btn btn-primary btn-sm">💾 保存登录态</button>
-              <button id="btnTestKolX" class="btn btn-secondary btn-sm">测试 X</button>
-              <button id="btnTestKolWeibo" class="btn btn-secondary btn-sm">测试微博</button>
+              <button id="btnSaveKolAuth" class="btn btn-primary btn-sm">💾 保存</button>
+              <button id="btnTestKolX" class="btn btn-secondary btn-sm">测试 X 通道</button>
+              <button id="btnTestKolWeibo" class="btn btn-secondary btn-sm">测试微博通道</button>
               <span id="kolAuthMsg" class="small muted"></span>
             </div>
           </div>
@@ -346,6 +349,86 @@
             <tbody id="trackedBody"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <!-- ==================== 🌳 情报决策树（展示→汇总→分析→结果） ==================== -->
+    <section id="tab-tree" class="tab-panel">
+      <div class="card hero-bar">
+        <div>
+          <h2 class="section-title">🌳 全渠道情报决策树：展示 ➔ 汇总 ➔ 分析 ➔ 结果</h2>
+          <p id="treeExecSummary" class="muted">正在并行采集 5 大渠道（7×24快讯 / 5平台热搜 / X与微博 / 东财妙想 / 大盘资金）…</p>
+        </div>
+        <div class="toolbar">
+          <span id="treeMeta" class="muted small">--</span>
+          <button id="btnAiTree" class="btn btn-ai btn-sm">🤖 AI 决策树总评</button>
+          <button id="btnRefreshTree" class="btn btn-primary btn-sm">↻ 全渠道刷新</button>
+        </div>
+      </div>
+
+      <div id="treeAiBox" class="card ai-result-box hidden mt-8"></div>
+
+      <!-- ① 多渠道原始展示层 -->
+      <div class="tree-stage">
+        <div class="tree-stage-head">
+          <span class="tree-step-num">① 展示</span>
+          <strong>多渠道原始信息采集</strong>
+          <span class="muted small">各渠道实时并行拉取，点击标题可跳转核实原文</span>
+        </div>
+        <div id="treeChannelsGrid" class="tree-channels-grid"></div>
+      </div>
+
+      <div class="tree-connector"><span>▼ 跨渠道去重归并 · 按行业主题形成共振枝干 ▼</span></div>
+
+      <!-- ② 汇总共振枝干层 -->
+      <div class="tree-stage">
+        <div class="tree-stage-head">
+          <span class="tree-step-num">② 汇总</span>
+          <strong>跨渠道共振行业枝干</strong>
+          <span class="muted small">点击任意枝干可联动筛选下方关联标的</span>
+          <button id="btnTreeResetFilter" class="btn btn-ghost btn-sm hidden" style="margin-left:auto">显示全部枝干 ✕</button>
+        </div>
+        <div id="treeBranchesGrid" class="tree-branches-grid"></div>
+      </div>
+
+      <div class="tree-connector"><span>▼ 4 道量化筛子：真实资金 · 三关红绿灯 · 研报龙虎榜排雷 · 共振度 ▼</span></div>
+
+      <!-- ③ 分析漏斗层 -->
+      <div class="tree-stage">
+        <div class="tree-stage-head">
+          <span class="tree-step-num">③ 分析</span>
+          <strong>量化过滤漏斗与逐只体检</strong>
+          <div id="treeFunnelBar" class="tree-funnel-bar"></div>
+        </div>
+        <div class="card table-card">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>标的 / 来源枝干</th>
+                <th class="num">现价 / 涨跌</th>
+                <th class="num">1手门槛</th>
+                <th class="center">资金</th>
+                <th class="center">三关</th>
+                <th class="center">排雷</th>
+                <th class="center">共振</th>
+                <th>分析结论</th>
+                <th class="center">操作</th>
+              </tr>
+            </thead>
+            <tbody id="treeAnalysisBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tree-connector"><span>▼ 最终收敛为可直接执行的 3 类叶子节点 ▼</span></div>
+
+      <!-- ④ 最终决策叶子层 -->
+      <div class="tree-stage">
+        <div class="tree-stage-head">
+          <span class="tree-step-num">④ 结果</span>
+          <strong>最终决策叶子节点（买 / 等 / 避）</strong>
+        </div>
+        <div id="treeLeavesGrid" class="tree-leaves-grid"></div>
       </div>
     </section>
 

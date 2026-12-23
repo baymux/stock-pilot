@@ -103,23 +103,20 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
     tavily_raw = str(cfg.get("tavily_api_key") or "")
     em_bid_raw = str(cfg.get("eastmoney_qgqp_bid") or "")
     iwc_cookie_raw = str(cfg.get("iwencai_cookie") or "")
-    x_auth_raw = str(cfg.get("x_auth_token") or "")
-    x_ct0_raw = str(cfg.get("x_ct0") or "")
     x_bearer_raw = str(cfg.get("x_bearer_token") or "")
     x_rss_raw = str(cfg.get("x_rss_base_url") or "")
     wb_cookie_raw = str(cfg.get("weibo_cookie") or "")
-    xq_cookie_raw = str(cfg.get("xueqiu_cookie") or "")
     webhook_raw = str(cfg.get("notify_webhook_url") or "")
-    x_connected = bool((x_auth_raw and x_ct0_raw) or x_bearer_raw or x_rss_raw)
+    x_connected = bool(x_bearer_raw or x_rss_raw or tavily_raw)
     if x_bearer_raw:
         x_mode = "官方 API v2"
-    elif x_auth_raw and x_ct0_raw:
-        x_mode = "浏览器登录态"
     elif x_rss_raw:
         x_mode = "RSSHub 镜像"
+    elif tavily_raw:
+        x_mode = "Tavily 全网检索 (x.com)"
     else:
         x_mode = "未连接"
-    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, iwc_cookie_raw, wb_cookie_raw, xq_cookie_raw) if x) + (1 if x_connected else 0)
+    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, x_bearer_raw, x_rss_raw, wb_cookie_raw) if x)
     return {
         "has_tushare": bool(tushare_raw),
         "tushare_token_masked": _mask_secret(tushare_raw),
@@ -130,20 +127,12 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "has_eastmoney_qgqp_bid": bool(em_bid_raw),
         "eastmoney_qgqp_bid_masked": _mask_secret(em_bid_raw),
         "eastmoney_smart_tag_ready": True,
-        "has_iwencai_cookie": bool(iwc_cookie_raw),
-        "iwencai_cookie_masked": _mask_secret(iwc_cookie_raw),
-        "has_x_auth_token": bool(x_auth_raw),
-        "x_auth_token_masked": _mask_secret(x_auth_raw),
-        "has_x_ct0": bool(x_ct0_raw),
-        "x_ct0_masked": _mask_secret(x_ct0_raw),
         "has_x_bearer_token": bool(x_bearer_raw),
         "x_bearer_token_masked": _mask_secret(x_bearer_raw),
         "has_x_rss": bool(x_rss_raw),
         "x_rss_base_url": x_rss_raw,
         "has_weibo_cookie": bool(wb_cookie_raw),
         "weibo_cookie_masked": _mask_secret(wb_cookie_raw),
-        "has_xueqiu_cookie": bool(xq_cookie_raw),
-        "xueqiu_cookie_masked": _mask_secret(xq_cookie_raw),
         "x_connected": x_connected,
         "x_connect_mode": x_mode,
         "has_notify": bool(webhook_raw),

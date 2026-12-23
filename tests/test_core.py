@@ -14,7 +14,7 @@ from backend.chanlun import (
     find_fractals,
     standardize_klines,
 )
-from backend.config import calc_fee, calc_min_lot_cost
+from backend.config import DATASOURCE_GUIDE, calc_fee, calc_min_lot_cost
 from backend.datasources import (
     _parse_eastmoney_smart_tag_rows,
     get_masked_datasource_config,
@@ -22,6 +22,7 @@ from backend.datasources import (
     parse_eastmoney_reports,
 )
 from backend.db import Database
+from backend.decision_tree import aggregate_tree_branches
 from backend.hottrend import (
     parse_baidu_hot,
     parse_bilibili_hot,
@@ -41,6 +42,7 @@ from backend.kol_verifier import (
     extract_a_share_mentions,
     extract_weibo_uid,
     parse_rss_posts_xml,
+    parse_tavily_social_results,
     split_pasted_posts,
 )
 from backend.llm import (
@@ -934,6 +936,39 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(extract_weibo_uid("https://weibo.com/u/1638782947"), "1638782947")
         self.assertEqual(extract_weibo_uid("https://m.weibo.cn/profile/1234567890"), "1234567890")
         self.assertEqual(extract_weibo_uid("1638782947"), "1638782947")
+
+    def test_v10_decision_tree_tavily_social_and_clean_config(self):
+        # 1. 配置中心已剔除失效 Cookie 项
+        guide_ids = {g["id"] for g in DATASOURCE_GUIDE}
+        self.assertNotIn("x_auth_token", guide_ids)
+        self.assertNotIn("x_ct0", guide_ids)
+        self.assertNotIn("iwencai_cookie", guide_ids)
+        self.assertNotIn("xueqiu_cookie", guide_ids)
+        self.assertIn("tavily", guide_ids)
+        self.assertIn("eastmoney_qgqp_bid", guide_ids)
+
+        # 2. Tavily 社交结果解析（x.com / weibo.com）
+        posts = parse_tavily_social_results(
+            [
+                {"url": "https://x.com/demo/status/2127277486", "title": "ETF实盘", "content": "轻仓关注 159928 消费ETF，设好止损", "published_date": "2026-12-22"},
+                {"url": "https://x.com/demo/status/2127277486", "title": "重复", "content": "重复链接应去重"},
+            ],
+            "demo",
+            platform="x",
+        )
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["post_id"], "2127277486")
+
+        # 3. 决策树阶段②跨渠道共振归并
+        branches = aggregate_tree_branches([
+            {"channel_id": "news_7x24", "channel_name": "7×24快讯", "title": "芯片半导体迎重大利好政策"},
+            {"channel_id": "social_hottrend", "channel_name": "5平台热搜", "title": "中国半导体行业协会发声"},
+            {"channel_id": "market_pulse", "channel_name": "大盘领涨", "title": "半导体板块大涨资金流入"},
+        ])
+        self.assertTrue(branches)
+        self.assertEqual(branches[0]["sector"], "半导体")
+        self.assertEqual(branches[0]["resonance_count"], 3)
+        self.assertEqual(branches[0]["direction"], "利好")
 
 
 if __name__ == "__main__":

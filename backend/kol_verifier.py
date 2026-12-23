@@ -173,16 +173,125 @@ def _x_web_headers(auth_token: str, ct0: str) -> dict[str, str]:
     }
 
 
+def parse_tavily_social_results(
+    results: list[dict[str, Any]],
+    query_or_handle: str,
+    platform: str = "x",
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """将 Tavily 返回的 x.com / weibo.com 结果规范化为帖子列表。"""
+    posts: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for idx, it in enumerate(results or []):
+        if not isinstance(it, dict):
+            continue
+        url = str(it.get("url") or "").strip()
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        title = str(it.get("title") or "").strip()
+        content = str(it.get("content") or "").strip()
+        text = content if len(content) >= 24 else (f"{title}：{content}" if title and content else title)
+        if not text:
+            continue
+        m_id = re.search(r"/status/(\d+)", url) or re.search(r"id=(\d+)", url)
+        pid = m_id.group(1) if m_id else f"tav_{platform}_{idx}_{abs(hash(url)) % 100000}"
+        pub = _parse_any_date(str(it.get("published_date") or ""))
+        posts.append(
+            {
+                "post_id": pid,
+                "post_time": pub,
+                "post_url": url,
+                "text": text[:600],
+            }
+        )
+        if len(posts) >= limit:
+            break
+    return posts
+
+
+def fetch_social_via_tavily(
+    db: Database,
+    query_or_handle: str,
+    platform: str = "x",
+    limit: int = 10,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """使用用户已配置的 Tavily Key 自动检索公开 X (x.com) 或新浪微博 (weibo.com) 实盘动态。"""
+    q_raw = str(query_or_handle or "").strip().lstrip("@")
+    if not q_raw:
+        return {"ok": False, "message": "请输入账号名或关键词", "posts": []}
+    plat = "weibo" if platform == "weibo" else "x"
+    tav_key = str(db.get_datasource_config().get("tavily_api_key") or "").strip()
+    if not tav_key:
+        return {
+            "ok": False,
+            "need_x_config": True,
+            "message": "尚未配置 Tavily API Key（每月免费 1,000 次，可在「⚙ 配置中心 → ③ 增强数据源」填写，配好即可自动检索 X 和微博！）。",
+            "posts": [],
+        }
+    ck = f"tav_social:{plat}:{q_raw.lower()}:{limit}"
+    if not force_refresh:
+        hit = db.get_kline_cache(ck)
+        if hit and (time.time() - hit[1] < 180):
+            return hit[0]
+
+    domains = ["weibo.com"] if plat == "weibo" else ["x.com", "twitter.com"]
+    # 英文 handle 自动补充 A股/ETF 实盘关键词；中文关键词直接检索
+    is_ascii_handle = bool(re.fullmatch(r"[A-Za-z0-9_]{2,30}", q_raw))
+    query = f"{q_raw} A股 OR ETF OR 股票 OR 交易" if is_ascii_handle else q_raw
+    payload = {
+        "api_key": tav_key,
+        "query": query,
+        "include_domains": domains,
+        "max_results": max(3, min(12, int(limit or 8))),
+    }
+    req = urllib.request.Request(
+        "https://api.tavily.com/search",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "StockPilot/1.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        posts = parse_tavily_social_results(data.get("results") or [], q_raw, platform=plat, limit=limit)
+        if not posts and is_ascii_handle:
+            # 宽化回退搜索
+            payload["query"] = q_raw
+            req2 = urllib.request.Request(
+                "https://api.tavily.com/search",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "StockPilot/1.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req2, timeout=12) as resp2:
+                data2 = json.loads(resp2.read().decode("utf-8", errors="replace"))
+            posts = parse_tavily_social_results(data2.get("results") or [], q_raw, platform=plat, limit=limit)
+        if not posts:
+            return {"ok": False, "message": f"Tavily 暂未在 {domains[0]} 检索到「{q_raw}」相关公开帖子。", "posts": []}
+        out = {
+            "ok": True,
+            "source": f"tavily_{plat}",
+            "handle": q_raw,
+            "display_name": q_raw,
+            "posts": posts,
+        }
+        db.set_kline_cache(ck, out)
+        return out
+    except Exception as exc:
+        return {"ok": False, "message": f"Tavily 检索 {domains[0]} 失败：{exc}", "posts": []}
+
+
 def test_x_connection(db: Database) -> dict[str, Any]:
-    """验证当前配置的 X 访问方式是否可用。"""
+    """验证当前可用的 X 访问方式（官方 API v2 / RSSHub / Tavily 全网检索）。"""
     cfg = db.get_datasource_config()
     bearer = str(cfg.get("x_bearer_token") or "").strip()
-    auth_token = str(cfg.get("x_auth_token") or "").strip()
-    ct0 = str(cfg.get("x_ct0") or "").strip()
     rss_tpl = str(cfg.get("x_rss_base_url") or "").strip()
+    tav_key = str(cfg.get("tavily_api_key") or "").strip()
 
     if bearer:
-        st, body = _http_get_text(
+        st, _ = _http_get_text(
             "https://api.x.com/2/users/by/username/X",
             headers={"Authorization": f"Bearer {bearer}"},
             timeout=10,
@@ -191,41 +300,21 @@ def test_x_connection(db: Database) -> dict[str, Any]:
             return {"ok": True, "message": "✅ X 官方 API v2 连通成功！可直接拉取任意公开大V时间线。"}
         return {"ok": False, "error": f"X 官方 API v2 返回 HTTP {st}，请核对 Bearer Token 与套餐权限。"}
 
-    if auth_token and ct0:
-        st, body = _http_get_text(
-            "https://api.x.com/1.1/account/verify_credentials.json",
-            headers=_x_web_headers(auth_token, ct0),
-            timeout=10,
-        )
-        if st == 200:
-            try:
-                j = json.loads(body)
-                sname = j.get("screen_name") or "已登录"
-                return {"ok": True, "message": f"✅ X 浏览器登录态有效（当前账号 @{sname}）！"}
-            except Exception:
-                return {"ok": True, "message": "✅ X 浏览器登录态连通成功！"}
-        if st in (401, 403, 404):
-            return {
-                "ok": False,
-                "error": (
-                    f"X 已限制非浏览器 Cookie 直连接口（HTTP {st}）。"
-                    "如需自动拉取 X 请改填「官方 API v2 Bearer Token」或「RSSHub 镜像」；"
-                    "或者直接在「🕵️ 大V鉴谎」粘贴推文使用（100% 可用）！"
-                ),
-            }
-        if st == 429:
-            return {"ok": False, "error": "X 触发频率限制（HTTP 429），请稍后再试。"}
-        return {"ok": False, "error": f"X 登录态探测返回 HTTP {st}。"}
-
     if rss_tpl:
         res = fetch_x_user_posts(db, "elonmusk", limit=3, force_refresh=True)
         if res.get("ok"):
             return {"ok": True, "message": f"✅ RSSHub / Nitter 镜像连通成功（获取 {len(res.get('posts') or [])} 条测试推文）。"}
         return {"ok": False, "error": res.get("message") or "RSSHub 镜像连接失败"}
 
+    if tav_key:
+        res = fetch_social_via_tavily(db, "A股 ETF 实盘", platform="x", limit=3, force_refresh=True)
+        if res.get("ok"):
+            return {"ok": True, "message": f"✅ 已通过 Tavily 自动检索 X 连通成功（返回 {len(res.get('posts') or [])} 条公开推文）！"}
+        return {"ok": False, "error": res.get("message") or "Tavily 检索 X 失败"}
+
     return {
         "ok": False,
-        "error": "尚未配置 X 连接方式。请填官方 Bearer Token、RSSHub 镜像或 auth_token + ct0（也可以直接粘贴推文免配置鉴谎）。",
+        "error": "尚未配置 X 连接方式。推荐填写 Tavily API Key（自动检索 X 和微博），或填 X 官方 Bearer Token / RSSHub 镜像。",
     }
 
 
@@ -252,23 +341,25 @@ def test_weibo_connection(db: Database) -> dict[str, Any]:
 
 
 def fetch_weibo_user_posts(db: Database, uid_or_url: str, limit: int = 12, force_refresh: bool = False) -> dict[str, Any]:
-    """拉取新浪微博博主近期原创微博（支持填 UID 或 weibo.com/u/xxx 主页链接）。"""
-    uid = extract_weibo_uid(uid_or_url)
-    if not uid:
-        return {"ok": False, "message": "请输入有效的微博数字 UID 或主页链接（如 https://weibo.com/u/1638782947）", "posts": []}
+    """拉取新浪微博内容：有数字 UID + Cookie 时直拉原创时间线；否则自动走 Tavily 检索 weibo.com。"""
+    raw = str(uid_or_url or "").strip()
+    if not raw:
+        return {"ok": False, "message": "请输入微博博主 UID / 主页链接或搜索关键词", "posts": []}
+    uid = extract_weibo_uid(raw)
+    ck = str(db.get_datasource_config().get("weibo_cookie") or "").strip()
+    if not uid or not ck:
+        return fetch_social_via_tavily(db, raw, platform="weibo", limit=limit, force_refresh=force_refresh)
     lim = max(3, min(20, int(limit or 12)))
     cache_key = f"wb_posts:{uid}:{lim}"
     if not force_refresh:
         hit = db.get_kline_cache(cache_key)
         if hit and (time.time() - hit[1] < 180):
             return hit[0]
-    ck = str(db.get_datasource_config().get("weibo_cookie") or "").strip()
     headers = {
         "Referer": f"https://weibo.com/u/{uid}",
         "Accept": "application/json, text/plain, */*",
+        "Cookie": ck,
     }
-    if ck:
-        headers["Cookie"] = ck
     url = f"https://weibo.com/ajax/statuses/mymblog?uid={uid}&page=1&feature=1"
     st, body = _http_get_text(url, headers=headers, timeout=12)
     if st == 200:
@@ -373,11 +464,12 @@ def _parse_graphql_tweets(resp_json: dict[str, Any], handle: str, limit: int) ->
 
 
 def fetch_x_user_posts(db: Database, handle: str, limit: int = 12, force_refresh: bool = False) -> dict[str, Any]:
-    """按优先级拉取 X 用户近期原创推文（绝不绕过验证码/风控，遇到 401/403/429 如实报错）。"""
-    h = _clean_handle(handle)
-    if not h:
-        return {"ok": False, "message": "请输入有效的 X 账号（如 @handle 或 handle）", "posts": []}
+    """按优先级自动获取 X 公开内容：① 官方 API v2 ② RSSHub 镜像 ③ Tavily 全网检索 x.com（免 Cookie，开箱即用）。"""
+    raw = str(handle or "").strip().lstrip("@")
+    if not raw:
+        return {"ok": False, "message": "请输入 X 账号（如 @handle）或搜索关键词（如 A股 ETF 实盘）", "posts": []}
     lim = max(3, min(20, int(limit or 12)))
+    h = _clean_handle(raw) or raw
     cache_key = f"x_posts:{h.lower()}:{lim}"
     if not force_refresh:
         hit = db.get_kline_cache(cache_key)
@@ -386,12 +478,10 @@ def fetch_x_user_posts(db: Database, handle: str, limit: int = 12, force_refresh
 
     cfg = db.get_datasource_config()
     bearer = str(cfg.get("x_bearer_token") or "").strip()
-    auth_token = str(cfg.get("x_auth_token") or "").strip()
-    ct0 = str(cfg.get("x_ct0") or "").strip()
     rss_tpl = str(cfg.get("x_rss_base_url") or "").strip()
 
-    # 1. 官方 API v2
-    if bearer:
+    # 1. 官方 API v2（仅当输入为合法英文账号名时）
+    if bearer and re.fullmatch(r"[A-Za-z0-9_]{1,20}", h):
         hdr = {"Authorization": f"Bearer {bearer}"}
         st, body = _http_get_text(f"https://api.x.com/2/users/by/username/{urllib.parse.quote(h)}", headers=hdr, timeout=10)
         if st == 200:
@@ -421,81 +511,9 @@ def fetch_x_user_posts(db: Database, handle: str, limit: int = 12, force_refresh
                         return out
             except Exception as exc:
                 return {"ok": False, "message": f"解析 X 官方 API v2 失败：{exc}", "posts": []}
-        elif st in (401, 403, 429):
-            return {"ok": False, "message": f"X 官方 API v2 返回 HTTP {st}（Token 无效、权限不足或被限流），请检查配置或直接粘贴推文。", "posts": []}
 
-    # 2. 用户本人浏览器登录态（auth_token + ct0）
-    if auth_token and ct0:
-        hdr = _x_web_headers(auth_token, ct0)
-        # 2a. 先尝试简洁的 v1.1 timeline（兼容度高）
-        v1_url = (
-            f"https://api.x.com/1.1/statuses/user_timeline.json"
-            f"?screen_name={urllib.parse.quote(h)}&count={lim}&tweet_mode=extended&include_rts=false"
-        )
-        st, body = _http_get_text(v1_url, headers=hdr, timeout=12)
-        if st == 200:
-            try:
-                rows = json.loads(body)
-                if isinstance(rows, list):
-                    posts = []
-                    disp = h
-                    for r in rows:
-                        if not isinstance(r, dict):
-                            continue
-                        u = r.get("user") or {}
-                        if u.get("name"):
-                            disp = str(u["name"])
-                        txt = str(r.get("full_text") or r.get("text") or "").strip()
-                        tid = str(r.get("id_str") or r.get("id") or "")
-                        if txt and not txt.startswith("RT @"):
-                            posts.append(
-                                {
-                                    "post_id": tid,
-                                    "post_time": _parse_any_date(r.get("created_at") or ""),
-                                    "post_url": f"https://x.com/{h}/status/{tid}" if tid else f"https://x.com/{h}",
-                                    "text": txt[:600],
-                                }
-                            )
-                    out = {"ok": True, "source": "x_cookie_v1", "handle": h, "display_name": disp, "posts": posts}
-                    db.set_kline_cache(cache_key, out)
-                    return out
-            except Exception:
-                pass
-        elif st == 429:
-            return {"ok": False, "message": "X 触发频率限制（HTTP 429），请稍后再试或直接粘贴推文。", "posts": []}
-
-        # 2b. 回退到 X Web GraphQL（动态发现 queryId）
-        try:
-            q_user = _discover_x_graphql_query_id(db, "UserByScreenName", hdr)
-            q_tweets = _discover_x_graphql_query_id(db, "UserTweets", hdr)
-            if q_user and q_tweets:
-                u_vars = json.dumps({"screen_name": h, "withSafetyModeUserFields": True})
-                u_feats = json.dumps({"hidden_profile_subscriptions_enabled": True, "rweb_tipjar_consumption_enabled": True, "responsive_web_graphql_exclude_directive_enabled": True, "verified_phone_label_enabled": False, "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False, "responsive_web_graphql_timeline_navigation_enabled": True})
-                u_url = f"https://x.com/i/api/graphql/{q_user}/UserByScreenName?variables={urllib.parse.quote(u_vars)}&features={urllib.parse.quote(u_feats)}"
-                ust, ubody = _http_get_text(u_url, headers=hdr, timeout=12)
-                if ust == 200:
-                    uj = json.loads(ubody)
-                    ures = ((uj.get("data") or {}).get("user") or {}).get("result") or {}
-                    rest_id = str(ures.get("rest_id") or "")
-                    disp = str(((ures.get("legacy") or {}).get("name")) or h)
-                    if rest_id:
-                        t_vars = json.dumps({"userId": rest_id, "count": lim, "includePromotedContent": False, "withQuickPromoteEligibilityTweetFields": False, "withVoice": False, "withV2Timeline": True})
-                        t_url = f"https://x.com/i/api/graphql/{q_tweets}/UserTweets?variables={urllib.parse.quote(t_vars)}&features={urllib.parse.quote(u_feats)}"
-                        tst, tbody = _http_get_text(t_url, headers=hdr, timeout=12)
-                        if tst == 200:
-                            posts = _parse_graphql_tweets(json.loads(tbody), h, lim)
-                            out = {"ok": True, "source": "x_cookie_gql", "handle": h, "display_name": disp, "posts": posts}
-                            db.set_kline_cache(cache_key, out)
-                            return out
-                if ust in (401, 403):
-                    return {"ok": False, "message": f"X 登录态已失效或被限制（HTTP {ust}），请重新从浏览器复制 auth_token / ct0，或直接粘贴推文。", "posts": []}
-        except Exception:
-            pass
-        if st in (401, 403):
-            return {"ok": False, "message": f"X 登录态失效或风控拒绝（HTTP {st}），请重新复制 Cookie 或直接粘贴推文鉴谎。", "posts": []}
-
-    # 3. RSSHub / Nitter 镜像
-    if rss_tpl:
+    # 2. RSSHub / Nitter 镜像（仅英文账号名）
+    if rss_tpl and re.fullmatch(r"[A-Za-z0-9_]{1,20}", h):
         feed_url = rss_tpl.replace("{handle}", urllib.parse.quote(h)) if "{handle}" in rss_tpl else f"{rss_tpl.rstrip('/')}/{urllib.parse.quote(h)}"
         st, body = _http_get_text(feed_url, timeout=12)
         if st == 200 and "<item" in body:
@@ -504,14 +522,9 @@ def fetch_x_user_posts(db: Database, handle: str, limit: int = 12, force_refresh
                 out = {"ok": True, "source": "x_rss", "handle": h, "display_name": h, "posts": posts}
                 db.set_kline_cache(cache_key, out)
                 return out
-        return {"ok": False, "message": f"RSSHub 镜像未返回有效推文（HTTP {st}），请检查镜像地址或直接粘贴推文。", "posts": []}
 
-    return {
-        "ok": False,
-        "need_x_config": True,
-        "message": "尚未连接 X 账号。点击「⚙ 配置中心 → ③ 增强数据源」填入浏览器 auth_token + ct0（或官方 Bearer Token / RSSHub 镜像）；也可以直接在下方粘贴推文立即鉴谎！",
-        "posts": [],
-    }
+    # 3. Tavily 全网检索 x.com（免 Cookie，已配 Tavily 即可立用！）
+    return fetch_social_via_tavily(db, raw, platform="x", limit=lim, force_refresh=force_refresh)
 
 
 def _build_name_lookup(db: Database | None = None) -> list[tuple[str, str, bool]]:

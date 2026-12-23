@@ -231,6 +231,8 @@ function switchTab(tab) {
 
   if (tab === "recommend") {
     loadRecommendAll();
+  } else if (tab === "tree") {
+    loadDecisionTree(false);
   } else if (tab === "holdings") {
     loadHoldingsCoach();
     loadOperationPlans();
@@ -2170,13 +2172,9 @@ function renderDatasourceCards(ds) {
     bocha: { has: ds.has_bocha, masked: ds.bocha_api_key_masked },
     tavily: { has: ds.has_tavily, masked: ds.tavily_api_key_masked },
     eastmoney_qgqp_bid: { has: ds.has_eastmoney_qgqp_bid, masked: ds.eastmoney_qgqp_bid_masked },
-    iwencai_cookie: { has: ds.has_iwencai_cookie, masked: ds.iwencai_cookie_masked },
-    x_auth_token: { has: ds.has_x_auth_token, masked: ds.x_auth_token_masked },
-    x_ct0: { has: ds.has_x_ct0, masked: ds.x_ct0_masked },
     x_bearer_token: { has: ds.has_x_bearer_token, masked: ds.x_bearer_token_masked },
     x_rss_base_url: { has: ds.has_x_rss, masked: ds.x_rss_base_url, isUrl: true },
     weibo_cookie: { has: ds.has_weibo_cookie, masked: ds.weibo_cookie_masked },
-    xueqiu_cookie: { has: ds.has_xueqiu_cookie, masked: ds.xueqiu_cookie_masked },
   };
   container.innerHTML = guide.map((g) => {
     const st = stateMap[g.id] || { has: false, masked: "", isUrl: false };
@@ -2997,20 +2995,25 @@ function bindEvents() {
     c.classList.add("active");
     kolFetchPlatform = c.dataset.plat;
     if ($("kolHandleInput")) {
-      $("kolHandleInput").placeholder = kolFetchPlatform === "weibo" ? "输入微博数字 UID 或主页链接（如 weibo.com/u/1638782947）" : "输入 X 账号（如 @handle）";
+      $("kolHandleInput").placeholder = kolFetchPlatform === "weibo" ? "输入微博关键词（如 A股 ETF 实盘）或数字 UID" : "输入 X 账号（如 @handle）或关键词（如 A股 ETF 实盘）";
     }
+  }));
+  document.querySelectorAll(".btn-kol-quick-search").forEach((b) => b.addEventListener("click", () => {
+    kolFetchPlatform = b.dataset.plat;
+    document.querySelectorAll("#kolPlatformGroup .chip").forEach((x) => x.classList.toggle("active", x.dataset.plat === kolFetchPlatform));
+    if ($("kolHandleInput")) $("kolHandleInput").value = b.dataset.q;
+    fetchAndAuditKol(b.dataset.q);
   }));
   if ($("btnToggleKolAuth")) $("btnToggleKolAuth").addEventListener("click", () => $("kolQuickAuthDrawer").classList.toggle("hidden"));
   const saveKolQuickAuth = async () => {
     const p = {};
-    if ($("kaXAuth").value.trim()) p.x_auth_token = $("kaXAuth").value.trim();
-    if ($("kaXCt0").value.trim()) p.x_ct0 = $("kaXCt0").value.trim();
-    if ($("kaXBearer").value.trim()) p.x_bearer_token = $("kaXBearer").value.trim();
-    if ($("kaWeiboCk").value.trim()) p.weibo_cookie = $("kaWeiboCk").value.trim();
+    if ($("kaXBearer") && $("kaXBearer").value.trim()) p.x_bearer_token = $("kaXBearer").value.trim();
+    if ($("kaXRss") && $("kaXRss").value.trim()) p.x_rss_base_url = $("kaXRss").value.trim();
+    if ($("kaWeiboCk") && $("kaWeiboCk").value.trim()) p.weibo_cookie = $("kaWeiboCk").value.trim();
     if (!Object.keys(p).length) return null;
     const r = await apiPost("/api/datasources/config", p);
     if (r.ok) {
-      ["kaXAuth", "kaXCt0", "kaXBearer", "kaWeiboCk"].forEach((id) => { if ($(id)) $(id).value = ""; });
+      ["kaXBearer", "kaWeiboCk"].forEach((id) => { if ($(id)) $(id).value = ""; });
       refreshConfigBadge();
       loadKolCenter();
     }
@@ -3161,6 +3164,176 @@ function bindEvents() {
   }));
   if ($("htOnlyFinance")) $("htOnlyFinance").addEventListener("change", renderHotTrends);
   if ($("btnRefreshHottrend")) $("btnRefreshHottrend").addEventListener("click", () => loadSocialHotTrends(true));
+
+  // ==================== v1.0 全渠道情报决策树 ====================
+  let treeCacheData = null;
+  let treeSelectedBranch = "";
+
+  const renderDecisionTree = () => {
+    const d = treeCacheData;
+    if (!d) return;
+    if ($("treeExecSummary")) $("treeExecSummary").textContent = d.executive_summary || "";
+    if ($("treeMeta")) $("treeMeta").textContent = `更新于 ${String(d.generated_at || "").slice(11, 19)}`;
+
+    const branches = d.branches || [];
+    const selBranchObj = branches.find((b) => b.branch_id === treeSelectedBranch) || null;
+    const activeChIds = selBranchObj ? new Set(selBranchObj.channel_ids || []) : null;
+    if ($("btnTreeResetFilter")) $("btnTreeResetFilter").classList.toggle("hidden", !selBranchObj);
+
+    // ① 5 渠道卡片
+    const chEl = $("treeChannelsGrid");
+    if (chEl) {
+      chEl.innerHTML = (d.channels || []).map((ch) => {
+        const dimCls = activeChIds && !activeChIds.has(ch.id) ? " is-dim" : "";
+        const hiHtml = (ch.highlights || []).slice(0, 4).map((h) => {
+          const inner = h.url ? `<a href="${escapeHtml(h.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(h.title)}</a>` : escapeHtml(h.title);
+          return `<div class="tree-ch-item" title="${escapeHtml(h.title)}">${inner}</div>`;
+        }).join("");
+        return `
+          <div class="tree-ch-card ${ch.ok ? "" : "is-off"}${dimCls}">
+            <div class="tree-ch-head">
+              <span>${ch.icon} ${escapeHtml(ch.name)}</span>
+              <span class="tag ${ch.ok ? "pill-buy" : "tag-neutral"}">${escapeHtml(ch.status_badge)}</span>
+            </div>
+            ${hiHtml || '<div class="muted small">暂无数据</div>'}
+          </div>
+        `;
+      }).join("");
+    }
+
+    // ② 共振枝干卡片
+    const brEl = $("treeBranchesGrid");
+    if (brEl) {
+      brEl.innerHTML = branches.length
+        ? branches.map((b) => {
+            const selCls = treeSelectedBranch === b.branch_id ? " is-selected" : "";
+            const dirCls = b.direction === "偏空" ? "pill-forbid" : "pill-buy";
+            const chPills = (b.channel_names || []).map((cn) => `<span class="tag tag-etf">${escapeHtml(cn)}</span>`).join(" ");
+            const pts = (b.summary_points || []).slice(0, 2).map((p) => `<div class="small muted" style="margin-top:3px">• [${escapeHtml(p.channel)}] ${escapeHtml(p.title)}</div>`).join("");
+            return `
+              <div class="tree-branch-card${selCls}" data-bid="${escapeHtml(b.branch_id)}">
+                <div class="tree-branch-top">
+                  <strong>${escapeHtml(b.sector)}</strong>
+                  <span class="tag ${dirCls}">${escapeHtml(b.direction)} · ${b.resonance_count}渠道共振</span>
+                </div>
+                <div>${chPills}</div>
+                ${pts}
+              </div>
+            `;
+          }).join("")
+        : '<div class="card pad-card muted small">当前各渠道暂无显著行业共振主题。</div>';
+      brEl.querySelectorAll(".tree-branch-card").forEach((card) => card.addEventListener("click", () => {
+        treeSelectedBranch = treeSelectedBranch === card.dataset.bid ? "" : card.dataset.bid;
+        renderDecisionTree();
+      }));
+    }
+
+    // ③ 量化分析漏斗
+    const fn = d.funnel || {};
+    if ($("treeFunnelBar")) {
+      $("treeFunnelBar").innerHTML = `
+        <span class="tree-f-step">候选 ${fn.total_candidates || 0}</span>
+        <span>➔</span>
+        <span class="tree-f-step">买得起 ${fn.pass_budget || 0}</span>
+        <span>➔</span>
+        <span class="tree-f-step">过三关 ${fn.pass_3gate || 0}</span>
+        <span>➔</span>
+        <span class="tree-f-step">无硬雷 ${fn.pass_risk || 0}</span>
+        <span>➔</span>
+        <span class="tree-f-step final">🟢 可执行 ${fn.final_actionable || 0}</span>
+      `;
+    }
+    const filterFn = (x) => !selBranchObj || (x.source_branches || []).includes(selBranchObj.sector);
+    const analyzedRows = (d.analyzed || []).filter(filterFn);
+    const tb = $("treeAnalysisBody");
+    if (tb) {
+      const dotHtml = (f) => f ? `<span class="tf-dot ${escapeHtml(f.status)}" title="${escapeHtml(f.detail)}">${f.status === "pass" ? "✓" : (f.status === "warn" ? "!" : "✕")}</span>` : "--";
+      tb.innerHTML = analyzedRows.length
+        ? analyzedRows.map((x, idx) => {
+            const etf = Boolean(x.is_etf);
+            const fm = {};
+            (x.filters || []).forEach((f) => { fm[f.key] = f; });
+            return `
+              <tr>
+                <td><strong>${escapeHtml(x.name)}</strong> <span class="tag ${etf ? "tag-etf" : "tag-stock"}">${etf ? "ETF" : "A股"}</span><div class="muted small">${escapeHtml(x.code)} · ${escapeHtml((x.source_branches || []).join("/"))}</div></td>
+                <td class="num col-nowrap"><strong>¥${fmtPrice(x.last_price, etf)}</strong><div class="small ${pctClass(x.last_pct)}">${fmtPct(x.last_pct)}</div></td>
+                <td class="num small col-nowrap">¥${Number(x.min_lot_cost || 0).toFixed(0)}</td>
+                <td class="center">${dotHtml(fm.budget)}</td>
+                <td class="center">${dotHtml(fm.gate)}</td>
+                <td class="center">${dotHtml(fm.risk)}</td>
+                <td class="center">${dotHtml(fm.resonance)}</td>
+                <td class="reason-wrap">${escapeHtml(x.why || "")}</td>
+                <td class="center action-cell">
+                  <button class="btn btn-primary btn-sm btn-tr-buy" data-code="${escapeHtml(x.code)}" data-name="${escapeHtml(x.name)}" data-price="${x.last_price}" data-sl="${x.stop_loss}" data-qty="${x.suggested_qty || 100}">记买入</button>
+                  <button class="btn btn-secondary btn-sm btn-tr-view" data-code="${escapeHtml(x.code)}">看图</button>
+                </td>
+              </tr>
+            `;
+          }).join("")
+        : '<tr><td colspan="9" class="center muted pad-lg">该枝干暂无关联标的。</td></tr>';
+      tb.querySelectorAll(".btn-tr-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+      tb.querySelectorAll(".btn-tr-buy").forEach((b) => b.addEventListener("click", () => openHoldingModal("BUY", { code: b.dataset.code, name: b.dataset.name, price: Number(b.dataset.price), stop_loss: Number(b.dataset.sl), qty: Number(b.dataset.qty || 100) })));
+    }
+
+    // ④ 最终决策叶子节点（3 列）
+    const lv = d.leaves || {};
+    const makeCol = (cls, title, arr, emptyTxt) => {
+      const filtered = (arr || []).filter(filterFn);
+      return `
+        <div class="tree-leaf-col ${cls}">
+          <strong>${title}（${filtered.length}）</strong>
+          ${filtered.length ? filtered.map((x) => {
+            const etf = Boolean(x.is_etf);
+            return `
+              <div class="tree-leaf-item">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                  <strong>${escapeHtml(x.name)} <span class="muted small">${escapeHtml(x.code)}</span></strong>
+                  <span class="small col-nowrap">¥${fmtPrice(x.last_price, etf)}</span>
+                </div>
+                <div class="muted small mt-4">${escapeHtml(x.why || "")}</div>
+                <div class="toolbar mt-6">
+                  ${cls === "col-actionable" ? `<button class="btn btn-primary btn-sm btn-lf-buy" data-code="${escapeHtml(x.code)}" data-name="${escapeHtml(x.name)}" data-price="${x.last_price}" data-sl="${x.stop_loss}" data-qty="${x.suggested_qty || 100}">✅ 记买入</button>` : ""}
+                  <button class="btn btn-secondary btn-sm btn-lf-view" data-code="${escapeHtml(x.code)}">看图体检</button>
+                </div>
+              </div>
+            `;
+          }).join("") : `<div class="muted small mt-8">${emptyTxt}</div>`}
+        </div>
+      `;
+    };
+    const lvEl = $("treeLeavesGrid");
+    if (lvEl) {
+      lvEl.innerHTML =
+        makeCol("col-actionable", "🟢 可执行 / 重点关注", lv.actionable, "今日暂无同时过 4 关的标的，宁可空着等机会。") +
+        makeCol("col-watch", "🟡 等回踩 / 观察", lv.watch, "暂无观察池标的。") +
+        makeCol("col-blocked", "🔴 拦截避坑", lv.blocked, "暂无触发红灯/硬雷/超预算拦截标的。");
+      lvEl.querySelectorAll(".btn-lf-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
+      lvEl.querySelectorAll(".btn-lf-buy").forEach((b) => b.addEventListener("click", () => openHoldingModal("BUY", { code: b.dataset.code, name: b.dataset.name, price: Number(b.dataset.price), stop_loss: Number(b.dataset.sl), qty: Number(b.dataset.qty || 100) })));
+    }
+  };
+
+  const loadDecisionTree = async (forceRefresh = false) => {
+    if ($("treeExecSummary")) $("treeExecSummary").textContent = "正在并行采集 5 大渠道并运行 4 道量化筛子，请稍候…";
+    try {
+      const r = await apiGet(`/api/decision-tree${forceRefresh ? "?refresh=1" : ""}`);
+      if (r.ok && r.data) {
+        treeCacheData = r.data;
+        renderDecisionTree();
+      }
+    } catch (err) {
+      if ($("treeExecSummary")) $("treeExecSummary").textContent = "加载决策树失败：" + err.message;
+    }
+  };
+  if ($("btnRefreshTree")) $("btnRefreshTree").addEventListener("click", () => loadDecisionTree(true));
+  if ($("btnTreeResetFilter")) $("btnTreeResetFilter").addEventListener("click", () => { treeSelectedBranch = ""; renderDecisionTree(); });
+  if ($("btnAiTree")) $("btnAiTree").addEventListener("click", async () => {
+    const box = $("treeAiBox");
+    box.classList.remove("hidden");
+    box.textContent = "🤖 AI 正在根据 4 阶段决策树生成今日总评…";
+    const r = await apiPost("/api/llm/decision-tree", { tree: treeCacheData, model_id: getSelectedModelId("quickModelPick") });
+    if (r.ok) box.innerHTML = `<strong>🤖 AI 决策树总评（${escapeHtml(r.model_alias || "")}）</strong><div class="mt-4">${escapeHtml(r.content || "").replace(/\n/g, "<br/>")}</div>`;
+    else { box.textContent = "❌ " + (r.error || "调用失败"); if (r.need_config) openConfigCenter("llm"); }
+  });
 
   bindSubtabGroup("revSubtabs", "vtab", "vtab-", (k) => {
     if (k === "hottrend") loadSocialHotTrends(false);
