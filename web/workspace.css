@@ -1,0 +1,118 @@
+/* 二级导航保留在内容区左侧，窄屏可横向滑动。 */
+[hidden] {display:none!important}
+.tab-panel:has(> .subtab-bar) {padding-left:178px;min-height:380px}
+.tab-panel > .subtab-bar {
+  position:sticky;top:78px;float:left;width:162px;margin:0 0 0 -178px;
+  display:flex;flex-direction:column;align-items:stretch;gap:5px;
+  background:#fff;border:1px solid var(--border);border-radius:16px;padding:9px;box-shadow:var(--shadow)
+}
+.tab-panel > .subtab-bar button,#cfgSubtabs button {
+  padding:12px 10px;font-size:13px;text-align:left;border:0;border-radius:10px;line-height:1.5;
+  color:#5e5979;background:transparent;white-space:normal
+}
+.tab-panel > .subtab-bar button:hover,#cfgSubtabs button:hover {background:#f8f6ff}
+.tab-panel > .subtab-bar button.active,#cfgSubtabs button.active {background:#ede9ff;color:#4e31d8;font-weight:700}
+.tab-panel > .subtab-bar button.active:before,#cfgSubtabs button.active:before {
+  content:"";display:inline-block;background:#7658ff;width:4px;height:13px;border-radius:2px;vertical-align:-2px;margin-right:6px
+}
+#tab-holdings > .hero-bar {margin-bottom:14px}
+#tab-holdings:has(:is(#htab-automation,#htab-paper,#htab-compare,#htab-risk).active) > :is(.hero-bar,#checkupReportBox) {display:none}
+#tab-plan details summary,#tab-holdings details summary,#timerRows summary,.explainer summary {cursor:pointer;color:#5937db;font-weight:550}
+.symbol-line:has(.remove-watch) {display:grid;grid-template-columns:minmax(0,1fr) 50px;align-items:center;border-bottom:1px solid var(--border)}
+.symbol-line:has(.remove-watch) .watch-row {grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding-inline:10px;font-size:13px;border:0}
+.desk-watch:has(.remove-watch) .watch-cols {padding:0 60px 0 10px}
+.remove-watch {position:static;width:44px;height:32px;border:0;background:#fff0f5;color:#bd194e;font-size:12px;border-radius:8px}
+.remove-watch:hover {background:#ffdeea}
+#cashSettings:hover {background:#f9f7ff}
+.lookup,.key-row,.timer-row,.review-line,.health-warning {display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.lookup {padding:12px 18px;font-weight:600}
+.lookup input {width:min(55%,360px);padding:10px 14px;border:1px solid var(--border);border-radius:11px}
+#analysisMatches:empty {display:none}
+#analysisMatches {display:flex;flex-wrap:wrap;gap:6px}
+.explainer,.money-panel,.health-warning {background:#edeaff;color:#393068;padding:12px 16px;border-radius:13px;margin:10px 0 14px;line-height:1.8;font-size:13px}
+.money-panel {background:linear-gradient(105deg,#e9e5ff,#dbfbf2);font-weight:600;font-size:15px}
+.health-warning {width:100%;background:#fff0de;color:#924508;border:1px solid #fce0b3;text-align:left}
+.score-line {display:flex;gap:6px;align-items:center;margin-top:6px;color:#575074;font-size:12px}
+#recBody .score-badge {font-size:15px;font-weight:750}
+#accountFilter {display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0}
+#accountFilter .active {color:var(--primary);background:#edeaff}
+#holdingCoachCards {display:flex;flex-direction:column;gap:8px}
+#holdingCoachCards .coach-card {display:grid;grid-template-columns:minmax(210px,1fr) 3fr;align-items:center;gap:10px 18px;margin:0;padding:16px 18px}
+#holdingCoachCards .coach-card[data-book=paper] {border-left-color:#00af92}
+#holdingCoachCards .coach-card[data-book=real] {border-left-color:#744ff9}
+.coach-metrics .lbl {font-size:12px}
+.coach-top {align-items:flex-start;flex-direction:column}
+.coach-actions,.coach-ai-out,.fee-warn-bar {grid-column:1/-1}
+#holdingCoachCards .coach-advice {grid-column:1/-1}
+#holdingCoachCards .coach-actions {border-top:1px solid var(--border);padding-top:10px}
+#configModal .modal-dialog {width:min(1060px,96vw);max-height:90dvh}
+#configModal .modal-body {display:grid;grid-template-columns:164px minmax(0,1fr);align-items:start;gap:20px;min-height:360px}
+#cfgSubtabs {position:sticky;top:0;flex-direction:column;border:0;gap:4px}
+.cfg-panel {min-width:0;line-height:1.7}
+.cfg-panel .btn {margin:3px}
+#configModal h3,#htab-compare h3,#ptab-recap h3 {margin:4px 0}
+.timer-row,.key-row,.review-line,.run {padding:14px 0;border-bottom:1px solid var(--border);font-size:13px}
+.timer-row details,.review-line div,.review-line small {flex-basis:100%}
+.timer-row input[type=number] {width:78px}
+.timer-row input[type=checkbox] {width:auto}
+.timer-row>span,.key-row b {margin-right:auto}
+.run,.review-line {line-height:1.75;overflow-wrap:anywhere}
+.run time,.review-line small {color:var(--muted)}
+.run div {margin-top:5px}
+#strategyRuns details,#compareResult details {margin:10px 0}
+#strategyRuns details[open],#timerRows details[open] {max-height:340px;overflow:auto}
+#comparePlot {height:270px}
+.chart-credit {clear:both;text-align:center;padding:12px 16px 28px;color:var(--muted);font-size:12px;line-height:2}
+.chart-credit a {color:#564ac2}
+#plansBody .btn {margin:2px}
+#plansBody td {white-space:normal;line-height:1.65;overflow-wrap:anywhere}
+#plansBody .pill {white-space:normal}
+#tab-plan .data-table {min-width:850px}
+#tab-plan .table-card,#htab-compare .table-card,.subtab-panel .table-card {overflow-x:auto}
+@media(max-width:1100px){
+  .tab-panel:has(> .subtab-bar) {padding-left:0}
+  .tab-panel > .subtab-bar,#cfgSubtabs {position:static;flex-direction:row;float:none;margin:0 0 10px;width:100%;overflow-x:auto;flex-wrap:nowrap;padding:5px}
+  .tab-panel > .subtab-bar button,#cfgSubtabs button {white-space:nowrap;padding:10px 13px;flex:none}
+}
+@media(max-width:760px){
+  #configModal .modal-body {display:block;padding:10px;min-height:0}
+  #configModal .modal-head {padding:12px}
+  #cfgSubtabs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #cfgSubtabs button {padding:7px 8px}
+  #holdingCoachCards .coach-card,.coach-metrics {grid-template-columns:minmax(0,1fr)}
+  #holdingCoachCards .coach-metrics {grid-template-columns:1fr 1fr}
+  .coach-top {flex-direction:row;flex-wrap:wrap}
+  .lookup {gap:6px;padding:9px}
+  .lookup input {flex:1;min-width:100px;font-size:14px}
+  .lookup .btn {padding:10px}
+  .timer-row {gap:6px}
+  .timer-row label {display:flex;align-items:center;gap:6px}
+  .timer-row>span {margin-right:0}
+  #tab-plan .data-table,#plansBody {min-width:0;width:100%;display:block}
+  #tab-plan .data-table thead {display:none}
+  #plansBody tr {display:grid;grid-template-columns:1fr 1fr;border-top:1px solid var(--border);padding:8px}
+  #plansBody tr td {padding:6px;text-align:left;border:0;white-space:normal}
+  #plansBody tr td:first-child,#plansBody tr td:nth-child(n+4) {grid-column:1/-1}
+  .journal-row summary span {display:block}
+  .cfg-panel,.cfg-panel *,.subtab-panel,.subtab-panel > div {min-width:0;overflow-wrap:anywhere}
+  .cfg-panel input,.cfg-panel select {max-width:100%}
+  .at-controls-grid,.at-cond-form {display:grid;grid-template-columns:1fr}
+  .at-head,.at-bottom-bar {flex-direction:column;align-items:stretch}
+  .at-bottom-bar .toolbar {flex-wrap:wrap}
+  #compareResult .data-table {min-width:640px}
+}
+@media(max-width:760px) {
+  #decisionBanner {flex-direction:column;gap:10px;padding:14px}
+  #decisionBanner .decision-main,#decisionBanner .decision-meta {min-width:0;width:100%;align-items:flex-start;text-align:left}
+  #decisionBanner .decision-title-row {gap:6px}
+  #decisionBanner .source-pill {max-width:100%;white-space:normal;overflow-wrap:anywhere}
+  #decisionBanner .toolbar {display:grid;grid-template-columns:1fr 1fr;width:100%}
+}
+
+@media(max-width:760px) {
+  .desk-chart .desk-heading {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .desk-chart .desk-heading button {grid-column:span 1}
+  #deskCode,#deskChange {text-align:right}
+  #deskChange,#decPctText {font-size:14px;line-height:1.4;white-space:normal}
+  #deskChange {text-wrap:balance}
+}

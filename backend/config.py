@@ -85,12 +85,16 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "max_daily_loss_pct": 0.02,      # 当日累计亏损熔断线（总资产 2%）
     "duplicate_cooldown_sec": 60,    # 同标的防重复下单冷却时间（秒）
     "enforce_gate": True,            # 是否强制执行红灯（不抄底/不追高）拦截
-    "auto_pilot_enabled": False,     # 模拟自动巡检托管开关（预留定时巡检）
+    "auto_pilot_enabled": False,     # 模拟自动交易开关
     "min_take_profit_pct": 1.0,      # 自动止盈触发参考（净盈利 ≥ 1% 即可按卖点/回撤落袋）
     "trail_drawdown_pct": 0.30,      # 盈利回撤止盈比例（从最高盈利回落 30% 自动落袋）
     "default_stop_loss_pct": 3.0,    # 默认硬止损幅度（%）
     "usable_budget": 10000,          # 可用入场资金（元，0 暂停人工计划新增仓位）
     "breakeven_trigger_pct": 1.2,    # 浮盈达到该幅度（%）提醒将止损抬升至保本价
+    "watch_enabled": True, "watch_interval_sec": 60,
+    "analysis_enabled": False, "analysis_interval_sec": 600,
+    "condition_interval_sec": 30,
+    "recap_enabled": True, "recap_interval_sec": 1800,
     "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
@@ -99,7 +103,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "etf_min_commission": 0.0,       # ETF 最低佣金（0 表示免5，成交后按最低 ¥0.01 计）
     "stock_commission_rate": 0.00025,  # 股票佣金费率（默认万 2.5）
     "stock_min_commission": 5.0,     # 股票最低佣金（默认 ¥5）
-    "auto_strategy": "etf_rotation", # etf_rotation / ashare_steady / watchlist
+    "auto_strategy": "etf_rotation", # adaptive / etf_rotation / ashare_steady / watchlist
     "auto_interval_sec": 300,        # 自动策略扫描间隔（秒）
     "auto_max_daily_buys": 2,        # 每日自动新开仓最多笔数
     "auto_attach_conditions": True,  # 自动买入后自动挂载止损与回撤止盈条件单

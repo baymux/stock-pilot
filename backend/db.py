@@ -1333,7 +1333,12 @@ class Database:
             return self._sync_active_model_top_level(cfg)
 
     def _write_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        from .credentials import model_key
         self._sync_active_model_top_level(cfg)
+        current = {m["id"]: model_key(m) for m in cfg.get("models", [])}
+        for old in self.get_llm_config().get("models", []):
+            if current.get(old["id"]) != model_key(old):
+                self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:model:"+old["id"],))
         self._conn.execute(
             """
             INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
@@ -2033,7 +2038,9 @@ class Database:
 
     def save_datasource_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
+            from .credentials import SOURCES
             cfg = self.get_datasource_config()
+            previous = cfg.copy()
             secret_fields = (
                 "tushare_token",
                 "bocha_api_key",
@@ -2060,6 +2067,9 @@ class Database:
                 cfg["notify_type"] = str(updates["notify_type"])
             if "notify_enabled" in updates:
                 cfg["notify_enabled"] = bool(updates["notify_enabled"])
+            for sid, (field, _) in SOURCES.items():
+                if previous.get(field) != cfg.get(field):
+                    self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:"+sid,))
             self._conn.execute(
                 """
                 INSERT INTO kv_settings(key, value) VALUES ('datasource_config', ?)

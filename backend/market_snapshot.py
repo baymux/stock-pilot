@@ -483,3 +483,33 @@ def get_layered_market_screener(
         **filtered,
         "disclaimer": "全市场快照分层初筛结果仅供研究与人工核对，不包含技术面/公告深挖，绝不自动下单。",
     }
+
+
+# 新手问句只使用可从完整快照逐条核对的字段，自由问句仍可使用原来的外部查询。
+PRESETS = {
+    "A股价格低于10元，成交额至少1亿元": ("ashare", 10, -5, 6),
+    "A股涨幅0到3%，成交额至少1亿元": ("ashare", None, 0, 3),
+    "ETF涨跌幅在正负2%内，成交额至少1亿元": ("etf", None, -2, 2),
+    "ETF价格低于3元，成交额至少1亿元": ("etf", 3, -5, 6),
+}
+
+
+def preset_search(db, keyword):
+    scope, price, low, high = PRESETS[keyword]
+    snap = fetch_market_snapshot(db, scope=scope)
+    retried = not snap["ok"]
+    if retried:
+        # 整批重新取数，不拼接两次响应。并发请求已经完成的有效快照也可复用。
+        time.sleep(1)
+        snap = fetch_market_snapshot(db, scope=scope)
+        if not snap["ok"]:
+            label = "场内 ETF" if scope == "etf" else "沪深 A 股"
+            reason = snap.get("error") or "行情批次未通过完整性校验"
+            message = f"{label} 行情重试后仍不完整，未返回候选。{reason}。请稍后重试。"
+            return dict(ok=False, message=message, error=message, items=[])
+    rows = [r for r in snap["rows"] if r.get("pct") is not None and (not price or r["price"] < price)]
+    result = filter_market_snapshot(rows, min_amount=1e8, min_pct=low, max_pct=high,
+                                    limit=len(rows), risk_cfg=db.get_risk_config())
+    return dict(ok=True, items=result["items"], total=result["passed_count"], source=snap["meta"]["source"],
+                source_label=("重试后取得完整快照" if retried else "完整快照") + " · 本地逐条筛选",
+                fetched_at=snap["meta"]["finished_at"])

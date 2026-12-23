@@ -135,6 +135,7 @@ def run_portfolio_backtest(
     audit: bool = False,
     profile: str = "",
     entry_universe: dict[str, list[str]] | None = None,
+    daily_scores=None, daily_caps=None,
 ) -> dict[str, Any]:
     """共享资金池的组合级逐日净值回测（严格确定性、次日开盘成交、T+1、买费分摊）。"""
     if style == "trend":
@@ -263,7 +264,13 @@ def run_portfolio_backtest(
         # 1b. 再执行上一日收盘确认的买入挂单（严格 T+1：今天开盘买入，今天不可卖）
         if pending_entries:
             pending_entries.sort(key=lambda x: (-float(x["score"]), str(x["code"])))
+            opened = 0
             for pe in pending_entries:
+                daily_max = int((risk_cfg or {}).get("auto_max_daily_buys", 2))
+                if daily_scores is not None and daily_max and opened >= daily_max:
+                    trace("BUY", pe["code"], pe["signal_date"], d_str, "reject", reason="daily_max")
+                    rejections["daily_max"] = rejections.get("daily_max", 0)+1
+                    continue
                 c = pe["code"]
                 if c in positions:
                     trace("BUY", c, pe["signal_date"], d_str, "reject", reason="already_held")
@@ -295,6 +302,9 @@ def run_portfolio_backtest(
                     cur_mv += pos["qty"] * pv
                 eq_now = cash + cur_mv
                 budget = min(cash, eq_now * max_pos_pct, max(0, eq_now * total_cap - cur_mv))
+                if daily_scores is not None:
+                    cap = (daily_caps or {}).get(pe["signal_date"], 0)
+                    budget = min(budget, eq_now * cap - cur_mv, (risk_cfg or {}).get("max_single_order_yuan", 20000))
                 one_lot_fee = calc_fee(fill_price * 100.0, "BUY", is_etf, risk_cfg=risk_cfg)
                 one_lot_cost = fill_price * 100.0 + one_lot_fee
                 if budget < one_lot_cost:
@@ -330,6 +340,7 @@ def run_portfolio_backtest(
                 total_fees += fee
                 trace("BUY", c, pe["signal_date"], d_str, "fill", raw_open=raw_open,
                       price=fill_price, qty=qty, fee=fee, cash=cash)
+                opened += 1
                 entry_filled_count += 1
                 positions[c] = {
                     "code": c,
@@ -417,7 +428,11 @@ def run_portfolio_backtest(
                 idx = date_idx_map[c].get(d_str)
                 if idx is None or idx < 3:
                     continue
-                enter, score = _eval_daily_entry_signal(bars_by_code[c]["bars"], ind_map[c], idx, style)
+                if daily_scores is not None:
+                    score = daily_scores.get(d_str, {}).get(c)
+                    enter = score is not None
+                else:
+                    enter, score = _eval_daily_entry_signal(bars_by_code[c]["bars"], ind_map[c], idx, style)
                 if enter and style == "trend" and c in sold_at:
                     # 卖出当日及其后一个交易日不重建同一持仓。
                     enter = d_i - sold_at[c] >= TREND_RULES["cooldown"]
@@ -484,7 +499,7 @@ def run_portfolio_backtest(
         "rule_version": "v3.0.0", "profile": profile, "total_cap": total_cap,
         "input_digest": hashlib.sha256(json.dumps(
             {"series": {c: [m.get("is_etf"), m["bars"]] for c, m in bars_by_code.items()},
-             "benchmark": benchmark_bars, "eligible": entry_universe}, sort_keys=True).encode()).hexdigest(),
+             "benchmark": benchmark_bars, "eligible": entry_universe, "signals": daily_scores, "caps": daily_caps}, sort_keys=True).encode()).hexdigest(),
         "fees": resolve_fee_rates(risk_cfg) if risk_cfg is not None else
                 {"etf_rate": 0.0001, "etf_min": 0.5, "stock_min": 5, "stock_rate": 0.00025, "stock_stamp": 0.0005},
         "oos_ratio": oos_ratio,

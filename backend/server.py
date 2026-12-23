@@ -4,6 +4,8 @@ from __future__ import annotations
 """Stock Pilot HTTP 服务（纯 Python 标准库，仅监听 127.0.0.1 回环地址）。"""
 
 import json
+from functools import partial
+from types import SimpleNamespace
 import uuid
 import time
 import mimetypes
@@ -79,7 +81,7 @@ from .market import (
     search_symbols,
 )
 from .monitor import HoldingMonitor
-from . import ledger, operations, observation
+from . import ledger, operations, observation, credentials, recap, rotation, schedules, market_snapshot
 from .plans import budget_limit, review_plan
 from .profiles import effective_budget
 from .news_review import (
@@ -110,23 +112,31 @@ from .strategy import (
 class AppContext:
     def __init__(self, db: Database):
         self.db = db
+        self.paper_only = True
         self.paper = PaperBroker(db)
         self.qmt = QMTBridgeBroker(db)
         self.autopilot = AutoPilot(db, self.paper)
         self.monitor = HoldingMonitor(self)
         self.monitor.start()
-        self.autotrade = AutoTradeEngine(self)
+        paper_ctx = SimpleNamespace(db=db, paper=self.paper, paper_only=True,
+                                    analyze_symbol=partial(self.analyze_symbol, paper=True))
+        self.autotrade = AutoTradeEngine(paper_ctx)
         self.autotrade.start()
 
-    def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False) -> dict[str, Any]:
+    def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False, *, paper=False) -> dict[str, Any]:
         norm = normalize_code(code)
-        acc_session = int(self.db.get_account().get("session_id") or 1)
+        acc_session = int(self.db.get_account().get("session_id") or 1) if paper else None
         market_data = fetch_klines(self.db, norm, period=period, limit=240, force_refresh=force_refresh)
         bars = market_data["bars"]
         ind = compute_indicators(bars)
         chan = analyze_chanlun(bars, ind)
         kline_patterns = detect_kline_patterns(bars, ind=ind, is_etf=bool(market_data["is_etf"]))
-        pos = self.db.get_position(norm)
+        if paper:
+            pos = self.db.get_position(norm)
+        else:
+            pos = next((h for h in self.db.list_holdings() if h["account_type"] == "real" and h["code"] == norm), None)
+            if pos:
+                pos["locked_qty"] = pos["qty"] - self.db.available_to_sell(pos, str(now_cn().date()))
         risk_cfg = self.db.get_risk_config()
         decision = evaluate_stock(
             bars=bars,
@@ -142,7 +152,7 @@ class AppContext:
             self.db.add_watchlist(norm, market_data["name"], market_data["is_etf"], wl_item.get("note", ""))
 
         # 更新持仓峰值（严禁使用旧缓存/非当日行情污染峰值，且严禁跨周期/跨持仓代次写回）
-        if pos and decision.get("last_price") and is_executable_quote(market_data)[0]:
+        if paper and pos and decision.get("last_price") and is_executable_quote(market_data)[0]:
             lp = float(decision["last_price"])
             if lp > float(pos.get("peak_price") or 0):
                 self.db.update_position_peak_if_session(
@@ -156,6 +166,7 @@ class AppContext:
             "is_etf": bool(market_data["is_etf"]),
             "decimal": market_data["decimal"],
             "period": market_data["period"],
+            "suspended": bool(market_data.get("suspended")),
             "source": market_data["source"],
             "last_bar_date": last_bar_date,
             "adjust": market_data.get("adjust", "unknown"), "source_change": market_data.get("source_change"),
@@ -174,7 +185,7 @@ class AppContext:
             },
             "kline_patterns": kline_patterns,
             "decision": decision,
-            "active_plan": self.db.get_active_plan_for_code(norm),
+            "active_plan": None if paper else self.db.get_active_plan_for_code(norm),
             "risk_config": risk_cfg,
         }
         res_obj["quote_freshness"] = evaluate_quote_freshness(res_obj)
@@ -312,6 +323,17 @@ def review_saved(ctx, plans):
         quotes = fetch_batch_quotes(list({secid_of(p["code"]) for p in plans}), timeout=6)
     except Exception:
         quotes = {}
+    missing = sorted({p["code"] for p in plans if evaluate_quote_freshness(quotes.get(p["code"]))["state"]
+                      not in ("live", "closed")})
+    if missing:
+        try:
+            fallback = fetch_tencent_batch_quotes(missing, timeout=5)
+            for code in missing:
+                item = fallback.get(code, {})
+                if (item.get("code") == code and evaluate_quote_freshness(item)["state"] in ("live", "closed")):
+                    quotes[code] = item
+        except Exception:
+            pass
     regime = plan_regime(ctx.db) if quotes else None
     return [review_plan(ctx, p["code"], regime, saved=p, quote=quotes.get(p["code"])) for p in plans]
 
@@ -370,6 +392,27 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "app": "stock-pilot", "version": operations.VERSION})
                     return
 
+                if path == "/api/schedules":
+                    self._send_json(dict(ok=True, **schedules.status(ctx.db)))
+                    return
+
+                if path == "/api/settings/summary":
+                    self._send_json(dict(ok=True, data=dict(account=ctx.db.get_account(), risk_config=ctx.db.get_risk_config())))
+                    return
+
+                if path == "/api/credentials":
+                    self._send_json(dict(ok=True, items=credentials.statuses(ctx.db)))
+                    return
+
+                if path == "/api/paper/comparison":
+                    data = rotation.compare(ctx.db, int(qs.get("days", [60])[0]))
+                    self._send_json(dict(ok=True, data=data))
+                    return
+
+                if path == "/api/review/recap":
+                    self._send_json(dict(ok=True, report=recap.refresh(ctx.db), history=recap.history(ctx.db)))
+                    return
+
                 if path == "/api/desk":
                     cfg = ctx.db.get_risk_config()
                     holdings = [h for h in ctx.db.list_holdings(status="open") if h["account_type"] == "real"]
@@ -380,6 +423,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/desk/quotes":
+                    if qs.get("scheduled") == ["1"]:
+                        cached = ctx.db.get_kline_cache("scheduled:watch")
+                        self._send_json(dict(ok=True, quotes=cached[0] if cached else {}, updated=cached[1] if cached else 0))
+                        return
                     codes = [w["code"] for w in ctx.db.list_watchlist()]
                     codes.extend(h["code"] for h in ctx.db.list_holdings(status="open"))
                     try:
@@ -529,7 +576,18 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/search":
                     q = qs.get("q", [""])[0]
-                    results = search_symbols(q)
+                    results = []
+                    if q.strip():
+                        results = [dict(code=w["code"], name=w["name"], is_etf=bool(w["is_etf"]), market_label="我的自选")
+                                   for w in ctx.db.list_watchlist() if q.strip() in w["name"] or q.strip() in w["code"]]
+                        if not any(q.strip() in (i["name"], i["code"]) for i in results):
+                            try:
+                                local = {w["code"] for w in results}
+                                results.extend(w for w in search_symbols(q) if w["code"] not in local)
+                            except Exception:
+                                if not results:
+                                    self._send_json(dict(ok=False, error="搜索暂不可用，可直接输入六位代码"), status=503)
+                                    return
                     self._send_json({"ok": True, "items": results})
                     return
 
@@ -765,7 +823,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             "source_kind": "paper",
                         }
                         try:
-                            ana = ctx.analyze_symbol(p["code"], period="1d", force_refresh=False)
+                            ana = ctx.autotrade.ctx.analyze_symbol(p["code"], period="1d", force_refresh=False)
                             p_qf = ana.get("quote_freshness") if isinstance(ana.get("quote_freshness"), dict) else evaluate_quote_freshness(ana)
                             coach = evaluate_holding_coach(ph, ana, usable_budget=paper_cash, risk_cfg=risk_cfg, budget_known=True)
                         except Exception:
@@ -901,6 +959,27 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             path = parsed.path
             try:
                 body = self._read_json_body()
+
+                if path == "/api/schedules":
+                    schedules.save(ctx.db, body)
+                    self._send_json(dict(ok=True, **schedules.status(ctx.db)))
+                    return
+
+                if path == "/api/plans/copy":
+                    row = ctx.db.get_operation_plan_by_id(int(body["plan_id"]))
+                    if not row:
+                        raise ValueError("计划不存在")
+                    plan = review_saved(ctx, [row])[0]
+                    dc = plan["decision_contract"]
+                    if (not dc["allow_new_buy"] or dc["decision_id"] != body.get("decision_id")
+                            or dc["profile"] != body.get("profile") or not schedules.market_open(now_cn())):
+                        raise ValueError(dc["blocked_reason"] or "许可或偏好已变化，请重新核验")
+                    text = (f'计划 #{row["id"]} · {row["code"]} {row["name"]} · 买入上限 {dc["allowed_qty"]} 股'
+                            f' · 参考区间 {row["buy_low"]}～{min(row["buy_high"],dc["price"])} 元'
+                            f' · 费用 {dc["fee_yuan"]} 元 · 含费上限 {dc["max_amount_yuan"]} 元'
+                            f' · 止损 {row["stop_loss"]} · 目标 {row["take_profit_1"]} · 有效至 {dc["valid_until"]}')
+                    self._send_json(dict(ok=True, text=text))
+                    return
 
                 if path == "/api/watchlist/reset-defaults":
                     items = ctx.db.reset_watchlist_to_defaults()
@@ -1369,7 +1448,9 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         self._send_json({"ok": False, "error": "请输入自然语言选股条件"}, status=400)
                         return
 
-                    if engine == "iwencai":
+                    if keyword in market_snapshot.PRESETS:
+                        raw = market_snapshot.preset_search(ctx.db, keyword)
+                    elif engine == "iwencai":
                         raw = search_iwencai_screener(ctx.db, keyword, page_size=max(limit, 15))
                     else:
                         raw = search_eastmoney_smart_tag(ctx.db, keyword, page_size=max(limit, 18))
@@ -1379,13 +1460,13 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         return
 
                     real_acc = ctx.db.get_real_account()
-                    real_cash = float(real_acc.get("cash") or ctx.db.get_risk_config().get("usable_budget") or 0.0)
+                    real_cash = float(real_acc.get("cash") or 0.0)
                     items = list(raw.get("items") or [])
                     filtered_out = 0
                     kept: list[dict[str, Any]] = []
                     for it in items:
                         lot = float(it.get("min_lot_cost") or 0.0)
-                        aff = (real_cash <= 0) or (lot > 0 and lot <= real_cash)
+                        aff = 0 < lot <= real_cash
                         it["affordable"] = aff
                         it["affordable_lots"] = int(real_cash // lot) if (real_cash > 0 and lot > 0) else None
                         if only_aff and not aff:
@@ -1465,6 +1546,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         "qmt_bridge_token",
                     }
                     updates = {k: v for k, v in body.items() if k in allowed_keys}
+                    for key in ("auto_pilot_enabled", "auto_attach_conditions", "emergency_stop"):
+                        if key in updates and type(updates[key]) is not bool:
+                            raise ValueError("模拟托管与急停开关须为布尔值")
+                    if "auto_strategy" in updates and updates["auto_strategy"] not in rotation.LABELS:
+                        raise ValueError("未知模拟策略")
+                    for field, low, high in (("auto_interval_sec",60,86400), ("auto_max_daily_buys",0,100)):
+                        if field in updates and (type(updates[field]) is not int or not low <= updates[field] <= high):
+                            raise ValueError("模拟扫描周期或新开仓上限无效")
                     if not updates.get("qmt_bridge_token") and not body.get("clear_qmt_bridge_token"):
                         updates.pop("qmt_bridge_token", None)
                     if "broker_fee_profile" in updates and updates["broker_fee_profile"] in BROKER_FEE_PRESETS and updates["broker_fee_profile"] != "custom":
@@ -1642,16 +1731,18 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/autotrade/toggle":
+                    if "enabled" in body and type(body["enabled"]) is not bool:
+                        raise ValueError("托管开关须为布尔值")
                     cur = bool(ctx.db.get_risk_config().get("auto_pilot_enabled", False))
                     new_val = bool(body["enabled"]) if "enabled" in body else (not cur)
                     cfg = ctx.db.save_risk_config({"auto_pilot_enabled": new_val})
-                    mode_lbl = "QMT桥接实盘" if str(cfg.get("broker_mode") or "paper") == "qmt" else "模拟盘"
+                    mode_lbl = "本地模拟盘"
                     ctx.db.add_autotrade_log(
                         event="TOGGLE",
                         mode=str(cfg.get("broker_mode") or "paper"),
                         detail=f"用户{'开启' if new_val else '暂停'}自动交易托管（引擎：{mode_lbl}）。",
                     )
-                    msg = f"🤖 已开启自动交易托管（{mode_lbl}，交易时段每 30 秒检查条件单）" if new_val else "⏸ 已暂停自动交易托管"
+                    msg = f"🤖 已开启自动交易托管（{mode_lbl}，按定时设置检查条件单）" if new_val else "⏸ 已暂停自动交易托管"
                     self._send_json({"ok": True, "enabled": new_val, "risk_config": cfg, "message": msg})
                     return
 
@@ -1773,12 +1864,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/autopilot/run":
-                    res = ctx.autopilot.run_once(lambda c: ctx.analyze_symbol(c, period="1d", force_refresh=False))
+                    res = ctx.autotrade.run_tick(enforce_trading_hours=True)
                     self._send_json(res)
                     return
 
                 if path == "/api/broker/qmt-test":
-                    res = ctx.qmt.health_check()
+                    res = {"ok": False, "error": "当前仅支持本地模拟盘"}
                     self._send_json(res)
                     return
 

@@ -35,27 +35,30 @@ class HoldingMonitor:
         self._stop_evt.set()
 
     def _loop(self) -> None:
-        # 启动后稍等 20 秒，避免抢占首屏启动速度
+        from .operations import observe
+        from . import schedules
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+        pending = {}
+        observed = 0
+        fault = ""
         if self._stop_evt.wait(20):
             return
-        while not self._stop_evt.is_set():
-            cfg = self.ctx.db.get_risk_config()
-            interval = max(60, int(cfg.get("monitor_interval_sec") or 180))
-            from .operations import observe
-            fault = ""
-            try:
-                if bool(cfg.get("monitor_enabled", True)) and is_cn_trading_time():
-                    self.run_checkup(push_webhook=bool(self.ctx.db.get_datasource_config().get("notify_enabled")),
-                                     only_new_alerts=True)
-            except Exception as exc:
-                fault = type(exc).__name__
-            try:
-                observe(self.ctx.db, fault)
-            except Exception as exc:
-                with self._lock:
-                    self._last_checkup = {"error": type(exc).__name__, "summary_text": "本地观测记录失败"}
-            if self._stop_evt.wait(interval):
-                break
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="local") as pool:
+            while not self._stop_evt.is_set():
+                try:
+                    for key in ("monitor", "watch", "analysis", "recap"):
+                        if key in pending:
+                            if not pending[key].done():
+                                continue
+                            fault = pending.pop(key).result() or fault
+                        pending[key] = pool.submit(schedules.local_tick, self.ctx, key)
+                    if time.monotonic() - observed >= 60 or fault:
+                        observe(self.ctx.db, fault)
+                        observed, fault = time.monotonic(), ""
+                except Exception as exc:
+                    fault = type(exc).__name__
+                self._stop_evt.wait(5)
 
     def get_status(self) -> dict[str, Any]:
         cfg = self.ctx.db.get_risk_config()

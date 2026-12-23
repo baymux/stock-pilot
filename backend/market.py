@@ -100,11 +100,44 @@ def _fetch_eastmoney_klines(code: str, period: str, limit: int) -> dict[str, Any
     }
 
 
+def _fetch_tencent_minutes(code: str, period: str, limit: int) -> dict[str, Any]:
+    """分钟线用交易所当地时间。未完成 K 线的结束时刻不能作为实时报价。"""
+    key = {"30m": "m30", "60m": "m60"}[period]
+    symbol = tx_symbol_of(code)
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},{key},,{int(limit)}"
+    item = _http_get_json(url)["data"][symbol]
+    quote = (item.get("qt") or {}).get(symbol) or []
+    if quote and (len(quote) < 3 or quote[2] != code):
+        raise ValueError("分钟线证券不匹配")
+    bars = []
+    now = now_cn()
+    for row in item[key]:
+        stamp = datetime.strptime(row[0], "%Y%m%d%H%M")
+        if stamp.date() > now.date() or (bars and stamp.strftime("%Y-%m-%d %H:%M") <= bars[-1]["time"]):
+            raise ValueError("分钟线日期或顺序异常")
+        op, close, high, low, volume = map(float, row[1:6])
+        if (not all(math.isfinite(v) for v in (op, close, high, low, volume))
+                or not (0 < low <= min(op, close) <= max(op, close) <= high) or volume < 0):
+            raise ValueError("分钟线价格或成交量异常")
+        prev = bars[-1]["close"] if bars else op
+        bars.append(dict(time=stamp.strftime("%Y-%m-%d %H:%M"), open=op, close=close,
+                         high=high, low=low, volume=volume, amount=0,
+                         pct=round((close / prev - 1) * 100, 4)))
+    if len(bars) < min(20, limit):
+        raise ValueError("分钟线不足，无法计算指标")
+    etf = is_etf_code(code)
+    return dict(code=code, name=quote[1] if quote else code, is_etf=etf,
+                decimal=3 if etf else 2, period=period, adjust="none", volume_unit="hand",
+                bars=bars[-limit:], last_bar_date=bars[-1]["time"][:10],
+                market_time=bars[-1]["time"] + ":00" if bars[-1]["time"] <= now.strftime("%Y-%m-%d %H:%M") else "",
+                source="tencent_minute", fetched_at=now.strftime("%Y-%m-%d %H:%M:%S"))
+
+
 def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
     """腾讯新版前复权日线接口（参考 simonlin1212/a-stock-data，Apache-2.0，纯标准库实现）。
 
     说明：旧路径 /fqkline/get 已返回 HTTP 501，迁移至 /newfqkline/get；
-    若 qfqday 缺失则直接报错，绝不静默用未复权 day 冒充前复权价格。
+    若无 qfqday，仅接受报价与最新两日收盘核对一致的未复权序列，明确标记口径。
     """
     sym = tx_symbol_of(code)
     req_limit = max(10, int(limit))
@@ -112,6 +145,18 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
     payload = _http_get_json(url, timeout=8)
     item = (payload.get("data") or {}).get(sym) or {}
     rows = item.get("qfqday")
+    verified_raw = False
+    if not rows and item.get("day"):
+        # 部分品种在当前窗口仅提供未复权序列。与同响应的逐笔报价核对后仍标未复权。
+        raw = item["day"]
+        qt = (item.get("qt") or {}).get(sym) or []
+        if (len(raw) >= 60 and len(qt) > 30 and qt[2] == code
+                and raw[-1][0].replace("-", "") == str(qt[30])[:8]
+                and float(raw[-1][2]) == float(qt[3]) > 0
+                and float(raw[-2][2]) == float(qt[4]) > 0
+                and all(a[0] < b[0] and 0.77 < float(b[2])/float(a[2]) < 1.23
+                        for a, b in zip(raw, raw[1:]))):
+            rows, verified_raw = raw, True
     if not rows:
         raise RuntimeError(f"腾讯新版接口未返回 {code} 前复权日线（qfqday 为空）")
 
@@ -124,6 +169,9 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt_str):
             continue
         o, c, h, l, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+        if (not all(math.isfinite(x) for x in (o,c,h,l,v)) or v < 0
+                or not 0 < l <= min(o,c) <= max(o,c) <= h):
+            raise ValueError("日线价格或成交量异常")
         amt: float | None = None
         if len(row) > 8 and row[8] not in (None, "", {}):
             try:
@@ -154,6 +202,8 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
     market_time = ""
     qt_row = (item.get("qt") or {}).get(sym)
     if isinstance(qt_row, list):
+        if len(qt_row) > 2 and qt_row[2] and qt_row[2] != code:
+            raise ValueError("日线证券与报价不符")
         if len(qt_row) > 1 and str(qt_row[1]).strip():
             name = str(qt_row[1]).strip()
         # G08：提取腾讯 qt[30] 真实市场时间戳（YYYYMMDDHHMMSS -> YYYY-MM-DD HH:MM:SS）
@@ -177,12 +227,13 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
         "is_etf": etf_flag,
         "decimal": 3 if etf_flag else 2,
         "period": "1d",
-        "adjust": "qfq",
+        "adjust": "none" if verified_raw else "qfq",
         "volume_unit": "hand",
         "last_bar_date": ordered[-1]["time"],
         "market_time": market_time,
+        "suspended": bool(qt_row and len(qt_row) > 40 and qt_row[40] == "S"),
         "bars": ordered,
-        "source": "tencent",
+        "source": "tencent_raw" if verified_raw else "tencent",
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -250,6 +301,7 @@ def fetch_tencent_batch_quotes(codes: list[str], timeout: int = 8) -> dict[str, 
     if not syms:
         return {}
     out: dict[str, dict[str, Any]] = {}
+    duplicates = set()
     for offset in range(0, len(syms), 60):
         chunk = syms[offset : offset + 60]
         url = "https://qt.gtimg.cn/q=" + ",".join(chunk)
@@ -263,7 +315,11 @@ def fetch_tencent_batch_quotes(codes: list[str], timeout: int = 8) -> dict[str, 
             sym = k_part.strip().split("_")[-1]
             code = normalize_code(sym)
             fields = v_part.rstrip("\";").split("~")
-            if len(fields) < 35:
+            if sym not in chunk or len(fields) < 35 or fields[2] != code:
+                continue
+            if code in out or code in duplicates:
+                out.pop(code, None)
+                duplicates.add(code)
                 continue
             ts_raw = str(fields[30] or "").strip()
             mkt_time = (
@@ -277,7 +333,10 @@ def fetch_tencent_batch_quotes(codes: list[str], timeout: int = 8) -> dict[str, 
                 pct = float(fields[32] or 0.0)
             except Exception:
                 continue
+            if price <= 0 or not all(math.isfinite(x) for x in (price, prev_c, pct)):
+                continue
             out[code] = {
+                "adjust": "none", "suspended": len(fields) > 40 and fields[40] == "S",
                 "code": code,
                 "name": str(fields[1] or code).strip(),
                 "price": price,
@@ -1228,6 +1287,13 @@ def fetch_klines(
 
     def _finalize_fresh(data: dict[str, Any]) -> dict[str, Any]:
         bars = data.get("bars") or []
+        if period in ("30m", "60m"):
+            if len(bars) < min(20, limit) or data.get("code") != norm_code or data.get("period") != period:
+                raise ValueError("分钟线数量、周期或代码不符")
+            stamps = [str(b["time"])[:16] for b in bars]
+            if (sorted(set(stamps)) != stamps or stamps[-1][:10] > str(now_cn().date())
+                    or any(not math.isfinite(float(b["close"])) or float(b["close"]) <= 0 for b in bars)):
+                raise ValueError("分钟线顺序、价格或日期异常")
         if bars:
             data["last_bar_date"] = str(bars[-1].get("time") or "")[:10]
         if period == "1d":
@@ -1242,6 +1308,20 @@ def fetch_klines(
                     if hasattr(db, "record_review"):
                         db.record_review("source", norm_code, data["source_change"])
         stale_by_age = is_stale_quote({**data, "is_stale": False, "quote_quality": "fresh"})
+        if period == "1d":
+            now = now_cn()
+            clock = now.strftime("%H:%M")
+            if is_cn_trading_day(now.date()) and clock >= "09:30":
+                stale_by_age |= data.get("last_bar_date") != str(now.date())
+                if clock < "11:30" or "13:00" <= clock < "15:00":
+                    # 日线只有日期，不能用请求时间替代成交时间。继续尝试带实时报价的源。
+                    stale_by_age |= evaluate_quote_freshness(data, now_dt=now)["state"] != "live"
+        if period in ("30m", "60m"):
+            now = now_cn()
+            if is_cn_trading_day(now.date()) and now.strftime("%H:%M") >= "09:30":
+                stale_by_age |= data["last_bar_date"] != str(now.date())
+                if now.hour >= 15 and stamps[-1][11:] < "15:00":
+                    stale_by_age = True
         data["is_stale"] = bool(stale_by_age)
         data["quote_quality"] = "stale" if stale_by_age else "fresh"
         return data
@@ -1249,15 +1329,20 @@ def fetch_klines(
     cached = db.get_kline_cache(cache_key)
     if cached and not force_refresh:
         payload, updated_at = cached
-        if time.time() - updated_at < ttl:
-            return _finalize_fresh(dict(payload))
+        if 0 <= time.time() - updated_at < ttl:
+            try:
+                hit = _finalize_fresh(dict(payload))
+                if not hit["is_stale"]:
+                    return hit
+            except (ValueError, TypeError, KeyError):
+                cached = None
 
     errors: list[str] = []
     stale_candidate: dict[str, Any] | None = None
 
     def _record_stale(cand: dict[str, Any]) -> None:
         nonlocal stale_candidate
-        if stale_candidate is None or str(cand.get("last_bar_date") or "") > str(stale_candidate.get("last_bar_date") or ""):
+        if stale_candidate is None or str((cand.get("bars") or [{}])[-1].get("time") or "") > str((stale_candidate.get("bars") or [{}])[-1].get("time") or ""):
             stale_candidate = cand
 
     try:
@@ -1272,6 +1357,24 @@ def fetch_klines(
     except Exception as exc:
         errors.append(f"eastmoney: {exc}")
 
+    if period in ("30m", "60m"):
+        try:
+            data = _finalize_fresh(_fetch_tencent_minutes(norm_code, period, limit))
+            if not data["is_stale"]:
+                db.set_kline_cache(cache_key, data)
+                return data
+            _record_stale(data)
+        except Exception as exc:
+            errors.append(f"tencent: {exc}")
+        if cached:
+            try:
+                _finalize_fresh(dict(cached[0]))
+            except (ValueError, TypeError, KeyError):
+                cached = None
+        if cached:
+            _record_stale(dict(cached[0], is_stale=True, quote_quality="stale",
+                               source=cached[0].get("source", "cache") + "(旧缓存)"))
+
     if period == "1d":
         try:
             data = _fetch_tencent_daily_klines(norm_code, limit)
@@ -1281,7 +1384,7 @@ def fetch_klines(
             data = _finalize_fresh(data)
             if not data["is_stale"]:
                 db.set_kline_cache(cache_key, data)
-                record_data_capability("daily_kline", status="ready", source=str(data.get("source") or "tencent"), adjust="qfq", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="腾讯前复权日线正常（东财切换）")
+                record_data_capability("daily_kline", status="ready" if data["adjust"] == "qfq" else "degraded", source=str(data.get("source") or "tencent"), adjust=data["adjust"], effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="腾讯前复权日线正常" if data["adjust"] == "qfq" else "腾讯未复权日线，已核对最新价和昨收")
                 return data
             _record_stale(data)
             errors.append(f"tencent: stale({data.get('last_bar_date', '')})")

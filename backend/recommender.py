@@ -31,6 +31,7 @@ from .rules_engine import evaluate_custom_rule
 from .strategy import evaluate_holding_coach, generate_operation_plan
 
 STYLE_LABELS: dict[str, str] = {
+    "all": "全部 · 综合",
     "etf_rotation": "ETF 轮动",
     "ashare_steady": "A股精选",
     "sequoia": "🌊 红杉放量·RPS（Sequoia）",
@@ -45,37 +46,43 @@ _BLUECHIP_META: dict[str, dict[str, Any]] = {x["code"]: x for x in LOW_PRICE_BLU
 _DEFENSE_ETF_CODES = {"518880", "511260", "510880", "512890", "512800"}
 
 
+def market_trend(hs):
+    if len(hs) >= 62:
+        ind = compute_indicators(hs)
+        close = float(hs[-1]["close"])
+        ma20 = ind["ma20"][-1]
+        ma20_prev = ind["ma20"][-6]
+        ma60 = ind["ma60"][-1]
+        if ma60 and ma20 and ma20_prev:
+            if close < ma60 and ma20 < ma20_prev:
+                return {
+                    "mode": "defense",
+                    "label": "🛡️ 防守模式（大盘偏弱）",
+                    "max_pos_pct": 20,
+                    "detail": f"沪深300ETF（¥{close:.3f}）跌破60日线（¥{ma60:.3f}）且20日线向下，优先黄金/国债/红利ETF或空仓防守，总仓位建议 ≤ 20%。",
+                }
+            if close >= ma60 and ma20 >= ma20_prev:
+                return {
+                    "mode": "normal",
+                    "label": "🟢 正常轮动（大盘稳健）",
+                    "max_pos_pct": 60,
+                    "detail": f"沪深300ETF（¥{close:.3f}）站在60日线（¥{ma60:.3f}）上方且趋势向上，可正常按质量动量轮动，总仓位建议 ≤ 60%。",
+                }
+            return {
+                "mode": "caution",
+                "label": "🟡 震荡轻仓（结构分化）",
+                "max_pos_pct": 40,
+                "detail": f"沪深300ETF（¥{close:.3f}）在60日线（¥{ma60:.3f}）附近震荡，只选不追高的稳健标的，总仓位建议 ≤ 40%。",
+            }
+
+
 def _detect_market_regime(db: Database) -> dict[str, Any]:
     """根据沪深300ETF(510300) 与 60 日/20 日均线判断当前大盘环境（进攻轮动 vs 防守避险）。"""
     try:
         hs = fetch_klines(db, "510300", period="1d", limit=120, force_refresh=False)["bars"]
-        if len(hs) >= 62:
-            ind = compute_indicators(hs)
-            close = float(hs[-1]["close"])
-            ma20 = ind["ma20"][-1]
-            ma20_prev = ind["ma20"][-6]
-            ma60 = ind["ma60"][-1]
-            if ma60 and ma20 and ma20_prev:
-                if close < ma60 and ma20 < ma20_prev:
-                    return {
-                        "mode": "defense",
-                        "label": "🛡️ 防守模式（大盘偏弱）",
-                        "max_pos_pct": 20,
-                        "detail": f"沪深300ETF（¥{close:.3f}）跌破60日线（¥{ma60:.3f}）且20日线向下，优先黄金/国债/红利ETF或空仓防守，总仓位建议 ≤ 20%。",
-                    }
-                if close >= ma60 and ma20 >= ma20_prev:
-                    return {
-                        "mode": "normal",
-                        "label": "🟢 正常轮动（大盘稳健）",
-                        "max_pos_pct": 60,
-                        "detail": f"沪深300ETF（¥{close:.3f}）站在60日线（¥{ma60:.3f}）上方且趋势向上，可正常按质量动量轮动，总仓位建议 ≤ 60%。",
-                    }
-                return {
-                    "mode": "caution",
-                    "label": "🟡 震荡轻仓（结构分化）",
-                    "max_pos_pct": 40,
-                    "detail": f"沪深300ETF（¥{close:.3f}）在60日线（¥{ma60:.3f}）附近震荡，只选不追高的稳健标的，总仓位建议 ≤ 40%。",
-                }
+        result = market_trend(hs)
+        if result:
+            return result
     except Exception:
         pass
     return {
@@ -111,6 +118,17 @@ def _collect_candidates(
             pool_map[c] = {"code": c, "name": name or c, "is_etf": etf, "tags": [tag], "bucket": bkt, "role": rl}
         elif tag not in pool_map[c]["tags"]:
             pool_map[c]["tags"].append(tag)
+
+    if style == "all":
+        # 先按代码合并各池，只分析一次行情、做一次资金分配。
+        for group in ("etf_rotation", "ashare_steady", "mid", "short", "news"):
+            if (group == "etf_rotation" and asset_type == "stock") or (group == "ashare_steady" and asset_type == "etf"):
+                continue
+            rows, news = _collect_candidates(ctx, group, asset_type, max_budget)
+            for item in rows:
+                for tag in item["tags"]:
+                    _add(item["code"], item["name"], item["is_etf"], tag, item["bucket"], item["role"])
+        return list(pool_map.values()), news
 
     news_items: list[dict[str, Any]] = []
     try:
@@ -962,6 +980,8 @@ def screen_recommendations(
     max_budget: float | None = None,
     dedupe_sector: bool = True,
     profile: str = "",
+    paper_only: bool = False,
+    paper_regime=None,
 ) -> dict[str, Any]:
     """按风格、资产类型与用户可用资金预算筛选推荐 A 股与 ETF。"""
     batch = time.time_ns()
@@ -973,10 +993,11 @@ def screen_recommendations(
     else:
         at = asset_type if asset_type in ("all", "etf", "stock") else "all"
 
-    budget = profiles.effective_budget(ctx.db.get_risk_config(), max_budget)
+    budget = profiles.budget_limit(max_budget) if paper_only else profiles.effective_budget(ctx.db.get_risk_config(), max_budget)
 
-    regime = _detect_market_regime(ctx.db)
-    ctx.db.set_kline_cache("market_regime", regime)
+    regime = paper_regime or _detect_market_regime(ctx.db)
+    if not paper_only:
+        ctx.db.set_kline_cache("market_regime", regime)
     regime = profiles.limits(regime, profile)
     candidates, news_opp = _collect_candidates(ctx, st, at, max_budget=budget)
     boost_map = news_opp.get("code_boost") or {}
@@ -992,7 +1013,17 @@ def screen_recommendations(
             if not ana.get("name") or ana["name"] == c["code"]:
                 ana["name"] = c["name"]
             ts_basic = fetch_tushare_basic(ctx.db, c["code"]) if (has_tushare and not ana.get("is_etf")) else None
-            scored = _score_candidate(ana, st, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
+            if st == "all":
+                base = "etf_rotation" if c["is_etf"] else "ashare_steady"
+                parts = [_score_candidate(ana, kind, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
+                         for kind in (base, "sequoia", "short", "mid", "news")]
+                scored = dict(parts[0])
+                scores = {item["style"]: item["score"] for item in parts}
+                scored.update(style=st, style_label=STYLE_LABELS[st], component_scores=scores,
+                              score=round(sum(scores.values()) / len(scores), 1))
+                scored["reasons"] = list(dict.fromkeys(r for item in parts for r in item["reasons"]))
+            else:
+                scored = _score_candidate(ana, st, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
             if profile:
                 scored["profile_check"] = profiles.evaluate(ana, profile)
                 scored["profile_history"] = profiles.history(ana, profile, risk_cfg)
@@ -1004,6 +1035,8 @@ def screen_recommendations(
                 if scored["action"] == "BUY" and not levels["buy_low"] <= scored["last_price"] <= levels["buy_high"]:
                     scored.update(action="WAIT", badge="等待回到计划区间")
                     scored["reasons"].insert(0, "现价不在计划区间")
+            scored.update(last_volume=(ana.get("bars") or [{}])[-1].get("volume"),
+                          suspended=ana.get("suspended"), limit_up=ana.get("limit_up"), limit_down=ana.get("limit_down"))
             scored["pool_tags"] = c.get("tags", [])
             return c["code"], scored
         except Exception:
@@ -1048,7 +1081,7 @@ def screen_recommendations(
                     if st == "sequoia":
                         it["score"] = min(99, it["score"] + 14)
                         it["reasons"] = [f"🚀 RPS 相对强度 {rps}（60日 {it['ret_60d_pct']:+.1f}%）"] + list(it["reasons"][:2])
-                    elif it["score"] < 96:
+                    elif st != "all" and it["score"] < 96 and not it.get("hard_veto"):
                         it["score"] = min(99, it["score"] + 3)
             for it in raw_items:
                 if it.get("ret_60d_pct") is None:
@@ -1162,7 +1195,9 @@ def screen_recommendations(
         it["opposing_reasons"] = list(dict.fromkeys(opposing))
         it["custom_rule_matches"] = custom_matches
 
-    if profile:
+    if st == "all":
+        raw_items.sort(key=lambda x: (-x["score"], x["code"]))
+    elif profile:
         raw_items.sort(key=lambda x: (_is_candidate_quote_blocked(x), x.get("hard_veto", False), not x["profile_check"]["passed"],
                                       x["action"] != "BUY", -x["score"], x["code"]))
     final_items, filter_meta = apply_budget_and_dedupe(
@@ -1173,6 +1208,11 @@ def screen_recommendations(
         risk_cfg=risk_cfg,
     )
 
+    # 模拟选股在此返回，不读取实盘现金、持仓或写入人工计划候选缓存。
+    if paper_only:
+        return dict(items=final_items, failed_count=len(failed_codes), market_regime=regime,
+                    unverified=not raw_items or any(i["quote_freshness"]["state"] != "live" for i in raw_items),
+                    missing=sorted(failed_codes + [i["code"] for i in raw_items if i["quote_freshness"]["state"] != "live"]))
     capital_plan = build_daily_capital_plan(
         ctx,
         final_items,
@@ -1198,12 +1238,28 @@ def screen_recommendations(
         dc = it["decision_contract"]
         if not dc.get("decision_id"):
             qf = it.get("quote_freshness") or evaluate_quote_freshness(it)
+            blockers = []
+            if qf["state"] != "live":
+                blockers.append("休市仅研究，开盘后重验" if qf["state"] == "closed" else qf["reason"])
+            if it.get("hard_veto"):
+                blockers.extend(it.get("veto_reasons") or ["风险排除"])
+            if profile and not it["profile_check"]["passed"]:
+                blockers.append(it["profile_check"]["reason"])
+            if it["action"] != "BUY":
+                blockers.append(it.get("badge") or "未出现买入信号")
+            if not budget:
+                blockers.append("入场预算为零")
+            if not capital_plan.get("real_cash"):
+                blockers.append("实盘手工账户无可用现金")
+            dc["blocked_reason"] = " · ".join(dict.fromkeys(filter(None, blockers))) or dc["blocked_reason"]
             dc.update(price=it.get("last_price"), quote_state=qf["state"], quote_time=qf["quote_time"],
                       signal=it.get("action"), profile=profile, budget_cap=budget, reason_code="BLOCKED",
                       max_amount_yuan=0, fee_yuan=0, account_version=ctx.db.get_real_account()["account_version"])
             profiles.identify(dc, it["code"], ctx.db.get_risk_config())
         dc.update(snapshot_id=str(batch), pool_key=pool_key, style=st)
-    if profile:
+    if st == "all":
+        final_items.sort(key=lambda x: (-x["score"], x["code"]))
+    elif profile:
         final_items.sort(key=lambda x: x["code"] not in allocations)
     vetoed_count = sum(1 for x in raw_items if x.get("hard_veto"))
     sources_used = sorted({str((x.get("quote_freshness") or {}).get("source") or x.get("source") or "") for x in raw_items if (x.get("quote_freshness") or {}).get("source") or x.get("source")})

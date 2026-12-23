@@ -57,6 +57,10 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
     if saved and (not saved.get("creation_snapshot") or saved.get("status") != "active"
                   or saved.get("plan_date") != today):
         reason_code, reason = "ARCHIVE", "历史计划仅供查阅，请重新生成"
+    elif cfg.get("emergency_stop"):
+        reason_code, reason = "STOP", "急停中，暂停新增"
+    elif (quote or {}).get("suspended"):
+        reason_code, reason = "SUSPENDED", "停牌，暂停新增"
     elif qf["state"] != "live" or not qf["tradable_for_signal"]:
         reason_code, reason = "QUOTE", qf["reason"] or "缺少有效盘中报价"
     elif checked >= market.quote_deadline(qf):

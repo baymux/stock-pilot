@@ -42,6 +42,10 @@ def register(ctx, body, recheck, holding_id=None):
     db = ctx.db
     pid = int(body.get("plan_id") or 0)
     linked = bool(pid or body.get("from_plan"))
+    deviation_pid = int(body.get("deviation_plan_id") or 0)
+    if deviation_pid and (linked or body.get("deviation") is not True or not body.get("filled_at")
+                          or not str(body.get("note") or "").strip() or body.get("confirmed") is not True):
+        raise ValueError("请单独确认偏差成交，并填写成交时间和原因")
     if linked and (not pid or holding_id):
         raise ValueError("请从已确认计划登记")
     key = str(body.get("request_id") or ("plan-" + str(pid) if linked else uuid.uuid4().hex))
@@ -69,6 +73,13 @@ def register(ctx, body, recheck, holding_id=None):
         prior = db.receipt(key, payload)
         if prior:
             return prior
+        if deviation_pid:
+            original_plan = db.get_operation_plan_by_id(deviation_pid)
+            if (not original_plan or original_plan["code"] != code or account != "real" or holding_id
+                    or original_plan["plan_date"] != stamp[:10]):
+                raise ValueError("偏差补录须与原计划的代码、日期和实盘账户一致")
+            if original_plan["status"] == "active":
+                db.update_operation_plan_status(deviation_pid, "cancelled")
         before = db.get_real_account()
         cfg = db.get_risk_config()
         if linked:
@@ -114,7 +125,7 @@ def register(ctx, body, recheck, holding_id=None):
                 raise ValueError("请在备注填写偏差原因")
             holding = db.create_or_add_holding(code=code, name=name, is_etf=etf, price=price, qty=qty,
                        stop_loss=stop, bought_date=stamp[:10], note=str(body.get("note") or ""),
-                       account_type=account, plan_id=pid or None, actual_fee=fee, filled_at=stamp, source_kind=source)
+                       account_type=account, plan_id=pid or deviation_pid or None, actual_fee=fee, filled_at=stamp, source_kind=source)
             result = dict(holding=holding, qty=qty, action="BUY", fee=fee)
             if linked and db.plan_progress(pid)["qty"] == saved["suggested_qty"]:
                 db.update_operation_plan_status(pid, "done")
@@ -123,7 +134,7 @@ def register(ctx, body, recheck, holding_id=None):
         if after["deposited_capital"] != before["deposited_capital"]:
             raise ValueError("可用现金不足，请先核对出入金")
         db.record_review("fill", log["id"], dict(log=log, before=before, after=after,
-                         decision=current["decision_contract"] if linked else None))
+                         decision=current["decision_contract"] if linked else original_plan["creation_snapshot"] if deviation_pid else None))
         pnl = result.get("net_pnl")
         result.update(ok=True, request_id=key, log_id=log["id"], message=f"已登记 {qty} 股，费用 {result['fee']:.2f} 元"
                       + (f"，已实现净盈亏 {pnl:+.2f} 元" if pnl is not None else ""))

@@ -408,11 +408,18 @@ def call_llm(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+    from . import credentials
+    def report(state):
+        credentials.record(db, "model:"+m.get("id", "default"), credentials.model_key(m), state)
+        return {"ok": False, "error": credentials.LABELS[state]}
     try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if data.get("error"):
+            return report(credentials.classify(data["error"]))
         text, truncated_reasoning = _clean_model_output(data)
+        report("ok")
         return {
             "ok": True,
             "model": model,
@@ -424,14 +431,13 @@ def call_llm(
             "prompt_key": prompt_key,
         }
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:260]
-        if exc.code == 401:
-            return {"ok": False, "error": f"模型「{alias}」API Key 校验失败（401），请在配置中心检查密钥。"}
-        if exc.code == 429:
-            return {"ok": False, "error": f"模型「{alias}」限流或余额不足（429），可切换其他已配模型再试。"}
-        return {"ok": False, "error": f"模型「{alias}」报错（HTTP {exc.code}）：{err_body}"}
+        try:
+            detail = exc.read(4096).decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        return report(credentials.classify(detail, exc.code))
     except Exception as exc:
-        return {"ok": False, "error": f"无法连接模型「{alias}」：{exc}"}
+        return report(credentials.classify(exc))
 
 
 def test_llm_connection(db: Database, model_id: str | None = None) -> dict[str, Any]:
@@ -444,8 +450,7 @@ def test_llm_connection(db: Database, model_id: str | None = None) -> dict[str, 
         max_tokens=40,
     )
     if res.get("ok"):
-        msg = res["content"][:30] if res["content"] else "已连通（推理模型）"
-        return {"ok": True, "message": f"✅ 连接成功（{res['model_alias']}）：{msg}"}
+        return {"ok": True, "message": "模型已返回有效响应"}
     return res
 
 

@@ -16,8 +16,13 @@ function expireQuotes(scope, rows, invalidate) {
   if (lifetimes.length) expiryTimers.set(scope, setTimeout(invalidate, Math.max(0,Math.min(...lifetimes))));
 }
 
+function barChangeLabel(period, pct) {
+  const label = {"30m":"最近一根 30 分 K 线", "60m":"最近一根 60 分 K 线"}[period];
+  return label ? label + " " + fmtPct(pct) : fmtPct(pct);
+}
+
 function sourceLabel(name) {
-  return (name || "来源未知").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
+  return (name || "来源未知").replaceAll(/tencent_minute/gi,"腾讯分钟线").replaceAll(/tencent_raw/gi,"腾讯未复权").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
 }
 
 function drawWatch() {
@@ -47,7 +52,7 @@ function drawDeskChart(data) {
   if (!bars?.length) throw new Error("暂无 K 线数据");
   el.replaceChildren();
   const chart = LightweightCharts.createChart(el, {
-    autoSize: true, layout: {textColor:"#586b80", fontSize:12, background:{color:"#fff"}},
+    autoSize: true, layout: {attributionLogo:false,textColor:"#586b80", fontSize:12, background:{color:"#fff"}},
     grid: {vertLines:{color:"#f2f5f8"},horzLines:{color:"#e9edf2"}},
     timeScale:{timeVisible:desk.period !== "1d", secondsVisible:false, borderColor:"#dce4ed"},
     rightPriceScale:{borderVisible:false,scaleMargins:{top:0.1,bottom:0.25}},
@@ -100,7 +105,7 @@ async function selectSymbol(code, refresh=false) {
     const q = data.quote_freshness;
     $("deskName").textContent = data.name;
     $("deskPrice").textContent = fmtPrice(data.decision.last_price,data.is_etf);
-    $("deskChange").textContent = fmtPct(data.decision.last_pct);
+    $("deskChange").textContent = barChangeLabel(data.period, data.decision.last_pct);
     $("deskPrice").className = $("deskChange").className = pctClass(data.decision.last_pct);
     $("deskAsOf").textContent = [q.label, q.quote_time || q.price_date, sourceLabel(q.source), q.adjust === "qfq" ? "前复权" : q.adjust === "none" ? "未复权" : "复权未知",q.state === "live" ? "" : "仅供研究"].filter(Boolean).join("  ·  ");
     $("deskPlan").disabled = false;
@@ -121,6 +126,7 @@ async function loadDesk(refresh=false, focusCode="") {
     const d = await apiGet("/api/desk");
     if (rev !== desk.revision) return;
     desk.watch = d.watch;
+    state.realAccount = d.account;
     desk.holdings = d.holdings;
     desk.quotes = {};
     applyEmergencyUI({...state.riskConfig,...d.risk_config});
@@ -195,6 +201,9 @@ async function checkPlan(save) {
     out.textContent = (save ? `已保存 #${p.id} · ` : "") + p.name + " · " + (dc?.allow_new_buy === true ?
       `上限 ${dc.allowed_qty} 股 · 手续费 ${fmtMoney(dc.fee_yuan)} · 合计 ${fmtMoney(dc.max_amount_yuan)} · 有效至 ${dc.valid_until}` :
       `允许 0 股 · ${dc?.blocked_reason || "未通过核验"}`);
+    const levels = document.createElement("div");
+    levels.textContent = "参考区间 " + p.buy_low + "～" + p.buy_high + " 元 · 止损 " + p.stop_loss + " · 止盈 " + p.take_profit_1;
+    out.append(levels);
     if (dc.available) {
       const small = document.createElement("div");
       small.className = "small muted";
@@ -319,7 +328,7 @@ async function loadJournal() {
     const labels = {BUY:"买入",SELL:"清仓",TRIM:"减仓",ADD:"加仓"};
     const rows = data.logs.map(l => {
       const plan = data.plans.find(p => p.id === l.plan_id);
-      const source = l.plan_id ? "计划 #"+l.plan_id : l.source_kind === "deviation" ? "偏差补录" : "独立登记";
+      const source = l.plan_id ? (l.source_kind==="deviation" ? "偏差 · 计划 #" : "计划 #")+l.plan_id : l.source_kind === "deviation" ? "偏差补录" : "独立登记";
       const notes = data.corrections.filter(c => c.ref === String(l.id));
       return `<details class="journal-row">
         <summary><span>${escapeHtml(l.name)} · ${labels[l.action]} ${l.qty} 股</span>
@@ -352,10 +361,10 @@ $("refreshJournal").onclick = loadJournal;
 
 function resumeReview() {
   if (document.hidden) return;
-  if (state.activeTab === "plan") $("btnRefreshPlanHub").click();
+  if (state.activeTab === "plan") document.querySelector("#planSubtabs .active")?.click();
   if (state.activeTab === "recommend" && $("rtab-rules")?.classList.contains("active") !== true) loadScreener();
   if (state.activeTab === "desk") loadDesk(true);
-  if (state.activeTab === "holdings") loadHoldingsCoach();
+  if (state.activeTab === "holdings") loadHoldingSection(document.querySelector("#holdSubtabs .active")?.dataset.htab);
   if (state.activeTab === "chart" && state.currentCode) switchTab("chart");
 }
 document.addEventListener("visibilitychange", resumeReview);
