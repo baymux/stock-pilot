@@ -7,9 +7,10 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import (
     DB_PATH,
@@ -36,9 +37,31 @@ class Database:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._tx_depth = 0
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+
+    def _commit_if_outer(self) -> None:
+        if self._tx_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """原子事务上下文：支持可重入嵌套，异常时整笔回滚。"""
+        with self._lock:
+            self._tx_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._conn.rollback()
+                raise
+            else:
+                self._tx_depth -= 1
+                if self._tx_depth == 0:
+                    self._conn.commit()
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -71,6 +94,7 @@ class Database:
                     initial_cash REAL NOT NULL,
                     cash REAL NOT NULL,
                     sim_date TEXT NOT NULL,
+                    session_id INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -84,6 +108,7 @@ class Database:
                     qty INTEGER NOT NULL,
                     locked_qty INTEGER NOT NULL DEFAULT 0,
                     avg_cost REAL NOT NULL,
+                    remaining_buy_fee REAL,
                     stop_loss REAL NOT NULL DEFAULT 0,
                     peak_price REAL NOT NULL DEFAULT 0,
                     bought_date TEXT NOT NULL,
@@ -339,6 +364,9 @@ class Database:
                     triggered_at TEXT NOT NULL DEFAULT '',
                     result_msg TEXT NOT NULL DEFAULT '',
                     source TEXT NOT NULL DEFAULT 'manual',
+                    broker_mode TEXT NOT NULL DEFAULT 'paper',
+                    session_id INTEGER NOT NULL DEFAULT 1,
+                    pending_external_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -357,6 +385,23 @@ class Database:
                 )
                 """
             )
+
+            # 兼容旧库平滑增量迁移（v1.2.1）
+            acc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(account)").fetchall()}
+            if "session_id" not in acc_cols:
+                cur.execute("ALTER TABLE account ADD COLUMN session_id INTEGER NOT NULL DEFAULT 1")
+
+            pos_cols = {r["name"] for r in cur.execute("PRAGMA table_info(positions)").fetchall()}
+            if "remaining_buy_fee" not in pos_cols:
+                cur.execute("ALTER TABLE positions ADD COLUMN remaining_buy_fee REAL")
+
+            cond_cols = {r["name"] for r in cur.execute("PRAGMA table_info(condition_orders)").fetchall()}
+            if "broker_mode" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN broker_mode TEXT NOT NULL DEFAULT 'paper'")
+            if "session_id" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN session_id INTEGER NOT NULL DEFAULT 1")
+            if "pending_external_id" not in cond_cols:
+                cur.execute("ALTER TABLE condition_orders ADD COLUMN pending_external_id TEXT NOT NULL DEFAULT ''")
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -553,7 +598,7 @@ class Database:
     def get_account(self) -> dict[str, Any]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, initial_cash, cash, sim_date, updated_at FROM account WHERE id = 1"
+                "SELECT id, initial_cash, cash, sim_date, COALESCE(session_id, 1) AS session_id, updated_at FROM account WHERE id = 1"
             ).fetchone()
             return dict(row)
 
@@ -569,7 +614,7 @@ class Database:
                     "UPDATE account SET cash = ?, sim_date = ?, updated_at = ? WHERE id = 1",
                     (round(cash, 2), sim_date, now_str()),
                 )
-            self._conn.commit()
+            self._commit_if_outer()
 
     def list_positions(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -587,17 +632,20 @@ class Database:
             return dict(row) if row else None
 
     def upsert_position(self, pos: dict[str, Any]) -> None:
+        rem_fee_raw = pos.get("remaining_buy_fee")
+        rem_fee_val = None if rem_fee_raw is None else round(max(0.0, float(rem_fee_raw)), 2)
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO positions(code, name, is_etf, qty, locked_qty, avg_cost, stop_loss, peak_price, bought_date, plan_note, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO positions(code, name, is_etf, qty, locked_qty, avg_cost, remaining_buy_fee, stop_loss, peak_price, bought_date, plan_note, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(code) DO UPDATE SET
                     name=excluded.name,
                     is_etf=excluded.is_etf,
                     qty=excluded.qty,
                     locked_qty=excluded.locked_qty,
                     avg_cost=excluded.avg_cost,
+                    remaining_buy_fee=excluded.remaining_buy_fee,
                     stop_loss=excluded.stop_loss,
                     peak_price=excluded.peak_price,
                     bought_date=excluded.bought_date,
@@ -611,6 +659,7 @@ class Database:
                     int(pos["qty"]),
                     int(pos.get("locked_qty", 0)),
                     round(float(pos["avg_cost"]), 4),
+                    rem_fee_val,
                     round(float(pos.get("stop_loss", 0)), 4),
                     round(float(pos.get("peak_price", 0)), 4),
                     pos["bought_date"],
@@ -618,12 +667,12 @@ class Database:
                     now_str(),
                 ),
             )
-            self._conn.commit()
+            self._commit_if_outer()
 
     def delete_position(self, code: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM positions WHERE code = ?", (code,))
-            self._conn.commit()
+            self._commit_if_outer()
 
     def unlock_all_positions(self) -> None:
         with self._lock:
@@ -631,7 +680,7 @@ class Database:
                 "UPDATE positions SET locked_qty = 0, updated_at = ?",
                 (now_str(),),
             )
-            self._conn.commit()
+            self._commit_if_outer()
 
     def insert_order(self, order: dict[str, Any]) -> int:
         with self._lock:
@@ -660,7 +709,7 @@ class Database:
                     order.get("source", "manual"),
                 ),
             )
-            self._conn.commit()
+            self._commit_if_outer()
             return int(cur.lastrowid)
 
     def list_orders(self, limit: int = 200) -> list[dict[str, Any]]:
@@ -694,14 +743,27 @@ class Database:
             return float(row["s"]) if row else 0.0
 
     def reset_paper_account(self, initial_cash: float = DEFAULT_INITIAL_CASH) -> None:
-        with self._lock:
+        ts = now_str()
+        with self.transaction():
             self._conn.execute("DELETE FROM positions")
             self._conn.execute("DELETE FROM orders")
             self._conn.execute(
-                "UPDATE account SET initial_cash = ?, cash = ?, sim_date = ?, updated_at = ? WHERE id = 1",
-                (initial_cash, initial_cash, today_str(), now_str()),
+                """
+                UPDATE account
+                SET initial_cash = ?, cash = ?, sim_date = ?, session_id = COALESCE(session_id, 1) + 1, updated_at = ?
+                WHERE id = 1
+                """,
+                (initial_cash, initial_cash, today_str(), ts),
             )
-            self._conn.commit()
+            # 归档旧模拟周期所有未终结条件单，避免重置后被错误执行
+            self._conn.execute(
+                """
+                UPDATE condition_orders
+                SET status = 'archived', result_msg = '模拟盘本金已重置，旧周期条件单已自动归档', updated_at = ?
+                WHERE broker_mode = 'paper' AND status IN ('active', 'submitted', 'uncertain')
+                """,
+                (ts,),
+            )
 
     # ---------- 推荐跟踪台账（仿 go-stock 推荐回测） ----------
     def add_recommendation(self, rec: dict[str, Any]) -> int:
@@ -1764,14 +1826,16 @@ class Database:
     # ---------- 条件单与自动交易审计日志（v1.2） ----------
     def add_condition_order(self, item: dict[str, Any]) -> int:
         ts = now_str()
+        broker_mode = str(item.get("broker_mode") or self.get_risk_config().get("broker_mode") or "paper").lower()
+        session_id = int(item.get("session_id") or self.get_account().get("session_id") or 1)
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO condition_orders(
                     code, name, is_etf, order_type, side, trigger_price, trail_pct, peak_price,
                     qty, stop_loss, status, note, last_price, triggered_at, result_msg, source,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    broker_mode, session_id, pending_external_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(item["code"]).strip(),
@@ -1790,25 +1854,42 @@ class Database:
                     str(item.get("triggered_at") or ""),
                     str(item.get("result_msg") or "")[:240],
                     str(item.get("source") or "manual"),
+                    broker_mode,
+                    session_id,
+                    str(item.get("pending_external_id") or "")[:64],
                     ts,
                     ts,
                 ),
             )
-            self._conn.commit()
+            self._commit_if_outer()
             return int(cur.lastrowid)
 
-    def list_condition_orders(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_condition_orders(
+        self,
+        status: str | None = None,
+        limit: int = 500,
+        broker_mode: str | None = None,
+        session_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if broker_mode is not None:
+            clauses.append("broker_mode = ?")
+            params.append(str(broker_mode).lower())
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(int(session_id))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_sql = "ORDER BY id DESC" if status else "ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'submitted' THEN 1 WHEN 'uncertain' THEN 2 ELSE 3 END, id DESC"
+        params.append(int(limit))
         with self._lock:
-            if status:
-                rows = self._conn.execute(
-                    "SELECT * FROM condition_orders WHERE status = ? ORDER BY id DESC LIMIT ?",
-                    (status, int(limit)),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM condition_orders ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
+            rows = self._conn.execute(
+                f"SELECT * FROM condition_orders {where_sql} {order_sql} LIMIT ?",
+                tuple(params),
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def get_condition_order(self, order_id: int) -> dict[str, Any] | None:
@@ -1817,7 +1898,10 @@ class Database:
             return dict(row) if row else None
 
     def update_condition_order(self, order_id: int, updates: dict[str, Any]) -> None:
-        allowed = {"status", "peak_price", "last_price", "triggered_at", "result_msg", "trigger_price", "trail_pct", "qty", "stop_loss", "note"}
+        allowed = {
+            "status", "peak_price", "last_price", "triggered_at", "result_msg",
+            "trigger_price", "trail_pct", "qty", "stop_loss", "note", "pending_external_id",
+        }
         fields = []
         vals: list[Any] = []
         for k, v in updates.items():
@@ -1831,7 +1915,7 @@ class Database:
         vals.append(int(order_id))
         with self._lock:
             self._conn.execute(f"UPDATE condition_orders SET {', '.join(fields)} WHERE id = ?", tuple(vals))
-            self._conn.commit()
+            self._commit_if_outer()
 
     def cancel_condition_order(self, order_id: int) -> bool:
         with self._lock:
@@ -1839,13 +1923,13 @@ class Database:
                 "UPDATE condition_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'",
                 (now_str(), int(order_id)),
             )
-            self._conn.commit()
+            self._commit_if_outer()
             return cur.rowcount > 0
 
     def delete_condition_order(self, order_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM condition_orders WHERE id = ?", (int(order_id),))
-            self._conn.commit()
+            self._commit_if_outer()
             return cur.rowcount > 0
 
     def add_autotrade_log(
@@ -1883,8 +1967,28 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def count_today_auto_buys(self, sim_date: str) -> int:
+    def count_today_auto_buys(self, sim_date: str, mode: str = "paper") -> int:
+        m = str(mode or "paper").lower()
         with self._lock:
+            if m == "qmt":
+                d_str = str(sim_date or today_str())[:10]
+                r1 = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM condition_orders
+                    WHERE broker_mode = 'qmt' AND side = 'BUY' AND status IN ('triggered', 'submitted')
+                      AND substr(triggered_at, 1, 10) = ?
+                    """,
+                    (d_str,),
+                ).fetchone()
+                r2 = self._conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM autotrade_logs
+                    WHERE mode = 'qmt' AND event IN ('BUY', 'SUBMITTED')
+                      AND substr(created_at, 1, 10) = ?
+                    """,
+                    (d_str,),
+                ).fetchone()
+                return max(int(r1["cnt"]) if r1 else 0, int(r2["cnt"]) if r2 else 0)
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM orders WHERE sim_date = ? AND side = 'BUY' AND source IN ('autopilot', 'condition')",
                 (sim_date,),

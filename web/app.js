@@ -3668,20 +3668,25 @@ function renderAutoTradePanel(d) {
   const thsEl = $("atThsCards");
   if (thsEl) {
     const cards = d.ths_cards || [];
-    thsEl.innerHTML = cards.length ? cards.map((c) => `
-      <div class="at-ths-card ${c.kind === "BUY_LIMIT" ? "buy" : ""}">
+    thsEl.innerHTML = cards.length ? cards.map((c) => {
+      const isErr = c.kind === "ERROR";
+      const cls = isErr ? "style=\"border-color:#fca5a5;background:#fef2f2\"" : "";
+      const titleTxt = c.code ? `${c.badge} · ${c.name} (${c.code})` : `${c.badge} · ${c.name}`;
+      const feeMeta = isErr ? escapeHtml(c.ths_path) : `${escapeHtml(c.ths_path)} ｜ 往返估算费 <strong>¥${Number(c.roundtrip_fee || 0).toFixed(2)}</strong>（${Number(c.roundtrip_fee_pct || 0).toFixed(2)}%）`;
+      return `
+      <div class="at-ths-card ${c.kind === "BUY_LIMIT" ? "buy" : ""}" ${cls}>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <strong style="font-size:13px">${escapeHtml(c.badge)} · ${escapeHtml(c.name)} (${escapeHtml(c.code)})</strong>
-          <span class="tag tag-neutral">${escapeHtml(c.broker_label)}</span>
+          <strong style="font-size:13px">${escapeHtml(titleTxt)}</strong>
+          <span class="tag ${isErr ? "tag-risk" : "tag-neutral"}">${escapeHtml(c.broker_label)}</span>
         </div>
-        <div class="small muted">${escapeHtml(c.ths_path)} ｜ 往返估算费 <strong>¥${Number(c.roundtrip_fee || 0).toFixed(2)}</strong>（${Number(c.roundtrip_fee_pct || 0).toFixed(2)}%）</div>
+        <div class="small muted">${feeMeta}</div>
         <pre>${escapeHtml(c.copy_text)}</pre>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span class="small" style="color:#334155">${escapeHtml(c.summary)}</span>
-          <button class="btn btn-primary btn-xs at-copy-btn" data-copy="${escapeHtml(c.copy_text)}">📋 一键复制</button>
+          <span class="small" style="color:${isErr ? "#991b1b" : "#334155"}">${escapeHtml(c.summary)}</span>
+          ${isErr ? "" : `<button class="btn btn-primary btn-xs at-copy-btn" data-copy="${escapeHtml(c.copy_text)}">📋 一键复制</button>`}
         </div>
-      </div>
-    `).join("") : `<div class="muted small">暂无实盘持仓或绿灯候选，先在「① 选什么买」或「② 我的持仓」录入一笔即可自动生成参数卡。</div>`;
+      </div>`;
+    }).join("") : `<div class="muted small">暂无实盘持仓或绿灯候选，先在「① 选什么买」或「② 我的持仓」录入一笔即可生成参考参数卡。</div>`;
     thsEl.querySelectorAll(".at-copy-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const txt = btn.getAttribute("data-copy") || "";
@@ -3699,7 +3704,15 @@ function renderAutoTradePanel(d) {
   const condBody = $("atCondBody");
   if (condBody) {
     const typeLbl = { STOP_LOSS: "🔴 硬止损", TRAIL_PROFIT: "📈 回落止盈", BUY_LIMIT: "🟢 低吸买入" };
-    const statusLbl = { active: "⏳ 监控中", triggered: "✅ 已触发", cancelled: "⚪ 已撤" };
+    const statusLbl = {
+      active: "⏳ 监控中",
+      submitted: "📤 已报单·待成交回报",
+      triggered: "✅ 已成交触发",
+      dry_run: "🧪 演练成功·未报单",
+      uncertain: "⚠️ 回执未知·已冻结",
+      archived: "📦 已归档·旧周期",
+      cancelled: "⚪ 已撤",
+    };
     const rows = d.condition_orders || [];
     condBody.innerHTML = rows.length ? rows.map((o) => {
       const prec = o.is_etf ? 3 : 2;
@@ -3734,7 +3747,7 @@ function renderAutoTradePanel(d) {
     logsBody.innerHTML = logs.length ? logs.map((l) => `
       <tr>
         <td class="col-nowrap small muted">${escapeHtml(l.created_at)}</td>
-        <td><span class="tag ${l.event === "BUY" ? "tag-etf" : (l.event === "BLOCKED" || l.event === "ERROR" ? "tag-risk" : "tag-neutral")}">${escapeHtml(l.event)}</span></td>
+        <td><span class="tag ${l.event === "BUY" ? "tag-etf" : (["BLOCKED", "ERROR", "UNCERTAIN", "STALE"].includes(l.event) ? "tag-risk" : "tag-neutral")}">${escapeHtml(l.event)}</span></td>
         <td class="col-nowrap">${escapeHtml(l.name || l.code || "-")}</td>
         <td class="col-nowrap small">${escapeHtml(l.mode === "qmt" ? "QMT" : "模拟盘")}</td>
         <td class="reason-wrap">${escapeHtml(l.detail)}</td>
@@ -3779,7 +3792,7 @@ function bindAutoTradeEvents() {
   document.querySelectorAll(".at-cap-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const cap = Number(btn.getAttribute("data-cap") || 10000);
-      if (!confirm(`确定将模拟盘本金重置为 ¥${cap.toLocaleString()} 吗？\n（仅重置模拟盘，绝不影响你的实盘自记持仓和配置！）`)) return;
+      if (!confirm(`确定将模拟盘本金重置为 ¥${cap.toLocaleString()} 吗？\n（仅重置模拟盘并自动归档旧模拟周期条件单，绝不影响你的实盘自记持仓和配置！）`)) return;
       const r = await apiPost("/api/autotrade/reset-capital", { initial_cash: cap });
       showToast(r.message || r.error, r.ok ? "ok" : "err");
       loadAutoTradeStatus();

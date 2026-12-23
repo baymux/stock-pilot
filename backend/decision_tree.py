@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import re
 import time
 from typing import Any
 
@@ -30,8 +31,9 @@ def aggregate_tree_branches(
     channel_items_for_resonance: list[dict[str, Any]],
     top_n: int = 6,
 ) -> list[dict[str, Any]]:
-    """阶段②：按行业主题跨渠道归并共振，生成决策树枝干节点（纯函数，便于单元测试）。"""
+    """阶段②：按行业主题跨渠道归并共振，生成决策树枝干节点（同渠道同源去重，避免刷热度）。"""
     buckets: dict[str, dict[str, Any]] = {}
+    seen_story_keys: set[tuple[str, str]] = set()
     for entry in channel_items_for_resonance:
         cid = str(entry.get("channel_id") or "")
         cname = str(entry.get("channel_name") or cid)
@@ -39,6 +41,12 @@ def aggregate_tree_branches(
         url = str(entry.get("url") or "").strip()
         if not title:
             continue
+        norm_url = url.split("?")[0].rstrip("/").lower() if url else ""
+        norm_title = re.sub(r"\s+", "", title).lower()
+        story_key = (cid, norm_url or norm_title)
+        is_dup = story_key in seen_story_keys
+        if not is_dup:
+            seen_story_keys.add(story_key)
         ana = analyze_news_item({"title": title, "summary": str(entry.get("summary") or "")})
         for imp in (ana.get("impacts") or []):
             sector = str(imp.get("sector") or "").strip()
@@ -52,6 +60,7 @@ def aggregate_tree_branches(
                     "direction": str(imp.get("direction") or "利好"),
                     "bull_hits": 0,
                     "bear_hits": 0,
+                    "repost_count": 0,
                     "channel_ids": [],
                     "channel_names": [],
                     "summary_points": [],
@@ -61,6 +70,9 @@ def aggregate_tree_branches(
                     "heat_score": 0,
                 },
             )
+            if is_dup:
+                b["repost_count"] += 1
+                continue
             if cid and cid not in b["channel_ids"]:
                 b["channel_ids"].append(cid)
                 b["channel_names"].append(cname)
@@ -213,9 +225,14 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
     # 阶段 ②：跨渠道共振汇总枝干
     branches = aggregate_tree_branches(res_inputs, top_n=6)
 
-    # 准备用户真实资金状态
+    # 准备用户真实资金状态（严格区分 0 现金与未配置，绝不用 0 回退预算）
+    risk_cfg = ctx.db.get_risk_config()
     real_acc = ctx.db.get_real_account()
-    real_cash = float(real_acc.get("cash") or ctx.db.get_risk_config().get("usable_budget") or 0.0)
+    raw_cash = real_acc.get("cash")
+    if raw_cash is not None:
+        real_cash = max(0.0, float(raw_cash))
+    else:
+        real_cash = max(0.0, float(risk_cfg.get("usable_budget") or 0.0))
     open_real = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
     holdings_mv = sum(float(h["qty"]) * float(h["avg_cost"]) for h in open_real)
     total_assets = max(real_cash + holdings_mv, float(real_acc.get("deposited_capital") or 0.0))
@@ -286,6 +303,7 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
             }
 
         hard_hits: list[str] = []
+        missing_risk_sources: list[str] = []
         if not etf:
             try:
                 anns = fetch_eastmoney_announcements(ctx.db, c, limit=3)
@@ -293,26 +311,34 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
                 for kw in HARD_RISK_TERMS:
                     if kw in ann_txt:
                         hard_hits.append(kw)
+            except Exception:
+                missing_risk_sources.append("公告")
+            try:
                 ts_b = fetch_tushare_basic(ctx.db, c)
                 if ts_b and ts_b.get("risk_flag"):
                     hard_hits.append("亏损股(PE<0)")
+            except Exception:
+                missing_risk_sources.append("基本面估值")
+            try:
                 lhbs = fetch_eastmoney_longhubang(ctx.db, c, limit=2)
                 for lb in lhbs:
                     if float(lb.get("net_amt_wan") or 0.0) <= -3000.0:
                         hard_hits.append(f"龙虎榜大额净卖出{abs(float(lb['net_amt_wan'])):.0f}万")
                         break
             except Exception:
-                pass
+                missing_risk_sources.append("龙虎榜")
             if "ST" in name.upper() or "退" in name:
                 hard_hits.insert(0, "ST/退市风险")
         elif any(k in name for k in ("退市", "清算")):
             hard_hits.append("ETF清算风险")
 
-        lot_cost = calc_min_lot_cost(price, etf) if price > 0 else 0.0
+        lot_cost = calc_min_lot_cost(price, etf, risk_cfg=risk_cfg) if price > 0 else 0.0
         # 4 道筛子
-        if real_cash > 0 and lot_cost > real_cash:
+        if real_cash <= 0:
+            f_budget = {"key": "budget", "label": "资金", "status": "fail", "detail": "可用现金为 ¥0，无法新开仓"}
+        elif lot_cost > real_cash:
             f_budget = {"key": "budget", "label": "资金", "status": "fail", "detail": f"1手¥{lot_cost:.0f} > 可用¥{real_cash:.0f}"}
-        elif real_cash > 0 and lot_cost > deployable_cash:
+        elif lot_cost > deployable_cash:
             f_budget = {"key": "budget", "label": "资金", "status": "warn", "detail": f"1手¥{lot_cost:.0f} > 今日新增额度¥{deployable_cash:.0f}"}
         else:
             f_budget = {"key": "budget", "label": "资金", "status": "pass", "detail": f"买得起(1手¥{lot_cost:.0f})"}
@@ -326,8 +352,10 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
 
         if hard_hits:
             f_risk = {"key": "risk", "label": "排雷", "status": "fail", "detail": f"命中:{'、'.join(hard_hits[:2])}"}
+        elif missing_risk_sources:
+            f_risk = {"key": "risk", "label": "排雷", "status": "warn", "detail": f"未完成核验（{'/'.join(missing_risk_sources)}拉取失败）"}
         else:
-            f_risk = {"key": "risk", "label": "排雷", "status": "pass", "detail": "无重大硬雷"}
+            f_risk = {"key": "risk", "label": "排雷", "status": "pass", "detail": "已核验来源未命中已配置风险项"}
 
         res_n = int(cinfo.get("resonance_count") or 1)
         f_res = {
@@ -337,20 +365,25 @@ def build_decision_tree(ctx: Any, force_refresh: bool = False) -> dict[str, Any]
             "detail": f"{res_n} 渠道印证",
         }
 
-        # 阶段 ④：收敛叶子节点
+        # 阶段 ④：收敛叶子节点（必须 资金/三关/排雷 全部 pass 才可进入 actionable）
         if f_risk["status"] == "fail" or f_gate["status"] == "fail" or f_budget["status"] == "fail":
             leaf_bucket = "blocked"
             reasons = [f["detail"] for f in (f_risk, f_gate, f_budget) if f["status"] == "fail"]
             why = "拦截：" + "；".join(reasons[:2])
-        elif f_gate["status"] == "pass" and f_budget["status"] == "pass":
+        elif f_gate["status"] == "pass" and f_budget["status"] == "pass" and f_risk["status"] == "pass":
             leaf_bucket = "actionable"
-            why = f"三关全过+无雷+买得起！止损 ¥{sl}，小目标 ¥{tp}"
+            why = f"符合当前规则待核对！止损 ¥{sl}，小目标 ¥{tp}"
         else:
             leaf_bucket = "watch"
-            why = f_budget["detail"] if f_budget["status"] == "warn" else (headline or "等绿灯回踩再看")
+            if f_risk["status"] == "warn":
+                why = f_risk["detail"]
+            elif f_budget["status"] == "warn":
+                why = f_budget["detail"]
+            else:
+                why = headline or "等绿灯回踩再看"
 
-        suggested_qty = 100
-        if deployable_cash >= lot_cost > 0:
+        suggested_qty = 0
+        if real_cash > 0 and deployable_cash >= lot_cost > 0:
             suggested_qty = max(1, int(deployable_cash // lot_cost)) * 100
 
         return {

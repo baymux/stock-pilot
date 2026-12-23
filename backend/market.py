@@ -138,6 +138,20 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
     }
 
 
+def is_stale_quote(quote_or_source: Any) -> bool:
+    """统一判断行情或分析结果是否属于过期/旧缓存数据。"""
+    if isinstance(quote_or_source, dict):
+        if bool(quote_or_source.get("is_stale")):
+            return True
+        if str(quote_or_source.get("quote_quality") or "").lower() in ("stale", "expired", "invalid"):
+            return True
+        src = str(quote_or_source.get("source") or "")
+    else:
+        src = str(quote_or_source or "")
+    low = src.lower()
+    return ("旧缓存" in src) or ("stale" in low) or ("expired" in low)
+
+
 def fetch_klines(
     db: Database,
     code: str,
@@ -156,11 +170,16 @@ def fetch_klines(
     if cached and not force_refresh:
         payload, updated_at = cached
         if time.time() - updated_at < ttl:
-            return payload
+            fresh = dict(payload)
+            fresh["is_stale"] = False
+            fresh["quote_quality"] = "fresh"
+            return fresh
 
     errors: list[str] = []
     try:
         data = _fetch_eastmoney_klines(norm_code, period, limit)
+        data["is_stale"] = False
+        data["quote_quality"] = "fresh"
         # 顺便保留已有自选名称或更新最新名称
         db.set_kline_cache(cache_key, data)
         return data
@@ -170,6 +189,8 @@ def fetch_klines(
     if period == "1d":
         try:
             data = _fetch_tencent_daily_klines(norm_code, limit)
+            data["is_stale"] = False
+            data["quote_quality"] = "fresh"
             wl_item = db.get_watchlist_item(norm_code)
             if wl_item and wl_item.get("name"):
                 data["name"] = wl_item["name"]
@@ -183,6 +204,8 @@ def fetch_klines(
             from .datasources import fetch_tushare_daily_klines
             ts_data = fetch_tushare_daily_klines(db, norm_code, limit=limit)
             if ts_data and ts_data.get("bars"):
+                ts_data["is_stale"] = False
+                ts_data["quote_quality"] = "fresh"
                 wl_item = db.get_watchlist_item(norm_code)
                 if wl_item and wl_item.get("name"):
                     ts_data["name"] = wl_item["name"]
@@ -194,7 +217,10 @@ def fetch_klines(
     if cached:
         stale_payload, _ = cached
         stale_payload = dict(stale_payload)
-        stale_payload["source"] = f"{stale_payload.get('source', 'cache')}(旧缓存)"
+        base_src = str(stale_payload.get("source", "cache"))
+        stale_payload["source"] = base_src if "旧缓存" in base_src else f"{base_src}(旧缓存)"
+        stale_payload["is_stale"] = True
+        stale_payload["quote_quality"] = "stale"
         return stale_payload
 
     raise RuntimeError(f"无法获取 {norm_code} ({period}) 行情：" + " | ".join(errors))

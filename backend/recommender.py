@@ -797,12 +797,15 @@ def screen_recommendations(
     if max_budget is None:
         real_acc = ctx.db.get_real_account()
         open_real = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
-        if open_real and float(real_acc.get("cash") or 0) > 0:
-            budget = float(real_acc["cash"])
+        raw_cash = real_acc.get("cash")
+        if open_real and raw_cash is not None:
+            budget = max(0.0, float(raw_cash))
+        elif raw_cash is not None and float(raw_cash) == 0.0:
+            budget = 0.0
         else:
-            budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or real_acc.get("cash") or 0)
+            budget = float(ctx.db.get_risk_config().get("usable_budget", 0) or (raw_cash or 0))
     else:
-        budget = float(max_budget or 0)
+        budget = max(0.0, float(max_budget or 0))
 
     regime = _detect_market_regime(ctx.db)
     candidates, news_opp = _collect_candidates(ctx, st, at, max_budget=budget)
@@ -887,8 +890,9 @@ def _simulate_symbol_backtest(
     is_etf: bool,
     bars: list[dict[str, Any]],
     style: str,
+    risk_cfg: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """单只标的近 120 根日 K 线无未来数据重放回测（严格 T+1、扣除真实费用）。"""
+    """单只标的近 120 根日 K 线无未来数据重放回测（收盘确认信号次日开盘成交、严格 T+1、扣除真实费用）。"""
     n = len(bars)
     if n < 65:
         return []
@@ -908,6 +912,7 @@ def _simulate_symbol_backtest(
     start = max(60, n - 120)
     trades: list[dict[str, Any]] = []
     in_pos = False
+    pending_entry = False
     entry_idx = 0
     entry_price = 0.0
 
@@ -922,6 +927,16 @@ def _simulate_symbol_backtest(
         m60 = ma60[i]
         b20 = bias20[i]
 
+        # 上一根收盘确认的买入信号，在当前可交易日开盘成交（杜绝偷看收盘后跳空收益）
+        if not in_pos and pending_entry:
+            pending_entry = False
+            if opn > 0:
+                in_pos = True
+                entry_idx = i
+                entry_price = opn
+                # 严格 T+1：当日买入不可当日卖出，跳过卖出判定
+                continue
+
         if not in_pos:
             if m20 is None or m20_p is None or b20 is None or pct > 4.0:
                 continue
@@ -932,9 +947,7 @@ def _simulate_symbol_backtest(
             else:
                 enter = m20 >= m20_p * 0.998 and -1.5 <= b20 <= 3.2 and close > opn and pct >= 0.05
             if enter and i < n - 1:
-                in_pos = True
-                entry_idx = i
-                entry_price = close
+                pending_entry = True
         else:
             hold_days = i - entry_idx
             if hold_days < 1:
@@ -957,7 +970,7 @@ def _simulate_symbol_backtest(
             if exit_reason:
                 amt_buy = 10000.0
                 amt_sell = amt_buy * (1.0 + gross_ret)
-                fee = calc_fee(amt_buy, "BUY", is_etf) + calc_fee(amt_sell, "SELL", is_etf)
+                fee = calc_fee(amt_buy, "BUY", is_etf, risk_cfg=risk_cfg) + calc_fee(amt_sell, "SELL", is_etf, risk_cfg=risk_cfg)
                 net_ret_pct = (amt_sell - fee - amt_buy) / amt_buy * 100.0
                 trades.append(
                     {
@@ -1075,7 +1088,7 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
         gross = (p_out - p_in) / p_in
         amt_b = 10000.0
         amt_s = amt_b * (1.0 + gross)
-        fee = calc_fee(amt_b, "BUY", True) + calc_fee(amt_s, "SELL", True)
+        fee = calc_fee(amt_b, "BUY", True, risk_cfg=ctx.db.get_risk_config()) + calc_fee(amt_s, "SELL", True, risk_cfg=ctx.db.get_risk_config())
         net_ret_pct = (amt_s - fee - amt_b) / amt_b * 100.0
         equity *= 1.0 + (net_ret_pct / 100.0) * 0.50  # 防守仓位假设 50% 滚动
         peak = max(peak, equity)
@@ -1144,13 +1157,14 @@ def run_historical_backtest(
         candidates, _ = _collect_candidates(ctx, st, at)
         sample = candidates[:10]
 
+    risk_cfg = ctx.db.get_risk_config()
     all_trades: list[dict[str, Any]] = []
 
     def _bt_worker(c: dict[str, Any]) -> list[dict[str, Any]]:
         try:
             mkt = fetch_klines(ctx.db, c["code"], period="1d", limit=220, force_refresh=False)
             nm = mkt["name"] if (mkt.get("name") and mkt["name"] != c["code"]) else c["name"]
-            return _simulate_symbol_backtest(c["code"], nm, bool(mkt["is_etf"]), mkt["bars"], st)
+            return _simulate_symbol_backtest(c["code"], nm, bool(mkt["is_etf"]), mkt["bars"], st, risk_cfg=risk_cfg)
         except Exception:
             return []
 
@@ -1198,7 +1212,7 @@ def run_historical_backtest(
         "hs300_return_pct": hs300_ret,
         "excess_return_pct": round(total_ret - hs300_ret, 2),
         "recent_trades": list(reversed(all_trades[-15:])),
-        "source_label": "本机历史真实日K回测引擎（近120个交易日 · 无未来数据 · T+1 + 真实费率）",
+        "source_label": "固定样本规则演示（近120日 · 收盘信号次日开盘成交 · T+1 + 当前券商费率）",
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -1242,6 +1256,7 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
     total_ret = 0.0
     total_excess = 0.0
 
+    risk_cfg = db.get_risk_config()
     for r in recs:
         code = r["code"]
         is_etf = bool(r["is_etf"])
@@ -1250,7 +1265,7 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
         gross = (cur_p - entry_p) / entry_p if entry_p > 0 else 0.0
         amt_b = 10000.0
         amt_s = amt_b * (1.0 + gross)
-        fee = calc_fee(amt_b, "BUY", is_etf) + calc_fee(amt_s, "SELL", is_etf)
+        fee = calc_fee(amt_b, "BUY", is_etf, risk_cfg=risk_cfg) + calc_fee(amt_s, "SELL", is_etf, risk_cfg=risk_cfg)
         net_ret_pct = round((amt_s - fee - amt_b) / amt_b * 100.0, 2)
 
         hs_entry = float(r.get("hs300_entry") or 0.0)

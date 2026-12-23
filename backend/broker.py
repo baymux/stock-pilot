@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from .config import calc_fee, normalize_code
 from .db import Database, now_str
+from .market import is_stale_quote
 
 
 class RiskGuard:
@@ -195,75 +196,89 @@ class PaperBroker(BrokerAdapter):
 
         if side_u == "BUY":
             total_need = round(amount + fee, 2)
-            if float(acc["cash"]) < total_need:
-                return {
-                    "ok": False,
-                    "error": f"可用现金不足：需要 ¥{total_need:.2f}（含手续费 ¥{fee:.2f}），当前仅 ¥{acc['cash']:.2f}。",
-                }
-
-            new_cash = round(float(acc["cash"]) - total_need, 2)
-            self.db.update_account(new_cash)
-
-            if pos:
-                old_qty = int(pos["qty"])
-                old_cost = float(pos["avg_cost"])
-                new_qty = old_qty + qty
-                new_avg = (old_qty * old_cost + amount) / new_qty
-                new_locked = int(pos["locked_qty"]) + qty
-                new_sl = float(stop_loss) if stop_loss > 0 else float(pos["stop_loss"])
-                self.db.upsert_position(
-                    {
-                        "code": code,
-                        "name": name or pos["name"],
-                        "is_etf": etf_flag,
-                        "qty": new_qty,
-                        "locked_qty": new_locked,
-                        "avg_cost": new_avg,
-                        "stop_loss": new_sl,
-                        "peak_price": max(float(pos["peak_price"]), price),
-                        "bought_date": sim_date,
-                        "plan_note": reason or pos.get("plan_note", ""),
+            with self.db.transaction():
+                acc = self.db.get_account()
+                pos = self.db.get_position(code)
+                if float(acc["cash"]) < total_need:
+                    return {
+                        "ok": False,
+                        "error": f"可用现金不足：需要 ¥{total_need:.2f}（含手续费 ¥{fee:.2f}），当前仅 ¥{acc['cash']:.2f}。",
                     }
-                )
-            else:
-                default_sl_pct = float(self.db.get_risk_config().get("default_stop_loss_pct", 3.0)) / 100.0
-                sl_final = float(stop_loss) if stop_loss > 0 else round(price * (1.0 - default_sl_pct), 3 if etf_flag else 2)
-                self.db.upsert_position(
+
+                new_cash = round(float(acc["cash"]) - total_need, 2)
+                self.db.update_account(new_cash)
+
+                if pos:
+                    old_qty = int(pos["qty"])
+                    old_cost = float(pos["avg_cost"])
+                    raw_rem_fee = pos.get("remaining_buy_fee")
+                    old_rem_fee = (
+                        calc_fee(old_qty * old_cost, "BUY", etf_flag, risk_cfg=risk_cfg)
+                        if raw_rem_fee is None
+                        else max(0.0, float(raw_rem_fee))
+                    )
+                    new_qty = old_qty + qty
+                    new_avg = (old_qty * old_cost + amount) / new_qty
+                    new_locked = int(pos["locked_qty"]) + qty
+                    new_sl = float(stop_loss) if stop_loss > 0 else float(pos["stop_loss"])
+                    self.db.upsert_position(
+                        {
+                            "code": code,
+                            "name": name or pos["name"],
+                            "is_etf": etf_flag,
+                            "qty": new_qty,
+                            "locked_qty": new_locked,
+                            "avg_cost": new_avg,
+                            "remaining_buy_fee": round(old_rem_fee + fee, 2),
+                            "stop_loss": new_sl,
+                            "peak_price": max(float(pos["peak_price"]), price),
+                            "bought_date": sim_date,
+                            "plan_note": reason or pos.get("plan_note", ""),
+                        }
+                    )
+                else:
+                    default_sl_pct = float(risk_cfg.get("default_stop_loss_pct", 3.0)) / 100.0
+                    sl_final = float(stop_loss) if stop_loss > 0 else round(price * (1.0 - default_sl_pct), 3 if etf_flag else 2)
+                    self.db.upsert_position(
+                        {
+                            "code": code,
+                            "name": name or code,
+                            "is_etf": etf_flag,
+                            "qty": qty,
+                            "locked_qty": qty,  # A 股 T+1：当日买入锁定，下一交易日解锁可卖
+                            "avg_cost": price,
+                            "remaining_buy_fee": round(fee, 2),
+                            "stop_loss": sl_final,
+                            "peak_price": price,
+                            "bought_date": sim_date,
+                            "plan_note": reason,
+                        }
+                    )
+
+                order_id = self.db.insert_order(
                     {
+                        "sim_date": sim_date,
                         "code": code,
                         "name": name or code,
-                        "is_etf": etf_flag,
+                        "side": "BUY",
                         "qty": qty,
-                        "locked_qty": qty,  # A 股 T+1：当日买入锁定，下一交易日解锁可卖
-                        "avg_cost": price,
-                        "stop_loss": sl_final,
-                        "peak_price": price,
-                        "bought_date": sim_date,
-                        "plan_note": reason,
+                        "price": price,
+                        "amount": amount,
+                        "fee": fee,
+                        "net_pnl": None,
+                        "net_pnl_pct": None,
+                        "signal_type": signal_type or (strategy_action or ""),
+                        "reason": reason or "纪律买入",
+                        "discipline_ok": discipline_ok,
+                        "source": source,
                     }
                 )
-
-            order_id = self.db.insert_order(
-                {
-                    "sim_date": sim_date,
-                    "code": code,
-                    "name": name or code,
-                    "side": "BUY",
-                    "qty": qty,
-                    "price": price,
-                    "amount": amount,
-                    "fee": fee,
-                    "net_pnl": None,
-                    "net_pnl_pct": None,
-                    "signal_type": signal_type or (strategy_action or ""),
-                    "reason": reason or "纪律买入",
-                    "discipline_ok": discipline_ok,
-                    "source": source,
-                }
-            )
             p_txt = f"{price:.3f}" if etf_flag else f"{price:.2f}"
             return {
                 "ok": True,
+                "status": "filled",
+                "dry_run": False,
+                "filled_qty": qty,
                 "order_id": order_id,
                 "message": f"模拟买入成功：{name} {qty} 股 @ ¥{p_txt}",
                 "detail": {
@@ -271,6 +286,7 @@ class PaperBroker(BrokerAdapter):
                     "name": name,
                     "side": "BUY",
                     "qty": qty,
+                    "filled_qty": qty,
                     "price": price,
                     "amount": amount,
                     "fee": fee,
@@ -279,66 +295,85 @@ class PaperBroker(BrokerAdapter):
             }
 
         # SELL 分支
-        if not pos:
-            return {"ok": False, "error": f"当前未持有 {code}，无法卖出。"}
-        total_qty = int(pos["qty"])
-        locked_qty = int(pos["locked_qty"])
-        avail_qty = max(0, total_qty - locked_qty)
-        if avail_qty <= 0:
-            return {
-                "ok": False,
-                "error": (
-                    f"受 A 股 T+1 规则限制：{name} 的 {locked_qty} 股是当前交易日（{sim_date}）买入的，"
-                    "需等到下一个交易日才能卖出。（可在「模拟账本」点「推进到下一交易日」演练卖出）"
-                ),
-            }
-        if qty > avail_qty:
-            return {"ok": False, "error": f"可卖数量不足：当前可卖 {avail_qty} 股（另有 {locked_qty} 股 T+1 锁定）。"}
+        with self.db.transaction():
+            acc = self.db.get_account()
+            pos = self.db.get_position(code)
+            if not pos:
+                return {"ok": False, "error": f"当前未持有 {code}，无法卖出。"}
+            total_qty = int(pos["qty"])
+            locked_qty = int(pos["locked_qty"])
+            avail_qty = max(0, total_qty - locked_qty)
+            if avail_qty <= 0:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"受 A 股 T+1 规则限制：{name} 的 {locked_qty} 股是当前交易日（{sim_date}）买入的，"
+                        "需等到下一个交易日才能卖出。（可在「模拟账本」点「推进到下一交易日」演练卖出）"
+                    ),
+                }
+            if qty > avail_qty:
+                return {"ok": False, "error": f"可卖数量不足：当前可卖 {avail_qty} 股（另有 {locked_qty} 股 T+1 锁定）。"}
 
-        avg_cost = float(pos["avg_cost"])
-        cost_part = qty * avg_cost
-        buy_fee_part = calc_fee(cost_part, "BUY", etf_flag, risk_cfg=risk_cfg)
-        net_proceeds = round(amount - fee, 2)
-        net_pnl = round(net_proceeds - cost_part - buy_fee_part, 2)
-        net_pnl_pct = round(net_pnl / (cost_part + buy_fee_part) * 100.0, 2) if (cost_part + buy_fee_part) > 0 else 0.0
+            avg_cost = float(pos["avg_cost"])
+            cost_part = qty * avg_cost
+            raw_rem_fee = pos.get("remaining_buy_fee")
+            rem_buy_fee = (
+                calc_fee(total_qty * avg_cost, "BUY", etf_flag, risk_cfg=risk_cfg)
+                if raw_rem_fee is None
+                else max(0.0, float(raw_rem_fee))
+            )
+            if qty >= total_qty:
+                buy_fee_part = round(rem_buy_fee, 2)
+                next_rem_buy_fee = 0.0
+            else:
+                buy_fee_part = round(rem_buy_fee * (qty / float(total_qty)), 2)
+                next_rem_buy_fee = round(max(0.0, rem_buy_fee - buy_fee_part), 2)
 
-        new_cash = round(float(acc["cash"]) + net_proceeds, 2)
-        self.db.update_account(new_cash)
+            net_proceeds = round(amount - fee, 2)
+            net_pnl = round(net_proceeds - cost_part - buy_fee_part, 2)
+            net_pnl_pct = round(net_pnl / (cost_part + buy_fee_part) * 100.0, 2) if (cost_part + buy_fee_part) > 0 else 0.0
 
-        remain = total_qty - qty
-        if remain <= 0:
-            self.db.delete_position(code)
-        else:
-            self.db.upsert_position(
+            new_cash = round(float(acc["cash"]) + net_proceeds, 2)
+            self.db.update_account(new_cash)
+
+            remain = total_qty - qty
+            if remain <= 0:
+                self.db.delete_position(code)
+            else:
+                self.db.upsert_position(
+                    {
+                        **pos,
+                        "qty": remain,
+                        "locked_qty": min(locked_qty, remain),
+                        "remaining_buy_fee": next_rem_buy_fee,
+                    }
+                )
+
+            order_id = self.db.insert_order(
                 {
-                    **pos,
-                    "qty": remain,
-                    "locked_qty": min(locked_qty, remain),
+                    "sim_date": sim_date,
+                    "code": code,
+                    "name": pos["name"],
+                    "side": "SELL",
+                    "qty": qty,
+                    "price": price,
+                    "amount": amount,
+                    "fee": fee,
+                    "net_pnl": net_pnl,
+                    "net_pnl_pct": net_pnl_pct,
+                    "signal_type": signal_type or (strategy_action or ""),
+                    "reason": reason or ("盈利落袋" if net_pnl > 0 else "纪律止损"),
+                    "discipline_ok": True,
+                    "source": source,
                 }
             )
-
-        order_id = self.db.insert_order(
-            {
-                "sim_date": sim_date,
-                "code": code,
-                "name": pos["name"],
-                "side": "SELL",
-                "qty": qty,
-                "price": price,
-                "amount": amount,
-                "fee": fee,
-                "net_pnl": net_pnl,
-                "net_pnl_pct": net_pnl_pct,
-                "signal_type": signal_type or (strategy_action or ""),
-                "reason": reason or ("盈利落袋" if net_pnl > 0 else "纪律止损"),
-                "discipline_ok": True,
-                "source": source,
-            }
-        )
         p_txt = f"{price:.3f}" if etf_flag else f"{price:.2f}"
         pnl_txt = f"净赚 ¥{net_pnl:.2f}（+{net_pnl_pct:.2f}%）" if net_pnl >= 0 else f"净亏 ¥{abs(net_pnl):.2f}（{net_pnl_pct:.2f}%）"
         return {
             "ok": True,
+            "status": "filled",
+            "dry_run": False,
+            "filled_qty": qty,
             "order_id": order_id,
             "message": f"模拟卖出成功：{pos['name']} {qty} 股 @ ¥{p_txt}，{pnl_txt}（含手续费 ¥{fee:.2f}）",
             "detail": {
@@ -346,6 +381,7 @@ class PaperBroker(BrokerAdapter):
                 "name": pos["name"],
                 "side": "SELL",
                 "qty": qty,
+                "filled_qty": qty,
                 "price": price,
                 "amount": amount,
                 "fee": fee,
@@ -376,7 +412,12 @@ class PaperBroker(BrokerAdapter):
         avg_cost = float(pos["avg_cost"])
         is_etf = bool(pos["is_etf"])
         risk_cfg = self.db.get_risk_config()
-        buy_fee = calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=risk_cfg)
+        raw_rem_fee = pos.get("remaining_buy_fee")
+        buy_fee = (
+            calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=risk_cfg)
+            if raw_rem_fee is None
+            else max(0.0, float(raw_rem_fee))
+        )
         sell_fee = calc_fee(qty * price, "SELL", is_etf, risk_cfg=risk_cfg)
         be_price = round((qty * avg_cost + buy_fee + sell_fee) / qty, 3 if is_etf else 2)
         new_sl = max(float(pos["stop_loss"]), be_price)
@@ -538,16 +579,25 @@ class QMTBridgeBroker(BrokerAdapter):
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             if not data.get("ok"):
-                return {"ok": False, "error": data.get("error") or "QMT 桥接网关拒绝了委托"}
+                return {"ok": False, "status": "rejected", "error": data.get("error") or "QMT 桥接网关拒绝了委托"}
+            is_dry = bool(data.get("dry_run", True))
+            filled_q = int(data.get("filled_qty") or 0)
+            st = "dry_run" if is_dry else ("filled" if filled_q >= qty_i else "submitted")
             return {
                 "ok": True,
                 "mode": "qmt",
-                "dry_run": bool(data.get("dry_run", True)),
-                "message": data.get("message") or f"已送达 QMT 桥接网关：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}",
+                "status": st,
+                "dry_run": is_dry,
+                "filled_qty": filled_q,
+                "message": data.get("message") or (
+                    f"演练成功（未报单）：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
+                    if is_dry
+                    else f"已报单待成交回报：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
+                ),
                 "detail": data,
             }
         except Exception as exc:
-            return {"ok": False, "error": f"调用 QMT 桥接网关失败：{exc}"}
+            return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"调用 QMT 桥接网关失败：{exc}"}
 
 
 class AutoPilot:
@@ -579,6 +629,16 @@ class AutoPilot:
         for code in codes:
             try:
                 ana = analyze_fn(code)
+                if is_stale_quote(ana):
+                    results.append(
+                        {
+                            "code": code,
+                            "name": str(ana.get("name") or code),
+                            "event": "STALE",
+                            "detail": "行情为旧缓存/过期数据，拒绝执行自动委托。",
+                        }
+                    )
+                    continue
                 analyses[code] = ana
                 price_map[code] = float(ana["decision"]["last_price"])
             except Exception as exc:

@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from .datasources import send_webhook_notification
+from .market import is_stale_quote
 from .strategy import evaluate_holding_coach
 
 
@@ -93,15 +94,40 @@ class HoldingMonitor:
             )
 
         items: list[dict[str, Any]] = []
+        failed_items: list[dict[str, Any]] = []
         alerts: list[dict[str, Any]] = []
         total_pnl = 0.0
+        expected_count = len(all_holdings)
 
         for h in all_holdings:
             try:
                 ana = self.ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                if is_stale_quote(ana):
+                    raise RuntimeError("行情为旧缓存/过期数据")
                 coach = evaluate_holding_coach(h, ana, usable_budget=budget, risk_cfg=risk_cfg)
                 last_pct = float(ana["decision"].get("last_pct") or 0.0)
-            except Exception:
+            except Exception as exc:
+                err_txt = str(exc) or "拉取失败"
+                failed_items.append(
+                    {
+                        "code": h["code"],
+                        "name": h["name"],
+                        "source_kind": h["source_kind"],
+                        "error": err_txt,
+                    }
+                )
+                alerts.append(
+                    {
+                        "key": f"{h['source_kind']}:{h['code']}:DATA_ERR",
+                        "code": h["code"],
+                        "name": h["name"],
+                        "source_kind": h["source_kind"],
+                        "badge": "⚠️ 行情异常",
+                        "headline": f"行情拉取失败或过期（{err_txt}），盈亏与风控未知，请手工核对。",
+                        "net_pnl": None,
+                        "net_pnl_pct": None,
+                    }
+                )
                 continue
             total_pnl += float(coach["net_pnl"])
             row = {
@@ -146,15 +172,22 @@ class HoldingMonitor:
                 )
 
         now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pnl_part = f"已核验净盈亏 {total_pnl:+.2f} 元" if not failed_items else f"已核验净盈亏 {total_pnl:+.2f} 元（另有 {len(failed_items)} 只盈亏未知）"
         lines = [
-            f"体检时间：{now_s}（共 {len(items)} 只持仓，合计净盈亏 {total_pnl:+.2f} 元）",
+            f"体检时间：{now_s}（应查 {expected_count} 只，成功 {len(items)} 只，失败 {len(failed_items)} 只，{pnl_part}）",
         ]
+        if failed_items:
+            lines.append("⚠️ 数据异常提醒：以下持仓未获取到有效最新行情，无法确认是否触发止损/止盈，请尽快核对！")
+            for f in failed_items:
+                lines.append(f"• [{f['source_kind']}] {f['name']}({f['code']}) 行情异常：{f['error']}")
         if alerts:
             lines.append("需要关注的信号：")
             for a in alerts:
                 lines.append(f"• [{a['source_kind']}] {a['name']}({a['code']}) {a['badge']}：{a['headline']}")
+        elif expected_count == 0:
+            lines.append("当前暂无持仓需要巡检。")
         else:
-            lines.append("✅ 全部持仓未触及止损/止盈/异动红线，安心持有即可。")
+            lines.append("✅ 已检查的持仓暂未触发卖出/止损/异动规则。")
 
         summary_text = "\n".join(lines)
         pushed = False
@@ -163,14 +196,14 @@ class HoldingMonitor:
             ds_cfg = self.ctx.db.get_datasource_config()
             if str(ds_cfg.get("notify_webhook_url") or "").strip():
                 should_push = True
+                fresh_keys: list[str] = []
                 if only_new_alerts:
                     ts_now = time.time()
                     fresh = [a for a in alerts if ts_now - self._last_alert_push.get(a["key"], 0) >= 1800]
                     if not fresh:
                         should_push = False
                     else:
-                        for a in fresh:
-                            self._last_alert_push[a["key"]] = ts_now
+                        fresh_keys = [a["key"] for a in fresh]
                         lines = [f"交易时段异常提醒（{now_s}）"] + [
                             f"• [{a['source_kind']}] {a['name']}({a['code']}) {a['badge']}：{a['headline']}" for a in fresh
                         ]
@@ -179,12 +212,20 @@ class HoldingMonitor:
                     pr = send_webhook_notification(self.ctx.db, "持仓体检简报", summary_text)
                     pushed = bool(pr.get("ok"))
                     push_msg = pr.get("message") or pr.get("error") or ""
+                    if pushed and fresh_keys:
+                        done_ts = time.time()
+                        for k in fresh_keys:
+                            self._last_alert_push[k] = done_ts
             else:
                 push_msg = "尚未配置群机器人 Webhook，仅在页面内展示简报。"
 
         report = {
             "checked_at": now_s,
             "total_holdings": len(items),
+            "expected_holdings": expected_count,
+            "checked_holdings": len(items),
+            "failed_holdings": len(failed_items),
+            "failed_items": failed_items,
             "total_net_pnl": round(total_pnl, 2),
             "alert_count": len(alerts),
             "alerts": alerts,

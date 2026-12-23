@@ -52,7 +52,7 @@ from .llm import (
     get_masked_llm_config,
     test_llm_connection,
 )
-from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, search_symbols
+from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, is_stale_quote, search_symbols
 from .monitor import HoldingMonitor
 from .news_review import (
     build_post_close_review,
@@ -125,6 +125,8 @@ class AppContext:
             "decimal": market_data["decimal"],
             "period": market_data["period"],
             "source": market_data["source"],
+            "is_stale": bool(market_data.get("is_stale", False)),
+            "quote_quality": str(market_data.get("quote_quality") or ("stale" if is_stale_quote(market_data) else "fresh")),
             "fetched_at": market_data["fetched_at"],
             "bars": bars,
             "indicators": ind,
@@ -302,7 +304,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.2.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.2.1"})
                     return
 
                 if path == "/api/monitor/status":
