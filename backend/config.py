@@ -33,6 +33,40 @@ ETF_COMMISSION_RATE = 0.0001     # 万 1
 ETF_MIN_COMMISSION = 0.5         # 最低 0.5 元
 ETF_STAMP_DUTY = 0.0             # ETF 免印花税
 
+# 券商费率预设（默认：大同证券 ETF 免 5）
+BROKER_FEE_PRESETS: dict[str, dict[str, Any]] = {
+    "datong_etf_free5": {
+        "id": "datong_etf_free5",
+        "label": "大同证券（ETF免5）",
+        "note": "场内 ETF 万1 免5（单笔最低 ¥0.01），免印花税；股票万2.5 最低 ¥5",
+        "etf_commission_rate": 0.0001,
+        "etf_min_commission": 0.0,
+        "stock_commission_rate": 0.00025,
+        "stock_min_commission": 5.0,
+        "stock_stamp_duty": 0.0005,
+    },
+    "guosen_default": {
+        "id": "guosen_default",
+        "label": "国信证券（默认）",
+        "note": "场内 ETF 万1 最低 ¥0.5，免印花税；股票万2.5 最低 ¥5",
+        "etf_commission_rate": 0.0001,
+        "etf_min_commission": 0.5,
+        "stock_commission_rate": 0.00025,
+        "stock_min_commission": 5.0,
+        "stock_stamp_duty": 0.0005,
+    },
+    "custom": {
+        "id": "custom",
+        "label": "自定义费率",
+        "note": "按你与客户经理确认的实际费率计算",
+        "etf_commission_rate": 0.0001,
+        "etf_min_commission": 0.5,
+        "stock_commission_rate": 0.00025,
+        "stock_min_commission": 5.0,
+        "stock_stamp_duty": 0.0005,
+    },
+}
+
 # 行情缓存 TTL（秒）
 CACHE_TTL_BY_PERIOD: dict[str, int] = {
     "1d": 300,
@@ -60,6 +94,15 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
+    "broker_fee_profile": "datong_etf_free5",  # datong_etf_free5 / guosen_default / custom
+    "etf_commission_rate": 0.0001,   # ETF 佣金费率（默认万 1）
+    "etf_min_commission": 0.0,       # ETF 最低佣金（0 表示免5，成交后按最低 ¥0.01 计）
+    "stock_commission_rate": 0.00025,  # 股票佣金费率（默认万 2.5）
+    "stock_min_commission": 5.0,     # 股票最低佣金（默认 ¥5）
+    "auto_strategy": "etf_rotation", # etf_rotation / ashare_steady / watchlist
+    "auto_interval_sec": 300,        # 自动策略扫描间隔（秒）
+    "auto_max_daily_buys": 2,        # 每日自动新开仓最多笔数
+    "auto_attach_conditions": True,  # 自动买入后自动挂载止损与回撤止盈条件单
     "qmt_bridge_url": "",            # 券商 MiniQMT/PTrade HTTP 网关地址
     "qmt_bridge_token": "",          # 桥接鉴权 Token
 }
@@ -112,10 +155,48 @@ def tx_symbol_of(code: str) -> str:
     return f"{prefix}{c}"
 
 
-def calc_fee(amount: float, side: str, is_etf: bool | int) -> float:
-    """计算 A 股单边交易费用（佣金 + 卖出印花税）。"""
+def resolve_fee_rates(risk_cfg: dict[str, Any] | None = None) -> dict[str, float]:
+    """根据风控配置解析当前生效的券商费率参数。"""
+    cfg = risk_cfg or {}
+    profile_id = str(cfg.get("broker_fee_profile") or "").strip()
+    if profile_id in BROKER_FEE_PRESETS and profile_id != "custom":
+        preset = BROKER_FEE_PRESETS[profile_id]
+        return {
+            "etf_rate": float(preset["etf_commission_rate"]),
+            "etf_min": float(preset["etf_min_commission"]),
+            "stock_rate": float(preset["stock_commission_rate"]),
+            "stock_min": float(preset["stock_min_commission"]),
+            "stock_stamp": float(preset["stock_stamp_duty"]),
+        }
+    return {
+        "etf_rate": float(cfg.get("etf_commission_rate", ETF_COMMISSION_RATE)),
+        "etf_min": float(cfg.get("etf_min_commission", ETF_MIN_COMMISSION)),
+        "stock_rate": float(cfg.get("stock_commission_rate", STOCK_COMMISSION_RATE)),
+        "stock_min": float(cfg.get("stock_min_commission", STOCK_MIN_COMMISSION)),
+        "stock_stamp": float(STOCK_STAMP_DUTY),
+    }
+
+
+def calc_fee(
+    amount: float,
+    side: str,
+    is_etf: bool | int,
+    risk_cfg: dict[str, Any] | None = None,
+) -> float:
+    """计算 A 股单边交易费用（佣金 + 卖出印花税，支持券商费率预设如大同 ETF 免 5）。"""
     if amount <= 0:
         return 0.0
+    if risk_cfg is not None:
+        rates = resolve_fee_rates(risk_cfg)
+        if bool(is_etf):
+            min_comm = 0.01 if rates["etf_min"] <= 0 else rates["etf_min"]
+            commission = max(min_comm, amount * rates["etf_rate"])
+            stamp = 0.0
+        else:
+            min_comm = 0.01 if rates["stock_min"] <= 0 else rates["stock_min"]
+            commission = max(min_comm, amount * rates["stock_rate"])
+            stamp = amount * rates["stock_stamp"] if side.upper() == "SELL" else 0.0
+        return round(commission + stamp, 2)
     if bool(is_etf):
         commission = max(ETF_MIN_COMMISSION, amount * ETF_COMMISSION_RATE)
         stamp = 0.0
@@ -361,14 +442,23 @@ DEFAULT_LLM_CONFIG: dict[str, Any] = {
     "prompts": {},
 }
 
-def estimate_roundtrip_fee(buy_amount: float, sell_amount: float, is_etf: bool | int) -> float:
+def estimate_roundtrip_fee(
+    buy_amount: float,
+    sell_amount: float,
+    is_etf: bool | int,
+    risk_cfg: dict[str, Any] | None = None,
+) -> float:
     """估算买入+卖出总费用。"""
-    return round(calc_fee(buy_amount, "BUY", is_etf) + calc_fee(sell_amount, "SELL", is_etf), 2)
+    return round(calc_fee(buy_amount, "BUY", is_etf, risk_cfg=risk_cfg) + calc_fee(sell_amount, "SELL", is_etf, risk_cfg=risk_cfg), 2)
 
 
-def calc_min_lot_cost(price: float, is_etf: bool | int) -> float:
+def calc_min_lot_cost(
+    price: float,
+    is_etf: bool | int,
+    risk_cfg: dict[str, Any] | None = None,
+) -> float:
     """计算买入 1 手（100 股/份）含买入手续费的实际资金门槛。"""
     if price <= 0:
         return 0.0
     amount = price * 100.0
-    return round(amount + calc_fee(amount, "BUY", is_etf), 2)
+    return round(amount + calc_fee(amount, "BUY", is_etf, risk_cfg=risk_cfg), 2)

@@ -189,7 +189,8 @@ class PaperBroker(BrokerAdapter):
             return {"ok": False, "error": msg}
 
         amount = round(qty * price, 2)
-        fee = calc_fee(amount, side_u, etf_flag)
+        risk_cfg = self.db.get_risk_config()
+        fee = calc_fee(amount, side_u, etf_flag, risk_cfg=risk_cfg)
         sim_date = acc["sim_date"]
 
         if side_u == "BUY":
@@ -296,7 +297,7 @@ class PaperBroker(BrokerAdapter):
 
         avg_cost = float(pos["avg_cost"])
         cost_part = qty * avg_cost
-        buy_fee_part = calc_fee(cost_part, "BUY", etf_flag)
+        buy_fee_part = calc_fee(cost_part, "BUY", etf_flag, risk_cfg=risk_cfg)
         net_proceeds = round(amount - fee, 2)
         net_pnl = round(net_proceeds - cost_part - buy_fee_part, 2)
         net_pnl_pct = round(net_pnl / (cost_part + buy_fee_part) * 100.0, 2) if (cost_part + buy_fee_part) > 0 else 0.0
@@ -374,8 +375,9 @@ class PaperBroker(BrokerAdapter):
         qty = int(pos["qty"])
         avg_cost = float(pos["avg_cost"])
         is_etf = bool(pos["is_etf"])
-        buy_fee = calc_fee(qty * avg_cost, "BUY", is_etf)
-        sell_fee = calc_fee(qty * price, "SELL", is_etf)
+        risk_cfg = self.db.get_risk_config()
+        buy_fee = calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=risk_cfg)
+        sell_fee = calc_fee(qty * price, "SELL", is_etf, risk_cfg=risk_cfg)
         be_price = round((qty * avg_cost + buy_fee + sell_fee) / qty, 3 if is_etf else 2)
         new_sl = max(float(pos["stop_loss"]), be_price)
         self.db.upsert_position({**pos, "stop_loss": new_sl, "peak_price": max(float(pos["peak_price"]), price)})
@@ -412,14 +414,27 @@ class PaperBroker(BrokerAdapter):
 
 
 class QMTBridgeBroker(BrokerAdapter):
-    """预留：对接券商 MiniQMT / PTrade HTTP 桥接网关的实盘适配器。
+    """对接 Windows 券商 MiniQMT / iQuant HTTP 桥接网关的实盘适配器。
 
-    注：macOS 无法直接运行 MiniQMT 客户端，实盘时需在 Windows 主机或轻量云服务器
-    部署桥接服务并填好 URL + Token；原型阶段默认禁用真实下单。
+    安全设计：
+      - macOS 无法直接运行券商 QMT 客户端，需在 Windows 电脑运行 `bridges/qmt_bridge_server.py`
+        并通过局域网 / Tailscale 填入 `qmt_bridge_url` 与 `qmt_bridge_token`。
+      - 所有委托在发往桥接网关前，仍强制通过本地 `RiskGuard` 5 道硬风控保险丝。
+      - 仅当 `broker_mode == "qmt"` 且 `qmt_bridge_url` 已配置时才会实际发起 HTTP 下单。
     """
 
     def __init__(self, db: Database):
         self.db = db
+        self.guard = RiskGuard(db)
+
+    def _headers(self, token: str) -> dict[str, str]:
+        headers = {
+            "User-Agent": "StockPilot/1.2",
+            "Content-Type": "application/json",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
 
     def health_check(self) -> dict[str, Any]:
         cfg = self.db.get_risk_config()
@@ -429,25 +444,110 @@ class QMTBridgeBroker(BrokerAdapter):
             return {
                 "ok": False,
                 "mode": "qmt",
-                "message": "尚未配置 MiniQMT/PTrade 桥接网关地址（当前仅预留接口，不影响模拟盘使用）。",
+                "message": "尚未配置 Windows QMT/iQuant 桥接网关地址（参考 bridges/README.md 部署后填入）。",
             }
         try:
-            headers = {"User-Agent": "StockPilot/0.1"}
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
-            req = urllib.request.Request(f"{url}/health", headers=headers)
+            req = urllib.request.Request(f"{url}/health", headers=self._headers(token))
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return {"ok": True, "mode": "qmt", "message": "桥接网关连通成功", "remote": data}
+            mode_tag = "DRY-RUN 演练模式" if data.get("dry_run", True) else "LIVE 实盘模式"
+            return {
+                "ok": bool(data.get("ok", True)),
+                "mode": "qmt",
+                "dry_run": bool(data.get("dry_run", True)),
+                "message": f"桥接网关连通成功（{mode_tag}）",
+                "remote": data,
+            }
         except Exception as exc:
             return {"ok": False, "mode": "qmt", "message": f"桥接网关无法连接：{exc}"}
 
-    def place_order(self, **kwargs: Any) -> dict[str, Any]:
-        _ = kwargs
-        return {
-            "ok": False,
-            "error": "当前原型阶段未开放真盘自动下单，请先在「模拟盘（PaperBroker）」充分验证纪律与胜率。",
-        }
+    def place_order(
+        self,
+        *,
+        code: str,
+        name: str = "",
+        is_etf: bool | int = False,
+        side: str = "BUY",
+        qty: int = 100,
+        price: float = 0.0,
+        reason: str = "",
+        signal_type: str = "",
+        stop_loss: float = 0.0,
+        strategy_action: str | None = None,
+        ignore_gate: bool = False,
+        source: str = "manual",
+        total_equity: float = 0.0,
+        existing_pos_value: float = 0.0,
+        price_map: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        _ = (is_etf, stop_loss, price_map)
+        cfg = self.db.get_risk_config()
+        if str(cfg.get("broker_mode") or "paper") != "qmt":
+            return {
+                "ok": False,
+                "error": "当前仍为模拟盘模式（broker_mode=paper），未向券商发送实盘委托。",
+            }
+        url = str(cfg.get("qmt_bridge_url") or "").strip().rstrip("/")
+        token = str(cfg.get("qmt_bridge_token") or "").strip()
+        if not url:
+            return {
+                "ok": False,
+                "error": "尚未配置 Windows QMT 桥接网关地址（qmt_bridge_url），无法发送实盘委托。",
+            }
+
+        code_n = normalize_code(code)
+        side_u = side.upper()
+        qty_i = int(qty)
+        price_f = float(price)
+
+        # 发送前强制经过本地 5 道硬风控保险丝
+        eq = total_equity if total_equity > 0 else float(self.db.get_real_account().get("deposited_capital") or 1000.0)
+        allowed, msg, _ = self.guard.check_order(
+            code=code_n,
+            side=side_u,
+            qty=qty_i,
+            price=price_f,
+            total_equity=eq,
+            existing_pos_value=existing_pos_value,
+            strategy_action=strategy_action,
+            ignore_gate=ignore_gate,
+            source=source,
+        )
+        if not allowed:
+            return {"ok": False, "error": msg}
+
+        payload = json.dumps(
+            {
+                "code": code_n,
+                "name": name or code_n,
+                "side": side_u,
+                "qty": qty_i,
+                "price": round(price_f, 4),
+                "reason": reason or signal_type or "StockPilot",
+                "source": source,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                f"{url}/order",
+                data=payload,
+                headers=self._headers(token),
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not data.get("ok"):
+                return {"ok": False, "error": data.get("error") or "QMT 桥接网关拒绝了委托"}
+            return {
+                "ok": True,
+                "mode": "qmt",
+                "dry_run": bool(data.get("dry_run", True)),
+                "message": data.get("message") or f"已送达 QMT 桥接网关：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}",
+                "detail": data,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"调用 QMT 桥接网关失败：{exc}"}
 
 
 class AutoPilot:

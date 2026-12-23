@@ -133,8 +133,8 @@ def _compute_position_metrics(
 
     buy_amt = qty * avg_cost
     sell_amt = qty * last_price
-    buy_fee = calc_fee(buy_amt, "BUY", is_etf)
-    est_sell_fee = calc_fee(sell_amt, "SELL", is_etf)
+    buy_fee = calc_fee(buy_amt, "BUY", is_etf, risk_cfg=risk_cfg)
+    est_sell_fee = calc_fee(sell_amt, "SELL", is_etf, risk_cfg=risk_cfg)
     total_cost = buy_amt + buy_fee
     net_proceeds = sell_amt - est_sell_fee
     net_pnl = round(net_proceeds - total_cost, 2)
@@ -1305,9 +1305,9 @@ def evaluate_holding_coach(
     peak_price = max(float(holding.get("peak_price") or avg_cost), close, avg_cost)
 
     buy_amt = qty * avg_cost
-    buy_fee = calc_fee(buy_amt, "BUY", is_etf)
+    buy_fee = calc_fee(buy_amt, "BUY", is_etf, risk_cfg=cfg)
     mv = qty * close
-    sell_fee = calc_fee(mv, "SELL", is_etf)
+    sell_fee = calc_fee(mv, "SELL", is_etf, risk_cfg=cfg)
     cost_total = buy_amt + buy_fee
     net_pnl = round(mv - sell_fee - cost_total, 2)
     net_pnl_pct = round(net_pnl / cost_total * 100.0, 2) if cost_total > 0 else 0.0
@@ -1323,14 +1323,14 @@ def evaluate_holding_coach(
         )
 
     peak_mv = qty * peak_price
-    peak_pnl = max(0.0, peak_mv - calc_fee(peak_mv, "SELL", is_etf) - cost_total)
+    peak_pnl = max(0.0, peak_mv - calc_fee(peak_mv, "SELL", is_etf, risk_cfg=cfg) - cost_total)
     dd_from_peak_pct = round((peak_pnl - max(0.0, net_pnl)) / peak_pnl * 100.0, 1) if peak_pnl > 1.0 else 0.0
 
     # 关键 4 个参考价
     add_ref_price = round(max(ma20 or close * 0.99, close * 0.992), prec) if close >= avg_cost else round(be_price * 1.01, prec)
     trim_ref_price = round(avg_cost * (1.022 if is_etf else 1.03), prec)
     near_resist = bool(resist60 and close > 0 and close < resist60 and (resist60 - close) / close * 100.0 < 2.8)
-    lot_cost = calc_min_lot_cost(close, is_etf)
+    lot_cost = calc_min_lot_cost(close, is_etf, risk_cfg=cfg)
     budget = float(usable_budget or 0.0)
     can_add_lots = int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else (1 if budget <= 0 else 0)
     suggested_add_qty = min(qty, max(100, (can_add_lots // 2 or 1) * 100)) if can_add_lots >= 1 else 0

@@ -319,6 +319,44 @@ class Database:
                 )
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS condition_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    order_type TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    trigger_price REAL NOT NULL DEFAULT 0,
+                    trail_pct REAL NOT NULL DEFAULT 0,
+                    peak_price REAL NOT NULL DEFAULT 0,
+                    qty INTEGER NOT NULL DEFAULT 100,
+                    stop_loss REAL NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    note TEXT NOT NULL DEFAULT '',
+                    last_price REAL NOT NULL DEFAULT 0,
+                    triggered_at TEXT NOT NULL DEFAULT '',
+                    result_msg TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS autotrade_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    code TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'paper',
+                    detail TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
 
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
@@ -998,7 +1036,8 @@ class Database:
             price_f = float(price)
             etf_flag = int(bool(is_etf))
             acc_t = "paper" if account_type == "paper" else "real"
-            fee = calc_fee(qty_i * price_f, "BUY", bool(etf_flag))
+            risk_cfg = self.get_risk_config()
+            fee = calc_fee(qty_i * price_f, "BUY", bool(etf_flag), risk_cfg=risk_cfg)
 
             existing = self._conn.execute(
                 "SELECT * FROM user_holdings WHERE code = ? AND account_type = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
@@ -1108,8 +1147,9 @@ class Database:
             tdate = today_str()
             net_pnl = None
 
+            risk_cfg = self.get_risk_config()
             if act == "ADD":
-                fee = calc_fee(q * p, "BUY", is_etf)
+                fee = calc_fee(q * p, "BUY", is_etf, risk_cfg=risk_cfg)
                 new_qty = old_qty + q
                 new_cost = (old_qty * old_cost + q * p) / new_qty
                 self._conn.execute(
@@ -1118,8 +1158,8 @@ class Database:
                 )
             elif act in ("TRIM", "SELL"):
                 sell_q = min(q, old_qty) if act == "TRIM" else old_qty
-                fee = calc_fee(sell_q * p, "SELL", is_etf)
-                buy_fee_part = calc_fee(sell_q * old_cost, "BUY", is_etf)
+                fee = calc_fee(sell_q * p, "SELL", is_etf, risk_cfg=risk_cfg)
+                buy_fee_part = calc_fee(sell_q * old_cost, "BUY", is_etf, risk_cfg=risk_cfg)
                 net_pnl = round(sell_q * p - fee - sell_q * old_cost - buy_fee_part, 2)
                 remain = old_qty - sell_q
                 q = sell_q
@@ -1198,9 +1238,10 @@ class Database:
         hrows = self._conn.execute(
             "SELECT qty, avg_cost, is_etf FROM user_holdings WHERE account_type = 'real' AND status = 'open'"
         ).fetchall()
+        risk_cfg = self.get_risk_config()
         for hr in hrows:
             amt = float(hr["qty"]) * float(hr["avg_cost"])
-            spent += amt + calc_fee(amt, "BUY", bool(hr["is_etf"]))
+            spent += amt + calc_fee(amt, "BUY", bool(hr["is_etf"]), risk_cfg=risk_cfg)
         deposited = round(max(usable_budget, spent), 2)
         cash = round(max(0.0, deposited - spent), 2)
         ts = now_str()
@@ -1719,3 +1760,133 @@ class Database:
             cur = self._conn.execute("DELETE FROM stock_ai_memory WHERE code = ?", (str(code or "").strip(),))
             self._conn.commit()
             return cur.rowcount
+
+    # ---------- 条件单与自动交易审计日志（v1.2） ----------
+    def add_condition_order(self, item: dict[str, Any]) -> int:
+        ts = now_str()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO condition_orders(
+                    code, name, is_etf, order_type, side, trigger_price, trail_pct, peak_price,
+                    qty, stop_loss, status, note, last_price, triggered_at, result_msg, source,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(item["code"]).strip(),
+                    str(item.get("name") or item["code"]).strip(),
+                    int(bool(item.get("is_etf", 0))),
+                    str(item["order_type"]).upper(),
+                    str(item.get("side") or ("BUY" if str(item["order_type"]).upper() == "BUY_LIMIT" else "SELL")).upper(),
+                    round(float(item.get("trigger_price") or 0.0), 4),
+                    round(float(item.get("trail_pct") or 0.0), 2),
+                    round(float(item.get("peak_price") or 0.0), 4),
+                    max(100, (int(item.get("qty") or 100) // 100) * 100),
+                    round(float(item.get("stop_loss") or 0.0), 4),
+                    str(item.get("status") or "active"),
+                    str(item.get("note") or "")[:200],
+                    round(float(item.get("last_price") or 0.0), 4),
+                    str(item.get("triggered_at") or ""),
+                    str(item.get("result_msg") or "")[:240],
+                    str(item.get("source") or "manual"),
+                    ts,
+                    ts,
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_condition_orders(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    "SELECT * FROM condition_orders WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM condition_orders ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_condition_order(self, order_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM condition_orders WHERE id = ?", (int(order_id),)).fetchone()
+            return dict(row) if row else None
+
+    def update_condition_order(self, order_id: int, updates: dict[str, Any]) -> None:
+        allowed = {"status", "peak_price", "last_price", "triggered_at", "result_msg", "trigger_price", "trail_pct", "qty", "stop_loss", "note"}
+        fields = []
+        vals: list[Any] = []
+        for k, v in updates.items():
+            if k in allowed:
+                fields.append(f"{k} = ?")
+                vals.append(v)
+        if not fields:
+            return
+        fields.append("updated_at = ?")
+        vals.append(now_str())
+        vals.append(int(order_id))
+        with self._lock:
+            self._conn.execute(f"UPDATE condition_orders SET {', '.join(fields)} WHERE id = ?", tuple(vals))
+            self._conn.commit()
+
+    def cancel_condition_order(self, order_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE condition_orders SET status = 'cancelled', updated_at = ? WHERE id = ? AND status = 'active'",
+                (now_str(), int(order_id)),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_condition_order(self, order_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM condition_orders WHERE id = ?", (int(order_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_autotrade_log(
+        self,
+        *,
+        event: str,
+        detail: str,
+        code: str = "",
+        name: str = "",
+        mode: str = "paper",
+    ) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO autotrade_logs(created_at, event, code, name, mode, detail)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (now_str(), str(event).upper()[:24], str(code or "")[:12], str(name or "")[:40], str(mode or "paper")[:16], str(detail or "")[:400]),
+            )
+            # 最多保留最近 300 条自动交易审计日志
+            self._conn.execute(
+                """
+                DELETE FROM autotrade_logs
+                WHERE id NOT IN (SELECT id FROM autotrade_logs ORDER BY id DESC LIMIT 300)
+                """
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_autotrade_logs(self, limit: int = 80) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM autotrade_logs ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_today_auto_buys(self, sim_date: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM orders WHERE sim_date = ? AND side = 'BUY' AND source IN ('autopilot', 'condition')",
+                (sim_date,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0

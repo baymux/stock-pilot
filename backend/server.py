@@ -13,9 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .autotrade import AutoTradeEngine
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
 from .chanlun import analyze_chanlun
-from .config import WEB_DIR, calc_fee, is_etf_code, normalize_code
+from .config import BROKER_FEE_PRESETS, WEB_DIR, calc_fee, is_etf_code, normalize_code
 from .datasources import (
     fetch_enriched_stock_intel,
     get_masked_datasource_config,
@@ -86,6 +87,8 @@ class AppContext:
         self.autopilot = AutoPilot(db, self.paper)
         self.monitor = HoldingMonitor(self)
         self.monitor.start()
+        self.autotrade = AutoTradeEngine(self)
+        self.autotrade.start()
 
     def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False) -> dict[str, Any]:
         norm = normalize_code(code)
@@ -207,8 +210,8 @@ class AppContext:
             is_etf = bool(pos["is_etf"])
             avg_cost = float(pos["avg_cost"])
             mv = round(qty * last_price, 2)
-            buy_cost = qty * avg_cost + calc_fee(qty * avg_cost, "BUY", is_etf)
-            est_sell_fee = calc_fee(mv, "SELL", is_etf)
+            buy_cost = qty * avg_cost + calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=risk_cfg)
+            est_sell_fee = calc_fee(mv, "SELL", is_etf, risk_cfg=risk_cfg)
             net_pnl = round(mv - est_sell_fee - buy_cost, 2)
             net_pnl_pct = round(net_pnl / buy_cost * 100.0, 2) if buy_cost > 0 else 0.0
             be_price = round((buy_cost + est_sell_fee) / qty, 3 if is_etf else 2) if qty > 0 else avg_cost
@@ -299,11 +302,15 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "0.6.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.2.0"})
                     return
 
                 if path == "/api/monitor/status":
                     self._send_json({"ok": True, "data": ctx.monitor.get_status()})
+                    return
+
+                if path == "/api/autotrade/status":
+                    self._send_json({"ok": True, "data": ctx.autotrade.get_status()})
                     return
 
                 if path == "/api/news/deep-scan":
@@ -1214,12 +1221,111 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         "usable_budget",
                         "breakeven_trigger_pct",
                         "broker_mode",
+                        "broker_fee_profile",
+                        "etf_commission_rate",
+                        "etf_min_commission",
+                        "stock_commission_rate",
+                        "stock_min_commission",
+                        "auto_strategy",
+                        "auto_interval_sec",
+                        "auto_max_daily_buys",
+                        "auto_attach_conditions",
                         "qmt_bridge_url",
                         "qmt_bridge_token",
                     }
                     updates = {k: v for k, v in body.items() if k in allowed_keys}
+                    if "broker_fee_profile" in updates and updates["broker_fee_profile"] in BROKER_FEE_PRESETS and updates["broker_fee_profile"] != "custom":
+                        preset = BROKER_FEE_PRESETS[updates["broker_fee_profile"]]
+                        updates["etf_commission_rate"] = preset["etf_commission_rate"]
+                        updates["etf_min_commission"] = preset["etf_min_commission"]
+                        updates["stock_commission_rate"] = preset["stock_commission_rate"]
+                        updates["stock_min_commission"] = preset["stock_min_commission"]
                     cfg = ctx.db.save_risk_config(updates)
-                    self._send_json({"ok": True, "risk_config": cfg, "message": "风控设置已保存"})
+                    self._send_json({"ok": True, "risk_config": cfg, "message": "风控与交易参数已保存"})
+                    return
+
+                if path == "/api/autotrade/toggle":
+                    cur = bool(ctx.db.get_risk_config().get("auto_pilot_enabled", False))
+                    new_val = bool(body["enabled"]) if "enabled" in body else (not cur)
+                    cfg = ctx.db.save_risk_config({"auto_pilot_enabled": new_val})
+                    mode_lbl = "QMT桥接实盘" if str(cfg.get("broker_mode") or "paper") == "qmt" else "模拟盘"
+                    ctx.db.add_autotrade_log(
+                        event="TOGGLE",
+                        mode=str(cfg.get("broker_mode") or "paper"),
+                        detail=f"用户{'开启' if new_val else '暂停'}自动交易托管（引擎：{mode_lbl}）。",
+                    )
+                    msg = f"🤖 已开启自动交易托管（{mode_lbl}，交易时段每 30 秒检查条件单）" if new_val else "⏸ 已暂停自动交易托管"
+                    self._send_json({"ok": True, "enabled": new_val, "risk_config": cfg, "message": msg})
+                    return
+
+                if path == "/api/autotrade/run-now":
+                    include_strat = bool(body.get("include_strategy", True))
+                    res = ctx.autotrade.run_tick(include_strategy=include_strat)
+                    self._send_json({**res, "status": ctx.autotrade.get_status()})
+                    return
+
+                if path == "/api/autotrade/reset-capital":
+                    raw_cap = float(body.get("initial_cash") or 100000.0)
+                    cap = max(500.0, min(10000000.0, round(raw_cap, 2)))
+                    ctx.db.reset_paper_account(initial_cash=cap)
+                    ctx.db.add_autotrade_log(event="RESET", mode="paper", detail=f"模拟盘本金已重置为 ¥{cap:,.2f}，持仓与流水已清空。")
+                    self._send_json({"ok": True, "initial_cash": cap, "message": f"模拟盘本金已重置为 ¥{cap:,.2f}，可重新开始自动演练！"})
+                    return
+
+                if path == "/api/condition-orders":
+                    code = normalize_code(str(body.get("code") or ""))
+                    if not code or len(code) != 6:
+                        self._send_json({"ok": False, "error": "请输入有效的 6 位 A 股/ETF 代码"}, status=400)
+                        return
+                    otype = str(body.get("order_type") or "STOP_LOSS").upper()
+                    if otype not in ("BUY_LIMIT", "STOP_LOSS", "TRAIL_PROFIT"):
+                        self._send_json({"ok": False, "error": "不支持的条件单类型"}, status=400)
+                        return
+                    name = str(body.get("name") or "").strip()
+                    is_etf = bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code)
+                    last_p = 0.0
+                    try:
+                        ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+                        if not name:
+                            name = ana["name"]
+                        last_p = float(ana["decision"]["last_price"])
+                    except Exception:
+                        if not name:
+                            name = code
+                    qty = max(100, (int(body.get("qty") or 100) // 100) * 100)
+                    trigger_p = float(body.get("trigger_price") or 0.0)
+                    trail_pct = float(body.get("trail_pct") or 0.0)
+                    if trigger_p <= 0:
+                        self._send_json({"ok": False, "error": "触发价 / 激活价必须大于 0"}, status=400)
+                        return
+                    if otype == "TRAIL_PROFIT" and trail_pct <= 0:
+                        trail_pct = 0.8
+                    oid = ctx.db.add_condition_order(
+                        {
+                            "code": code,
+                            "name": name,
+                            "is_etf": is_etf,
+                            "order_type": otype,
+                            "side": "BUY" if otype == "BUY_LIMIT" else "SELL",
+                            "trigger_price": trigger_p,
+                            "trail_pct": trail_pct,
+                            "peak_price": last_p or trigger_p,
+                            "qty": qty,
+                            "stop_loss": float(body.get("stop_loss") or 0.0),
+                            "note": str(body.get("note") or ""),
+                            "last_price": last_p,
+                            "source": "manual",
+                        }
+                    )
+                    p_txt = f"{trigger_p:.3f}" if is_etf else f"{trigger_p:.2f}"
+                    ctx.db.add_autotrade_log(
+                        event="COND_ADD",
+                        code=code,
+                        name=name,
+                        mode=str(ctx.db.get_risk_config().get("broker_mode") or "paper"),
+                        detail=f"新增条件单 {otype}：{name}({code}) {qty} 股，触发价 ¥{p_txt}",
+                    )
+                    self._send_json({"ok": True, "id": oid, "message": f"已添加条件单：{name}({code})"})
                     return
 
                 if path == "/api/risk/emergency-stop":
@@ -1273,6 +1379,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_kcall_del:
                 removed = ctx.db.delete_kol_call(int(m_kcall_del.group(1)))
                 self._send_json({"ok": removed, "message": "已删除该条喊单记录"})
+                return
+            m_cond_del = re.fullmatch(r"/api/condition-orders/(\d+)", path)
+            if m_cond_del:
+                removed = ctx.db.delete_condition_order(int(m_cond_del.group(1)))
+                self._send_json({"ok": removed, "message": "已删除该条条件单" if removed else "未找到该条件单"})
                 return
             m_hdel = re.fullmatch(r"/api/holdings/(\d+)", path)
             if m_hdel:

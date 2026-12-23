@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>稳赚小助手 · Stock Pilot v1.1</title>
+  <title>稳赚小助手 · Stock Pilot v1.2</title>
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">稳</div>
       <div>
-        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.1</span></div>
+        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.2</span></div>
         <div class="brand-desc">选好标 · 看全网 · 守纪律</div>
       </div>
     </div>
@@ -490,6 +490,7 @@
 
       <div class="subtab-bar" id="holdSubtabs">
         <button class="subtab-btn active" data-htab="coach">💼 我的持仓与加减仓教练</button>
+        <button class="subtab-btn" data-htab="autotrade">🤖 自动交易托管</button>
         <button class="subtab-btn" data-htab="plans">📋 盘前作战计划卡</button>
         <button class="subtab-btn" data-htab="paper">🧪 模拟盘账本与风控</button>
       </div>
@@ -509,6 +510,157 @@
             </tbody>
           </table>
         </div>
+      </div>
+
+      <!-- 子页 A2：自动交易托管 & 条件单 & 同花顺参数卡 (v1.2) -->
+      <div id="htab-autotrade" class="subtab-panel">
+        <div class="card pad-card at-hero">
+          <div class="at-head">
+            <div>
+              <h3 style="margin:0 0 4px">🤖 自动交易托管中心（默认模拟盘 · 安全第一）</h3>
+              <div id="atStatusLine" class="muted small">正在读取托管状态…</div>
+            </div>
+            <div class="toolbar">
+              <button id="btnAtToggle" class="btn btn-primary btn-sm">▶ 开启自动托管</button>
+              <button id="btnAtRunNow" class="btn btn-secondary btn-sm">⚡ 立即巡检并执行一轮</button>
+              <button id="btnAtRefresh" class="btn btn-secondary btn-sm">↻ 刷新</button>
+            </div>
+          </div>
+
+          <div class="at-controls-grid">
+            <label>
+              <span>券商费率模板（实时影响手续费与保本价）</span>
+              <select id="atFeeProfile">
+                <option value="datong_etf_free5">大同证券（ETF免5·万1最低¥0.01）</option>
+                <option value="guosen_default">国信证券（默认·ETF最低¥0.5）</option>
+                <option value="custom">自定义费率</option>
+              </select>
+            </label>
+            <label>
+              <span>自动选股策略</span>
+              <select id="atStrategy">
+                <option value="etf_rotation">🏆 稳健ETF轮动（推荐·免印花税）</option>
+                <option value="ashare_steady">🏛️ 稳健A股精选（低价蓝筹）</option>
+                <option value="watchlist">⭐ 仅自选池绿灯</option>
+              </select>
+            </label>
+            <label>
+              <span>策略扫描间隔</span>
+              <select id="atInterval">
+                <option value="60">每 1 分钟</option>
+                <option value="300">每 5 分钟（推荐）</option>
+                <option value="900">每 15 分钟</option>
+              </select>
+            </label>
+            <label>
+              <span>每日最多自动新开仓</span>
+              <select id="atMaxDailyBuys">
+                <option value="1">1 笔</option>
+                <option value="2">2 笔（推荐）</option>
+                <option value="3">3 笔</option>
+                <option value="0">不限（受风控仓位约束）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="at-bottom-bar">
+            <div class="toolbar">
+              <span class="small muted">模拟盘本金一键演练：</span>
+              <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="1000">¥1,000（同真盘）</button>
+              <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="5000">¥5,000</button>
+              <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="10000">¥10,000</button>
+              <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="100000">¥100,000</button>
+            </div>
+            <button id="btnAtSaveCfg" class="btn btn-primary btn-sm">💾 保存托管设置</button>
+          </div>
+
+          <div id="atFuseStrip" class="at-fuse-strip"></div>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">📱 同花顺 App 云条件单参数卡（不用盯盘·一键复制）</h3>
+              <span class="muted small">同花顺没有个人自动下单 API；在手机 App 设置云条件单后，关机/上班也能自动止盈止损和低吸</span>
+            </div>
+            <span id="atFeeBadge" class="tag tag-etf">大同证券（ETF免5）</span>
+          </div>
+          <div id="atThsCards" class="at-ths-grid">
+            <div class="muted small">正在生成同花顺条件单参数卡…</div>
+          </div>
+        </div>
+
+        <div class="card pad-card mt-10">
+          <div class="card-head" style="margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">⏱ 自动条件单守护（模拟盘每 30 秒自动检查）</h3>
+              <span class="muted small">支持「股价回踩买入」「硬止损卖出」「达标后回落止盈」三种条件单</span>
+            </div>
+          </div>
+          <div class="at-cond-form">
+            <input id="condCode" type="text" placeholder="6位代码 如 159928" maxlength="6" />
+            <select id="condType">
+              <option value="STOP_LOSS">🔴 跌破硬止损卖出</option>
+              <option value="TRAIL_PROFIT">📈 达标后回落止盈</option>
+              <option value="BUY_LIMIT">🟢 回踩目标价低吸买入</option>
+            </select>
+            <input id="condTrigger" type="number" step="0.001" placeholder="触发价/激活价" />
+            <input id="condTrail" type="number" step="0.1" value="0.8" placeholder="回落% (止盈用)" />
+            <input id="condQty" type="number" step="100" min="100" value="100" placeholder="股数(100倍数)" />
+            <input id="condNote" type="text" placeholder="备注（选填）" />
+            <button id="btnAddCond" class="btn btn-primary btn-sm">➕ 添加条件单</button>
+          </div>
+          <table class="data-table mt-10">
+            <thead><tr><th>标的</th><th>类型</th><th class="num">触发/激活价</th><th class="num">现价 / 峰值</th><th class="num">数量</th><th>状态 / 结果</th><th class="center">操作</th></tr></thead>
+            <tbody id="atCondBody">
+              <tr><td colspan="7" class="center muted pad-lg">暂无条件单，自动买入成交后也会自动为你挂载止损+回落止盈单。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card table-card mt-10">
+          <div class="card-head pad-card-head">
+            <h3>🧾 自动交易执行与风控审计日志</h3>
+            <span class="muted small">保留最近 60 条（买入 / 卖出 / 拦截 / 抬保本 / 解锁）</span>
+          </div>
+          <table class="data-table">
+            <thead><tr><th>时间</th><th>事件</th><th>标的</th><th>引擎</th><th>详情</th></tr></thead>
+            <tbody id="atLogsBody">
+              <tr><td colspan="5" class="center muted pad-lg">暂无托管日志。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <details class="card pad-card mt-10 at-roadmap">
+          <summary style="cursor:pointer;font-weight:700;color:#0f172a">🪟 Windows QMT / 国信 iQuant 全自动实盘升级路线（有 Windows 电脑即可对接，点击展开）</summary>
+          <div class="muted small" style="margin:8px 0 10px;line-height:1.6">
+            • <strong>大同证券</strong>：可联系客户经理询问开通「QMT 极速策略量化交易系统」（门槛相对国信更友好），且已享 ETF 免 5 优惠。<br/>
+            • <strong>国信证券</strong>：可联系客户经理申请「iQuant / QMT 实盘量化权限」。<br/>
+            • <strong>安全部署步骤</strong>：在 Windows 电脑运行项目自带的 <code>bridges/qmt_bridge_server.py</code>（默认 <code>--dry-run</code> 演练模式，加 <code>--live</code> 才真实报单），配合局域网或 Tailscale 在下方填入地址与 Token 即可（详见 <code>bridges/README.md</code>）。
+          </div>
+          <div class="at-qmt-form">
+            <label>
+              <span>当前交易引擎</span>
+              <select id="atBrokerMode">
+                <option value="paper">🧪 模拟盘（安全默认）</option>
+                <option value="qmt">🪟 Windows QMT 桥接实盘</option>
+              </select>
+            </label>
+            <label>
+              <span>桥接网关 URL</span>
+              <input id="atQmtUrl" type="text" placeholder="例如 http://100.x.y.z:18088" autocomplete="off" />
+            </label>
+            <label>
+              <span>鉴权 Token</span>
+              <input id="atQmtToken" type="text" class="secret-mask" placeholder="与启动脚本 --token 一致" autocomplete="off" data-lpignore="true" />
+            </label>
+            <div class="toolbar" style="align-self:flex-end">
+              <button id="btnAtSaveQmt" class="btn btn-primary btn-sm">保存桥接配置</button>
+              <button id="btnAtTestQmt" class="btn btn-secondary btn-sm">测试桥接连通性</button>
+            </div>
+          </div>
+          <div id="atQmtMsg" class="small muted" style="margin-top:6px"></div>
+        </details>
       </div>
 
       <!-- 子页 B：盘前作战计划卡 -->

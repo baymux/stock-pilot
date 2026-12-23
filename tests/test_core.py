@@ -720,10 +720,10 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         chan_up = analyze_chanlun(bars_up, ind_up)
         dec_up = evaluate_stock(bars=bars_up, ind=ind_up, chan=chan_up, position=None, is_etf=True)
         ana_up = {"code": "159928", "name": "消费ETF", "is_etf": True, "bars": bars_up, "indicators": ind_up, "decision": dec_up}
-        c_small = evaluate_holding_coach({"qty": 100, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up)
+        c_small = evaluate_holding_coach({"qty": 100, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up, risk_cfg={"broker_fee_profile": "guosen_default"})
         self.assertTrue(bool(c_small["fee_warning"]))
         self.assertGreaterEqual(c_small["roundtrip_fee_pct"], 0.8)
-        c_big = evaluate_holding_coach({"qty": 1000, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up)
+        c_big = evaluate_holding_coach({"qty": 1000, "avg_cost": 0.733, "stop_loss": 0.70, "is_etf": True}, ana_up, risk_cfg={"broker_fee_profile": "guosen_default"})
         self.assertEqual(c_big["fee_warning"], "")
 
         # 2. A股交易时段判断
@@ -749,8 +749,8 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(s_veto["consensus_action"], "REJECT")
 
     def test_v07_real_account_snapshots_capital_plan_and_em_parser(self):
-        # 1. 初始化：usable_budget=1000，已有 100 股 159928 @ 0.733（含 ¥0.5 佣金 = ¥73.8）
-        self.db.save_risk_config({"usable_budget": 1000})
+        # 1. 初始化：usable_budget=1000，按国信默认费率 100 股 159928 @ 0.733（含 ¥0.5 佣金 = ¥73.8）
+        self.db.save_risk_config({"usable_budget": 1000, "broker_fee_profile": "guosen_default"})
         with self.db._lock:
             self.db._conn.execute(
                 """
@@ -974,6 +974,99 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         from backend.recommender import STYLE_LABELS
         self.assertIn("ashare_steady", STYLE_LABELS)
         self.assertIn("A股", STYLE_LABELS["ashare_steady"])
+
+    def test_v12_datong_etf_free5_and_autotrade_engine(self):
+        from backend.autotrade import AutoTradeEngine
+        from backend.broker import PaperBroker, QMTBridgeBroker
+        from backend.config import calc_fee, estimate_roundtrip_fee
+        from backend.strategy import evaluate_holding_coach
+
+        # 1. 大同证券 ETF 免 5 费率计算准确，且消除 159928 小额误报佣金警告
+        datong_cfg = {"broker_fee_profile": "datong_etf_free5"}
+        guosen_cfg = {"broker_fee_profile": "guosen_default"}
+        self.assertAlmostEqual(calc_fee(73.3, "BUY", True, risk_cfg=datong_cfg), 0.01, places=2)
+        self.assertAlmostEqual(estimate_roundtrip_fee(73.3, 73.3, True, risk_cfg=datong_cfg), 0.02, places=2)
+        self.assertAlmostEqual(estimate_roundtrip_fee(73.3, 73.3, True, risk_cfg=guosen_cfg), 1.00, places=2)
+        # 股票在大同仍按最低 5 元计
+        self.assertAlmostEqual(calc_fee(1000.0, "BUY", False, risk_cfg=datong_cfg), 5.00, places=2)
+
+        holding = {"id": 1, "code": "159928", "name": "消费ETF", "is_etf": True, "qty": 100, "avg_cost": 0.733, "stop_loss": 0.711, "peak_price": 0.733}
+        ana_stub = {
+            "is_etf": True,
+            "indicators": {"ma5": [0.733], "ma20": [0.730], "resist60": 0.80},
+            "decision": {"last_price": 0.733, "bias20": 0.4, "action": "WAIT", "badge": "🟡 观察", "vcp": {}},
+        }
+        coach_dt = evaluate_holding_coach(holding, ana_stub, usable_budget=1000, risk_cfg=datong_cfg)
+        self.assertAlmostEqual(coach_dt["roundtrip_fee"], 0.02, places=2)
+        self.assertEqual(coach_dt["fee_warning"], "")
+        coach_gs = evaluate_holding_coach(holding, ana_stub, usable_budget=1000, risk_cfg=guosen_cfg)
+        self.assertAlmostEqual(coach_gs["roundtrip_fee"], 1.00, places=2)
+        self.assertTrue(coach_gs["fee_warning"])
+
+        # 2. 自定义本金重置（¥1,000）与条件单 / 审计日志 CRUD
+        self.db.reset_paper_account(initial_cash=1000.0)
+        acc = self.db.get_account()
+        self.assertAlmostEqual(acc["initial_cash"], 1000.0, places=2)
+        self.assertAlmostEqual(acc["cash"], 1000.0, places=2)
+
+        oid = self.db.add_condition_order({
+            "code": "159928", "name": "消费ETF", "is_etf": True,
+            "order_type": "BUY_LIMIT", "trigger_price": 0.730, "qty": 100, "stop_loss": 0.708,
+        })
+        self.assertGreater(oid, 0)
+        self.assertEqual(len(self.db.list_condition_orders(status="active")), 1)
+        self.db.add_autotrade_log(event="INFO", code="159928", name="消费ETF", detail="测试日志")
+        self.assertEqual(len(self.db.list_autotrade_logs()), 1)
+
+        # 3. AutoTradeEngine 触发 BUY_LIMIT -> 自动挂 STOP_LOSS & TRAIL_PROFIT -> T+1 解锁 -> TRAIL_PROFIT 止盈
+        class _DummyCtx:
+            def __init__(self, db):
+                self.db = db
+                self.paper = PaperBroker(db)
+                self.qmt = QMTBridgeBroker(db)
+
+        self.db.save_risk_config({"broker_fee_profile": "datong_etf_free5", "max_single_pos_pct": 0.50, "emergency_stop": False})
+        dctx = _DummyCtx(self.db)
+        eng = AutoTradeEngine(dctx)
+
+        def _make_ana(price: float, action: str = "BUY"):
+            return {
+                "code": "159928", "name": "消费ETF", "is_etf": True,
+                "decision": {"last_price": price, "action": action, "badge": "🟢 买" if action == "BUY" else "🟡 观", "headline": "ok"},
+            }
+
+        res_buy = eng.run_tick(include_strategy=False, analyze_fn=lambda c: _make_ana(0.725, "BUY"))
+        self.assertTrue(res_buy["ok"])
+        self.assertEqual(dctx.db.get_condition_order(oid)["status"], "triggered")
+        pos = dctx.db.get_position("159928")
+        self.assertIsNotNone(pos)
+        self.assertEqual(pos["qty"], 100)
+        self.assertEqual(pos["locked_qty"], 100)
+        # 应自动挂载 STOP_LOSS 和 TRAIL_PROFIT
+        active_after = dctx.db.list_condition_orders(status="active")
+        types_after = {o["order_type"] for o in active_after}
+        self.assertIn("STOP_LOSS", types_after)
+        self.assertIn("TRAIL_PROFIT", types_after)
+
+        # 推进日期模拟 T+1 解锁
+        dctx.db.update_account(float(dctx.db.get_account()["cash"]), sim_date="2020-01-02")
+        # 只有周一~五自动解锁，直接调 unlock_all 验证 TRAIL_PROFIT
+        dctx.db.unlock_all_positions()
+        # 先拉升峰值触发激活价
+        eng.run_tick(include_strategy=False, analyze_fn=lambda c: _make_ana(0.750, "WAIT"))
+        # 再从 0.750 回落至 0.735（回落 2% ≥ 0.8%）触发回落止盈卖出
+        res_tp = eng.run_tick(include_strategy=False, analyze_fn=lambda c: _make_ana(0.735, "WAIT"))
+        self.assertTrue(res_tp["ok"])
+        self.assertIsNone(dctx.db.get_position("159928"))
+
+        # 4. 急停开关必须拦截自动托管
+        dctx.db.save_risk_config({"emergency_stop": True})
+        res_stop = eng.run_tick(include_strategy=False, analyze_fn=lambda c: _make_ana(0.700, "BUY"))
+        self.assertFalse(res_stop["ok"])
+
+        # 5. 默认安全：QMT 在 paper 模式下拒绝实盘报单
+        res_qmt = dctx.qmt.place_order(code="159928", side="BUY", qty=100, price=0.73)
+        self.assertFalse(res_qmt["ok"])
 
 
 if __name__ == "__main__":

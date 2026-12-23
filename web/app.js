@@ -3090,6 +3090,7 @@ function bindEvents() {
   });
   bindSubtabGroup("holdSubtabs", "htab", "htab-", (k) => {
     if (k === "coach") loadHoldingsCoach();
+    if (k === "autotrade") loadAutoTradeStatus();
     if (k === "plans") loadOperationPlans();
     if (k === "paper") loadBrokerState();
   });
@@ -3611,12 +3612,212 @@ function bindEvents() {
   $("btnCloseAiNews").addEventListener("click", () => $("aiNewsModal").classList.add("hidden"));
   $("aiNewsModal").querySelector(".modal-backdrop").addEventListener("click", () => $("aiNewsModal").classList.add("hidden"));
 
+  bindAutoTradeEvents();
   window.addEventListener("resize", () => {
     if (state.mainChart && $("mainChart").clientWidth > 0) state.mainChart.applyOptions({ width: $("mainChart").clientWidth });
     if (state.macdChart && $("macdChart").clientWidth > 0) state.macdChart.applyOptions({ width: $("macdChart").clientWidth });
     if (equityChartInstance && $("equityTrendChart") && $("equityTrendChart").clientWidth > 0) {
       equityChartInstance.applyOptions({ width: $("equityTrendChart").clientWidth });
     }
+  });
+}
+
+async function loadAutoTradeStatus() {
+  const statusEl = $("atStatusLine");
+  if (!statusEl) return;
+  statusEl.textContent = "正在读取托管状态…";
+  try {
+    const res = await apiGet("/api/autotrade/status");
+    if (!res.ok) throw new Error(res.error || "读取失败");
+    renderAutoTradePanel(res.data);
+  } catch (e) {
+    statusEl.textContent = "加载失败：" + e.message;
+  }
+}
+
+function renderAutoTradePanel(d) {
+  if (!d) return;
+  const engLabel = d.active_engine === "qmt" ? "🪟 QMT桥接实盘" : "🧪 模拟盘托管";
+  const tradingTxt = d.in_trading_time ? "🟢 盘中交易时段" : "⚪ 非交易时段（仅可演练/预设条件单）";
+  const onTxt = d.enabled ? "运行中" : "已暂停";
+  const lastTxt = d.last_run_at ? `｜上次执行：${d.last_run_at}` : "";
+  $("atStatusLine").innerHTML = `状态：<strong>${onTxt}</strong> ｜ 引擎：<strong>${engLabel}</strong> ｜ ${tradingTxt} ｜ 模拟可用现金：<strong>¥${Number(d.account?.cash || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>（总资产 ¥${Number(d.paper_equity || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}）${escapeHtml(lastTxt)}`;
+
+  const btnT = $("btnAtToggle");
+  if (btnT) {
+    btnT.textContent = d.enabled ? "⏸ 暂停自动托管" : "▶ 开启自动托管";
+    btnT.className = d.enabled ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+  }
+  if ($("atFeeProfile")) $("atFeeProfile").value = d.broker_fee_profile || "datong_etf_free5";
+  if ($("atStrategy")) $("atStrategy").value = d.auto_strategy || "etf_rotation";
+  if ($("atInterval")) $("atInterval").value = String(d.auto_interval_sec || 300);
+  if ($("atMaxDailyBuys")) $("atMaxDailyBuys").value = String(d.auto_max_daily_buys ?? 2);
+  if ($("atBrokerMode")) $("atBrokerMode").value = d.broker_mode || "paper";
+  if ($("atQmtUrl")) $("atQmtUrl").value = d.qmt_bridge_url || "";
+  if ($("atFeeBadge")) $("atFeeBadge").textContent = d.broker_fee_label || "大同证券（ETF免5）";
+
+  // 5 道保险丝状态条
+  const fuseEl = $("atFuseStrip");
+  if (fuseEl) {
+    fuseEl.innerHTML = (d.fuses || []).map((f) =>
+      `<span class="at-fuse-pill ${f.ok ? "" : "bad"}">${f.ok ? "✅" : "🛑"} ${escapeHtml(f.label)}：${escapeHtml(f.value)}</span>`
+    ).join("");
+  }
+
+  // 同花顺云条件单参数卡
+  const thsEl = $("atThsCards");
+  if (thsEl) {
+    const cards = d.ths_cards || [];
+    thsEl.innerHTML = cards.length ? cards.map((c) => `
+      <div class="at-ths-card ${c.kind === "BUY_LIMIT" ? "buy" : ""}">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <strong style="font-size:13px">${escapeHtml(c.badge)} · ${escapeHtml(c.name)} (${escapeHtml(c.code)})</strong>
+          <span class="tag tag-neutral">${escapeHtml(c.broker_label)}</span>
+        </div>
+        <div class="small muted">${escapeHtml(c.ths_path)} ｜ 往返估算费 <strong>¥${Number(c.roundtrip_fee || 0).toFixed(2)}</strong>（${Number(c.roundtrip_fee_pct || 0).toFixed(2)}%）</div>
+        <pre>${escapeHtml(c.copy_text)}</pre>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span class="small" style="color:#334155">${escapeHtml(c.summary)}</span>
+          <button class="btn btn-primary btn-xs at-copy-btn" data-copy="${escapeHtml(c.copy_text)}">📋 一键复制</button>
+        </div>
+      </div>
+    `).join("") : `<div class="muted small">暂无实盘持仓或绿灯候选，先在「① 选什么买」或「② 我的持仓」录入一笔即可自动生成参数卡。</div>`;
+    thsEl.querySelectorAll(".at-copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const txt = btn.getAttribute("data-copy") || "";
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast("已复制同花顺条件单参数卡，去 App 直接照填即可！", "ok");
+        } catch {
+          showToast("复制失败，请手动选中卡片文字复制", "err");
+        }
+      });
+    });
+  }
+
+  // 条件单表格
+  const condBody = $("atCondBody");
+  if (condBody) {
+    const typeLbl = { STOP_LOSS: "🔴 硬止损", TRAIL_PROFIT: "📈 回落止盈", BUY_LIMIT: "🟢 低吸买入" };
+    const statusLbl = { active: "⏳ 监控中", triggered: "✅ 已触发", cancelled: "⚪ 已撤" };
+    const rows = d.condition_orders || [];
+    condBody.innerHTML = rows.length ? rows.map((o) => {
+      const prec = o.is_etf ? 3 : 2;
+      const trig = Number(o.trigger_price || 0).toFixed(prec);
+      const trailInfo = o.order_type === "TRAIL_PROFIT" ? `（回落 ${Number(o.trail_pct || 0).toFixed(1)}%）` : "";
+      const lp = o.last_price ? `¥${Number(o.last_price).toFixed(prec)}` : "--";
+      const pk = o.peak_price ? ` / 峰¥${Number(o.peak_price).toFixed(prec)}` : "";
+      return `
+        <tr>
+          <td><strong>${escapeHtml(o.name)}</strong><div class="muted small">${escapeHtml(o.code)}</div></td>
+          <td>${escapeHtml(typeLbl[o.order_type] || o.order_type)}${escapeHtml(trailInfo)}</td>
+          <td class="num">¥${trig}</td>
+          <td class="num">${lp}${pk}</td>
+          <td class="num">${o.qty}</td>
+          <td><div><strong>${escapeHtml(statusLbl[o.status] || o.status)}</strong></div><div class="muted small">${escapeHtml(o.result_msg || o.note || "")}</div></td>
+          <td class="center"><button class="btn btn-secondary btn-xs at-del-cond" data-id="${o.id}">删除</button></td>
+        </tr>
+      `;
+    }).join("") : `<tr><td colspan="7" class="center muted pad-lg">暂无条件单，自动买入成交后也会自动为你挂载止损+回落止盈单。</td></tr>`;
+    condBody.querySelectorAll(".at-del-cond").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const r = await apiDelete(`/api/condition-orders/${btn.getAttribute("data-id")}`);
+        if (r.ok) { showToast("已删除条件单", "ok"); loadAutoTradeStatus(); }
+      });
+    });
+  }
+
+  // 审计日志
+  const logsBody = $("atLogsBody");
+  if (logsBody) {
+    const logs = d.logs || [];
+    logsBody.innerHTML = logs.length ? logs.map((l) => `
+      <tr>
+        <td class="col-nowrap small muted">${escapeHtml(l.created_at)}</td>
+        <td><span class="tag ${l.event === "BUY" ? "tag-etf" : (l.event === "BLOCKED" || l.event === "ERROR" ? "tag-risk" : "tag-neutral")}">${escapeHtml(l.event)}</span></td>
+        <td class="col-nowrap">${escapeHtml(l.name || l.code || "-")}</td>
+        <td class="col-nowrap small">${escapeHtml(l.mode === "qmt" ? "QMT" : "模拟盘")}</td>
+        <td class="reason-wrap">${escapeHtml(l.detail)}</td>
+      </tr>
+    `).join("") : `<tr><td colspan="5" class="center muted pad-lg">暂无托管日志。</td></tr>`;
+  }
+}
+
+function bindAutoTradeEvents() {
+  if (!$("btnAtRefresh")) return;
+  $("btnAtRefresh").addEventListener("click", () => loadAutoTradeStatus());
+  $("btnAtToggle").addEventListener("click", async () => {
+    const r = await apiPost("/api/autotrade/toggle", {});
+    showToast(r.message || (r.ok ? "已切换" : r.error), r.ok ? "ok" : "err");
+    loadAutoTradeStatus();
+  });
+  $("btnAtRunNow").addEventListener("click", async () => {
+    const btn = $("btnAtRunNow");
+    btn.disabled = true;
+    btn.textContent = "巡检执行中…";
+    try {
+      const r = await apiPost("/api/autotrade/run-now", { include_strategy: true });
+      showToast(r.message || r.error || "执行完成", r.ok ? "ok" : "err");
+      if (r.status) renderAutoTradePanel(r.status);
+      else loadAutoTradeStatus();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⚡ 立即巡检并执行一轮";
+    }
+  });
+  $("btnAtSaveCfg").addEventListener("click", async () => {
+    const r = await apiPost("/api/risk/config", {
+      broker_fee_profile: $("atFeeProfile").value,
+      auto_strategy: $("atStrategy").value,
+      auto_interval_sec: Number($("atInterval").value),
+      auto_max_daily_buys: Number($("atMaxDailyBuys").value),
+    });
+    showToast(r.ok ? "托管设置与券商费率已保存（立即生效）" : (r.error || "保存失败"), r.ok ? "ok" : "err");
+    loadAutoTradeStatus();
+    if (state.activeTab === "holdings") loadHoldingsCoach();
+  });
+  document.querySelectorAll(".at-cap-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const cap = Number(btn.getAttribute("data-cap") || 10000);
+      if (!confirm(`确定将模拟盘本金重置为 ¥${cap.toLocaleString()} 吗？\n（仅重置模拟盘，绝不影响你的实盘自记持仓和配置！）`)) return;
+      const r = await apiPost("/api/autotrade/reset-capital", { initial_cash: cap });
+      showToast(r.message || r.error, r.ok ? "ok" : "err");
+      loadAutoTradeStatus();
+    });
+  });
+  $("btnAddCond").addEventListener("click", async () => {
+    const code = ($("condCode").value || "").trim();
+    const trigger_price = Number($("condTrigger").value || 0);
+    const trail_pct = Number($("condTrail").value || 0.8);
+    const qty = Number($("condQty").value || 100);
+    const order_type = $("condType").value;
+    const note = ($("condNote").value || "").trim();
+    if (code.length !== 6) { showToast("请输入 6 位股票/ETF 代码", "err"); return; }
+    if (trigger_price <= 0) { showToast("请输入大于 0 的触发价/激活价", "err"); return; }
+    const r = await apiPost("/api/condition-orders", { code, order_type, trigger_price, trail_pct, qty, note });
+    showToast(r.message || r.error, r.ok ? "ok" : "err");
+    if (r.ok) {
+      $("condCode").value = "";
+      $("condTrigger").value = "";
+      $("condNote").value = "";
+      loadAutoTradeStatus();
+    }
+  });
+  $("btnAtSaveQmt").addEventListener("click", async () => {
+    const payload = {
+      broker_mode: $("atBrokerMode").value,
+      qmt_bridge_url: ($("atQmtUrl").value || "").trim(),
+    };
+    const tok = ($("atQmtToken").value || "").trim();
+    if (tok) payload.qmt_bridge_token = tok;
+    const r = await apiPost("/api/risk/config", payload);
+    if ($("atQmtMsg")) $("atQmtMsg").textContent = r.ok ? "✅ 桥接配置已保存" : ("❌ " + (r.error || "保存失败"));
+    loadAutoTradeStatus();
+  });
+  $("btnAtTestQmt").addEventListener("click", async () => {
+    if ($("atQmtMsg")) $("atQmtMsg").textContent = "正在测试 Windows QMT 桥接网关…";
+    const r = await apiPost("/api/broker/qmt-test", {});
+    if ($("atQmtMsg")) $("atQmtMsg").textContent = (r.ok ? "✅ " : "❌ ") + (r.message || r.error || "未知结果");
   });
 }
 
