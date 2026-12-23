@@ -20,7 +20,7 @@ from .config import (
 from .datasources import HARD_RISK_TERMS, fetch_tushare_basic, search_eastmoney_smart_tag
 from .db import Database
 from .indicators import calc_quality_momentum, compute_indicators, detect_sequoia_signals
-from .market import fetch_batch_quotes, fetch_klines, is_stale_quote
+from .market import fetch_batch_quotes, fetch_klines, is_executable_quote, is_stale_quote
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
 from .strategy import evaluate_holding_coach
@@ -411,7 +411,7 @@ def _score_candidate(
         "vcp_label": vcp.get("label", ""),
         "ma_volume": bool(seq.get("ma_volume")),
         "turtle_yang": bool(seq.get("turtle_yang")),
-        "ret_60d_pct": float(seq.get("ret_60d_pct") or 0.0),
+        "ret_60d_pct": seq.get("ret_60d_pct"),
         "sequoia_tags": list(seq.get("tags") or []),
         "rps": 50,
         "hard_veto": hard_veto,
@@ -441,6 +441,8 @@ def apply_budget_and_dedupe(
     max_budget: float,
     limit: int = 12,
     dedupe_sector: bool = True,
+    *,
+    risk_cfg: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """纯函数：按资金预算硬过滤 1 手门槛，并执行行业桶正交去重（同桶最多 1 只）。"""
     budget = float(max_budget or 0.0)
@@ -448,7 +450,10 @@ def apply_budget_and_dedupe(
     filtered_out: list[str] = []
 
     for it in items:
-        lot_cost = float(it.get("lot_cost") or calc_min_lot_cost(float(it.get("last_price") or 0.0), bool(it.get("is_etf"))))
+        lot_cost = float(
+            it.get("lot_cost")
+            or calc_min_lot_cost(float(it.get("last_price") or 0.0), bool(it.get("is_etf")), risk_cfg=risk_cfg)
+        )
         it["lot_cost"] = round(lot_cost, 2)
         if budget > 0:
             if lot_cost > budget:
@@ -557,11 +562,29 @@ def _one_line_holding_action(h: dict[str, Any], coach: dict[str, Any]) -> str:
     return f"{prefix}继续拿着观察，先补设好硬止损线。"
 
 
+def _is_candidate_quote_blocked(it: dict[str, Any]) -> bool:
+    """统一判断候选行情是否过期/不可执行（H06/H23/H41）。"""
+    if not isinstance(it, dict):
+        return True
+    if bool(it.get("is_stale")):
+        return True
+    if str(it.get("quote_quality") or "").lower() in ("stale", "expired", "invalid", "unavailable"):
+        return True
+    if is_stale_quote(it):
+        return True
+    if it.get("last_bar_date") or it.get("market_time") or isinstance(it.get("bars"), list):
+        if not is_executable_quote(it)[0]:
+            return True
+    return False
+
+
 def build_daily_capital_plan(
     ctx: Any,
     screen_items: list[dict[str, Any]],
     market_regime: dict[str, Any] | None = None,
     real_holdings_evaluated: list[dict[str, Any]] | None = None,
+    *,
+    budget_cap: float | None = None,
 ) -> dict[str, Any]:
     """根据真实账户剩余现金、现有持仓、大盘仓位上限与佣金损耗，生成今日明确可执行操作方案。"""
     regime = market_regime or {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
@@ -570,8 +593,9 @@ def build_daily_capital_plan(
     deposited_capital = float(real_acc.get("deposited_capital") or 0.0)
     real_cash = float(real_acc.get("cash") or 0.0)
 
-    # 评估现有实盘持仓（回答「昨天买的今天怎么办？」）
+    # 评估现有实盘持仓（回答「昨天买的今天怎么办？」；H01：缺价标 UNKNOWN，绝不伪造安心持有与零盈亏）
     evaluated_rows: list[dict[str, Any]] = []
+    valuation_unknown_count = 0
     if real_holdings_evaluated is not None:
         evaluated_rows = [r for r in real_holdings_evaluated if r.get("account_type", "real") == "real"]
     else:
@@ -579,48 +603,68 @@ def build_daily_capital_plan(
         for h in open_real:
             try:
                 ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
-                coach = evaluate_holding_coach(h, ana, usable_budget=max(real_cash, deposited_capital), risk_cfg=risk_cfg)
+                if _is_candidate_quote_blocked(ana):
+                    raise RuntimeError("行情已过期或非当日有效报价")
+                coach = evaluate_holding_coach(h, ana, usable_budget=real_cash, risk_cfg=risk_cfg, budget_known=True)
             except Exception:
-                last_p = float(h.get("avg_cost") or 0.0)
+                valuation_unknown_count += 1
                 coach = {
-                    "coach_action": "HOLD",
-                    "coach_badge": "🟡 安心持有",
+                    "coach_action": "UNKNOWN",
+                    "coach_badge": "⚠️ 行情暂不可用（估值未知）",
                     "coach_pill": "pill-wait",
-                    "last_price": last_p,
-                    "net_pnl": 0.0,
-                    "net_pnl_pct": 0.0,
+                    "last_price": None,
+                    "net_pnl": None,
+                    "net_pnl_pct": None,
                     "stop_loss": float(h.get("stop_loss") or 0.0),
-                    "breakeven_price": last_p,
+                    "breakeven_price": float(h.get("avg_cost") or 0.0),
                     "fee_warning": "",
                 }
             evaluated_rows.append({**h, "coach": coach})
 
     holdings_mv = 0.0
     existing_actions: list[dict[str, Any]] = []
-    held_codes: set[str] = set()
+    held_map: dict[str, dict[str, Any]] = {}
     for row in evaluated_rows:
         c = row.get("coach") or {}
-        last_p = float(c.get("last_price") or row.get("avg_cost") or 0.0)
+        raw_lp = c.get("last_price")
+        is_unk = (c.get("coach_action") == "UNKNOWN") or (raw_lp is None)
+        last_p = None if is_unk else float(raw_lp)
         qty = int(row.get("qty") or 0)
-        mv = round(qty * last_p, 2)
-        holdings_mv += mv
-        held_codes.add(str(row.get("code") or ""))
+        mv = None if is_unk else round(qty * float(last_p), 2)
+        if mv is not None:
+            holdings_mv += mv
+        elif c.get("coach_action") == "UNKNOWN":
+            valuation_unknown_count += 0  # 已在异常分支计数
+        code_r = str(row.get("code") or "")
+        net_pnl_val = None if is_unk else float(c.get("net_pnl") or 0.0)
+        net_pnl_pct_val = None if is_unk else float(c.get("net_pnl_pct") or 0.0)
+        held_map[code_r] = {
+            "qty": qty,
+            "mv": mv,
+            "net_pnl": net_pnl_val,
+            "coach_action": str(c.get("coach_action") or "HOLD"),
+        }
+        one_line = (
+            "⚠️ 行情暂不可用，请先核对真实价格与止损线，暂不新开仓。"
+            if is_unk
+            else _one_line_holding_action(row, c)
+        )
         existing_actions.append(
             {
                 "id": row.get("id"),
-                "code": row.get("code"),
+                "code": code_r,
                 "name": row.get("name"),
                 "is_etf": bool(row.get("is_etf")),
                 "qty": qty,
                 "avg_cost": float(row.get("avg_cost") or 0.0),
                 "last_price": last_p,
                 "market_value": mv,
-                "net_pnl": float(c.get("net_pnl") or 0.0),
-                "net_pnl_pct": float(c.get("net_pnl_pct") or 0.0),
+                "net_pnl": net_pnl_val,
+                "net_pnl_pct": net_pnl_pct_val,
                 "coach_action": str(c.get("coach_action") or "HOLD"),
                 "coach_badge": str(c.get("coach_badge") or "🟡 安心持有"),
                 "coach_pill": str(c.get("coach_pill") or "pill-wait"),
-                "one_line_action": _one_line_holding_action(row, c),
+                "one_line_action": one_line,
                 "fee_warning": str(c.get("fee_warning") or ""),
             }
         )
@@ -634,19 +678,40 @@ def build_daily_capital_plan(
     regime_max_pos_pct = float(regime.get("max_pos_pct", 40) or 40)
     target_max_invest = round(total_assets * regime_max_pos_pct / 100.0, 2)
     deployable_cash = round(min(real_cash, max(0.0, target_max_invest - holdings_mv)), 2)
+    # H21：若显式传入预算上限，同步约束今日可分配额度
+    if budget_cap is not None:
+        deployable_cash = round(min(deployable_cash, max(0.0, float(budget_cap))), 2)
 
-    # 从筛选结果里挑出绿灯可买候选（严格不强买红灯/黄灯）
-    green_cands = [
-        it for it in (screen_items or [])
-        if str(it.get("action") or "").upper() == "BUY"
-        and not it.get("hard_veto")
-        and float(it.get("last_price") or 0.0) > 0
-        and float(it.get("lot_cost") or 0.0) > 0
-    ]
+    max_single_pos_pct = float(risk_cfg.get("max_single_pos_pct", 0.20) or 0.20)
+    max_single_order_yuan = float(risk_cfg.get("max_single_order_yuan", 20000) or 20000)
+
+    # 从筛选结果里挑出绿灯可买候选（H04：已持亏损禁止补仓；H06/H23：拦截过期行情）
+    green_cands: list[dict[str, Any]] = []
+    for it in (screen_items or []):
+        if str(it.get("action") or "").upper() != "BUY":
+            continue
+        if it.get("hard_veto"):
+            continue
+        if _is_candidate_quote_blocked(it):
+            continue
+        lp_it = float(it.get("last_price") or 0.0)
+        if lp_it <= 0:
+            continue
+        c_it = str(it.get("code") or "")
+        # H04：同代码已持有时严格遵守「只赢加、绝不亏补」
+        if c_it in held_map:
+            hinfo = held_map[c_it]
+            if hinfo["net_pnl"] is None or hinfo["net_pnl"] <= 0 or hinfo["coach_action"] != "ADD_POSITION":
+                continue
+        lc_it = calc_min_lot_cost(lp_it, bool(it.get("is_etf")), risk_cfg=risk_cfg)
+        if lc_it <= 0:
+            continue
+        green_cands.append({**it, "lot_cost": lc_it})
+
     # 优先未持有、ETF 免税且得分高
     green_cands.sort(
         key=lambda x: (
-            1 if str(x.get("code")) in held_codes else 0,
+            1 if str(x.get("code")) in held_map else 0,
             0 if bool(x.get("is_etf")) else 1,
             -float(x.get("score") or 0),
             float(x.get("lot_cost") or 0),
@@ -657,7 +722,12 @@ def build_daily_capital_plan(
     hold_cash_reason = ""
     watch_next: list[dict[str, Any]] = []
 
-    if position_ratio >= regime_max_pos_pct:
+    if valuation_unknown_count > 0:
+        hold_cash_reason = (
+            f"⚠️ 有 {valuation_unknown_count} 只现有持仓行情暂不可用，无法核实真实仓位与盈亏，"
+            "今日暂停分配新开仓金额，请先核对持仓！"
+        )
+    elif position_ratio >= regime_max_pos_pct:
         hold_cash_reason = (
             f"✋ 今日不用买新票！当前仓位已达 {position_ratio:.1f}%"
             f"（大盘风控上限 {regime_max_pos_pct:.0f}%），管住手守好现有持仓与止损线。"
@@ -690,6 +760,7 @@ def build_daily_capital_plan(
                 }
                 for it in (screen_items or [])
                 if not it.get("hard_veto") and str(it.get("action") or "").upper() != "FORBID"
+                and not _is_candidate_quote_blocked(it)
                 and float(it.get("lot_cost") or 0.0) <= real_cash
             ][:3]
         else:
@@ -704,30 +775,42 @@ def build_daily_capital_plan(
                     continue
                 price = float(cand["last_price"])
                 etf = bool(cand.get("is_etf"))
+                c_code = str(cand["code"])
                 lot_cost = float(cand["lot_cost"])
+                # H05：同步约束单票仓位上限与单笔金额上限
+                existing_mv = float((held_map.get(c_code) or {}).get("mv") or 0.0)
+                single_pos_room = (
+                    max(0.0, total_assets * max_single_pos_pct - existing_mv)
+                    if (max_single_pos_pct > 0 and total_assets > 0)
+                    else rem_budget
+                )
+                hard_cap = min(rem_budget, single_pos_room, max_single_order_yuan)
+                if hard_cap < lot_cost:
+                    continue
                 # 若剩余有多只可选且金额够分散，单只最多用 60%（至少留 1 手给第二只）
-                cap_for_this = rem_budget * 0.6 if (len(affordable_greens) > 1 and max_picks > 1 and idx == 0 and rem_budget >= lot_cost * 2) else rem_budget
+                cap_for_this = hard_cap * 0.6 if (len(affordable_greens) > 1 and max_picks > 1 and idx == 0 and hard_cap >= lot_cost * 2) else hard_cap
                 lots = int(cap_for_this // lot_cost)
                 if lots < 1:
                     lots = 1
+                # H07：全程传入当前 risk_cfg 计算真实手续费
                 while lots >= 1:
                     qty = lots * 100
                     amt = qty * price
-                    total_need = round(amt + calc_fee(amt, "BUY", etf), 2)
-                    if total_need <= rem_budget:
+                    total_need = round(amt + calc_fee(amt, "BUY", etf, risk_cfg=risk_cfg), 2)
+                    if total_need <= hard_cap + 1e-6:
                         break
                     lots -= 1
                 if lots < 1:
                     continue
                 qty = lots * 100
                 amt = qty * price
-                buy_fee = calc_fee(amt, "BUY", etf)
+                buy_fee = calc_fee(amt, "BUY", etf, risk_cfg=risk_cfg)
                 est_cost = round(amt + buy_fee, 2)
-                rt_fee = estimate_roundtrip_fee(amt, amt, etf)
+                rt_fee = estimate_roundtrip_fee(amt, amt, etf, risk_cfg=risk_cfg)
                 rt_fee_pct = round((rt_fee / amt * 100.0) if amt > 0 else 0.0, 2)
                 suggested_buys.append(
                     {
-                        "code": cand["code"],
+                        "code": c_code,
                         "name": cand["name"],
                         "is_etf": etf,
                         "price": price,
@@ -826,9 +909,11 @@ def screen_recommendations(
     boost_map = news_opp.get("code_boost") or {}
     has_tushare = bool(str(ctx.db.get_datasource_config().get("tushare_token") or "").strip())
 
+    risk_cfg = ctx.db.get_risk_config()
     raw_items: list[dict[str, Any]] = []
+    failed_codes: list[str] = []
 
-    def _worker(c: dict[str, Any]) -> dict[str, Any] | None:
+    def _worker(c: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         try:
             ana = ctx.analyze_symbol(c["code"], period="1d", force_refresh=False)
             if not ana.get("name") or ana["name"] == c["code"]:
@@ -836,45 +921,79 @@ def screen_recommendations(
             ts_basic = fetch_tushare_basic(ctx.db, c["code"]) if (has_tushare and not ana.get("is_etf")) else None
             scored = _score_candidate(ana, st, boost_map.get(c["code"]), c, regime, ts_basic=ts_basic)
             scored["pool_tags"] = c.get("tags", [])
-            return scored
+            return c["code"], scored
         except Exception:
-            return None
+            return c["code"], None
 
     with ThreadPoolExecutor(max_workers=6) as ex:
         futs = [ex.submit(_worker, c) for c in candidates]
         for f in as_completed(futs):
-            r = f.result()
+            cc, r = f.result()
             if r is not None:
                 raw_items.append(r)
+            else:
+                failed_codes.append(cc)
 
-    # 横向计算欧奈尔 RPS 百分位（0~100，基于 60 日涨幅在本次候选池内的相对强度）
-    if raw_items:
-        sorted_rets = sorted(float(x.get("ret_60d_pct") or 0.0) for x in raw_items)
-        total_n = len(sorted_rets)
+    stale_count = sum(1 for x in raw_items if _is_candidate_quote_blocked(x))
+
+    # 横向计算欧奈尔 RPS 百分位（H20：仅纳入有效 60 日样本；全部同分或样本不足给中性 50，不发 RPS强势）
+    valid_ret_items = [x for x in raw_items if x.get("ret_60d_pct") is not None]
+    if len(valid_ret_items) >= 2:
+        vals = [float(x["ret_60d_pct"]) for x in valid_ret_items]
+        if max(vals) == min(vals):
+            for it in raw_items:
+                it["rps"] = 50
+        else:
+            total_n = len(vals)
+            for it in valid_ret_items:
+                rv = float(it["ret_60d_pct"])
+                less_cnt = sum(1 for v in vals if v < rv)
+                eq_cnt = sum(1 for v in vals if v == rv)
+                rps = int(round((less_cnt + 0.5 * (eq_cnt - 1)) / (total_n - 1) * 100.0))
+                it["rps"] = rps
+                if rps >= 75 and not it.get("hard_veto") and it.get("action") != "FORBID":
+                    tags = list(it.get("sequoia_tags") or [])
+                    if "RPS强势" not in tags:
+                        tags.append("RPS强势")
+                    it["sequoia_tags"] = tags
+                    if st == "sequoia":
+                        it["score"] = min(99, it["score"] + 14)
+                        it["reasons"] = [f"🚀 RPS 相对强度 {rps}（60日 {it['ret_60d_pct']:+.1f}%）"] + list(it["reasons"][:2])
+                    elif it["score"] < 96:
+                        it["score"] = min(99, it["score"] + 3)
+            for it in raw_items:
+                if it.get("ret_60d_pct") is None:
+                    it["rps"] = 50
+    else:
         for it in raw_items:
-            rv = float(it.get("ret_60d_pct") or 0.0)
-            rank = sum(1 for v in sorted_rets if v <= rv)
-            rps = int(round(rank / total_n * 100.0))
-            it["rps"] = rps
-            if rps >= 75 and not it.get("hard_veto") and it.get("action") != "FORBID":
-                tags = list(it.get("sequoia_tags") or [])
-                if "RPS强势" not in tags:
-                    tags.append("RPS强势")
-                it["sequoia_tags"] = tags
-                if st == "sequoia":
-                    it["score"] = min(99, it["score"] + 14)
-                    it["reasons"] = [f"🚀 RPS 相对强度 {rps}（60日 {it['ret_60d_pct']:+.1f}%）"] + list(it["reasons"][:2])
-                elif it["score"] < 96:
-                    it["score"] = min(99, it["score"] + 3)
+            it["rps"] = 50
 
     final_items, filter_meta = apply_budget_and_dedupe(
         raw_items,
         max_budget=budget,
         limit=limit,
         dedupe_sector=dedupe_sector,
+        risk_cfg=risk_cfg,
     )
 
-    capital_plan = build_daily_capital_plan(ctx, final_items, regime)
+    capital_plan = build_daily_capital_plan(
+        ctx,
+        final_items,
+        regime,
+        budget_cap=(budget if max_budget is not None else None),
+    )
+    # H19：全部候选分析失败时明确提示数据异常，不误称「今日无绿灯信号」
+    if len(raw_items) == 0 and len(failed_codes) > 0:
+        capital_plan["hold_cash_reason"] = (
+            f"⚠️ 本轮候选池 {len(failed_codes)}/{len(candidates)} 只行情拉取失败，无法评估机会，请稍后重试！"
+        )
+
+    # H42：手动选股同样更新参考卡共享缓存（消费者读取时仍逐条校验行情有效性与实时现金）
+    if st in ("etf_rotation", "ashare_steady"):
+        ctx.db.set_kline_cache(
+            "ths_cards:screener_candidates:v2",
+            {"strategy": st, "items": final_items, "capital_plan": capital_plan},
+        )
 
     return {
         "style": st,
@@ -882,7 +1001,11 @@ def screen_recommendations(
         "asset_type": at,
         "usable_budget": budget,
         "market_regime": regime,
+        "candidate_count": len(candidates),
         "scanned_count": len(raw_items),
+        "failed_count": len(failed_codes),
+        "failed_codes": failed_codes[:20],
+        "stale_count": stale_count,
         "filtered_out_count": filter_meta["filtered_out_count"],
         "filtered_out_samples": filter_meta["filtered_out_samples"],
         "deduped_count": filter_meta["deduped_count"],
@@ -1049,6 +1172,9 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
     if len(common_dates) < 70:
         common_dates = sorted({str(b["time"]) for b in series_map["510300"]["bars"]})
 
+    open_by_code: dict[str, dict[str, float]] = {
+        c: {str(b["time"]): float(b.get("open") or b["close"]) for b in m["bars"]} for c, m in series_map.items()
+    }
     close_by_code: dict[str, dict[str, float]] = {
         c: {str(b["time"]): float(b["close"]) for b in m["bars"]} for c, m in series_map.items()
     }
@@ -1061,13 +1187,18 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
     equity = 1.0
     peak = 1.0
     max_dd = 0.0
+    risk_cfg = ctx.db.get_risk_config()
 
-    for i in range(start_idx, len(common_dates) - 1, rebalance_step):
-        exit_i = min(len(common_dates) - 1, i + rebalance_step)
-        d_in = common_dates[i]
+    for i in range(start_idx, len(common_dates) - 2, rebalance_step):
+        # H25：收盘确定信号后，最早在下一交易日（i + 1）开盘成交，消除同日收盘价选股兼成交
+        entry_i = i + 1
+        exit_i = min(len(common_dates) - 1, entry_i + rebalance_step)
+        if exit_i <= entry_i:
+            break
+        d_in = common_dates[entry_i]
         d_out = common_dates[exit_i]
 
-        # 大盘择时开关（仅使用截至 d_in 的历史数据）
+        # 大盘择时开关（仅使用截至信号日 i 收盘的历史数据）
         hs_hist = [x for x in hs_closes_full[: i + 1] if x > 0]
         hs_ma60 = sum(hs_hist[-60:]) / 60.0 if len(hs_hist) >= 60 else hs_hist[-1]
         hs_ma20_now = sum(hs_hist[-20:]) / 20.0 if len(hs_hist) >= 20 else hs_hist[-1]
@@ -1095,14 +1226,22 @@ def _run_etf_rotation_backtest(ctx: Any) -> dict[str, Any]:
 
         if not best_code:
             continue
-        p_in = close_by_code[best_code].get(d_in, 0.0)
+        p_in = open_by_code[best_code].get(d_in, 0.0)
         p_out = close_by_code[best_code].get(d_out, 0.0)
         if p_in <= 0 or p_out <= 0:
             continue
+        # H26：持有期内逐日按收盘价盯市更新峰值与最大回撤，完整反映中途下跌（如 10 -> 8 -> 10）
+        for k in range(entry_i, exit_i):
+            p_k = close_by_code[best_code].get(common_dates[k], 0.0)
+            if p_k > 0:
+                mtm_eq = equity * (1.0 + ((p_k - p_in) / p_in) * 0.50)
+                peak = max(peak, mtm_eq)
+                max_dd = max(max_dd, (peak - mtm_eq) / peak * 100.0)
+
         gross = (p_out - p_in) / p_in
         amt_b = 10000.0
         amt_s = amt_b * (1.0 + gross)
-        fee = calc_fee(amt_b, "BUY", True, risk_cfg=ctx.db.get_risk_config()) + calc_fee(amt_s, "SELL", True, risk_cfg=ctx.db.get_risk_config())
+        fee = calc_fee(amt_b, "BUY", True, risk_cfg=risk_cfg) + calc_fee(amt_s, "SELL", True, risk_cfg=risk_cfg)
         net_ret_pct = (amt_s - fee - amt_b) / amt_b * 100.0
         equity *= 1.0 + (net_ret_pct / 100.0) * 0.50  # 防守仓位假设 50% 滚动
         peak = max(peak, equity)
@@ -1267,6 +1406,9 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     by_src: dict[str, list[float]] = {}
     wins = 0
+    valued_count = 0
+    excess_count = 0
+    unvalued_count = 0
     total_ret = 0.0
     total_excess = 0.0
 
@@ -1275,16 +1417,44 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
         code = r["code"]
         is_etf = bool(r["is_etf"])
         entry_p = float(r["entry_price"])
-        cur_p = float((quotes.get(code) or {}).get("price") or entry_p)
+        raw_cur = (quotes.get(code) or {}).get("price")
+        try:
+            cur_p = float(raw_cur) if raw_cur not in (None, "", "-") else None
+        except Exception:
+            cur_p = None
+        src = str(r.get("source") or "screener")
+        # H37：缺标的行情时严禁用 entry_price 回填，排除出收益/胜率分母
+        if cur_p is None or cur_p <= 0:
+            unvalued_count += 1
+            items.append(
+                {
+                    **r,
+                    "is_etf": is_etf,
+                    "current_price": None,
+                    "net_return_pct": None,
+                    "hs300_return_pct": None,
+                    "excess_pct": None,
+                    "status_label": "行情暂不可用",
+                }
+            )
+            continue
+
         gross = (cur_p - entry_p) / entry_p if entry_p > 0 else 0.0
         amt_b = 10000.0
         amt_s = amt_b * (1.0 + gross)
         fee = calc_fee(amt_b, "BUY", is_etf, risk_cfg=risk_cfg) + calc_fee(amt_s, "SELL", is_etf, risk_cfg=risk_cfg)
         net_ret_pct = round((amt_s - fee - amt_b) / amt_b * 100.0, 2)
 
+        # H38：缺基准行情时保留标的可算收益，但基准与超额收益置 None 并排除出超额分母
         hs_entry = float(r.get("hs300_entry") or 0.0)
-        hs_ret_pct = round((hs_now - hs_entry) / hs_entry * 100.0, 2) if (hs_entry > 0 and hs_now > 0) else 0.0
-        excess_pct = round(net_ret_pct - hs_ret_pct, 2)
+        if hs_entry > 0 and hs_now > 0:
+            hs_ret_pct: float | None = round((hs_now - hs_entry) / hs_entry * 100.0, 2)
+            excess_pct: float | None = round(net_ret_pct - hs_ret_pct, 2)
+            excess_count += 1
+            total_excess += excess_pct
+        else:
+            hs_ret_pct = None
+            excess_pct = None
 
         stop_p = float(r.get("stop_loss") or 0.0)
         target_p = float(r.get("target_price") or 0.0)
@@ -1297,11 +1467,10 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
         else:
             status_label = "观察跟踪中"
 
+        valued_count += 1
         if net_ret_pct > 0:
             wins += 1
         total_ret += net_ret_pct
-        total_excess += excess_pct
-        src = str(r.get("source") or "screener")
         by_src.setdefault(src, []).append(net_ret_pct)
 
         items.append(
@@ -1328,10 +1497,13 @@ def evaluate_tracked_recommendations(ctx: Any) -> dict[str, Any]:
     return {
         "summary": {
             "total": n,
+            "valued_count": valued_count,
+            "unvalued_count": unvalued_count,
+            "excess_count": excess_count,
             "win_count": wins,
-            "win_rate": round(wins / n * 100.0, 1),
-            "avg_net_return_pct": round(total_ret / n, 2),
-            "avg_excess_pct": round(total_excess / n, 2),
+            "win_rate": round(wins / valued_count * 100.0, 1) if valued_count > 0 else 0.0,
+            "avg_net_return_pct": round(total_ret / valued_count, 2) if valued_count > 0 else None,
+            "avg_excess_pct": round(total_excess / excess_count, 2) if excess_count > 0 else None,
             "by_source": src_stats,
         },
         "items": items,

@@ -256,10 +256,14 @@ def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
     liquid = amt >= 50_000_000.0
     turtle_yang = bool(close > prev20_high and is_yang and liquid and b20 <= 6.0)
 
-    # 3. 60 日涨幅（供候选池横向计算欧奈尔 RPS）
-    lookback = min(60, n - 1)
-    base_close = float(bars[-1 - lookback]["close"])
-    ret_60d = round((close - base_close) / base_close * 100.0, 2) if base_close > 0 else 0.0
+    # 3. 60 日涨幅（H33：不足 61 根 K 线时返回 None，严禁用短窗口冒充 60 日强度参与横向排名）
+    if n >= 61:
+        base_close = float(bars[-61]["close"])
+        ret_60d: float | None = round((close - base_close) / base_close * 100.0, 2) if base_close > 0 else None
+        ret_window_days = 60
+    else:
+        ret_60d = None
+        ret_window_days = max(0, n - 1)
 
     tags: list[str] = []
     if ma_volume:
@@ -270,5 +274,6 @@ def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
         "ma_volume": ma_volume,
         "turtle_yang": turtle_yang,
         "ret_60d_pct": ret_60d,
+        "ret_window_days": ret_window_days,
         "tags": tags,
     }

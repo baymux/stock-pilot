@@ -316,7 +316,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.9"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "2.0.0"})
                     return
 
                 if path == "/api/calendar/status":
@@ -594,22 +594,45 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/holdings":
                     risk_cfg = ctx.db.get_risk_config()
-                    budget = float(risk_cfg.get("usable_budget", 0) or 0)
                     real_acc = ctx.db.get_real_account()
+                    paper_acc = ctx.db.get_account()
+                    real_cash = max(0.0, float(real_acc.get("cash") or 0.0))
+                    paper_cash = max(0.0, float(paper_acc.get("cash") or 0.0))
                     real_rows = ctx.db.list_holdings(status="open")
                     paper_rows = ctx.db.list_positions()
                     merged: list[dict[str, Any]] = []
                     real_holdings_mv = 0.0
+                    real_quote_failed = 0
                     for h in real_rows:
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
-                            coach = evaluate_holding_coach(h, ana, usable_budget=max(float(real_acc.get("cash") or 0), budget), risk_cfg=risk_cfg)
-                            if not is_stale_quote(ana) and coach["last_price"] > float(h.get("peak_price") or 0):
+                            if is_stale_quote(ana):
+                                raise RuntimeError("行情为旧缓存/过期数据")
+                            # H03：严格使用实盘真实可用现金（绝不用配置预算 max 覆盖 0 现金）
+                            coach = evaluate_holding_coach(h, ana, usable_budget=real_cash, risk_cfg=risk_cfg, budget_known=True)
+                            if coach["last_price"] > float(h.get("peak_price") or 0):
                                 ctx.db.update_holding_stop_loss(h["id"], float(h.get("stop_loss") or 0), peak_price=coach["last_price"])
                         except Exception:
-                            coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": h["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": h["avg_cost"], "stop_loss": h["stop_loss"], "add_ref_price": h["avg_cost"], "trim_ref_price": h["avg_cost"], "suggest_raise_be": False}
-                        if h.get("account_type", "real") == "real":
-                            real_holdings_mv += float(h.get("qty") or 0) * float(coach.get("last_price") or h.get("avg_cost") or 0.0)
+                            if h.get("account_type", "real") == "real":
+                                real_quote_failed += 1
+                            coach = {
+                                "coach_action": "UNKNOWN",
+                                "coach_badge": "⚠️ 行情暂不可用（估值未知）",
+                                "coach_pill": "pill-wait",
+                                "coach_headline": "暂时拉不到有效最新价，请勿按成本价误判盈亏",
+                                "coach_detail": "",
+                                "last_price": None,
+                                "net_pnl": None,
+                                "net_pnl_pct": None,
+                                "breakeven_price": h["avg_cost"],
+                                "stop_loss": h["stop_loss"],
+                                "add_ref_price": None,
+                                "trim_ref_price": None,
+                                "suggest_raise_be": False,
+                                "suggested_add_qty": 0,
+                            }
+                        if h.get("account_type", "real") == "real" and coach.get("last_price") is not None:
+                            real_holdings_mv += float(h.get("qty") or 0) * float(coach["last_price"])
                         merged.append({**h, "source_kind": "user", "coach": coach})
                     for p in paper_rows:
                         ph = {
@@ -630,30 +653,70 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         }
                         try:
                             ana = ctx.analyze_symbol(p["code"], period="1d", force_refresh=False)
-                            coach = evaluate_holding_coach(ph, ana, usable_budget=budget, risk_cfg=risk_cfg)
+                            coach = evaluate_holding_coach(ph, ana, usable_budget=paper_cash, risk_cfg=risk_cfg, budget_known=True)
                         except Exception:
-                            coach = {"coach_action": "HOLD", "coach_badge": "🟡 行情暂不可用", "coach_pill": "pill-wait", "coach_headline": "暂时拉不到最新价", "coach_detail": "", "last_price": ph["avg_cost"], "net_pnl": 0.0, "net_pnl_pct": 0.0, "breakeven_price": ph["avg_cost"], "stop_loss": ph["stop_loss"], "add_ref_price": ph["avg_cost"], "trim_ref_price": ph["avg_cost"], "suggest_raise_be": False}
+                            coach = {
+                                "coach_action": "UNKNOWN",
+                                "coach_badge": "⚠️ 行情暂不可用（估值未知）",
+                                "coach_pill": "pill-wait",
+                                "coach_headline": "暂时拉不到有效最新价",
+                                "coach_detail": "",
+                                "last_price": None,
+                                "net_pnl": None,
+                                "net_pnl_pct": None,
+                                "breakeven_price": ph["avg_cost"],
+                                "stop_loss": ph["stop_loss"],
+                                "add_ref_price": None,
+                                "trim_ref_price": None,
+                                "suggest_raise_be": False,
+                                "suggested_add_qty": 0,
+                            }
                         merged.append({**ph, "coach": coach})
 
-                    snap = ctx.db.upsert_real_equity_snapshot(
-                        today_str(),
-                        float(real_acc["deposited_capital"]),
-                        float(real_acc["cash"]),
-                        round(real_holdings_mv, 2),
-                    )
+                    # H02：仅当全部实盘持仓均有有效行情时才更新当日资产快照，绝不用成本价覆盖真实净值
+                    if real_quote_failed == 0:
+                        snap = ctx.db.upsert_real_equity_snapshot(
+                            today_str(),
+                            float(real_acc["deposited_capital"]),
+                            float(real_acc["cash"]),
+                            round(real_holdings_mv, 2),
+                        )
+                        snap["valuation_incomplete"] = False
+                        snap["failed_holdings"] = 0
+                    else:
+                        prev_snaps = ctx.db.list_real_equity_snapshots(limit=1)
+                        if prev_snaps:
+                            snap = {**prev_snaps[0], "valuation_incomplete": True, "failed_holdings": real_quote_failed}
+                        else:
+                            dep_v = float(real_acc["deposited_capital"])
+                            snap = {
+                                "snap_date": today_str(),
+                                "deposited_capital": dep_v,
+                                "cash": float(real_acc["cash"]),
+                                "holdings_mv": None,
+                                "total_assets": None,
+                                "total_pnl": None,
+                                "total_pnl_pct": None,
+                                "position_ratio": None,
+                                "valuation_incomplete": True,
+                                "failed_holdings": real_quote_failed,
+                            }
                     equity_curve = ctx.db.list_real_equity_snapshots(limit=90)
                     try:
                         regime = _detect_market_regime(ctx.db)
                     except Exception:
                         regime = {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
-                    trend_advice = build_real_asset_trend_advice(
-                        total_assets=snap["total_assets"],
-                        deposited_capital=snap["deposited_capital"],
-                        total_pnl_pct=snap["total_pnl_pct"],
-                        position_ratio=snap["position_ratio"],
-                        real_cash=snap["cash"],
-                        regime=regime,
-                    )
+                    if snap.get("total_assets") is not None:
+                        trend_advice = build_real_asset_trend_advice(
+                            total_assets=snap["total_assets"],
+                            deposited_capital=snap["deposited_capital"],
+                            total_pnl_pct=snap["total_pnl_pct"],
+                            position_ratio=snap["position_ratio"],
+                            real_cash=snap["cash"],
+                            regime=regime,
+                        )
+                    else:
+                        trend_advice = "⚠️ 部分持仓行情暂不可用，资产净值未知，请先核对行情后再调整仓位。"
                     real_summary = {
                         **snap,
                         "market_regime": regime,
@@ -665,7 +728,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             "ok": True,
                             "items": merged,
                             "logs": logs,
-                            "usable_budget": budget,
+                            "usable_budget": real_cash,
                             "real_account": real_acc,
                             "real_summary": real_summary,
                             "equity_curve": equity_curve,
@@ -812,6 +875,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         saved_plan["lot_cost"] = plan["lot_cost"]
                         saved_plan["affordable_lots"] = plan["affordable_lots"]
                         saved_plan["budget_warning"] = plan["budget_warning"]
+                        saved_plan["allow_new_buy"] = plan["allow_new_buy"]
+                        saved_plan["buy_blocked_reason"] = plan["buy_blocked_reason"]
                         saved_plan["daily_action"] = plan["daily_action"]
                         saved_plan["daily_badge"] = plan["daily_badge"]
                     saved_plan["live_price"] = plan["current_price"]

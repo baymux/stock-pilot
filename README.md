@@ -13,6 +13,23 @@
 
 ---
 
+## 🧭 v2.0.0（选股、持仓、盯盘与人工决策全面统一：H01–H42 全量闭环 + TSP 设计借鉴）
+
+> **继续暂停扩展自动交易/券商报单功能**：本版聚焦消除不同页面之间的方向/预算/数量冲突，并吸收 `Tick Stock Panel` 优秀设计思路（逐标的行情状态、恢复后重提醒、AI 规则/结论防误判、回测逐日盯市与覆盖率披露）。
+>
+> - **统一买入许可与预算约束（H03–H07、H21、H23、H30–H32、H35、H41、H42）**：
+>   - `generate_operation_plan()` 与 `evaluate_plan_live_status()` 统一输出并校验 `allow_new_buy` / `buy_blocked_reason`，`FORBID` / `SELL` / 过期 / 超预算时 `suggested_qty=0` 且关闭买入场景与 `IN_BUY_ZONE` 状态。
+>   - `evaluate_holding_coach(..., budget_known=True)` 严格按账户实际现金判定加仓（0 现金绝不默认可加 1 手）。
+>   - `build_daily_capital_plan()` 接入真实 `risk_cfg` 费率、单票仓位上限、显式 `budget_cap`、已持亏损禁补（只赢加）与过期行情拦截；`build_ths_condition_cards()` 同步复核候选新鲜度与资金计划暂停开仓状态，手动选股同步写入共享候选缓存。
+> - **持仓净值保护与后台巡检一致性（H01、H02、H09、H10、H12、H22）**：
+>   - `GET /api/holdings` 与资金计划遇行情失败标为 `UNKNOWN`，绝不用成本价覆盖当日有效资产快照或误报安心持有。
+>   - `HoldingMonitor` 接入严格 `is_executable_quote()`、独立写回持仓最高价峰值（与持仓页一致），并按「触发 → 恢复 → 再触发」管理提醒状态。
+>   - `is_executable_quote()` 严拒 `last_bar_date` 与实时 `market_time` 日期错配。
+> - **AI 否定语义防误判、选股覆盖率与跟踪分母（H13–H15、H17–H20、H33、H37、H38）**：
+>   - `_extract_picks_from_content()` 支持 JSON 合同、按句识别排除/空仓并删除空结果回填 Top 3；双模型共识与单模型结论严格识别否定语境（`不看多`、`不予放行`、`不建议试仓买入`）。
+>   - `detect_sequoia_signals()` 不足 61 根 K 线返回 `ret_60d_pct=None`；`screen_recommendations()` 披露 `candidate_count / failed_count / stale_count` 并改用并列平均名次 RPS（全部同分中性 50）；AI 历史与推荐跟踪缺报价时留空 `None` 不伪造 0% 收益。
+> - **回测可信度（H25、H26、H29）**：ETF 轮动改用信号次日开盘成交并逐日盯市计算回撤（完整捕获持有期下跌）；组合回测拒绝成交量 `None` 撮合。
+
 ## 🛡 v1.9.9（v1.9.6 复审 G01–G26 与 M02 全量闭环：在途资金全额预留 · 桥接协议严检 · 实盘风控隔离）
 
 > **继续暂停扩展自动交易新功能**：本版按 `0273fd1` 增量审查完成全部 19 项失败点与 `M02` 升级门禁整改。

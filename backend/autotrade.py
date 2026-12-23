@@ -894,10 +894,10 @@ class AutoTradeEngine:
                 actions.append({"code": "", "name": strategy, "event": "ERROR", "detail": err_msg})
                 return actions
             scr_items = list(scr.get("items") or [])
-            # G25：将选股结果作为参考卡候选缓存的正式生产者（供 get_status 零重算复用并按实时现金过滤）
+            # G25：将选股结果作为参考卡候选缓存的正式生产者（同时透传 capital_plan）
             self.ctx.db.set_kline_cache(
                 _THS_CANDIDATES_CACHE_KEY,
-                {"strategy": strategy, "items": scr_items},
+                {"strategy": strategy, "items": scr_items, "capital_plan": scr.get("capital_plan")},
             )
             for it in scr_items:
                 c_it = normalize_code(str(it.get("code") or ""))
@@ -1658,6 +1658,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
     asset_type = "etf" if strategy == "etf_rotation" else "stock"
 
     cand_items: list[dict[str, Any]] | None = None
+    cap_plan_meta: dict[str, Any] | None = None
     if not refresh_screener:
         cached_cands = ctx.db.get_kline_cache(_THS_CANDIDATES_CACHE_KEY)
         if (
@@ -1668,6 +1669,9 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             and isinstance(cached_cands[0].get("items"), list)
         ):
             cand_items = list(cached_cands[0]["items"])
+            cp_raw = cached_cands[0].get("capital_plan")
+            if isinstance(cp_raw, dict):
+                cap_plan_meta = cp_raw
         else:
             return cards
     else:
@@ -1680,9 +1684,12 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                 max_budget=budget,
             )
             cand_items = list(scr.get("items") or [])
+            cp_raw = scr.get("capital_plan")
+            if isinstance(cp_raw, dict):
+                cap_plan_meta = cp_raw
             ctx.db.set_kline_cache(
                 _THS_CANDIDATES_CACHE_KEY,
-                {"strategy": strategy, "items": cand_items},
+                {"strategy": strategy, "items": cand_items, "capital_plan": cap_plan_meta},
             )
         except Exception as exc:
             cards.append(
@@ -1705,9 +1712,22 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             )
             return cards
 
-    if budget > 0 and cand_items:
+    # H35：若资金计划已判定暂停开新仓（如回撤超 -3%、仓位超上限、估值未知），绝不另出可复制 BUY_LIMIT 卡
+    pause_buy = bool(isinstance(cap_plan_meta, dict) and not (cap_plan_meta.get("suggested_buys") or []))
+    if not pause_buy:
+        dep_cap = float(real_acc.get("deposited_capital") or 0.0)
+        open_real_list = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
+        if dep_cap > 0 and not open_real_list and ((budget - dep_cap) / dep_cap * 100.0 <= -3.0):
+            pause_buy = True
+
+    if budget > 0 and not pause_buy and cand_items:
         for it in cand_items:
-            if it.get("action") != "BUY":
+            if it.get("action") != "BUY" or bool(it.get("hard_veto")):
+                continue
+            # H06 / H41：无论实时筛选还是读缓存，均逐条复核行情新鲜度与可执行性，过期候选绝不生成买卡
+            if bool(it.get("is_stale")) or str(it.get("quote_quality") or "").lower() in ("stale", "expired", "invalid", "unavailable") or is_stale_quote(it):
+                continue
+            if (it.get("last_bar_date") or it.get("market_time") or isinstance(it.get("bars"), list)) and not is_executable_quote(it)[0]:
                 continue
             code = normalize_code(it["code"])
             is_etf = bool(it.get("is_etf"))

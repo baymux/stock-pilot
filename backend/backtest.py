@@ -20,15 +20,16 @@ from .market import fetch_csi_index_klines, fetch_klines
 
 
 def _check_bar_tradable(bar: dict[str, Any]) -> tuple[bool, str]:
-    """严格检查 K 线是否可撮合：区分缺失/非法开盘价与显式零成交量（停牌/无量）。"""
+    """严格检查 K 线是否可撮合：缺失/非法开盘价、成交量缺失（None）或显式零量一律拒撮（H29）。"""
     if float(bar.get("open") or 0.0) <= 0:
         return False, "missing_bar"
-    if "volume" in bar and bar["volume"] is not None:
-        try:
-            if float(bar["volume"]) <= 0:
-                return False, "zero_volume"
-        except Exception:
-            return False, "missing_bar"
+    if "volume" not in bar or bar["volume"] is None:
+        return False, "missing_volume"
+    try:
+        if float(bar["volume"]) <= 0:
+            return False, "zero_volume"
+    except Exception:
+        return False, "missing_bar"
     return True, ""
 
 

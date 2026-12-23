@@ -1188,8 +1188,14 @@ def generate_operation_plan(
     take_profit_2 = round(close * (1.0 + (0.035 if is_etf else 0.045)), prec)
     breakeven_trigger = round(close * (1.0 + be_trigger_pct), prec)
 
-    lot_cost = calc_min_lot_cost(close, is_etf)
+    lot_cost = calc_min_lot_cost(close, is_etf, risk_cfg=cfg)
     budget = float(usable_budget if usable_budget is not None else cfg.get("usable_budget", 0))
+    explicit_stale = bool(ana.get("is_stale")) or str(ana.get("quote_quality") or "").lower() in (
+        "stale",
+        "expired",
+        "invalid",
+        "unavailable",
+    )
     if budget > 0:
         affordable_lots = int(budget // lot_cost) if lot_cost > 0 else 0
         # 单只建议轻仓：如果预算够买多手，最多给建议仓位 50%（小资金如 1000 元允许买 1 手练手）
@@ -1210,6 +1216,30 @@ def generate_operation_plan(
         suggested_qty = 100
         budget_warning = ""
 
+    # H30 / H31 / H32：统一生成 allow_new_buy 与 buy_blocked_reason，严禁禁止/卖出/超预算/过期时给出买入数量与文案
+    allow_new_buy = True
+    buy_blocked_reason = ""
+    if dec["action"] == "FORBID":
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "当前日线亮红灯（禁止买入），仅作观察学习，不新开仓。"
+    elif dec["action"] == "SELL":
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "当前日线处于卖出/走弱信号，仅处理已有持仓，禁止新开买单。"
+    elif explicit_stale:
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "行情已过期或暂不可用，禁止按旧价生成买入指令。"
+    elif close <= 0:
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "现价异常或缺失，暂不可生成买入数量。"
+    elif budget > 0 and affordable_lots < 1:
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = budget_warning
+
     def _p(v: float) -> str:
         return f"{v:.3f}" if is_etf else f"{v:.2f}"
 
@@ -1217,9 +1247,17 @@ def generate_operation_plan(
         scenario_low = f"当前日线亮红灯（禁止买入），即使低开回踩 ¥{_p(buy_low)} 附近也先观望，等均线走平企稳再说。"
         scenario_flat = f"红灯未解除前不新开仓；如果只是围观学习，先盯 ¥{_p(stop_loss)} 支撑是否守得住。"
         scenario_high = f"高开更不能追！宁可错过 10 次涨停，也不高位接盘一次。"
+    elif dec["action"] == "SELL":
+        scenario_low = f"当前为卖出/走弱信号，不新开仓；已有持仓若跌破 ¥{_p(stop_loss)} 立即离场。"
+        scenario_flat = f"当前为卖出/走弱信号，今日不新开仓；已有持仓趁反抽 ¥{_p(buy_high)} 附近注意减仓落袋。"
+        scenario_high = f"弱势反抽高开先看已有持仓能否减仓，不追涨新买。"
+    elif not allow_new_buy:
+        scenario_low = f"当前暂不可新买（{buy_blocked_reason}），仅观察 ¥{_p(buy_low)} 支撑位表现。"
+        scenario_flat = f"当前暂不可新买（{buy_blocked_reason}），今日仅围观学习，不超预算或按旧价硬买。"
+        scenario_high = f"高开更不追涨；先等预算或行情条件满足后再评估。"
     else:
         scenario_low = f"低开回踩 ¥{_p(buy_low)} 附近且缩量止跌：可按计划轻仓试探；若直接跌破 ¥{_p(stop_loss)} 立刻放弃。"
-        scenario_flat = f"平开在 ¥{_p(buy_low)} ~ ¥{_p(buy_high)} 且分时站稳黄线：按纪律买 {suggested_qty or 100} 股，买完立刻挂止损 ¥{_p(stop_loss)}。"
+        scenario_flat = f"平开在 ¥{_p(buy_low)} ~ ¥{_p(buy_high)} 且分时站稳黄线：按纪律买 {suggested_qty} 股，买完立刻挂止损 ¥{_p(stop_loss)}。"
         scenario_high = f"高开超过 +2.5%（高于 ¥{_p(close * 1.025)}）：坚决不追高！等盘中回落到均价线或明日再看。"
 
     checklist = [
@@ -1244,6 +1282,8 @@ def generate_operation_plan(
         "lot_cost": lot_cost,
         "affordable_lots": affordable_lots,
         "suggested_qty": suggested_qty,
+        "allow_new_buy": allow_new_buy,
+        "buy_blocked_reason": buy_blocked_reason,
         "budget_warning": budget_warning,
         "scenario_low": scenario_low,
         "scenario_flat": scenario_flat,
@@ -1255,7 +1295,7 @@ def generate_operation_plan(
 
 
 def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dict[str, Any]:
-    """根据当前现价实时对照作战计划卡触发状态。"""
+    """根据当前现价实时对照作战计划卡触发状态（严格联动方向与买入许可：H31/H32/H40）。"""
     p = float(current_price or 0.0)
     if p <= 0:
         return {"code": "UNKNOWN", "label": "待获取现价", "pill": "pill-wait"}
@@ -1264,12 +1304,21 @@ def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dic
     tp2 = float(plan.get("take_profit_2") or 0.0)
     bl = float(plan.get("buy_low") or 0.0)
     bh = float(plan.get("buy_high") or 0.0)
+    daily_action = str(plan.get("daily_action") or "").upper()
     if sl > 0 and p <= sl:
         return {"code": "STOP_LOSS", "label": "⛔ 跌破止损·离场", "pill": "pill-forbid"}
     if tp2 > 0 and p >= tp2:
         return {"code": "TP2", "label": "🏆 达第二目标·落袋", "pill": "pill-buy"}
     if tp1 > 0 and p >= tp1:
         return {"code": "TP1", "label": "💰 达小目标·可减半", "pill": "pill-buy"}
+    if daily_action == "FORBID":
+        return {"code": "FORBID", "label": "🔴 红灯禁买·仅观察", "pill": "pill-forbid"}
+    if daily_action == "SELL":
+        return {"code": "SELL_ONLY", "label": "🟠 卖出信号·不新买", "pill": "pill-sell"}
+    if plan.get("allow_new_buy") is False or (
+        float(plan.get("budget_yuan") or 0.0) > 0 and int(plan.get("suggested_qty") or 0) <= 0
+    ):
+        return {"code": "BUDGET_BLOCKED", "label": "⚠ 预算或条件不足·仅观察", "pill": "pill-wait"}
     if bl > 0 and bh > 0 and bl <= p <= bh:
         return {"code": "IN_BUY_ZONE", "label": "🟢 进入买价区间", "pill": "pill-buy"}
     if bh > 0 and p > bh * 1.02:
@@ -1282,6 +1331,8 @@ def evaluate_holding_coach(
     ana: dict[str, Any],
     usable_budget: float = 0.0,
     risk_cfg: dict[str, Any] | None = None,
+    *,
+    budget_known: bool = False,
 ) -> dict[str, Any]:
     """持仓加仓/减仓/卖出 5 态智能教练（铁律：只赢加、绝不亏补，破止损线无条件走）。"""
     cfg = {**DEFAULT_RISK_CONFIG, **(risk_cfg or {})}
@@ -1331,8 +1382,12 @@ def evaluate_holding_coach(
     trim_ref_price = round(avg_cost * (1.022 if is_etf else 1.03), prec)
     near_resist = bool(resist60 and close > 0 and close < resist60 and (resist60 - close) / close * 100.0 < 2.8)
     lot_cost = calc_min_lot_cost(close, is_etf, risk_cfg=cfg)
-    budget = float(usable_budget or 0.0)
-    can_add_lots = int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else (1 if budget <= 0 else 0)
+    budget = float(usable_budget if usable_budget is not None else 0.0)
+    # H03：已知现金为 0 时绝不默认可加 1 手；仅在未传入已知现金（budget_known=False 且 budget<=0）时维持旧兼容
+    if budget_known:
+        can_add_lots = int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else 0
+    else:
+        can_add_lots = int(budget // lot_cost) if (budget > 0 and lot_cost > 0) else (1 if budget <= 0 else 0)
     suggested_add_qty = min(qty, max(100, (can_add_lots // 2 or 1) * 100)) if can_add_lots >= 1 else 0
     suggest_raise_be = bool(net_pnl_pct >= be_trigger_pct and stop_loss < be_price)
 
@@ -1398,6 +1453,9 @@ def evaluate_holding_coach(
         elif suggest_raise_be:
             headline = f"已浮盈 +{net_pnl_pct:.2f}%，建议先点「🛡 抬保本」锁死不亏！"
             detail = f"把止损线从 ¥{_p(stop_loss)} 抬到保本价 ¥{_p(be_price)}，后面再怎么震荡都不会倒亏。"
+        elif budget_known and budget < lot_cost and net_pnl_pct >= 1.0:
+            headline = f"趋势正常（净盈亏 {net_pnl:+.2f} 元 / {net_pnl_pct:+.2f}%），但可用现金不足买 1 手，暂不加仓。"
+            detail = f"当前可用现金 ¥{budget:.2f}，买 1 手约需 ¥{lot_cost:.2f}，继续守好止损线 ¥{_p(stop_loss)}。"
         else:
             headline = f"趋势正常（净盈亏 {net_pnl:+.2f} 元 / {net_pnl_pct:+.2f}%），守住止损线不动手。"
             detail = f"跌破 ¥{_p(stop_loss)} 走人，涨到 ¥{_p(trim_ref_price)} 以上再考虑减仓或落袋。"

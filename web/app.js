@@ -594,8 +594,12 @@ function renderOperationPlanBox(plan, data) {
     return;
   }
   const budgetTxt = Number(plan.budget_yuan || 0) > 0 ? `预算 ¥${Number(plan.budget_yuan).toLocaleString("zh-CN")}` : "预算不限";
-  const qtyTxt = Number(plan.suggested_qty || 0) > 0 ? `建议 ${plan.suggested_qty} 股` : "⚠ 超预算买不起1手";
-  const warnHtml = plan.budget_warning ? `<div class="risk-alert-box">${escapeHtml(plan.budget_warning)}</div>` : "";
+  const allowBuy = plan.allow_new_buy !== false;
+  const qtyTxt = (!allowBuy || Number(plan.suggested_qty || 0) <= 0)
+    ? (plan.buy_blocked_reason ? "⛔ 当前不可新买" : "⚠ 超预算买不起1手")
+    : `建议 ${plan.suggested_qty} 股`;
+  const warnText = plan.budget_warning || (!allowBuy ? plan.buy_blocked_reason : "");
+  const warnHtml = warnText ? `<div class="risk-alert-box">${escapeHtml(warnText)}</div>` : "";
   const pushBtn = plan.id ? `<button class="btn btn-secondary btn-sm btn-push-plan" data-id="${plan.id}">📤 推到手机</button>` : "";
   box.innerHTML = `
     ${warnHtml}
@@ -1538,13 +1542,17 @@ async function loadAiPickHistory() {
     }
     el.innerHTML = rows.map((r) => {
       const pills = (r.picks || []).map((p) => {
-        const chg = Number(p.change_pct || 0);
+        const hasCur = p.current_price != null && Number(p.current_price) > 0 && p.change_pct != null;
+        const curTxt = hasCur ? `¥${fmtPrice(p.current_price, p.is_etf)}` : "现价未知";
+        const chgHtml = hasCur
+          ? `<strong class="${pctClass(Number(p.change_pct))}">${fmtPct(Number(p.change_pct))}</strong>`
+          : `<span class="muted small">--</span>`;
         return `
           <div class="ai-hist-pill">
             <strong>${escapeHtml(p.name)}</strong>
             <span class="muted small">${escapeHtml(p.code)}</span>
-            <span class="small">¥${fmtPrice(p.entry_price, p.is_etf)} → ¥${fmtPrice(p.current_price, p.is_etf)}</span>
-            <strong class="${pctClass(chg)}">${fmtPct(chg)}</strong>
+            <span class="small">¥${fmtPrice(p.entry_price, p.is_etf)} → ${curTxt}</span>
+            ${chgHtml}
           </div>
         `;
       }).join("");

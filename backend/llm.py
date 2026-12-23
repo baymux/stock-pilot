@@ -266,9 +266,13 @@ def _postprocess_ai_decision(
                 verdict = "等回踩再买"
                 confidence = 48
             fallback_notice = "检测到模型返回了保守套话，系统已结合量化规则自动补全明确模拟结论。"
-        elif "坚决放弃" in raw:
-            verdict = "坚决放弃"
-        elif "试仓买入" in raw:
+        elif any(
+            neg in raw
+            for neg in ("不建议试仓买入", "不宜试仓买入", "不要试仓买入", "禁止试仓买入", "勿试仓买入", "不建议买入", "不宜买入", "坚决放弃", "暂不买入")
+        ):
+            # H18：否定语境优先判定为放弃/等待，严禁子串命中误判成“试仓买入”
+            verdict = "等回踩再买" if "等回踩" in raw else "坚决放弃"
+        elif re.search(r"(?<![不勿别非未禁])(?<!不建议)(?<!不宜)试仓买入", raw):
             verdict = "试仓买入"
         elif "等回踩再买" in raw:
             verdict = "等回踩再买"
@@ -298,6 +302,18 @@ def _postprocess_ai_decision(
     }
 
 
+def _has_affirmative_term(text: str, terms: tuple[str, ...], neg_prefixes: tuple[str, ...]) -> bool:
+    """检查正面词是否未被前序否定词修饰（防止「不看多」「不予放行」误判为赞成：H15）。"""
+    s = str(text or "")
+    for term in terms:
+        for m in re.finditer(re.escape(term), s):
+            prefix = s[max(0, m.start() - 6) : m.start()]
+            if any(neg in prefix for neg in neg_prefixes):
+                continue
+            return True
+    return False
+
+
 def synthesize_dual_consensus(
     bull_text: str,
     bear_text: str,
@@ -305,10 +321,15 @@ def synthesize_dual_consensus(
     hard_veto: bool = False,
     veto_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
-    """根据红蓝双方表态与代码硬排雷结果合成共识结论。"""
-    bull_yes = "看多" in (bull_text or "") and "谨慎" not in (bull_text[:40] or "")
-    bear_block = "否决" in (bear_text or "")
-    bear_pass = "放行" in (bear_text or "") and not bear_block
+    """根据红蓝双方表态与代码硬排雷结果合成共识结论（严格识别否定语境：H15/H16）。"""
+    b_txt = str(bull_text or "")
+    r_txt = str(bear_text or "")
+    bull_neg = ("不", "非", "无", "未", "勿", "别", "暂", "难", "慎", "反对")
+    bear_neg = ("不", "未", "禁", "拒", "暂", "无", "勿", "难", "反对")
+    bull_block = any(k in b_txt for k in ("不看多", "看空", "坚决放弃", "建议等待", "建议观望", "空仓"))
+    bull_yes = (not bull_block) and _has_affirmative_term(b_txt, ("看多", "偏多", "建议买入", "可试仓"), bull_neg)
+    bear_block = any(k in r_txt for k in ("否决", "不予放行", "拒绝放行", "不放行", "未通过", "禁止", "反对放行"))
+    bear_pass = (not bear_block) and _has_affirmative_term(r_txt, ("放行", "通过", "无致命风险"), bear_neg)
     if hard_veto:
         return {
             "consensus_action": "REJECT",
@@ -615,18 +636,65 @@ def ai_dual_model_debate(
 
 
 def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """严格提取 AI 正文明确入选的标的（H13/H14）：
+      1. 优先支持 JSON 决策合同（decision/selected/excluded）；
+      2. 自然语言按子句识别排除/否定/空仓语境，被排除代码绝不入选；
+      3. 彻底取消空结果回填前三名（模型说空仓则严格返回 []）。
+    """
     cmap = {it["code"]: it for it in candidates}
-    found_codes: list[str] = []
-    for m in re.finditer(r"\b(\d{6})\b", content or ""):
-        c = m.group(1)
-        if c in cmap and c not in found_codes and not cmap[c].get("hard_veto"):
-            found_codes.append(c)
-        if len(found_codes) >= 3:
-            break
-    if not found_codes:
-        found_codes = [it["code"] for it in candidates if not it.get("hard_veto")][:3]
+    txt = str(content or "").strip()
+    if not txt:
+        return []
+
+    selected_codes: list[str] = []
+    excluded_codes: set[str] = set()
+
+    # 1. 尝试解析结构化 JSON 输出
+    parsed_json = None
+    m_json = re.search(r"\{[\s\S]*\"decision\"[\s\S]*\}", txt)
+    if m_json:
+        try:
+            obj = json.loads(m_json.group(0))
+            if isinstance(obj, dict):
+                parsed_json = obj
+        except Exception:
+            parsed_json = None
+    if parsed_json is not None:
+        dec_val = str(parsed_json.get("decision") or "").upper()
+        for ex in parsed_json.get("excluded") or []:
+            ex_c = normalize_code(str(ex.get("code") if isinstance(ex, dict) else ex))
+            if ex_c:
+                excluded_codes.add(ex_c)
+        if dec_val not in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY"):
+            for sel in parsed_json.get("selected") or []:
+                sel_c = normalize_code(str(sel.get("code") if isinstance(sel, dict) else sel))
+                if sel_c in cmap and sel_c not in excluded_codes and sel_c not in selected_codes and not cmap[sel_c].get("hard_veto"):
+                    selected_codes.append(sel_c)
+                if len(selected_codes) >= 3:
+                    break
+    else:
+        # 2. 按句号/分号/换行分句，区分明确排除与正面入选
+        exclude_terms = ("排除", "剔除", "放弃", "不选", "不建议", "规避", "否决", "淘汰", "禁止", "空仓", "无合格", "不考虑", "不推荐")
+        for clause in re.split(r"[。；;\n]+", txt):
+            cl = clause.strip()
+            if not cl:
+                continue
+            codes_in_clause = [m.group(1) for m in re.finditer(r"\b(\d{6})\b", cl)]
+            if not codes_in_clause:
+                continue
+            if any(t in cl for t in exclude_terms):
+                for c in codes_in_clause:
+                    excluded_codes.add(c)
+                continue
+            for c in codes_in_clause:
+                if c in cmap and c not in excluded_codes and c not in selected_codes and not cmap[c].get("hard_veto"):
+                    selected_codes.append(c)
+                if len(selected_codes) >= 3:
+                    break
+        selected_codes = [c for c in selected_codes if c not in excluded_codes]
+
     out: list[dict[str, Any]] = []
-    for c in found_codes:
+    for c in selected_codes:
         it = cmap[c]
         out.append(
             {
@@ -727,16 +795,31 @@ def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
                     secids.append(sid)
     quotes: dict[str, dict[str, Any]] = {}
     if secids:
-        try:
-            quotes = fetch_batch_quotes(secids[:40], timeout=8)
-        except Exception:
-            pass
+        for i in range(0, len(secids), 40):
+            try:
+                batch_q = fetch_batch_quotes(secids[i : i + 40], timeout=8)
+                if isinstance(batch_q, dict):
+                    quotes.update(batch_q)
+            except Exception:
+                continue
     for r in rows:
         for p in r.get("picks") or []:
             ep = float(p.get("entry_price") or 0.0)
-            cur = float((quotes.get(p.get("code", "")) or {}).get("price") or ep)
-            p["current_price"] = round(cur, 3 if p.get("is_etf") else 2)
-            p["change_pct"] = round((cur - ep) / ep * 100.0, 2) if ep > 0 else 0.0
+            q_obj = quotes.get(p.get("code", "")) or {}
+            raw_cur = q_obj.get("price")
+            try:
+                cur_val = float(raw_cur) if raw_cur not in (None, "", "-") else None
+            except Exception:
+                cur_val = None
+            # H17：报价缺失时严禁用 entry_price 回填伪造 0% 收益
+            if cur_val is None or cur_val <= 0:
+                p["current_price"] = None
+                p["change_pct"] = None
+                p["quote_missing"] = True
+            else:
+                p["current_price"] = round(cur_val, 3 if p.get("is_etf") else 2)
+                p["change_pct"] = round((cur_val - ep) / ep * 100.0, 2) if ep > 0 else None
+                p["quote_missing"] = False
     return rows
 
 

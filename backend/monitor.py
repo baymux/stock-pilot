@@ -10,7 +10,7 @@ from typing import Any
 
 from .calendar_cn import is_cn_trading_time
 from .datasources import send_webhook_notification
-from .market import is_stale_quote
+from .market import is_executable_quote, is_stale_quote
 from .strategy import evaluate_holding_coach
 
 
@@ -24,6 +24,7 @@ class HoldingMonitor:
         self._thread: threading.Thread | None = None
         self._last_checkup: dict[str, Any] | None = None
         self._last_alert_push: dict[str, float] = {}  # key -> timestamp (30分钟去重)
+        self._active_alert_keys: set[str] = set()  # H12：当前持续触发态 key，恢复后自动清除允许再触发
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -63,7 +64,11 @@ class HoldingMonitor:
     def run_checkup(self, push_webhook: bool = False, only_new_alerts: bool = False) -> dict[str, Any]:
         """立刻执行一轮全持仓体检（实盘自记 + 模拟盘），0 Token 消耗。"""
         risk_cfg = self.ctx.db.get_risk_config()
-        budget = float(risk_cfg.get("usable_budget", 0) or 0)
+        real_acc = self.ctx.db.get_real_account()
+        paper_acc = self.ctx.db.get_account()
+        real_cash = max(0.0, float(real_acc.get("cash") or 0.0))
+        paper_cash = max(0.0, float(paper_acc.get("cash") or 0.0))
+        cur_paper_session = int(paper_acc.get("session_id") or 1)
         real_rows = self.ctx.db.list_holdings(status="open")
         paper_rows = self.ctx.db.list_positions()
 
@@ -81,6 +86,7 @@ class HoldingMonitor:
                     "avg_cost": float(p["avg_cost"]),
                     "stop_loss": float(p["stop_loss"]),
                     "peak_price": float(p["peak_price"]),
+                    "position_id": str(p.get("position_id") or ""),
                     "source_kind": "模拟",
                 }
             )
@@ -94,9 +100,25 @@ class HoldingMonitor:
         for h in all_holdings:
             try:
                 ana = self.ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
-                if is_stale_quote(ana):
-                    raise RuntimeError("行情为旧缓存/过期数据")
-                coach = evaluate_holding_coach(h, ana, usable_budget=budget, risk_cfg=risk_cfg)
+                # H09：盘中巡检采用严格 is_executable_quote，拦截昨日收盘价与滞后行情
+                exec_ok, exec_reason = is_executable_quote(ana)
+                if not exec_ok:
+                    raise RuntimeError(exec_reason or "行情为旧缓存/过期或非当日数据")
+                # H10：后台巡检独立记录有效峰值，保证不开持仓页也能给出一致止盈建议
+                lp_now = float((ana.get("decision") or {}).get("last_price") or 0.0)
+                if lp_now > float(h.get("peak_price") or 0.0):
+                    if h["source_kind"] == "实盘" and h.get("id"):
+                        self.ctx.db.update_holding_stop_loss(
+                            int(h["id"]), float(h.get("stop_loss") or 0.0), peak_price=lp_now
+                        )
+                    elif h["source_kind"] == "模拟":
+                        self.ctx.db.update_position_peak_if_session(
+                            h["code"], lp_now, cur_paper_session, expected_position_id=h.get("position_id") or None
+                        )
+                    h["peak_price"] = lp_now
+                # H03：按真实持仓来源传入对应账户可用现金（budget_known=True）
+                h_budget = real_cash if h["source_kind"] == "实盘" else paper_cash
+                coach = evaluate_holding_coach(h, ana, usable_budget=h_budget, risk_cfg=risk_cfg, budget_known=True)
                 last_pct = float(ana["decision"].get("last_pct") or 0.0)
             except Exception as exc:
                 err_txt = str(exc) or "拉取失败"
@@ -184,6 +206,13 @@ class HoldingMonitor:
         summary_text = "\n".join(lines)
         pushed = False
         push_msg = ""
+        current_alert_keys = {a["key"] for a in alerts}
+        # H12：行情恢复正常、不再触发的旧 key 立即复位，确保下次再次触线作为新事件提醒
+        with self._lock:
+            recovered_keys = self._active_alert_keys - current_alert_keys
+            for rk in recovered_keys:
+                self._active_alert_keys.discard(rk)
+                self._last_alert_push.pop(rk, None)
         if push_webhook:
             ds_cfg = self.ctx.db.get_datasource_config()
             if str(ds_cfg.get("notify_webhook_url") or "").strip():
@@ -191,7 +220,12 @@ class HoldingMonitor:
                 fresh_keys: list[str] = []
                 if only_new_alerts:
                     ts_now = time.time()
-                    fresh = [a for a in alerts if ts_now - self._last_alert_push.get(a["key"], 0) >= 1800]
+                    with self._lock:
+                        fresh = [
+                            a for a in alerts
+                            if (a["key"] not in self._active_alert_keys)
+                            or (ts_now - self._last_alert_push.get(a["key"], 0) >= 1800)
+                        ]
                     if not fresh:
                         should_push = False
                     else:
@@ -204,10 +238,13 @@ class HoldingMonitor:
                     pr = send_webhook_notification(self.ctx.db, "持仓体检简报", summary_text)
                     pushed = bool(pr.get("ok"))
                     push_msg = pr.get("message") or pr.get("error") or ""
-                    if pushed and fresh_keys:
+                    if pushed:
                         done_ts = time.time()
-                        for k in fresh_keys:
-                            self._last_alert_push[k] = done_ts
+                        keys_to_mark = fresh_keys or list(current_alert_keys)
+                        with self._lock:
+                            for k in keys_to_mark:
+                                self._last_alert_push[k] = done_ts
+                                self._active_alert_keys.add(k)
             else:
                 push_msg = "尚未配置群机器人 Webhook，仅在页面内展示简报。"
 

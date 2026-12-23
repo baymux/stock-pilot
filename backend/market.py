@@ -641,6 +641,17 @@ def is_executable_quote(
                 False,
                 f"盘中行情已滞后 {int(lag_sec // 60)} 分钟（市场时间 {mkt_time_str}，上限 {max_intraday_lag_min} 分钟），拒绝触发委托",
             )
+        # H22：若同时携带日线价格日期（last_bar_date / bars[-1].time）与实时时间戳，严禁将昨日价格伪装成今日实时价
+        raw_bar_d = str(quote_or_source.get("last_bar_date") or "").strip()[:10]
+        if not raw_bar_d:
+            bars_obj = quote_or_source.get("bars")
+            if isinstance(bars_obj, list) and bars_obj:
+                raw_bar_d = str((bars_obj[-1] or {}).get("time") or "").strip()[:10]
+        if raw_bar_d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_bar_d) and raw_bar_d != mkt_time_str[:10]:
+            return (
+                False,
+                f"日线价格日期（{raw_bar_d}）与实时时间戳日期（{mkt_time_str[:10]}）不一致，拒绝将旧价当作今日实时价",
+            )
     return True, ""
 
 
