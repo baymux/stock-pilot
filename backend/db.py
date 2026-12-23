@@ -34,7 +34,7 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 _REGISTRY_LOCK = threading.Lock()
 _ACTIVE_DB_INSTANCES: dict[str, set[str]] = {}
@@ -51,7 +51,8 @@ def _is_pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        # G17：探活异常/不可用时无法证明原进程已死，保守视为可能存活以防误回收 claimed 锁
+        return True
 
 
 class Database:
@@ -309,6 +310,7 @@ class Database:
                     id INTEGER PRIMARY KEY,
                     deposited_capital REAL NOT NULL,
                     cash REAL NOT NULL,
+                    account_version INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -498,6 +500,7 @@ class Database:
                     external_order_id TEXT NOT NULL DEFAULT '',
                     condition_order_id INTEGER,
                     est_amount REAL NOT NULL DEFAULT 0,
+                    account_version INTEGER NOT NULL DEFAULT 0,
                     result_msg TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -564,9 +567,15 @@ class Database:
             if "claimed_by" not in cond_cols:
                 cur.execute("ALTER TABLE condition_orders ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
 
+            racc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(real_account)").fetchall()}
+            if "account_version" not in racc_cols:
+                cur.execute("ALTER TABLE real_account ADD COLUMN account_version INTEGER NOT NULL DEFAULT 1")
+
             intent_cols = {r["name"] for r in cur.execute("PRAGMA table_info(order_intents)").fetchall()}
             if "est_amount" not in intent_cols:
                 cur.execute("ALTER TABLE order_intents ADD COLUMN est_amount REAL NOT NULL DEFAULT 0")
+            if "account_version" not in intent_cols:
+                cur.execute("ALTER TABLE order_intents ADD COLUMN account_version INTEGER NOT NULL DEFAULT 0")
 
             # M01：升级前缺少峰值实测时间证据的活动回落止盈单，一律暂停自动执行并标为待复核（保留原 peak_price 供查看）
             cur.execute(
@@ -1088,6 +1097,21 @@ class Database:
             row = self._conn.execute(
                 "SELECT COALESCE(SUM(net_pnl), 0) AS s FROM orders WHERE sim_date = ? AND side = 'SELL'",
                 (sim_date,),
+            ).fetchone()
+            return float(row["s"]) if row else 0.0
+
+    def get_real_daily_realized_pnl(self, trade_date: str) -> float:
+        """实盘/QMT 独立当日已实现盈亏（仅统计实盘持仓流水，绝不混入模拟盘 orders：G20）。"""
+        d_str = str(trade_date or today_str())[:10]
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(l.net_pnl), 0) AS s
+                FROM holding_logs l
+                JOIN user_holdings h ON h.id = l.holding_id
+                WHERE h.account_type = 'real' AND l.trade_date = ? AND l.net_pnl IS NOT NULL
+                """,
+                (d_str,),
             ).fetchone()
             return float(row["s"]) if row else 0.0
 
@@ -1684,7 +1708,7 @@ class Database:
             new_dep = round(deposited + shortfall, 2)
             new_cash = 0.0
         self._conn.execute(
-            "UPDATE real_account SET deposited_capital=?, cash=?, updated_at=? WHERE id=1",
+            "UPDATE real_account SET deposited_capital=?, cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
             (new_dep, new_cash, ts),
         )
 
@@ -1692,7 +1716,7 @@ class Database:
         acc = self._ensure_real_account_locked()
         new_cash = round(float(acc["cash"]) + max(0.0, float(proceed)), 2)
         self._conn.execute(
-            "UPDATE real_account SET cash=?, updated_at=? WHERE id=1",
+            "UPDATE real_account SET cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
             (new_cash, ts),
         )
 
@@ -1729,7 +1753,7 @@ class Database:
                 raise ValueError(f"不支持的资金调整模式：{mode}")
             ts = now_str()
             self._conn.execute(
-                "UPDATE real_account SET deposited_capital=?, cash=?, updated_at=? WHERE id=1",
+                "UPDATE real_account SET deposited_capital=?, cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
                 (dep, cur_cash, ts),
             )
             self._conn.commit()
@@ -2727,21 +2751,48 @@ class Database:
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
+    def _get_real_account_version_locked(self) -> int:
+        row = self._conn.execute("SELECT account_version FROM real_account WHERE id = 1").fetchone()
+        return int(row["account_version"] or 1) if row else 1
+
+    def _has_unknown_reserved_buy_locked(self, broker_mode: str = "qmt") -> bool:
+        """M02：检查是否存在历史遗留、预留金额未知（NULL/<=0）的在途 QMT 买单意图。"""
+        m = str(broker_mode or "qmt").lower()
+        if m != "qmt":
+            return False
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM order_intents
+            WHERE broker_mode = 'qmt' AND side = 'BUY'
+              AND status IN ('pending', 'submitted', 'partial', 'uncertain')
+              AND qty > 0 AND (est_amount IS NULL OR est_amount <= 0)
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
+    def has_unknown_reserved_buy(self, broker_mode: str = "qmt") -> bool:
+        with self._lock:
+            return self._has_unknown_reserved_buy_locked(broker_mode)
+
     def _get_reserved_buy_amount_locked(self, broker_mode: str, session_id: int = 0) -> float:
         m = str(broker_mode or "paper").lower()
         if m == "qmt":
+            cur_ver = self._get_real_account_version_locked()
+            # G01 / G02：本地 real_account.cash 未随外部成交自动扣减，因此：
+            # 1) 在途/部分成交/未知意图一律按全额 est_amount 预留（不按 remaining_qty 折算）；
+            # 2) 自上次 real_account 更新/对账后新增的 filled 买单意图同样全额占用预留，直至账户同步。
             row = self._conn.execute(
                 """
-                SELECT COALESCE(SUM(
-                    CASE WHEN status = 'partial' AND qty > 0
-                         THEN est_amount * (CAST(remaining_qty AS REAL) / qty)
-                         ELSE est_amount
-                    END
-                ), 0.0) AS amt
+                SELECT COALESCE(SUM(est_amount), 0.0) AS amt
                 FROM order_intents
                 WHERE broker_mode = 'qmt' AND side = 'BUY'
-                  AND status IN ('pending', 'submitted', 'partial', 'uncertain')
-                """
+                  AND (
+                        status IN ('pending', 'submitted', 'partial', 'uncertain')
+                        OR (status = 'filled' AND account_version = ?)
+                  )
+                """,
+                (cur_ver,),
             ).fetchone()
         else:
             row = self._conn.execute(
@@ -2761,7 +2812,7 @@ class Database:
         return round(float(row["amt"] or 0.0), 2) if row else 0.0
 
     def get_reserved_buy_amount(self, broker_mode: str, session_id: int = 0) -> float:
-        """汇总在途/待回报/未知买入委托占用的预留资金（F17）。"""
+        """汇总在途/待回报/未知（及 QMT 未对账已成交）买入委托占用的预留资金（F17/G01/G02）。"""
         with self._lock:
             return self._get_reserved_buy_amount_locked(broker_mode, session_id)
 
@@ -2964,7 +3015,17 @@ class Database:
                                 self._conn.rollback()
                             return False, {"status": "daily_cap_reached", "today_buys": cur_buys, "max_daily_buys": eff_cap}
 
-                # 5. QMT 模式下在途买入资金预留原子校验（绝不调用会 commit 的 _ensure_real_account_locked：F17）
+                # 5. M02：存在历史在途 QMT 买单且预留金额未知时，等待对账前拒绝新开仓
+                if m == "qmt" and s == "BUY" and self._has_unknown_reserved_buy_locked("qmt"):
+                    if started_immediate:
+                        self._conn.rollback()
+                    return False, {
+                        "status": "unknown_reserved_cash",
+                        "error": "存在历史在途买入委托但预留金额未知，请先完成实盘账户对账后再新开仓",
+                    }
+
+                # 6. QMT 模式下在途与未对账已成交买入资金预留原子校验（绝不调用会 commit 的 _ensure_real_account_locked：F17/G01/G02）
+                cur_real_ver = self._get_real_account_version_locked() if m == "qmt" else 0
                 if enforce_cash_cap and m == "qmt" and s == "BUY" and est_amt > 0:
                     r_cash = self._conn.execute("SELECT cash FROM real_account WHERE id = 1").fetchone()
                     if r_cash is not None:
@@ -2985,8 +3046,8 @@ class Database:
                     INSERT INTO order_intents(
                         intent_key, broker_mode, session_id, code, name, side, strategy, signal_date,
                         qty, filled_qty, remaining_qty, status, external_order_id, condition_order_id,
-                        est_amount, result_msg, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?)
+                        est_amount, account_version, result_msg, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ikey,
@@ -3002,6 +3063,7 @@ class Database:
                         int(item.get("qty") or 0),
                         cond_oid,
                         est_amt,
+                        cur_real_ver,
                         str(item.get("result_msg") or "已预留发送锁（pending），等待网关回报")[:240],
                         ts,
                         ts,
@@ -3023,15 +3085,18 @@ class Database:
     def upsert_order_intent(self, item: dict[str, Any]) -> int:
         ts = now_str()
         ikey = str(item["intent_key"]).strip()
+        m = str(item.get("broker_mode") or "paper").lower()
         est_amt = max(0.0, round(float(item.get("est_amount") or 0.0), 2))
+        raw_ver = item.get("account_version")
         with self._lock:
+            acc_ver = int(raw_ver) if raw_ver not in (None, "") else (self._get_real_account_version_locked() if m == "qmt" else 0)
             self._conn.execute(
                 """
                 INSERT INTO order_intents(
                     intent_key, broker_mode, session_id, code, name, side, strategy, signal_date,
                     qty, filled_qty, remaining_qty, status, external_order_id, condition_order_id,
-                    est_amount, result_msg, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    est_amount, account_version, result_msg, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(intent_key) DO UPDATE SET
                     qty=excluded.qty,
                     filled_qty=excluded.filled_qty,
@@ -3039,12 +3104,13 @@ class Database:
                     status=excluded.status,
                     external_order_id=CASE WHEN excluded.external_order_id != '' THEN excluded.external_order_id ELSE order_intents.external_order_id END,
                     est_amount=CASE WHEN excluded.est_amount > 0 THEN excluded.est_amount ELSE order_intents.est_amount END,
+                    account_version=CASE WHEN excluded.account_version > 0 THEN excluded.account_version ELSE order_intents.account_version END,
                     result_msg=excluded.result_msg,
                     updated_at=excluded.updated_at
                 """,
                 (
                     ikey,
-                    str(item.get("broker_mode") or "paper").lower(),
+                    m,
                     int(item.get("session_id") or 1),
                     str(item.get("code") or ""),
                     str(item.get("name") or ""),
@@ -3058,6 +3124,7 @@ class Database:
                     str(item.get("external_order_id") or "")[:64],
                     item.get("condition_order_id"),
                     est_amt,
+                    acc_ver,
                     str(item.get("result_msg") or "")[:240],
                     ts,
                     ts,

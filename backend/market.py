@@ -149,9 +149,24 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
         prev_close = b["close"]
 
     name = code
+    market_time = ""
     qt_row = (item.get("qt") or {}).get(sym)
-    if isinstance(qt_row, list) and len(qt_row) > 1 and str(qt_row[1]).strip():
-        name = str(qt_row[1]).strip()
+    if isinstance(qt_row, list):
+        if len(qt_row) > 1 and str(qt_row[1]).strip():
+            name = str(qt_row[1]).strip()
+        # G08：提取腾讯 qt[30] 真实市场时间戳（YYYYMMDDHHMMSS -> YYYY-MM-DD HH:MM:SS）
+        if len(qt_row) > 30:
+            raw_qt_t = str(qt_row[30] or "").strip()
+            m_qt14 = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", raw_qt_t)
+            if m_qt14:
+                market_time = f"{m_qt14.group(1)}-{m_qt14.group(2)}-{m_qt14.group(3)} {m_qt14.group(4)}:{m_qt14.group(5)}:{m_qt14.group(6)}"
+            else:
+                m_qt_iso = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)", raw_qt_t)
+                if m_qt_iso:
+                    t_part = m_qt_iso.group(2)
+                    if len(t_part) == 5:
+                        t_part += ":00"
+                    market_time = f"{m_qt_iso.group(1)} {t_part}"
 
     etf_flag = is_etf_code(code)
     return {
@@ -163,6 +178,7 @@ def _fetch_tencent_daily_klines(code: str, limit: int) -> dict[str, Any]:
         "adjust": "qfq",
         "volume_unit": "hand",
         "last_bar_date": ordered[-1]["time"],
+        "market_time": market_time,
         "bars": ordered,
         "source": "tencent",
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -602,7 +618,16 @@ def is_executable_quote(
             f"行情日期（{mkt_date_str}）非当前交易日（{today_d.strftime('%Y-%m-%d')}），拒绝用历史收盘价触发委托或刷新峰值",
         )
 
+    # G09：若调用方提供了非空 market_time 但格式非法，严禁静默忽略并放行
+    raw_mt_cands = [quote_or_source.get("market_time")]
+    dec_obj = quote_or_source.get("decision")
+    if isinstance(dec_obj, dict):
+        raw_mt_cands.append(dec_obj.get("market_time"))
     mkt_time_str = _extract_market_time(quote_or_source)
+    for raw_mt in raw_mt_cands:
+        if raw_mt not in (None, "") and str(raw_mt).strip() != "" and not mkt_time_str:
+            return False, f"行情市场时间格式非法（{raw_mt}），拒绝执行委托"
+
     if mkt_time_str:
         try:
             mkt_dt = datetime.strptime(mkt_time_str, "%Y-%m-%d %H:%M:%S")

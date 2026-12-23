@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .config import calc_fee, normalize_code
-from .db import Database, now_str
+from .db import Database, now_str, today_str
 from .market import is_executable_quote, is_stale_quote
 
 
@@ -43,11 +43,13 @@ class RiskGuard:
         strategy_action: str | None = None,
         ignore_gate: bool = False,
         source: str = "manual",
+        broker_mode: str = "paper",
     ) -> tuple[bool, str, bool]:
         """返回 (allowed, message, discipline_ok)。"""
         cfg = self.db.get_risk_config()
         side_u = side.upper()
         amount = qty * price
+        bmode = str(broker_mode or "paper").lower()
 
         # 保险丝 1：一键急停
         if bool(cfg.get("emergency_stop")):
@@ -59,9 +61,9 @@ class RiskGuard:
         if price <= 0:
             return False, "委托价格必须大于 0。", False
 
-        # 保险丝 2：防重复下单冷却（同标的同方向）
+        # 保险丝 2：防重复下单冷却（同标的同方向；仅在模拟盘读取模拟 orders 表，避免污染 QMT）
         cooldown = int(cfg.get("duplicate_cooldown_sec", 60))
-        if cooldown > 0 and source != "manual_override":
+        if bmode != "qmt" and cooldown > 0 and source != "manual_override":
             last_order = self.db.get_last_order_for_code(code, side_u)
             if last_order:
                 try:
@@ -82,14 +84,19 @@ class RiskGuard:
                 if bool(cfg.get("enforce_gate", True)) and not ignore_gate:
                     return False, "🔴 纪律拦截：该标的当前处于「禁止买入（不抄底/不追高）」红灯区，已为你拦下这笔单子。", False
 
-            # 保险丝 3：单日最大亏损熔断
-            acc = self.db.get_account()
-            realized_today = self.db.get_daily_realized_pnl(acc["sim_date"])
+            # 保险丝 3：单日最大亏损熔断（G20：QMT 模式与模拟盘损益严格隔离）
+            if bmode == "qmt":
+                realized_today = self.db.get_real_daily_realized_pnl(today_str())
+                mode_lbl = "实盘"
+            else:
+                acc = self.db.get_account()
+                realized_today = self.db.get_daily_realized_pnl(acc["sim_date"])
+                mode_lbl = "模拟"
             max_daily_loss_yuan = total_equity * float(cfg.get("max_daily_loss_pct", 0.02))
             if max_daily_loss_yuan > 0 and realized_today <= -max_daily_loss_yuan:
                 return (
                     False,
-                    f"当日亏损熔断：模拟今日已亏 ¥{abs(realized_today):.2f}（达到总资产 "
+                    f"当日亏损熔断：{mode_lbl}今日已亏 ¥{abs(realized_today):.2f}（达到总资产 "
                     f"{float(cfg.get('max_daily_loss_pct', 0.02)) * 100:.1f}% 熔断线），今日禁止再新开仓。",
                     False,
                 )
@@ -578,18 +585,24 @@ class QMTBridgeBroker(BrokerAdapter):
         qty_i = int(qty)
         price_f = float(price)
 
-        # 发送前强制经过本地 5 道硬风控保险丝
+        # 发送前强制经过本地 5 道硬风控保险丝（G18：自动汇总实盘持仓市值；G19/G20：与模拟盘严格隔离）
         eq = total_equity if total_equity > 0 else float(self.db.get_real_account().get("deposited_capital") or 1000.0)
+        eff_existing_val = float(existing_pos_value or 0.0)
+        if side_u == "BUY" and eff_existing_val <= 0:
+            for h in self.db.list_holdings(status="open"):
+                if str(h.get("account_type") or "real") == "real" and normalize_code(str(h.get("code") or "")) == code_n:
+                    eff_existing_val += int(h.get("qty") or 0) * max(price_f, float(h.get("avg_cost") or 0.0))
         allowed, msg, _ = self.guard.check_order(
             code=code_n,
             side=side_u,
             qty=qty_i,
             price=price_f,
             total_equity=eq,
-            existing_pos_value=existing_pos_value,
+            existing_pos_value=eff_existing_val,
             strategy_action=strategy_action,
             ignore_gate=ignore_gate,
             source=source,
+            broker_mode="qmt",
         )
         if not allowed:
             return {"ok": False, "error": msg}
@@ -615,11 +628,45 @@ class QMTBridgeBroker(BrokerAdapter):
             )
             with urllib.request.urlopen(req, timeout=8) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            if not data.get("ok"):
-                return {"ok": False, "status": "rejected", "error": data.get("error") or "QMT 桥接网关拒绝了委托"}
-            is_dry = bool(data.get("dry_run", True))
+            # G05：HTTP 200 响应必须包含严格的布尔型 ok 协议字段，空对象/畸形响应一律按 uncertain 冻结
+            if not isinstance(data, dict) or not isinstance(data.get("ok"), bool):
+                return {
+                    "ok": False,
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "error": "QMT 桥接响应缺少布尔型 ok 协议字段，回执未知，已冻结待核对",
+                    "detail": data,
+                }
+            if data["ok"] is False:
+                err_txt = str(data.get("error") or "").strip()
+                if err_txt:
+                    return {"ok": False, "status": "rejected", "uncertain": False, "error": err_txt, "detail": data}
+                return {
+                    "ok": False,
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "error": "QMT 桥接返回 ok=false 但未附拒绝原因，已按回执未知冻结待核对",
+                    "detail": data,
+                }
+            # G04：ok=true 时必须显式返回布尔型 dry_run，严禁缺失时默认当成演练
+            if not isinstance(data.get("dry_run"), bool):
+                return {
+                    "ok": False,
+                    "status": "uncertain",
+                    "uncertain": True,
+                    "error": "QMT 桥接响应缺少布尔型 dry_run 字段，无法确认是否真实报单，已冻结待核对",
+                    "detail": data,
+                }
+            is_dry = data["dry_run"]
             filled_q = int(data.get("filled_qty") or 0)
-            st = "dry_run" if is_dry else ("filled" if filled_q >= qty_i else "submitted")
+            if is_dry:
+                st = "dry_run"
+            elif filled_q >= qty_i:
+                st = "filled"
+            elif 0 < filled_q < qty_i:
+                st = "partial"
+            else:
+                st = "submitted"
             return {
                 "ok": True,
                 "mode": "qmt",
@@ -629,7 +676,15 @@ class QMTBridgeBroker(BrokerAdapter):
                 "message": data.get("message") or (
                     f"演练成功（未报单）：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
                     if is_dry
-                    else f"已报单待成交回报：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
+                    else (
+                        f"已部分成交 {filled_q}/{qty_i} 股：{name or code_n} @ ¥{price_f}"
+                        if st == "partial"
+                        else (
+                            f"已确认成交：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
+                            if st == "filled"
+                            else f"已报单待成交回报：{name or code_n} {side_u} {qty_i} 股 @ ¥{price_f}"
+                        )
+                    )
                 ),
                 "detail": data,
             }

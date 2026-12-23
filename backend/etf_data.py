@@ -136,9 +136,31 @@ def fetch_etf_shares_sh(
                     "source": "sse",
                 }
             ph = payload.get("pageHelp") if isinstance(payload.get("pageHelp"), dict) else {}
+            page_total = int(ph.get("total") or 0)
+            page_pages = int(ph.get("pageCount") or 0)
             if page == 1:
-                declared_total = int(ph.get("total") or len(rows))
-                page_count = max(1, int(ph.get("pageCount") or math.ceil(max(1, declared_total) / float(ps))))
+                declared_total = int(page_total or len(rows))
+                page_count = max(1, int(page_pages or math.ceil(max(1, declared_total) / float(ps))))
+            else:
+                # G12：后续页声明总数/总页数发生漂移时立即拒收，避免残缺批次被误判 complete
+                drift_total = bool(page_total > 0 and declared_total > 0 and page_total != declared_total)
+                drift_pages = bool(page_pages > 0 and page_count > 0 and page_pages != page_count)
+                if drift_total or drift_pages:
+                    return {
+                        "ok": False,
+                        "exchange": "SH",
+                        "requested_date": req_d,
+                        "trade_date": "",
+                        "unit": "万份",
+                        "data_kind": "confirmed_official",
+                        "complete": False,
+                        "items": [],
+                        "error": (
+                            f"上交所 ETF 份额分页中途总数发生变化（第 1 页 {declared_total}条/{page_count}页，"
+                            f"第 {page} 页 {page_total}条/{page_pages}页），已拒收且未缓存"
+                        ),
+                        "source": "sse",
+                    }
             for r in rows:
                 if not isinstance(r, dict):
                     continue
@@ -204,6 +226,21 @@ def fetch_etf_shares_sh(
                 "data_kind": "confirmed_official",
                 "items": [],
                 "error": "上交所未返回指定日期的 ETF 份额数据",
+                "source": "sse",
+            }
+        # G11：分页混杂多个 STAT_DATE 时一律拒收（不再返回 ok=True, complete=True）
+        if len(actual_dates) > 1:
+            return {
+                "ok": False,
+                "exchange": "SH",
+                "requested_date": req_d,
+                "trade_date": "",
+                "mixed_dates": True,
+                "unit": "万份",
+                "data_kind": "confirmed_official",
+                "complete": False,
+                "items": [],
+                "error": f"上交所 ETF 份额分页混杂多个统计日期（{', '.join(sorted(actual_dates))}），已拒收且未缓存",
                 "source": "sse",
             }
         actual_date = sorted(actual_dates)[-1] if actual_dates else ""
@@ -328,6 +365,20 @@ def fetch_etf_shares_sz(
                 declared_total = page_total or len(block["data"])
                 page_count = max(1, page_pages or 1)
             else:
+                # G14：后续页缺少日期/总数/页数元数据时无法确认快照一致性，立即拒收且不缓存
+                if (snap_date and not page_date) or page_total <= 0 or page_pages <= 0:
+                    return {
+                        "ok": False,
+                        "exchange": "SZ",
+                        "requested_date": req_d,
+                        "trade_date": "",
+                        "unit": "万份",
+                        "data_kind": "latest_snapshot",
+                        "complete": False,
+                        "items": [],
+                        "error": f"深交所第 {page} 页缺少分页日期或总数元数据，无法确认快照一致性，已放弃本批次且未覆盖缓存",
+                        "source": "szse",
+                    }
                 # F12：分页中途快照日期/总数/页数发生漂移时立即拒收，绝不混日标记 complete 或覆盖缓存
                 drift_date = bool(page_date and snap_date and page_date != snap_date)
                 drift_total = bool(page_total > 0 and declared_total > 0 and page_total != declared_total)
@@ -467,7 +518,13 @@ def _is_cash_placeholder(code: str, name: str) -> bool:
     return False
 
 
-def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
+def parse_pcf_xml(
+    xml_text: str,
+    etf_code: str,
+    *,
+    require_identity: bool = False,
+    require_date: bool = False,
+) -> dict[str, Any]:
     """解析上交所（InstrumentID）与深交所（UnderlyingSecurityID）标准 PCF XML 申赎清单。"""
     root = ET.fromstring(xml_text.strip())
     want_code = normalize_code(etf_code)
@@ -518,7 +575,8 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
                 cash_excluded += 1
                 continue
             if sec_id in seen_codes:
-                continue
+                # G15：非现金占位股票代码重复出现时拒收，避免用重复行凑满 RecordNumber
+                raise ValueError(f"PCF XML 存在重复股票成份代码：{sec_id}")
             seen_codes.add(sec_id)
             qty = _safe_float(fields.get("ComponentShare") or fields.get("Quantity")) or 0.0
             sub_flag = str(fields.get("SubstituteFlag") or fields.get("SubstitutionFlag") or "")
@@ -540,6 +598,11 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
     file_fund_id = normalize_code(meta.get("FundInstrumentID") or meta.get("SecurityID") or meta.get("FundID") or meta.get("FundID1") or "")
     if file_fund_id and file_fund_id != want_code:
         raise ValueError(f"PCF 文件基金代码（{file_fund_id}）与请求代码（{want_code}）不匹配")
+    if require_identity and not file_fund_id:
+        raise ValueError("PCF XML 缺少基金代码标识，无法核验标的身份")
+    parsed_trade_date = _norm_date(meta.get("TradingDay") or "")
+    if require_date and not parsed_trade_date:
+        raise ValueError("PCF XML 缺少有效交易日期，无法核验清单时效")
     # F13：校核交易所声明的记录总数（RecordNumber / TotalRecordNum），防截断文件被当成完整篮子
     declared_raw = meta.get("RecordNumber") or meta.get("TotalRecordNum") or ""
     if declared_raw:
@@ -556,7 +619,7 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
 
     return {
         "code": want_code,
-        "trade_date": _norm_date(meta.get("TradingDay") or ""),
+        "trade_date": parsed_trade_date,
         "creation_unit": meta.get("CreationRedemptionUnit") or "",
         "constituent_count": len(constituents),
         "cash_placeholder_excluded": cash_excluded,
@@ -566,13 +629,24 @@ def parse_pcf_xml(xml_text: str, etf_code: str) -> dict[str, Any]:
     }
 
 
-def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
-    """解析 JSON 形态 PCF 申赎清单（含 F19 基金代码身份校验）。"""
+def parse_pcf_json(
+    payload: dict[str, Any],
+    etf_code: str,
+    *,
+    require_identity: bool = False,
+    require_date: bool = False,
+) -> dict[str, Any]:
+    """解析 JSON 形态 PCF 申赎清单（含 F19/G16/G24 基金代码与日期校验）。"""
     want_code = normalize_code(etf_code)
     raw_fc = payload.get("code") or payload.get("FundInstrumentID") or payload.get("SecurityID") or payload.get("FundID") or ""
     file_code = normalize_code(str(raw_fc))
     if file_code and file_code != want_code:
         raise ValueError(f"PCF JSON 基金代码（{file_code}）与请求代码（{want_code}）不匹配")
+    if require_identity and not file_code:
+        raise ValueError("PCF JSON 缺少基金代码标识，无法核验标的身份")
+    parsed_trade_date = _norm_date(payload.get("trade_date") or "")
+    if require_date and not parsed_trade_date:
+        raise ValueError("PCF JSON 缺少有效交易日期，无法核验清单时效")
     rows = payload.get("constituents") or payload.get("components") or (
         ((payload.get("data") or {}).get("list")) if isinstance(payload.get("data"), dict) else None
     )
@@ -590,7 +664,7 @@ def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
             cash_excluded += 1
             continue
         if sec_id in seen_codes:
-            continue
+            raise ValueError(f"PCF JSON 存在重复股票成份代码：{sec_id}")
         seen_codes.add(sec_id)
         qty = _safe_float(r.get("quantity") if "quantity" in r else (r.get("ComponentShare") or r.get("Quantity"))) or 0.0
         sub_flag = str(r.get("substitute_flag") if "substitute_flag" in r else (r.get("SubstituteFlag") or r.get("SubstitutionFlag") or ""))
@@ -607,8 +681,8 @@ def parse_pcf_json(payload: dict[str, Any], etf_code: str) -> dict[str, Any]:
     if not constituents:
         raise ValueError("PCF JSON 中未解析到有效股票成份")
     return {
-        "code": normalize_code(etf_code),
-        "trade_date": _norm_date(payload.get("trade_date") or ""),
+        "code": want_code,
+        "trade_date": parsed_trade_date,
         "creation_unit": str(payload.get("creation_unit") or ""),
         "constituent_count": len(constituents),
         "cash_placeholder_excluded": cash_excluded,
@@ -654,14 +728,17 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
         try:
             text = _http_get_text(url, headers, timeout=10).strip()
             if text.startswith("<"):
-                parsed = parse_pcf_xml(text, c)
+                parsed = parse_pcf_xml(text, c, require_identity=True, require_date=True)
             elif text.startswith("{"):
-                parsed = parse_pcf_json(json.loads(text), c)
+                parsed = parse_pcf_json(json.loads(text), c, require_identity=True, require_date=True)
             else:
                 errors.append(f"{url}: 非 XML/JSON 内容")
                 continue
 
             got_date = str(parsed.get("trade_date") or "")
+            if not got_date:
+                errors.append(f"{url}: PCF 缺少有效交易日期")
+                continue
             # E13：请求了指定历史日期但收到其他日期文件，严格拒答且不写入请求日缓存
             if req_d and got_date != req_d:
                 return {
@@ -675,7 +752,7 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
                 }
 
             res = {"ok": True, "source": src_name, **parsed}
-            cache_date = got_date or d_str
+            cache_date = got_date
             db.set_kline_cache(f"etf_pcf:v2:{c}:{cache_date}", res)
             if not req_d:
                 db.set_kline_cache(f"etf_pcf:latest:v2:{c}:{d_str}", res)

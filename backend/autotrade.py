@@ -30,6 +30,9 @@ def _fmt_price(val: float, is_etf: bool) -> str:
     return f"{float(val):.3f}" if is_etf else f"{float(val):.2f}"
 
 
+_THS_CANDIDATES_CACHE_KEY = "ths_cards:screener_candidates:v2"
+
+
 def _is_uncertain_error(res: dict[str, Any]) -> bool:
     if str(res.get("status") or "").lower() == "rejected" and res.get("uncertain") is False:
         return False
@@ -274,6 +277,8 @@ class AutoTradeEngine:
         daily_state: dict[str, int],
         cur_session: int,
         run_stats: dict[str, Any] | None = None,
+        enforce_trading_hours: bool = False,
+        allow_after_hours_demo: bool = False,
     ) -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
         active_orders = self.ctx.db.iter_active_condition_orders(
@@ -334,6 +339,13 @@ class AutoTradeEngine:
                 self.ctx.db.update_condition_order(co["id"], {"result_msg": stale_msg})
                 self.ctx.db.add_autotrade_log(event="STALE", code=code, name=co.get("name") or code, mode=mode, detail=stale_msg)
                 actions.append({"code": code, "name": co.get("name") or code, "event": "STALE", "detail": stale_msg})
+                continue
+
+            # G07：取价完成后、认领与下单前再次复核交易时段，严禁跨收盘提交
+            if enforce_trading_hours and not is_cn_trading_time() and (mode == "qmt" or not allow_after_hours_demo):
+                close_msg = "取价期间已跨过交易时段收盘，放弃认领与提交条件单"
+                self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=co.get("name") or code, mode=mode, detail=close_msg)
+                actions.append({"code": code, "name": co.get("name") or code, "event": "SKIP", "detail": close_msg})
                 continue
 
             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -503,6 +515,11 @@ class AutoTradeEngine:
                     self.ctx.db.release_claimed_condition_order(co["id"], cash_msg)
                     self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=nm, mode=mode, detail=cash_msg)
                     actions.append({"code": code, "name": nm, "event": "BLOCKED", "detail": cash_msg})
+                elif b_stat == "unknown_reserved_cash":
+                    unk_cash_msg = str((blocker or {}).get("error") or "存在历史在途买入委托但预留金额未知，请先完成实盘对账")
+                    self.ctx.db.release_claimed_condition_order(co["id"], unk_cash_msg)
+                    self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=nm, mode=mode, detail=unk_cash_msg)
+                    actions.append({"code": code, "name": nm, "event": "BLOCKED", "detail": unk_cash_msg})
                 elif b_stat == "claim_lost":
                     lost_msg = "条件单认领状态已失效（被其他操作撤单/删除或接管），本轮放弃执行。"
                     self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=nm, mode=mode, detail=lost_msg)
@@ -769,6 +786,8 @@ class AutoTradeEngine:
         daily_state: dict[str, int],
         cur_session: int,
         run_stats: dict[str, Any] | None = None,
+        enforce_trading_hours: bool = False,
+        allow_after_hours_demo: bool = False,
     ) -> list[dict[str, Any]]:
         actions: list[dict[str, Any]] = []
         strategy = str(cfg.get("auto_strategy") or "etf_rotation")
@@ -874,8 +893,17 @@ class AutoTradeEngine:
                 self.ctx.db.add_autotrade_log(event="ERROR", mode=mode, detail=err_msg)
                 actions.append({"code": "", "name": strategy, "event": "ERROR", "detail": err_msg})
                 return actions
-            for it in scr.get("items") or []:
+            scr_items = list(scr.get("items") or [])
+            # G25：将选股结果作为参考卡候选缓存的正式生产者（供 get_status 零重算复用并按实时现金过滤）
+            self.ctx.db.set_kline_cache(
+                _THS_CANDIDATES_CACHE_KEY,
+                {"strategy": strategy, "items": scr_items},
+            )
+            for it in scr_items:
                 c_it = normalize_code(str(it.get("code") or ""))
+                # G26：无论是否满足 BUY，均计入本轮已扫描 planned_symbols
+                if run_stats is not None and c_it:
+                    run_stats.setdefault("planned_symbols", set()).add(c_it)
                 exec_ok, exec_reason = is_executable_quote(it)
                 if not exec_ok:
                     smsg = f"选股结果不可执行（{exec_reason or '行情过期/非当日'}），拒绝自动买入：{it.get('name', c_it)}"
@@ -949,6 +977,18 @@ class AutoTradeEngine:
         )
         for cand in candidates:
             if max_daily_buys > 0 and daily_state["today_buys"] >= max_daily_buys:
+                break
+            # G07：选股/取价完成后再次复核交易时段，严禁跨收盘新开仓
+            if enforce_trading_hours and not is_cn_trading_time() and (mode == "qmt" or not allow_after_hours_demo):
+                close_msg = "扫描期间已跨过交易时段收盘，中止本轮新开仓"
+                self.ctx.db.add_autotrade_log(event="SKIP", mode=mode, detail=close_msg)
+                actions.append({"code": normalize_code(cand["code"]), "name": cand["name"], "event": "SKIP", "detail": close_msg})
+                break
+            # M02：若存在历史在途 QMT 买单且预留金额未知，暂停新开仓等待对账
+            if mode == "qmt" and self.ctx.db.has_unknown_reserved_buy("qmt"):
+                unk_msg = "存在历史在途买入委托但预留金额未知，请先完成实盘账户对账后再新开仓"
+                self.ctx.db.add_autotrade_log(event="BLOCKED", code=normalize_code(cand["code"]), name=cand["name"], mode=mode, detail=unk_msg)
+                actions.append({"code": normalize_code(cand["code"]), "name": cand["name"], "event": "BLOCKED", "detail": unk_msg})
                 break
             code = normalize_code(cand["code"])
             if mode == "paper" and code in positions:
@@ -1037,6 +1077,11 @@ class AutoTradeEngine:
                     self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=cand["name"], mode=mode, detail=cash_msg)
                     actions.append({"code": code, "name": cand["name"], "event": "BLOCKED", "detail": cash_msg})
                     continue
+                if b_stat == "unknown_reserved_cash":
+                    unk_msg = str((blocker or {}).get("error") or "存在历史在途买入委托但预留金额未知，请先完成实盘对账")
+                    self.ctx.db.add_autotrade_log(event="BLOCKED", code=code, name=cand["name"], mode=mode, detail=unk_msg)
+                    actions.append({"code": code, "name": cand["name"], "event": "BLOCKED", "detail": unk_msg})
+                    break
                 skip_msg = f"同一策略信号已存在委托意图（{b_stat}），拒绝重复提交。"
                 self.ctx.db.add_autotrade_log(event="SKIP", code=code, name=cand["name"], mode=mode, detail=skip_msg)
                 actions.append({"code": code, "name": cand["name"], "event": "SKIP", "detail": skip_msg})
@@ -1091,6 +1136,7 @@ class AutoTradeEngine:
                         "remaining_qty": 0,
                         "status": "filled",
                         "external_order_id": ext_id,
+                        "est_amount": est_amt,
                         "result_msg": msg,
                     }
                 )
@@ -1343,6 +1389,8 @@ class AutoTradeEngine:
                     daily_state=daily_state,
                     cur_session=cur_session,
                     run_stats=run_stats,
+                    enforce_trading_hours=enforce_trading_hours,
+                    allow_after_hours_demo=allow_after_hours_demo,
                 )
             )
             if include_strategy:
@@ -1356,6 +1404,8 @@ class AutoTradeEngine:
                         daily_state=daily_state,
                         cur_session=cur_session,
                         run_stats=run_stats,
+                        enforce_trading_hours=enforce_trading_hours,
+                        allow_after_hours_demo=allow_after_hours_demo,
                     )
                 )
 
@@ -1598,106 +1648,118 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             }
         )
 
-    # 2. 为当前符合规则候选 Top 1 生成「股价条件买入参考卡」（异常显式展示，不静默吞错；轮询读缓存避免重跑选股：F23）
-    buy_cache_key = "ths_cards:screener_buy_card:v1"
-    if not refresh_screener:
-        cached_buy = ctx.db.get_kline_cache(buy_cache_key)
-        if cached_buy and isinstance(cached_buy[0], list) and (time.time() - cached_buy[1] < 1800):
-            cards.extend(cached_buy[0])
-        return cards
+    # 2. 为当前符合规则候选 Top 1 生成「股价条件买入参考卡」（G10/G25/F23：统一复用候选缓存并始终按实时现金过滤）
+    real_acc = ctx.db.get_real_account()
+    raw_cash = real_acc.get("cash")
+    budget = max(0.0, float(raw_cash)) if raw_cash is not None else max(0.0, float(cfg.get("usable_budget") or 0.0))
+    strategy = str(cfg.get("auto_strategy") or "etf_rotation")
+    if strategy not in ("etf_rotation", "ashare_steady"):
+        strategy = "etf_rotation"
+    asset_type = "etf" if strategy == "etf_rotation" else "stock"
 
-    buy_cards: list[dict[str, Any]] = []
-    try:
-        real_acc = ctx.db.get_real_account()
-        raw_cash = real_acc.get("cash")
-        budget = max(0.0, float(raw_cash)) if raw_cash is not None else max(0.0, float(cfg.get("usable_budget") or 0.0))
-        strategy = str(cfg.get("auto_strategy") or "etf_rotation")
-        if strategy not in ("etf_rotation", "ashare_steady"):
-            strategy = "etf_rotation"
-        asset_type = "etf" if strategy == "etf_rotation" else "stock"
-        scr = screen_recommendations(
-            ctx,
-            style=strategy,
-            asset_type=asset_type,
-            limit=3,
-            max_budget=budget,
-        )
-        if budget > 0:
-            for it in (scr.get("items") or []):
-                if it.get("action") != "BUY":
-                    continue
-                code = normalize_code(it["code"])
-                is_etf = bool(it.get("is_etf"))
-                prec = 3 if is_etf else 2
-                last_p = float(it.get("last_price") or 0.0)
-                if last_p <= 0:
-                    continue
-                buy_p = round(last_p * 0.995, prec)
-                sl = float(it.get("stop_loss") or round(buy_p * (1.0 - default_sl_pct), prec))
-                tp = round(buy_p * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
-                fee_one = calc_fee(buy_p * 100.0, "BUY", is_etf, risk_cfg=cfg)
-                lot_cost = buy_p * 100.0 + fee_one
-                if lot_cost > budget:
-                    continue
-                lots = max(1, int(min(budget * 0.4, budget) // lot_cost))
-                qty = lots * 100
-                rt_fee = round(
-                    calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg)
-                    + calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg),
-                    2,
-                )
-                rt_pct = round(rt_fee / (qty * buy_p) * 100.0, 3)
-                copy_buy = (
-                    f"【同花顺·股价条件买入参考参数】{preset['label']}\n"
-                    f"证券：{it['name']} ({code})\n"
-                    f"买入数量：{qty} 股/份（约 ¥{qty * buy_p:.2f}）\n"
-                    f"触发买入价：≤ ¥{_fmt_price(buy_p, is_etf)}（现价回踩 0.5% 低吸，不追高）\n"
-                    f"买后立刻设止损：¥{_fmt_price(sl, is_etf)} | 小目标：¥{_fmt_price(tp, is_etf)}\n"
-                    f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）\n"
-                    f"提醒：需在同花顺 App 手动设置并核对生效状态"
-                )
-                buy_cards.append(
-                    {
-                        "id": f"buy-pick-{code}",
-                        "kind": "BUY_LIMIT",
-                        "badge": "🟢 符合规则待核对",
-                        "broker_label": preset["label"],
-                        "code": code,
-                        "name": it["name"],
-                        "is_etf": is_etf,
-                        "qty": qty,
-                        "last_price": round(last_p, prec),
-                        "trigger_price": buy_p,
-                        "stop_loss": round(sl, prec),
-                        "take_profit": round(tp, prec),
-                        "roundtrip_fee": rt_fee,
-                        "roundtrip_fee_pct": rt_pct,
-                        "ths_path": "同花顺 → 交易 → 条件单 → 股价条件（买入）",
-                        "summary": f"参数已生成（未自动挂单）：回踩 ¥{_fmt_price(buy_p, is_etf)} 低吸 {qty} 股，请核对后在 App 设置。",
-                        "copy_text": copy_buy,
-                    }
-                )
-                break
-        ctx.db.set_kline_cache(buy_cache_key, buy_cards)
-        cards.extend(buy_cards)
-    except Exception as exc:
-        cards.append(
-            {
-                "id": "buy-pick-error",
-                "kind": "ERROR",
-                "badge": "⚠️ 选股服务异常",
-                "broker_label": preset["label"],
-                "code": "",
-                "name": "买入参考卡生成失败",
-                "is_etf": False,
-                "qty": 0,
-                "last_price": 0.0,
-                "roundtrip_fee": 0.0,
-                "roundtrip_fee_pct": 0.0,
-                "ths_path": "请检查数据源/网络或稍后重试",
-                "summary": f"拉取买入候选失败：{exc}（与「今日无信号」不同）",
-                "copy_text": f"选股服务异常：{exc}",
-            }
-        )
+    cand_items: list[dict[str, Any]] | None = None
+    if not refresh_screener:
+        cached_cands = ctx.db.get_kline_cache(_THS_CANDIDATES_CACHE_KEY)
+        if (
+            cached_cands
+            and isinstance(cached_cands[0], dict)
+            and (time.time() - cached_cands[1] < 1800)
+            and cached_cands[0].get("strategy") == strategy
+            and isinstance(cached_cands[0].get("items"), list)
+        ):
+            cand_items = list(cached_cands[0]["items"])
+        else:
+            return cards
+    else:
+        try:
+            scr = screen_recommendations(
+                ctx,
+                style=strategy,
+                asset_type=asset_type,
+                limit=3,
+                max_budget=budget,
+            )
+            cand_items = list(scr.get("items") or [])
+            ctx.db.set_kline_cache(
+                _THS_CANDIDATES_CACHE_KEY,
+                {"strategy": strategy, "items": cand_items},
+            )
+        except Exception as exc:
+            cards.append(
+                {
+                    "id": "buy-pick-error",
+                    "kind": "ERROR",
+                    "badge": "⚠️ 选股服务异常",
+                    "broker_label": preset["label"],
+                    "code": "",
+                    "name": "买入参考卡生成失败",
+                    "is_etf": False,
+                    "qty": 0,
+                    "last_price": 0.0,
+                    "roundtrip_fee": 0.0,
+                    "roundtrip_fee_pct": 0.0,
+                    "ths_path": "请检查数据源/网络或稍后重试",
+                    "summary": f"拉取买入候选失败：{exc}（与「今日无信号」不同）",
+                    "copy_text": f"选股服务异常：{exc}",
+                }
+            )
+            return cards
+
+    if budget > 0 and cand_items:
+        for it in cand_items:
+            if it.get("action") != "BUY":
+                continue
+            code = normalize_code(it["code"])
+            is_etf = bool(it.get("is_etf"))
+            prec = 3 if is_etf else 2
+            last_p = float(it.get("last_price") or 0.0)
+            if last_p <= 0:
+                continue
+            buy_p = round(last_p * 0.995, prec)
+            sl = float(it.get("stop_loss") or round(buy_p * (1.0 - default_sl_pct), prec))
+            tp = round(buy_p * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
+            fee_one = calc_fee(buy_p * 100.0, "BUY", is_etf, risk_cfg=cfg)
+            lot_cost = buy_p * 100.0 + fee_one
+            if lot_cost > budget:
+                continue
+            lots = max(1, int(min(budget * 0.4, budget) // lot_cost))
+            qty = lots * 100
+            rt_fee = round(
+                calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg)
+                + calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg),
+                2,
+            )
+            rt_pct = round(rt_fee / (qty * buy_p) * 100.0, 3)
+            copy_buy = (
+                f"【同花顺·股价条件买入参考参数】{preset['label']}\n"
+                f"证券：{it['name']} ({code})\n"
+                f"买入数量：{qty} 股/份（约 ¥{qty * buy_p:.2f}）\n"
+                f"触发买入价：≤ ¥{_fmt_price(buy_p, is_etf)}（现价回踩 0.5% 低吸，不追高）\n"
+                f"买后立刻设止损：¥{_fmt_price(sl, is_etf)} | 小目标：¥{_fmt_price(tp, is_etf)}\n"
+                f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）\n"
+                f"提醒：需在同花顺 App 手动设置并核对生效状态"
+            )
+            cards.append(
+                {
+                    "id": f"buy-pick-{code}",
+                    "kind": "BUY_LIMIT",
+                    "badge": "🟢 符合规则待核对",
+                    "broker_label": preset["label"],
+                    "code": code,
+                    "name": it["name"],
+                    "is_etf": is_etf,
+                    "qty": qty,
+                    "last_price": round(last_p, prec),
+                    "trigger_price": buy_p,
+                    "stop_loss": round(sl, prec),
+                    "take_profit": round(tp, prec),
+                    "roundtrip_fee": rt_fee,
+                    "roundtrip_fee_pct": rt_pct,
+                    "ths_path": "同花顺 → 交易 → 条件单 → 股价条件（买入）",
+                    "summary": f"参数已生成（未自动挂单）：回踩 ¥{_fmt_price(buy_p, is_etf)} 低吸 {qty} 股，请核对后在 App 设置。",
+                    "copy_text": copy_buy,
+                }
+            )
+            break
 
     return cards

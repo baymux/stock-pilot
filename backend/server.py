@@ -316,7 +316,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.6"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "1.9.9"})
                     return
 
                 if path == "/api/calendar/status":
