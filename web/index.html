@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>稳赚小助手 · Stock Pilot v1.0</title>
+  <title>稳赚小助手 · Stock Pilot v1.1</title>
   <link rel="stylesheet" href="/style.css" />
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -12,7 +12,7 @@
     <div class="brand">
       <div class="brand-logo">稳</div>
       <div>
-        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.0</span></div>
+        <div class="brand-title">稳赚小助手 <span class="brand-sub">v1.1</span></div>
         <div class="brand-desc">选好标 · 看全网 · 守纪律</div>
       </div>
     </div>
@@ -30,6 +30,7 @@
       <button id="btnConfigCenter" class="btn btn-secondary btn-sm" title="配置多模型、数据源、预算与推送">
         ⚙ 配置中心 <span id="configStatusBadge" class="cfg-dot-badge">选填</span>
       </button>
+      <button id="btnBeginnerGuide" class="btn btn-guide btn-sm" title="新手实景引导与全功能百科（关闭后随时重看）">🎓 新手引导</button>
       <button id="btnGlossary" class="btn btn-ghost btn-sm" title="小白术语小词典">? 词典</button>
       <button id="btnEmergency" class="btn btn-emergency btn-sm" title="一键急停">🛑 急停：关</button>
     </div>
@@ -1090,7 +1091,103 @@
     </div>
   </div>
 
+  <!-- 🎓 新手引导与全功能百科弹窗（关闭后随时点右上角重开） -->
+  <div id="guideModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-dialog guide-modal-dialog">
+      <div class="modal-head">
+        <div>
+          <h3 style="margin:0">🎓 新手实景引导 & 全功能百科</h3>
+          <div class="muted small">随时关闭、随时重开；每个按钮、卡片、列表展示什么、看什么、重点关注什么全都在这里！</div>
+        </div>
+        <button id="btnCloseGuide" class="btn btn-ghost btn-sm">关闭（右上角随时重看）✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="guide-ctx-bar">
+          <div class="subtab-bar" id="guideModalTabs" style="margin:0;border:none;padding:0">
+            <button type="button" class="subtab-btn active" data-gtab="tour">🎯 10 步实景导览</button>
+            <button type="button" class="subtab-btn" data-gtab="routine">🗓️ 每日 3 分钟路线图</button>
+            <button type="button" class="subtab-btn" data-gtab="handbook">📘 每个按钮与列表全解</button>
+          </div>
+          <button type="button" id="btnGuideContextJump" class="btn btn-secondary btn-sm">只看当前页按钮说明</button>
+        </div>
+
+        <!-- Tab 1：10 步实景互动导览 -->
+        <div id="gp-tour" class="guide-modal-panel active">
+          <div class="guide-hero-strip">
+            <div>
+              <strong>想手把手看界面？</strong>
+              <span class="muted small">实景聚光灯会带你逐个页签高亮真实模块，关闭时自动保存进度。</span>
+            </div>
+            <div class="toolbar">
+              <button type="button" id="btnGuideResumeTour" class="btn btn-primary btn-sm">🚀 开始 10 步实景导览</button>
+              <button type="button" id="btnGuideStartFresh" class="btn btn-secondary btn-sm">从第 1 步开始</button>
+              <button type="button" id="btnGuideGoHandbook" class="btn btn-ghost btn-sm">先查按钮百科</button>
+            </div>
+          </div>
+          <div id="guideTourStepList" class="guide-step-grid mt-10"></div>
+        </div>
+
+        <!-- Tab 2：新手每日 3 分钟路线图 -->
+        <div id="gp-routine" class="guide-modal-panel">
+          <div class="guide-routine-grid">
+            <div class="guide-routine-card phase-pre">
+              <div class="guide-phase-tag">🌅 盘前（9:15 前 · 1 分钟）</div>
+              <h4>先定大方向与资金上限</h4>
+              <ol>
+                <li>点开 <strong>「🌳 情报决策树」</strong>，看今天大盘温度和哪条行业枝干多渠道共振最强。</li>
+                <li>切回 <strong>「① 选什么买」</strong>，只看最顶部 <strong>「🧭 今日具体操作与资金分配方案」</strong>。</li>
+                <li>如果方案写着「✋ 暂不买新票」，今天就安安心心管住手！</li>
+              </ol>
+            </div>
+            <div class="guide-routine-card phase-mid">
+              <div class="guide-phase-tag">☀️ 盘中（9:30~14:55 · 不瞎盯盘）</div>
+              <h4>只在关键价位动手</h4>
+              <ol>
+                <li>想买某只票前，必进 <strong>「③ 看图与体检」</strong> 确认：绿灯未追高 + 研报/公告无硬雷。</li>
+                <li>点 <strong>「✨ 生成作战卡」</strong>，把买价、硬止损、小目标虚线画在图上。</li>
+                <li>已持仓不用反复刷盘：后台每 3 分钟 0 Token 静默盯盘帮你盯着止损与抬保本。</li>
+              </ol>
+            </div>
+            <div class="guide-routine-card phase-post">
+              <div class="guide-phase-tag">🌙 盘后（15:05 后 · 2 分钟）</div>
+              <h4>管持仓 + 打卡复盘</h4>
+              <ol>
+                <li>打开 <strong>「② 我买了怎么管」</strong>，看浮动总资产趋势和每张教练卡的建议（只赢加、绝不亏补）。</li>
+                <li>打开 <strong>「④ 复盘与新闻」</strong> 看温度计和 5 平台热搜（热搜前 5 切忌追高！）。</li>
+                <li>勾一下复盘打卡日记：「守住不追高、守住不抄底」，明天继续稳步前进。</li>
+              </ol>
+            </div>
+          </div>
+          <div class="guide-iron-rules mt-10">
+            <strong>🛡️ 新手 4 条保命铁律：</strong>
+            ① 不追高（离 20 日线太远/连涨过热不碰） ｜
+            ② 不抄底（下跌趋势不接飞刀） ｜
+            ③ 只赢加、绝不亏补（浮亏严禁补仓摊平） ｜
+            ④ 小资金优先 ETF（免印花税、最低佣金 0.5 元，避开 ¥500 买 A 股 2% 手续费磨损）
+          </div>
+        </div>
+
+        <!-- Tab 3：每个按钮与列表全解百科 -->
+        <div id="gp-handbook" class="guide-modal-panel">
+          <div class="guide-search-row">
+            <input id="guideSearchInput" type="text" placeholder="搜索任意按钮、列表或概念（例如：止损、决策树、龙虎榜、佣金、Top 3…）" />
+          </div>
+          <div id="guideCatChips" class="nl-chips mt-8"></div>
+          <div id="guideHandbookList" class="guide-hb-grid mt-10"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 🎯 实景聚光灯导览浮层 -->
+  <div id="guideTourOverlay" class="guide-tour-overlay hidden">
+    <div id="guideSpotlightRing" class="guide-spotlight-ring"></div>
+    <div id="guideTourPopover" class="guide-tour-popover" role="dialog" aria-modal="true"></div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/app.js"></script>
+  <script src="/guide.js"></script>
 </body>
 </html>
