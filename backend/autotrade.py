@@ -21,7 +21,7 @@ from .calendar_cn import get_trading_phase, is_calendar_known, is_cn_trading_tim
 from .config import BROKER_FEE_PRESETS, calc_fee, normalize_code, resolve_fee_rates
 from .datasources import send_webhook_notification
 from .db import today_str
-from .market import is_executable_quote, is_stale_quote
+from .market import evaluate_quote_freshness, is_executable_quote, is_stale_quote
 from .reconcile import reconcile_paper_account
 from .recommender import screen_recommendations
 
@@ -1759,6 +1759,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                 f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）\n"
                 f"提醒：需在同花顺 App 手动设置并核对生效状态"
             )
+            qf_it = it.get("quote_freshness") if isinstance(it.get("quote_freshness"), dict) else evaluate_quote_freshness(it)
             cards.append(
                 {
                     "id": f"buy-pick-{code}",
@@ -1775,6 +1776,18 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                     "take_profit": round(tp, prec),
                     "roundtrip_fee": rt_fee,
                     "roundtrip_fee_pct": rt_pct,
+                    "quote_freshness": qf_it,
+                    "decision_contract": {
+                        "allow_new_buy": True,
+                        "allowed_direction": "BUY",
+                        "allowed_qty": qty,
+                        "max_amount_yuan": round(qty * buy_p + calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
+                        "fee_yuan": round(calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
+                        "blocked_reason": "",
+                        "quote_time": str(qf_it.get("quote_time") or qf_it.get("price_date") or ""),
+                        "quote_state": str(qf_it.get("state") or "unknown"),
+                        "valid_until": f"{now_cn().strftime('%Y-%m-%d')} 15:00",
+                    },
                     "ths_path": "同花顺 → 交易 → 条件单 → 股价条件（买入）",
                     "summary": f"参数已生成（未自动挂单）：回踩 ¥{_fmt_price(buy_p, is_etf)} 低吸 {qty} 股，请核对后在 App 设置。",
                     "copy_text": copy_buy,

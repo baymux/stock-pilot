@@ -13,6 +13,21 @@
 
 ---
 
+## 🧭 v2.1.0（全面落地 6 大 TSP 借鉴模块 + 五步线性决策界面重构）
+
+> **继续暂停扩展自动交易/券商报单功能**：本版完全基于 Python 3.9+ 标准库与本地 SQLite（零第三方 `pip` 依赖），全量落地 Tick Stock Panel 全部 6 项核心设计思路，并彻底重构为清晰的 **5 步决策界面**。
+>
+> - **全新 5 步线性界面逻辑**：`① 买什么`（数据健康横幅 + 四维打分 + 自定义规则草稿 + 情报决策树 + 大V鉴谎）→ `② 买多少`（统一聚合资金分配方案 + 同花顺云条件单参考卡 + 持久化守卫作战计划）→ `③ 持仓提醒`（实盘总资产/估值未知保护 + 持仓教练 + 持久化事件流 + 模拟守护）→ `④ 看图体检`（统一行情新鲜度标签 + 证据抽屉）→ `⑤ 复盘研究`（分栏复盘漏斗 + AI/推荐台账 + 回测防未来验证 & 滚动样本外 + 数据能力矩阵）。
+> - **6 大借鉴模块全部落地**：
+>   1. **统一 `QuoteFreshness` 状态机**：区分 `live / delayed / closed / historical / stale / missing / unknown`，午休与收盘后不再误报故障，严格拦截 `H22` 日期错配。
+>   2. **SQLite 持久化事件与提醒历史（Schema v22 `alert_events`）**：分开记录 `POOL_ENTER / POOL_EXIT / BUY_SIGNAL / SELL_SIGNAL / DATA_ERROR / RE_TRIGGER`，仅 Webhook 成功返回才记为已送达。
+>   3. **自定义规则草稿白名单引擎（`backend/rules_engine.py`）+ AI JSON 决策合同**：支持中文自然语言解析、字段/运算符/阈值白名单校验与零 `eval()` 求值；AI `strategy_pick` 解析为 `unverified` 时不污染历史。
+>   4. **按用途数据能力矩阵（`GET /api/system/capabilities`）+ 顶部覆盖率横幅**：分别报告日线、实时价、全市场快照、公告、ETF 份额/PCF、日历、Tushare 与 Tavily 状态。
+>   5. **回测可信度证据、防未来数据自检与滚动样本外（Walk-Forward OOS）**：输出 SHA-256 输入指纹，支持截断 + 未来扰动自动核验及分段训练/样本外验证。
+>   6. **多策略四维打分拆解（趋势 / 量能 / 风险 / 资金）**：保留反对/风险理由与命中策略，同分/小样本维持中性 RPS 50。
+> - **遗留审查项闭环**：`build_daily_capital_plan` 在持仓缺价时返回 `holdings_mv=None, total_assets=None, valuation_incomplete=True` 并保留 `last_valid_snapshot`；`operation_plans` 持久化 `allow_new_buy / buy_blocked_reason / daily_action / daily_badge / quote_freshness_json`，重新加载依然严格拦截。
+> - **致谢**：部分设计思路参考开源项目 [Tick Stock Panel](https://github.com/shy3130/tick-stock-panel)（MIT License），均以纯 Python 标准库 + SQLite 独立重写实现。
+
 ## 🧭 v2.0.0（选股、持仓、盯盘与人工决策全面统一：H01–H42 全量闭环 + TSP 设计借鉴）
 
 > **继续暂停扩展自动交易/券商报单功能**：本版聚焦消除不同页面之间的方向/预算/数量冲突，并吸收 `Tick Stock Panel` 优秀设计思路（逐标的行情状态、恢复后重提醒、AI 规则/结论防误判、回测逐日盯市与覆盖率披露）。

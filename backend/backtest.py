@@ -12,6 +12,8 @@ from __future__ import annotations
 """
 
 from datetime import datetime
+import hashlib
+import json
 from typing import Any
 
 from .config import calc_fee
@@ -400,6 +402,30 @@ def run_portfolio_backtest(
     is_trades = [t for t in trades if t["exit_date"] <= split_date]
     oos_trades = [t for t in trades if t["exit_date"] > split_date]
 
+    fp_payload = {
+        "rule_version": "v2.1.0",
+        "style": style,
+        "initial_cash": round(float(initial_cash), 2),
+        "slippage_bps": float(slippage_bps),
+        "max_pos_pct": float(max_pos_pct),
+        "max_positions": int(max_positions),
+        "warmup_bars": int(warmup_bars),
+        "date_range": f"{dates[0]} ~ {dates[-1]}" if dates else "",
+        "fee_profile": str((risk_cfg or {}).get("broker_fee_profile") or "default"),
+        "sample_codes": sorted(ind_map.keys()),
+        "sources": {c: sample_metadata[c]["source"] for c in sorted(sample_metadata.keys())},
+        "adjusts": {c: sample_metadata[c]["adjust"] for c in sorted(sample_metadata.keys())},
+    }
+    fp_sha256 = hashlib.sha256(
+        json.dumps(fp_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    credibility_evidence = {
+        **fp_payload,
+        "fingerprint_sha256": fp_sha256,
+        "missing_volume_rejected": int(rejections.get("missing_volume", 0)),
+        "zero_volume_rejected": int(rejections.get("zero_volume", 0)),
+    }
+
     return {
         "style": style,
         "initial_cash": round(float(initial_cash), 2),
@@ -444,7 +470,8 @@ def run_portfolio_backtest(
         },
         "sample_metadata": sample_metadata,
         "adjust_warning": adjust_warning,
-        "execution_rules": "收盘确认信号（含买入日收盘确认止损）-> 下一可交易日开盘成交；严格 T+1；拒绝显式零成交量撮合",
+        "credibility_evidence": credibility_evidence,
+        "execution_rules": "收盘确认信号（含买入日收盘确认止损）-> 下一可交易日开盘成交；严格 T+1；拒绝显式零成交量与缺失成交量撮合",
         "in_sample": _segment_stats(is_curve, is_trades, start_equity=float(initial_cash)),
         "out_of_sample": _segment_stats(
             oos_curve,
@@ -655,6 +682,346 @@ def run_portfolio_backtest_for_ctx(
     bm.update(bench_info)
     res["benchmark_meta"] = bm
     return {"ok": True, "pool": pool, "sample_codes": sorted(bars_map.keys()), **res}
+
+
+def verify_backtest_no_lookahead(
+    bars_by_code: dict[str, dict[str, Any]],
+    *,
+    style: str = "short",
+    initial_cash: float = 10000.0,
+    risk_cfg: dict[str, Any] | None = None,
+    slippage_bps: float = 0.0,
+    warmup_bars: int = 60,
+    cut_ratios: tuple[float, ...] = (0.55, 0.75),
+    signal_fn: Any = None,
+) -> dict[str, Any]:
+    """回测防未来数据自检（借鉴 TSP backtest/evidence.py）：
+      1. 成交时序核验：每笔成交均满足 signal_date < entry_date < exit_date（或无同根成交）；
+      2. 截断一致性检查：在若干切割日删除后续数据，切割日前已发生的信号/入场记录必须完全一致；
+      3. 未来扰动一致性检查：切割日之后价格/成交量大幅扰动（×1.45 / ×0.55），切割日前已发生信号/入场必须完全不变。
+    """
+    sig_eval = signal_fn or _eval_daily_entry_signal
+    all_dates_set: set[str] = set()
+    for meta in bars_by_code.values():
+        for b in meta.get("bars") or []:
+            if b.get("time"):
+                all_dates_set.add(str(b["time"])[:10])
+    all_dates = sorted(all_dates_set)
+    if len(all_dates) <= warmup_bars + 10:
+        return {
+            "ok": False,
+            "passed_count": 0,
+            "total_checks": 0,
+            "checks": [],
+            "summary": f"样本交易日不足（{len(all_dates)} 天，需 > {warmup_bars + 10} 天），无法完成防未来数据校验。",
+        }
+
+    max_pos_pct = 0.40 if initial_cash <= 5000 else 0.25
+    base_res = run_portfolio_backtest(
+        bars_by_code,
+        initial_cash=initial_cash,
+        style=style,
+        risk_cfg=risk_cfg,
+        slippage_bps=slippage_bps,
+        max_pos_pct=max_pos_pct,
+        warmup_bars=warmup_bars,
+    )
+
+    def _collect_signals_upto(data_map: dict[str, dict[str, Any]], cut_d: str) -> list[tuple[str, str, bool, float]]:
+        out: list[tuple[str, str, bool, float]] = []
+        for c in sorted(data_map.keys()):
+            bs = data_map[c].get("bars") or []
+            if len(bs) <= warmup_bars:
+                continue
+            ind = compute_indicators(bs)
+            for i in range(warmup_bars, len(bs)):
+                d = str(bs[i].get("time") or "")[:10]
+                if d > cut_d:
+                    break
+                ent, sc = sig_eval(bs, ind, i, style)
+                out.append((c, d, bool(ent), round(float(sc), 4)))
+        return out
+
+    checks: list[dict[str, Any]] = []
+
+    # 1. 成交时序严格 T+1 / 次日开盘检查
+    timing_bad = 0
+    for tr in base_res.get("trades") or []:
+        ed = str(tr.get("entry_date") or "")
+        xd = str(tr.get("exit_date") or "")
+        sd = str(tr.get("signal_date") or "")
+        if (sd and ed and sd >= ed) or (ed and xd and ed >= xd):
+            timing_bad += 1
+    checks.append(
+        {
+            "name": "execution_timing_t1",
+            "label": "成交时序核验（信号日 < 买入日 < 卖出日）",
+            "ok": timing_bad == 0,
+            "detail": "全部成交符合次日开盘与严格 T+1 顺序" if timing_bad == 0 else f"发现 {timing_bad} 笔时序异常成交",
+        }
+    )
+
+    # 2. 截断 & 未来扰动检查
+    for ratio in cut_ratios:
+        cut_idx = min(len(all_dates) - 3, max(warmup_bars + 2, int(len(all_dates) * float(ratio))))
+        cut_d = all_dates[cut_idx]
+        base_sigs = _collect_signals_upto(bars_by_code, cut_d)
+
+        # 截断后
+        trunc_map: dict[str, dict[str, Any]] = {}
+        pert_map: dict[str, dict[str, Any]] = {}
+        for c, meta in bars_by_code.items():
+            bs = meta.get("bars") or []
+            trunc_bs = [dict(b) for b in bs if str(b.get("time") or "")[:10] <= cut_d]
+            if trunc_bs:
+                trunc_map[c] = {**meta, "bars": trunc_bs}
+            pert_bs: list[dict[str, Any]] = []
+            for idx_b, b in enumerate(bs):
+                nb = dict(b)
+                if str(b.get("time") or "")[:10] > cut_d:
+                    mult = 1.45 if (idx_b % 2 == 0) else 0.55
+                    for fld in ("open", "high", "low", "close"):
+                        if nb.get(fld) is not None:
+                            nb[fld] = round(float(nb[fld]) * mult, 4)
+                    if nb.get("volume") is not None:
+                        nb["volume"] = round(float(nb["volume"]) * 2.2, 2)
+                pert_bs.append(nb)
+            if pert_bs:
+                pert_map[c] = {**meta, "bars": pert_bs}
+
+        trunc_sigs = _collect_signals_upto(trunc_map, cut_d)
+        pert_sigs = _collect_signals_upto(pert_map, cut_d)
+
+        trunc_ok = (trunc_sigs == base_sigs)
+        pert_ok = (pert_sigs == base_sigs)
+        checks.append(
+            {
+                "name": f"truncation_{cut_d}",
+                "label": f"截断检查（截止 {cut_d} 删除后续 K 线）",
+                "ok": trunc_ok,
+                "detail": f"共核对 {len(base_sigs)} 个信号点，完全一致" if trunc_ok else "检测到截断后历史信号变化（疑似未来函数！）",
+            }
+        )
+        checks.append(
+            {
+                "name": f"perturbation_{cut_d}",
+                "label": f"未来扰动检查（{cut_d} 后价格剧烈扰动）",
+                "ok": pert_ok,
+                "detail": f"共核对 {len(base_sigs)} 个信号点，完全不受未来数据影响" if pert_ok else "检测到未来扰动反向影响了历史信号（未来函数！）",
+            }
+        )
+
+    passed = sum(1 for ch in checks if ch["ok"])
+    all_ok = passed == len(checks) and len(checks) > 0
+    return {
+        "ok": all_ok,
+        "fingerprint_sha256": (base_res.get("credibility_evidence") or {}).get("fingerprint_sha256", ""),
+        "passed_count": passed,
+        "total_checks": len(checks),
+        "checks": checks,
+        "summary": (
+            f"✅ 通过全部 {passed}/{len(checks)} 项防未来数据核验（指纹 {(base_res.get('credibility_evidence') or {}).get('fingerprint_sha256', '')}）"
+            if all_ok
+            else f"⚠️ 仅通过 {passed}/{len(checks)} 项核验，请排查未来数据泄露或时序异常！"
+        ),
+    }
+
+
+def run_walkforward_backtest(
+    bars_by_code: dict[str, dict[str, Any]],
+    *,
+    style: str = "short",
+    initial_cash: float = 10000.0,
+    risk_cfg: dict[str, Any] | None = None,
+    train_days: int = 60,
+    test_days: int = 30,
+    step_days: int = 30,
+    slippage_bps: float = 0.0,
+    warmup_bars: int = 60,
+) -> dict[str, Any]:
+    """滚动样本外（Walk-Forward OOS）验证（借鉴 TSP backtest/walkforward.py）。"""
+    all_dates_set: set[str] = set()
+    for meta in bars_by_code.values():
+        for b in meta.get("bars") or []:
+            if b.get("time"):
+                all_dates_set.add(str(b["time"])[:10])
+    all_dates = sorted(all_dates_set)
+    candidate_styles = [style] if style in ("short", "mid", "long") else ["short"]
+    # 对比多风格以观察过拟合风险
+    compare_styles = ["short", "mid", "long"]
+
+    folds: list[dict[str, Any]] = []
+    min_need = warmup_bars + max(15, train_days) + max(10, test_days)
+    if len(all_dates) < min_need:
+        return {
+            "ok": False,
+            "folds": [],
+            "skipped_count": 1,
+            "summary": f"可用交易日 {len(all_dates)} 天，不足滚动样本外所需最小长度（{min_need} 天）。",
+        }
+
+    max_pos_pct = 0.40 if initial_cash <= 5000 else 0.25
+    start_idx = warmup_bars
+    fold_no = 0
+    compound_eq = 1.0
+    max_dd_list: list[float] = []
+    pos_folds = 0
+    ok_folds = 0
+    skipped_folds = 0
+
+    while start_idx + train_days + test_days <= len(all_dates):
+        fold_no += 1
+        train_start = all_dates[start_idx]
+        train_end = all_dates[start_idx + train_days - 1]
+        test_start = all_dates[start_idx + train_days]
+        test_end = all_dates[start_idx + train_days + test_days - 1]
+        test_warmup_start = all_dates[max(0, start_idx + train_days - warmup_bars)]
+
+        # 构造严格截止 train_end 的训练样本（绝不含 test 期数据）
+        train_map: dict[str, dict[str, Any]] = {}
+        test_map: dict[str, dict[str, Any]] = {}
+        for c, meta in bars_by_code.items():
+            bs = meta.get("bars") or []
+            tr_bs = [b for b in bs if all_dates[max(0, start_idx - warmup_bars)] <= str(b.get("time") or "")[:10] <= train_end]
+            te_bs = [b for b in bs if test_warmup_start <= str(b.get("time") or "")[:10] <= test_end]
+            if len(tr_bs) > warmup_bars + 5:
+                train_map[c] = {**meta, "bars": tr_bs}
+            if len(te_bs) > warmup_bars + 5:
+                test_map[c] = {**meta, "bars": te_bs}
+
+        if not train_map or not test_map:
+            skipped_folds += 1
+            folds.append(
+                {
+                    "fold": fold_no,
+                    "train_range": f"{train_start} ~ {train_end}",
+                    "test_range": f"{test_start} ~ {test_end}",
+                    "selected_style": candidate_styles[0],
+                    "test_return_pct": None,
+                    "test_max_dd_pct": None,
+                    "test_trades": 0,
+                    "win_rate": None,
+                    "status": "skipped",
+                    "skip_reason": "有效样本不足（缺连续预热日线）",
+                }
+            )
+            start_idx += max(5, step_days)
+            continue
+
+        # 仅在 train_map 上选择最优风格（避免偷看 test 期）
+        best_style = candidate_styles[0]
+        best_score = -1e9
+        for st_c in compare_styles:
+            tr_res = run_portfolio_backtest(
+                train_map,
+                initial_cash=initial_cash,
+                style=st_c,
+                risk_cfg=risk_cfg,
+                slippage_bps=slippage_bps,
+                max_pos_pct=max_pos_pct,
+                warmup_bars=warmup_bars,
+            )
+            sc = float(tr_res.get("total_return_pct") or 0.0) - 0.5 * float(tr_res.get("max_drawdown_pct") or 0.0)
+            if sc > best_score:
+                best_score = sc
+                best_style = st_c
+
+        # 在 test_map 上运行严格样本外验证
+        te_res = run_portfolio_backtest(
+            test_map,
+            initial_cash=initial_cash,
+            style=best_style,
+            risk_cfg=risk_cfg,
+            slippage_bps=slippage_bps,
+            max_pos_pct=max_pos_pct,
+            warmup_bars=warmup_bars,
+        )
+        t_ret = float(te_res.get("total_return_pct") or 0.0)
+        t_dd = float(te_res.get("max_drawdown_pct") or 0.0)
+        t_cnt = int(te_res.get("trade_count") or 0)
+        compound_eq *= (1.0 + t_ret / 100.0)
+        max_dd_list.append(t_dd)
+        ok_folds += 1
+        if t_ret >= 0:
+            pos_folds += 1
+        folds.append(
+            {
+                "fold": fold_no,
+                "train_range": f"{train_start} ~ {train_end}",
+                "test_range": f"{test_start} ~ {test_end}",
+                "selected_style": best_style,
+                "test_return_pct": round(t_ret, 2),
+                "test_max_dd_pct": round(t_dd, 2),
+                "test_trades": t_cnt,
+                "win_rate": float(te_res.get("win_rate") or 0.0),
+                "status": "ok",
+                "skip_reason": "" if t_cnt > 0 else "样本外区间未触发买点（空仓防守）",
+            }
+        )
+        start_idx += max(5, step_days)
+
+    oos_compound_pct = round((compound_eq - 1.0) * 100.0, 2)
+    avg_dd = round(sum(max_dd_list) / len(max_dd_list), 2) if max_dd_list else 0.0
+    pos_ratio = round(pos_folds / ok_folds * 100.0, 1) if ok_folds > 0 else 0.0
+    return {
+        "ok": ok_folds > 0,
+        "folds": folds,
+        "ok_folds": ok_folds,
+        "skipped_count": skipped_folds,
+        "oos_compound_return_pct": oos_compound_pct,
+        "avg_fold_drawdown_pct": avg_dd,
+        "positive_fold_ratio_pct": pos_ratio,
+        "summary": (
+            f"滚动样本外完成 {ok_folds} 段（跳过 {skipped_folds} 段）："
+            f"拼接收益 {oos_compound_pct:+.2f}% ｜ 段均最大回撤 {avg_dd:.2f}% ｜ 非负段占比 {pos_ratio:.1f}%"
+        ),
+    }
+
+
+def verify_backtest_evidence_for_ctx(
+    ctx: Any,
+    *,
+    pool: str = "etf",
+    initial_cash: float = 10000.0,
+    style: str = "short",
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    bars_map, _, _ = _load_sample_bars(ctx, pool=pool, benchmark="000300")
+    if not bars_map:
+        return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
+    return verify_backtest_no_lookahead(
+        bars_map,
+        style=style,
+        initial_cash=initial_cash,
+        risk_cfg=ctx.db.get_risk_config(),
+        slippage_bps=slippage_bps,
+    )
+
+
+def run_walkforward_for_ctx(
+    ctx: Any,
+    *,
+    pool: str = "etf",
+    initial_cash: float = 10000.0,
+    style: str = "short",
+    train_days: int = 60,
+    test_days: int = 30,
+    step_days: int = 30,
+    slippage_bps: float = 0.0,
+) -> dict[str, Any]:
+    bars_map, _, _ = _load_sample_bars(ctx, pool=pool, benchmark="000300")
+    if not bars_map:
+        return {"ok": False, "error": "暂未获取到足够的历史 K 线样本"}
+    return run_walkforward_backtest(
+        bars_map,
+        style=style,
+        initial_cash=initial_cash,
+        risk_cfg=ctx.db.get_risk_config(),
+        train_days=train_days,
+        test_days=test_days,
+        step_days=step_days,
+        slippage_bps=slippage_bps,
+    )
 
 
 def run_small_capital_experiments_for_ctx(

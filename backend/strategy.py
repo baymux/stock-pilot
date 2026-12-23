@@ -1266,6 +1266,18 @@ def generate_operation_plan(
         f"浮盈到 ¥{_p(breakeven_trigger)} 以上立刻把止损抬到成本价，到 ¥{_p(take_profit_1)} 可落袋一半",
     ]
 
+    decision_contract = {
+        "allow_new_buy": allow_new_buy,
+        "allowed_direction": "BUY" if allow_new_buy else (dec["action"] if dec["action"] in ("SELL", "FORBID") else "WAIT"),
+        "allowed_qty": suggested_qty if allow_new_buy else 0,
+        "max_amount_yuan": round(budget, 2) if allow_new_buy else 0.0,
+        "fee_yuan": round(calc_fee(suggested_qty * close, "BUY", is_etf, risk_cfg=cfg), 2) if (allow_new_buy and suggested_qty > 0 and close > 0) else 0.0,
+        "blocked_reason": buy_blocked_reason,
+        "quote_time": str(ana.get("market_time") or ana.get("last_bar_date") or ""),
+        "quote_state": str((ana.get("quote_freshness") or {}).get("state") or ("stale" if explicit_stale else "unknown")),
+        "valid_until": f"{datetime.now().strftime('%Y-%m-%d')} 15:00",
+    }
+
     return {
         "plan_date": datetime.now().strftime("%Y-%m-%d"),
         "code": ana["code"],
@@ -1291,6 +1303,8 @@ def generate_operation_plan(
         "checklist": checklist,
         "daily_action": dec["action"],
         "daily_badge": dec["badge"],
+        "quote_freshness": ana.get("quote_freshness") or {},
+        "decision_contract": decision_contract,
     }
 
 
@@ -1318,7 +1332,11 @@ def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dic
     if plan.get("allow_new_buy") is False or (
         float(plan.get("budget_yuan") or 0.0) > 0 and int(plan.get("suggested_qty") or 0) <= 0
     ):
-        return {"code": "BUDGET_BLOCKED", "label": "⚠ 预算或条件不足·仅观察", "pill": "pill-wait"}
+        reason = str(plan.get("buy_blocked_reason") or "预算或条件不足")
+        return {"code": "BUDGET_BLOCKED", "label": f"⚠ 暂不可买·{reason[:14]}", "pill": "pill-wait"}
+    qf = plan.get("quote_freshness") if isinstance(plan.get("quote_freshness"), dict) else {}
+    if qf.get("state") in ("stale", "missing"):
+        return {"code": "QUOTE_STALE", "label": "⚠ 行情过期·暂缓执行", "pill": "pill-wait"}
     if bl > 0 and bh > 0 and bl <= p <= bh:
         return {"code": "IN_BUY_ZONE", "label": "🟢 进入买价区间", "pill": "pill-buy"}
     if bh > 0 and p > bh * 1.02:

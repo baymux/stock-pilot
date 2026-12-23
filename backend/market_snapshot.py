@@ -22,7 +22,7 @@ from typing import Any
 from .calendar_cn import now_cn
 from .config import calc_min_lot_cost, is_etf_code, normalize_code
 from .db import Database
-from .market import HEADERS, fetch_suspension_list
+from .market import HEADERS, fetch_suspension_list, record_data_capability
 
 _SCOPE_FS: dict[str, str] = {
     "ashare": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
@@ -213,10 +213,28 @@ def fetch_market_snapshot(
             "rows": list(rows_by_code.values()),
         }
         db.set_kline_cache(ck_complete, result)
+        record_data_capability(
+            "market_snapshot",
+            status="ready",
+            source="eastmoney_clist",
+            effective_date=now_cn().strftime("%Y-%m-%d"),
+            ok_count=len(rows_by_code),
+            fail_count=0,
+            detail=f"{sc} 完整快照 {len(rows_by_code)} 条（{pages_fetched}/{pages_expected} 页）",
+        )
         return result
 
     # 失败/不完整绝不覆盖上次完整快照！
     last_complete_meta = cached[0].get("meta") if (cached and isinstance(cached[0], dict)) else None
+    record_data_capability(
+        "market_snapshot",
+        status="degraded" if last_complete_meta else "unavailable",
+        source="eastmoney_clist",
+        effective_date=str((last_complete_meta or {}).get("ended_at") or "")[:10],
+        ok_count=0,
+        fail_count=1,
+        detail=error_msg or "快照批次不完整，已保留上次完整快照",
+    )
     return {
         "ok": False,
         "from_cache": False,

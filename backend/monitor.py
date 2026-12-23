@@ -10,7 +10,7 @@ from typing import Any
 
 from .calendar_cn import is_cn_trading_time
 from .datasources import send_webhook_notification
-from .market import is_executable_quote, is_stale_quote
+from .market import evaluate_quote_freshness, is_executable_quote, is_stale_quote
 from .strategy import evaluate_holding_coach
 
 
@@ -25,6 +25,7 @@ class HoldingMonitor:
         self._last_checkup: dict[str, Any] | None = None
         self._last_alert_push: dict[str, float] = {}  # key -> timestamp (30分钟去重)
         self._active_alert_keys: set[str] = set()  # H12：当前持续触发态 key，恢复后自动清除允许再触发
+        self._ever_recovered_keys: set[str] = set()  # v2.1：已触发并恢复过的 key，再触发记为 RE_TRIGGER
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -101,9 +102,10 @@ class HoldingMonitor:
             try:
                 ana = self.ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
                 # H09：盘中巡检采用严格 is_executable_quote，拦截昨日收盘价与滞后行情
+                qf = evaluate_quote_freshness(ana)
                 exec_ok, exec_reason = is_executable_quote(ana)
                 if not exec_ok:
-                    raise RuntimeError(exec_reason or "行情为旧缓存/过期或非当日数据")
+                    raise RuntimeError(exec_reason or qf.get("reason") or "行情为旧缓存/过期或非当日数据")
                 # H10：后台巡检独立记录有效峰值，保证不开持仓页也能给出一致止盈建议
                 lp_now = float((ana.get("decision") or {}).get("last_price") or 0.0)
                 if lp_now > float(h.get("peak_price") or 0.0):
@@ -133,11 +135,19 @@ class HoldingMonitor:
                 alerts.append(
                     {
                         "key": f"{h['source_kind']}:{h['code']}:DATA_ERR",
+                        "event_type": "DATA_ERROR",
                         "code": h["code"],
                         "name": h["name"],
                         "source_kind": h["source_kind"],
+                        "db_source_kind": "real" if h["source_kind"] == "实盘" else "paper",
+                        "rule_name": "quote_check",
+                        "severity": "warn",
                         "badge": "⚠️ 行情异常",
                         "headline": f"行情拉取失败或过期（{err_txt}），盈亏与风控未知，请手工核对。",
+                        "price": None,
+                        "ref_price": float(h.get("stop_loss") or 0.0),
+                        "peak_price": float(h.get("peak_price") or 0.0),
+                        "quote_time": "",
                         "net_pnl": None,
                         "net_pnl_pct": None,
                     }
@@ -159,27 +169,48 @@ class HoldingMonitor:
                 "coach_headline": coach["coach_headline"],
                 "fee_warning": coach.get("fee_warning", ""),
                 "suggest_raise_be": bool(coach.get("suggest_raise_be")),
+                "quote_freshness": qf,
             }
             items.append(row)
 
             # 判定是否需要告警
             reason_tag = ""
-            if coach["coach_action"] in ("STOP_LOSS", "TAKE_PROFIT", "TRIM_HALF", "ADD_POSITION"):
+            ev_type = "RISK_ALERT"
+            ev_sev = "warn"
+            if coach["coach_action"] in ("STOP_LOSS", "TAKE_PROFIT", "TRIM_HALF"):
                 reason_tag = coach["coach_badge"]
+                ev_type = "SELL_SIGNAL"
+                ev_sev = "high" if coach["coach_action"] == "STOP_LOSS" else "warn"
+            elif coach["coach_action"] == "ADD_POSITION":
+                reason_tag = coach["coach_badge"]
+                ev_type = "BUY_SIGNAL"
+                ev_sev = "info"
             elif coach.get("suggest_raise_be"):
                 reason_tag = "🛡 可抬保本止损"
+                ev_type = "RISK_ALERT"
+                ev_sev = "info"
             elif abs(last_pct) >= 3.0:
                 reason_tag = f"⚡ 盘中异动 {last_pct:+.2f}%"
+                ev_type = "RISK_ALERT"
+                ev_sev = "warn"
 
             if reason_tag:
                 alerts.append(
                     {
                         "key": f"{h['source_kind']}:{h['code']}:{coach['coach_action']}",
+                        "event_type": ev_type,
                         "code": h["code"],
                         "name": h["name"],
                         "source_kind": h["source_kind"],
+                        "db_source_kind": "real" if h["source_kind"] == "实盘" else "paper",
+                        "rule_name": str(coach["coach_action"]),
+                        "severity": ev_sev,
                         "badge": reason_tag,
                         "headline": coach["coach_headline"],
+                        "price": coach["last_price"],
+                        "ref_price": float(coach.get("stop_loss") or h.get("stop_loss") or 0.0),
+                        "peak_price": float(h.get("peak_price") or 0.0),
+                        "quote_time": str(qf.get("quote_time") or qf.get("price_date") or ""),
                         "net_pnl": coach["net_pnl"],
                         "net_pnl_pct": coach["net_pnl_pct"],
                     }
@@ -207,12 +238,43 @@ class HoldingMonitor:
         pushed = False
         push_msg = ""
         current_alert_keys = {a["key"] for a in alerts}
-        # H12：行情恢复正常、不再触发的旧 key 立即复位，确保下次再次触线作为新事件提醒
+        # H12 & v2.1：行情恢复正常、不再触发的旧 key 立即复位并记录可再触发周期
         with self._lock:
             recovered_keys = self._active_alert_keys - current_alert_keys
             for rk in recovered_keys:
                 self._active_alert_keys.discard(rk)
                 self._last_alert_push.pop(rk, None)
+                self._ever_recovered_keys.add(rk)
+            re_triggered_keys = {a["key"] for a in alerts if a["key"] in self._ever_recovered_keys and a["key"] not in self._active_alert_keys}
+            new_event_alerts = [a for a in alerts if a["key"] not in self._active_alert_keys]
+
+        # v2.1：先持久化事件到 SQLite alert_events，仅在 webhook 返回 ok=True 后标记 delivered=1
+        event_ids_by_key: dict[str, int] = {}
+        for a in new_event_alerts:
+            orig_type = str(a.get("event_type") or "RISK_ALERT")
+            is_re = a["key"] in re_triggered_keys
+            try:
+                ev_id = self.ctx.db.add_alert_event(
+                    event_type="RE_TRIGGER" if is_re else orig_type,
+                    source_kind=str(a.get("db_source_kind") or "system"),
+                    code=str(a.get("code") or ""),
+                    name=str(a.get("name") or ""),
+                    rule_name=str(a.get("rule_name") or ""),
+                    severity=str(a.get("severity") or "warn"),
+                    state="triggered",
+                    price=a.get("price"),
+                    ref_price=a.get("ref_price"),
+                    peak_price=a.get("peak_price"),
+                    quote_time=str(a.get("quote_time") or ""),
+                    title=f"{'🔁 恢复后再触发 · ' if is_re else ''}{a.get('badge') or orig_type}",
+                    detail=str(a.get("headline") or ""),
+                    delivered=False,
+                    meta={"original_event_type": orig_type, "re_triggered": is_re},
+                )
+                event_ids_by_key[a["key"]] = ev_id
+            except Exception:
+                pass
+
         if push_webhook:
             ds_cfg = self.ctx.db.get_datasource_config()
             if str(ds_cfg.get("notify_webhook_url") or "").strip():
@@ -245,6 +307,14 @@ class HoldingMonitor:
                             for k in keys_to_mark:
                                 self._last_alert_push[k] = done_ts
                                 self._active_alert_keys.add(k)
+                                self._ever_recovered_keys.discard(k)
+                        for k in keys_to_mark:
+                            ev_id = event_ids_by_key.get(k)
+                            if ev_id:
+                                try:
+                                    self.ctx.db.mark_alert_event_delivered(ev_id, True)
+                                except Exception:
+                                    pass
             else:
                 push_msg = "尚未配置群机器人 Webhook，仅在页面内展示简报。"
 

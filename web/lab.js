@@ -121,6 +121,7 @@
       <div class="small muted mt-8">${esc(r.label)} ｜ 区间：${esc(r.date_range)}（${r.trading_days} 交易日）｜ 基准口径：${esc(bmeta.return_basis || "close_to_close")}</div>
       <div class="small muted mt-4">规则：${esc(r.execution_rules || "")}</div>
       <div class="small muted mt-4">样本溯源：${metaRows || esc((r.sample_codes || []).join(", "))}</div>
+      ${r.credibility_evidence ? `<div class="fp-strip"><strong>🧾 回测输入指纹：</strong><code>${esc(r.credibility_evidence.fingerprint_sha256)}</code> ｜ 规则版本 <code>${esc(r.credibility_evidence.rule_version)}</code> ｜ 费率模板 <code>${esc(r.credibility_evidence.fee_profile)}</code> ｜ 缺失量拒撮 <strong>${r.credibility_evidence.missing_volume_rejected || 0}</strong> ｜ 零量拒撮 <strong>${r.credibility_evidence.zero_volume_rejected || 0}</strong></div>` : ""}
       ${adjWarn}
     `;
   }
@@ -375,11 +376,77 @@
     loadIntelEval();
   };
 
+  async function runVerifyBacktest() {
+    const btn = $("btnVerifyBacktest");
+    const wrap = $("labVerifyWrap");
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.innerHTML = '<div class="muted small">正在执行截断与未来扰动防未来函数自检…</div>';
+    try {
+      const r = await reqJson("/api/backtest/verify-evidence", {
+        method: "POST",
+        body: JSON.stringify({
+          pool: $("labPool") ? $("labPool").value : "etf",
+          style: $("labStyle") ? $("labStyle").value : "short",
+          initial_cash: Number($("labCash") ? $("labCash").value : 10000),
+          slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
+        }),
+      });
+      if (!wrap) return;
+      const items = (r.checks || [])
+        .map((c) => `<li>${c.ok ? "✅" : "❌"} <strong>${esc(c.label)}</strong> — ${esc(c.detail)}</li>`)
+        .join("");
+      wrap.innerHTML = `<div class="${r.ok ? "verify-ok" : "verify-bad"}"><strong>${esc(r.summary || r.error || "核验结束")}</strong><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${items}</ul></div>`;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function runWalkforward() {
+    const btn = $("btnRunWalkforward");
+    const wrap = $("labWfWrap");
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.innerHTML = '<div class="muted small">正在运行滚动样本外（Walk-Forward OOS）验证…</div>';
+    try {
+      const r = await reqJson("/api/backtest/walkforward", {
+        method: "POST",
+        body: JSON.stringify({
+          pool: $("labPool") ? $("labPool").value : "etf",
+          style: $("labStyle") ? $("labStyle").value : "short",
+          initial_cash: Number($("labCash") ? $("labCash").value : 10000),
+          slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
+        }),
+      });
+      if (!wrap) return;
+      if (!r || !r.ok) {
+        wrap.innerHTML = `<div class="verify-bad">${esc((r && (r.summary || r.error)) || "滚动样本外验证失败")}</div>`;
+        return;
+      }
+      const trs = (r.folds || []).map((f) => `<tr>
+        <td>#${f.fold}</td>
+        <td class="small col-nowrap">${esc(f.train_range)}</td>
+        <td class="small col-nowrap">${esc(f.test_range)}</td>
+        <td class="small">${esc(f.selected_style)}</td>
+        <td class="num small">${f.test_return_pct == null ? "--" : `${f.test_return_pct >= 0 ? "+" : ""}${f.test_return_pct}%`}</td>
+        <td class="num small">${f.test_max_dd_pct == null ? "--" : `-${f.test_max_dd_pct}%`}</td>
+        <td class="num small">${f.test_trades}</td>
+        <td class="small muted">${esc(f.skip_reason || (f.status === "ok" ? "有效" : f.status))}</td>
+      </tr>`).join("");
+      wrap.innerHTML = `
+        <div class="fp-strip"><strong>📐 ${esc(r.summary)}</strong></div>
+        <div class="table-card mt-8"><table class="data-table"><thead><tr><th>段</th><th>训练窗口</th><th>样本外窗口</th><th>选中风格</th><th class="num">OOS收益</th><th class="num">OOS回撤</th><th class="num">笔数</th><th>状态/备注</th></tr></thead><tbody>${trs}</tbody></table></div>
+      `;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function bindLabEvents() {
     if ($("btnRunReconcile")) $("btnRunReconcile").addEventListener("click", runReconcileNow);
     if ($("btnDbBackup")) $("btnDbBackup").addEventListener("click", backupDbNow);
     if ($("btnRunPortfolioBt")) $("btnRunPortfolioBt").addEventListener("click", runPortfolioBt);
     if ($("btnRunCapExp")) $("btnRunCapExp").addEventListener("click", runCapExperiments);
+    if ($("btnVerifyBacktest")) $("btnVerifyBacktest").addEventListener("click", runVerifyBacktest);
+    if ($("btnRunWalkforward")) $("btnRunWalkforward").addEventListener("click", runWalkforward);
     if ($("btnRefreshIntelEval")) $("btnRefreshIntelEval").addEventListener("click", loadIntelEval);
     if ($("btnRunSnapshot")) $("btnRunSnapshot").addEventListener("click", runMarketSnapshot);
     if ($("btnLoadEtfShares")) $("btnLoadEtfShares").addEventListener("click", loadEtfShares);

@@ -34,7 +34,7 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 _REGISTRY_LOCK = threading.Lock()
 _ACTIVE_DB_INSTANCES: dict[str, set[str]] = {}
@@ -521,6 +521,47 @@ class Database:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS alert_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    source_kind TEXT NOT NULL DEFAULT 'system',
+                    code TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL DEFAULT '',
+                    rule_name TEXT NOT NULL DEFAULT '',
+                    severity TEXT NOT NULL DEFAULT 'info',
+                    state TEXT NOT NULL DEFAULT 'triggered',
+                    price REAL,
+                    ref_price REAL,
+                    peak_price REAL,
+                    quote_time TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    meta_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_alert_events_created ON alert_events(id DESC)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS custom_rules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    raw_prompt TEXT NOT NULL DEFAULT '',
+                    conditions_json TEXT NOT NULL DEFAULT '[]',
+                    scope TEXT NOT NULL DEFAULT 'all',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
                 INSERT INTO kv_settings(key, value) VALUES ('schema_version', ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
@@ -576,6 +617,18 @@ class Database:
                 cur.execute("ALTER TABLE order_intents ADD COLUMN est_amount REAL NOT NULL DEFAULT 0")
             if "account_version" not in intent_cols:
                 cur.execute("ALTER TABLE order_intents ADD COLUMN account_version INTEGER NOT NULL DEFAULT 0")
+
+            plan_cols = {r["name"] for r in cur.execute("PRAGMA table_info(operation_plans)").fetchall()}
+            if "allow_new_buy" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN allow_new_buy INTEGER NOT NULL DEFAULT 1")
+            if "buy_blocked_reason" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN buy_blocked_reason TEXT NOT NULL DEFAULT ''")
+            if "daily_action" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN daily_action TEXT NOT NULL DEFAULT ''")
+            if "daily_badge" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN daily_badge TEXT NOT NULL DEFAULT ''")
+            if "quote_freshness_json" not in plan_cols:
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN quote_freshness_json TEXT NOT NULL DEFAULT '{}'")
 
             # M01：升级前缺少峰值实测时间证据的活动回落止盈单，一律暂停自动执行并标为待复核（保留原 peak_price 供查看）
             cur.execute(
@@ -1880,6 +1933,24 @@ class Database:
             d["checklist"] = json.loads(d.get("checklist_json") or "[]")
         except Exception:
             d["checklist"] = []
+        try:
+            d["quote_freshness"] = json.loads(d.get("quote_freshness_json") or "{}")
+        except Exception:
+            d["quote_freshness"] = {}
+        # 兼容旧库升级后的守卫一致性（H30-H32）
+        raw_allow = d.get("allow_new_buy")
+        sc_flat = str(d.get("scenario_flat") or "")
+        daily_act = str(d.get("daily_action") or "").upper()
+        if daily_act in ("FORBID", "SELL"):
+            d["allow_new_buy"] = False
+            if not d.get("buy_blocked_reason"):
+                d["buy_blocked_reason"] = "历史计划标记为禁止/卖出方向，仅观察不新买"
+        elif raw_allow is not None:
+            d["allow_new_buy"] = bool(raw_allow)
+        else:
+            d["allow_new_buy"] = not (int(d.get("suggested_qty") or 0) <= 0 and ("禁止" in sc_flat or "暂不可" in sc_flat or float(d.get("budget_yuan") or 0) > 0))
+        if not d["allow_new_buy"] and int(d.get("suggested_qty") or 0) > 0:
+            d["suggested_qty"] = 0
         return d
 
     def save_operation_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
@@ -1887,6 +1958,14 @@ class Database:
             code = str(plan["code"])
             plan_date = str(plan.get("plan_date") or today_str())
             checklist_json = json.dumps(plan.get("checklist") or [], ensure_ascii=False)
+            qf_json = json.dumps(plan.get("quote_freshness") or {}, ensure_ascii=False)
+            daily_action = str(plan.get("daily_action") or "").upper()
+            daily_badge = str(plan.get("daily_badge") or "")
+            allow_new_buy = bool(plan.get("allow_new_buy", True))
+            if daily_action in ("FORBID", "SELL"):
+                allow_new_buy = False
+            buy_blocked_reason = str(plan.get("buy_blocked_reason") or "")
+            suggested_qty = int(plan.get("suggested_qty") or 0) if allow_new_buy else 0
             ts = now_str()
             existing = self._conn.execute(
                 "SELECT id FROM operation_plans WHERE code = ? AND plan_date = ? AND status = 'active' ORDER BY id DESC LIMIT 1",
@@ -1906,13 +1985,18 @@ class Database:
                 round(float(plan.get("take_profit_2") or 0.0), 4),
                 round(float(plan.get("breakeven_trigger") or 0.0), 4),
                 round(float(plan.get("budget_yuan") or 0.0), 2),
-                int(plan.get("suggested_qty") or 0),
+                suggested_qty,
                 str(plan.get("scenario_low") or ""),
                 str(plan.get("scenario_flat") or ""),
                 str(plan.get("scenario_high") or ""),
                 checklist_json,
                 str(plan.get("status") or "active"),
                 str(plan.get("note") or ""),
+                int(allow_new_buy),
+                buy_blocked_reason,
+                daily_action,
+                daily_badge,
+                qf_json,
             )
             if existing:
                 plan_id = int(existing["id"])
@@ -1924,7 +2008,8 @@ class Database:
                         take_profit_1=?, take_profit_2=?, breakeven_trigger=?,
                         budget_yuan=?, suggested_qty=?,
                         scenario_low=?, scenario_flat=?, scenario_high=?,
-                        checklist_json=?, status=?, note=?
+                        checklist_json=?, status=?, note=?,
+                        allow_new_buy=?, buy_blocked_reason=?, daily_action=?, daily_badge=?, quote_freshness_json=?
                     WHERE id=?
                     """,
                     (*vals, plan_id),
@@ -1938,8 +2023,9 @@ class Database:
                         take_profit_1, take_profit_2, breakeven_trigger,
                         budget_yuan, suggested_qty,
                         scenario_low, scenario_flat, scenario_high,
-                        checklist_json, status, note
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        checklist_json, status, note,
+                        allow_new_buy, buy_blocked_reason, daily_action, daily_badge, quote_freshness_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     vals,
                 )
@@ -3141,3 +3227,197 @@ class Database:
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ---------- v2.1 持久化事件/提醒存储与候选池基线 ----------
+    def add_alert_event(
+        self,
+        *,
+        event_type: str,
+        source_kind: str = "system",
+        code: str = "",
+        name: str = "",
+        rule_name: str = "",
+        severity: str = "info",
+        state: str = "triggered",
+        price: float | None = None,
+        ref_price: float | None = None,
+        peak_price: float | None = None,
+        quote_time: str = "",
+        title: str = "",
+        detail: str = "",
+        delivered: bool = False,
+        meta: dict[str, Any] | None = None,
+    ) -> int:
+        ts = now_str()
+        meta_json = json.dumps(meta or {}, ensure_ascii=False)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO alert_events(
+                    created_at, event_type, source_kind, code, name, rule_name,
+                    severity, state, price, ref_price, peak_price, quote_time,
+                    title, detail, delivered, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    str(event_type or "RISK_ALERT").upper(),
+                    str(source_kind or "system"),
+                    str(code or ""),
+                    str(name or ""),
+                    str(rule_name or ""),
+                    str(severity or "info"),
+                    str(state or "triggered"),
+                    float(price) if price is not None else None,
+                    float(ref_price) if ref_price is not None else None,
+                    float(peak_price) if peak_price is not None else None,
+                    str(quote_time or ""),
+                    str(title or ""),
+                    str(detail or ""),
+                    1 if delivered else 0,
+                    meta_json,
+                ),
+            )
+            self._commit_if_outer()
+            return int(cur.lastrowid)
+
+    def mark_alert_event_delivered(self, event_id: int, delivered: bool = True) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE alert_events SET delivered = ?, state = CASE WHEN ? THEN 'delivered' ELSE state END WHERE id = ?",
+                (1 if delivered else 0, 1 if delivered else 0, int(event_id)),
+            )
+            self._commit_if_outer()
+
+    def list_alert_events(
+        self,
+        *,
+        event_type: str | None = None,
+        source_kind: str | None = None,
+        code: str | None = None,
+        limit: int = 80,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type and str(event_type).upper() != "ALL":
+            clauses.append("event_type = ?")
+            params.append(str(event_type).upper())
+        if source_kind and str(source_kind).lower() != "all":
+            clauses.append("source_kind = ?")
+            params.append(str(source_kind))
+        if code:
+            clauses.append("code = ?")
+            params.append(str(code).strip())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM alert_events {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(300, int(limit))))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["delivered"] = bool(d.get("delivered"))
+                try:
+                    d["meta"] = json.loads(d.get("meta_json") or "{}")
+                except Exception:
+                    d["meta"] = {}
+                out.append(d)
+            return out
+
+    def get_pool_baseline(self, pool_key: str) -> dict[str, str] | None:
+        key = f"pool_baseline:{pool_key}"
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv_settings WHERE key = ?", (key,)).fetchone()
+            if not row:
+                return None
+            try:
+                data = json.loads(row["value"])
+                if isinstance(data, dict):
+                    return {str(k): str(v) for k, v in data.items()}
+            except Exception:
+                pass
+            return None
+
+    def save_pool_baseline(self, pool_key: str, codes_map: dict[str, str]) -> None:
+        key = f"pool_baseline:{pool_key}"
+        val = json.dumps({str(k): str(v) for k, v in codes_map.items()}, ensure_ascii=False)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO kv_settings(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, val),
+            )
+            self._commit_if_outer()
+
+    # ---------- v2.1 自定义规则草稿持久化 ----------
+    def _row_to_custom_rule(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d.get("enabled"))
+        try:
+            d["conditions"] = json.loads(d.get("conditions_json") or "[]")
+        except Exception:
+            d["conditions"] = []
+        return d
+
+    def save_custom_rule(
+        self,
+        *,
+        name: str,
+        description: str = "",
+        raw_prompt: str = "",
+        conditions: list[dict[str, Any]],
+        scope: str = "all",
+        enabled: bool = True,
+        rule_id: int | None = None,
+    ) -> dict[str, Any]:
+        ts = now_str()
+        cond_json = json.dumps(conditions, ensure_ascii=False)
+        sc = scope if scope in ("all", "etf", "stock") else "all"
+        with self._lock:
+            if rule_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE custom_rules SET
+                        name=?, description=?, raw_prompt=?, conditions_json=?, scope=?, enabled=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (str(name).strip()[:80], str(description)[:240], str(raw_prompt)[:500], cond_json, sc, int(bool(enabled)), ts, int(rule_id)),
+                )
+                rid = int(rule_id)
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO custom_rules(name, description, raw_prompt, conditions_json, scope, enabled, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (str(name).strip()[:80], str(description)[:240], str(raw_prompt)[:500], cond_json, sc, int(bool(enabled)), ts, ts),
+                )
+                rid = int(cur.lastrowid)
+            self._commit_if_outer()
+            row = self._conn.execute("SELECT * FROM custom_rules WHERE id = ?", (rid,)).fetchone()
+            return self._row_to_custom_rule(row)
+
+    def list_custom_rules(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            if enabled_only:
+                rows = self._conn.execute("SELECT * FROM custom_rules WHERE enabled = 1 ORDER BY id DESC").fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM custom_rules ORDER BY id DESC").fetchall()
+            return [self._row_to_custom_rule(r) for r in rows]
+
+    def toggle_custom_rule(self, rule_id: int, enabled: bool) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE custom_rules SET enabled = ?, updated_at = ? WHERE id = ?",
+                (1 if enabled else 0, now_str(), int(rule_id)),
+            )
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
+    def delete_custom_rule(self, rule_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM custom_rules WHERE id = ?", (int(rule_id),))
+            self._commit_if_outer()
+            return cur.rowcount > 0

@@ -25,6 +25,7 @@ from typing import Any
 
 from .config import normalize_code
 from .db import Database
+from .market import record_data_capability
 
 _SSE_HEADERS = {
     "User-Agent": (
@@ -491,6 +492,17 @@ def fetch_etf_shares_overview(db: Database, trade_date: str | None = None, query
     d_sh = str(sh.get("trade_date") or "")
     d_sz = str(sz.get("trade_date") or "")
     dates_aligned = bool(sh.get("ok") and sz.get("ok") and d_sh and d_sz and d_sh == d_sz)
+    sh_ok = bool(sh.get("ok"))
+    sz_ok = bool(sz.get("ok"))
+    record_data_capability(
+        "etf_shares",
+        status="ready" if (sh_ok and sz_ok) else ("degraded" if (sh_ok or sz_ok) else "unavailable"),
+        source="sse+szse",
+        effective_date=f"SH:{d_sh or '—'}/SZ:{d_sz or '—'}",
+        ok_count=(1 if sh_ok else 0) + (1 if sz_ok else 0),
+        fail_count=(0 if sh_ok else 1) + (0 if sz_ok else 1),
+        detail=("沪深日期一致" if dates_aligned else f"沪深日期分开展示（SH {d_sh or '—'} / SZ {d_sz or '—'}）"),
+    )
     return {
         "ok": bool(sh.get("ok") or sz.get("ok")),
         "dates_aligned": dates_aligned,
@@ -756,10 +768,27 @@ def fetch_etf_pcf(db: Database, code: str, *, trade_date: str | None = None) -> 
             db.set_kline_cache(f"etf_pcf:v2:{c}:{cache_date}", res)
             if not req_d:
                 db.set_kline_cache(f"etf_pcf:latest:v2:{c}:{d_str}", res)
+            record_data_capability(
+                "etf_pcf",
+                status="ready",
+                source=src_name,
+                effective_date=got_date,
+                ok_count=len(parsed.get("constituents") or []),
+                fail_count=0,
+                detail=f"{c} PCF 成份 {len(parsed.get('constituents') or [])} 只",
+            )
             return res
         except Exception as exc:
             errors.append(f"{url}: {exc}")
 
+    record_data_capability(
+        "etf_pcf",
+        status="unavailable",
+        effective_date=req_d or d_str,
+        ok_count=0,
+        fail_count=1,
+        detail=f"{c} PCF 暂不可用",
+    )
     return {
         "ok": False,
         "code": c,

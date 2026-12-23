@@ -14,7 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from .autotrade import AutoTradeEngine
-from .backtest import run_portfolio_backtest_for_ctx, run_small_capital_experiments_for_ctx
+from .backtest import (
+    run_portfolio_backtest_for_ctx,
+    run_small_capital_experiments_for_ctx,
+    run_walkforward_for_ctx,
+    verify_backtest_evidence_for_ctx,
+)
+from .rules_engine import parse_nl_to_rule_draft, validate_rule_draft
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
 from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, now_cn
 from .chanlun import analyze_chanlun
@@ -58,7 +64,17 @@ from .llm import (
     get_masked_llm_config,
     test_llm_connection,
 )
-from .market import fetch_batch_quotes, fetch_intraday, fetch_klines, fetch_suspension_list, is_executable_quote, is_stale_quote, search_symbols
+from .market import (
+    evaluate_quote_freshness,
+    fetch_batch_quotes,
+    fetch_intraday,
+    fetch_klines,
+    fetch_suspension_list,
+    get_data_capability_matrix,
+    is_executable_quote,
+    is_stale_quote,
+    search_symbols,
+)
 from .monitor import HoldingMonitor
 from .news_review import (
     build_post_close_review,
@@ -128,7 +144,7 @@ class AppContext:
                 )
 
         last_bar_date = str(market_data.get("last_bar_date") or (bars[-1].get("time") if bars else ""))[:10]
-        return {
+        res_obj = {
             "code": norm,
             "name": market_data["name"],
             "is_etf": bool(market_data["is_etf"]),
@@ -153,6 +169,8 @@ class AppContext:
             "active_plan": self.db.get_active_plan_for_code(norm),
             "risk_config": risk_cfg,
         }
+        res_obj["quote_freshness"] = evaluate_quote_freshness(res_obj)
+        return res_obj
 
     def get_watchlist_summary(self, force_refresh: bool = False) -> list[dict[str, Any]]:
         items = self.db.list_watchlist()
@@ -316,7 +334,33 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": "2.0.0"})
+                    self._send_json({"ok": True, "app": "stock-pilot", "version": "2.1.0"})
+                    return
+
+                if path == "/api/system/capabilities":
+                    self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db)})
+                    return
+
+                if path == "/api/alerts/events":
+                    ev_type = qs.get("event_type", [None])[0]
+                    src_kind = qs.get("source_kind", [None])[0]
+                    code_f = qs.get("code", [None])[0]
+                    lim = int(qs.get("limit", ["80"])[0] or 80)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "items": ctx.db.list_alert_events(
+                                event_type=ev_type,
+                                source_kind=src_kind,
+                                code=code_f,
+                                limit=lim,
+                            ),
+                        }
+                    )
+                    return
+
+                if path == "/api/rules":
+                    self._send_json({"ok": True, "items": ctx.db.list_custom_rules()})
                     return
 
                 if path == "/api/calendar/status":
@@ -473,6 +517,24 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/review/daily":
                     refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
                     data = build_post_close_review(ctx, force_refresh=refresh)
+                    # v2.1：附带分开统计的复盘漏斗指标（信号 / 送达提醒 / 人工计划 / 实际记账 / 报价缺失率）
+                    try:
+                        ev_all = ctx.db.list_alert_events(limit=200)
+                        sig_n = sum(1 for e in ev_all if e.get("event_type") in ("BUY_SIGNAL", "SELL_SIGNAL", "RE_TRIGGER"))
+                        deliv_n = sum(1 for e in ev_all if e.get("delivered"))
+                        err_n = sum(1 for e in ev_all if e.get("event_type") == "DATA_ERROR")
+                        plans_n = len(ctx.db.list_operation_plans(limit=100))
+                        logs_n = len(ctx.db.list_holding_logs(limit=200))
+                        data["review_funnel"] = {
+                            "signal_count": sig_n,
+                            "alerts_delivered": deliv_n,
+                            "manual_plans_count": plans_n,
+                            "actual_logged_trades": logs_n,
+                            "data_error_events": err_n,
+                            "quote_missing_rate_pct": round((err_n / len(ev_all) * 100.0) if ev_all else 0.0, 1),
+                        }
+                    except Exception:
+                        pass
                     self._send_json({"ok": True, "data": data})
                     return
 
@@ -513,7 +575,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/plans":
                     status_f = qs.get("status", [None])[0]
                     plans = ctx.db.list_operation_plans(status=status_f or None, limit=50)
-                    # 附带实时触发状态
+                    # 附带实时触发状态与统一决策合同（重新加载的计划同样受守卫约束：H30-H32）
                     if plans:
                         secids = []
                         for p in plans:
@@ -527,9 +589,36 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         except Exception:
                             pass
                         for p in plans:
-                            cur_p = float((qmap.get(p["code"]) or {}).get("price") or p.get("current_price") or 0.0)
+                            q_live = qmap.get(p["code"]) or {}
+                            cur_p = float(q_live.get("price") or p.get("current_price") or 0.0)
                             p["live_price"] = round(cur_p, 3 if p["is_etf"] else 2)
+                            if q_live.get("price"):
+                                p["quote_freshness"] = evaluate_quote_freshness(
+                                    {
+                                        "price": cur_p,
+                                        "source": "eastmoney",
+                                        "price_date": today_str(),
+                                        "market_time": str(q_live.get("market_time") or ""),
+                                    }
+                                )
                             p["live_status"] = evaluate_plan_live_status(p, cur_p)
+                            allow_b = bool(p.get("allow_new_buy", True)) and str(p.get("daily_action") or "").upper() not in ("FORBID", "SELL")
+                            qty_b = int(p.get("suggested_qty") or 0) if allow_b else 0
+                            qf_p = p.get("quote_freshness") if isinstance(p.get("quote_freshness"), dict) else {}
+                            if qf_p.get("state") in ("stale", "missing"):
+                                allow_b = False
+                                qty_b = 0
+                            p["decision_contract"] = {
+                                "allow_new_buy": allow_b,
+                                "allowed_direction": "BUY" if allow_b else (str(p.get("daily_action") or "").upper() if str(p.get("daily_action") or "").upper() in ("SELL", "FORBID") else "WAIT"),
+                                "allowed_qty": qty_b,
+                                "max_amount_yuan": round(float(p.get("budget_yuan") or 0.0), 2) if allow_b else 0.0,
+                                "fee_yuan": 0.0,
+                                "blocked_reason": str(p.get("buy_blocked_reason") or (qf_p.get("reason") if not allow_b else "")),
+                                "quote_time": str(qf_p.get("quote_time") or qf_p.get("price_date") or p.get("plan_date") or ""),
+                                "quote_state": str(qf_p.get("state") or "unknown"),
+                                "valid_until": f"{p.get('plan_date') or today_str()} 15:00",
+                            }
                     self._send_json({"ok": True, "items": plans})
                     return
 
@@ -604,8 +693,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     real_holdings_mv = 0.0
                     real_quote_failed = 0
                     for h in real_rows:
+                        h_qf: dict[str, Any]
                         try:
                             ana = ctx.analyze_symbol(h["code"], period="1d", force_refresh=False)
+                            h_qf = ana.get("quote_freshness") if isinstance(ana.get("quote_freshness"), dict) else evaluate_quote_freshness(ana)
                             if is_stale_quote(ana):
                                 raise RuntimeError("行情为旧缓存/过期数据")
                             # H03：严格使用实盘真实可用现金（绝不用配置预算 max 覆盖 0 现金）
@@ -615,6 +706,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         except Exception:
                             if h.get("account_type", "real") == "real":
                                 real_quote_failed += 1
+                            h_qf = evaluate_quote_freshness(None)
                             coach = {
                                 "coach_action": "UNKNOWN",
                                 "coach_badge": "⚠️ 行情暂不可用（估值未知）",
@@ -633,7 +725,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             }
                         if h.get("account_type", "real") == "real" and coach.get("last_price") is not None:
                             real_holdings_mv += float(h.get("qty") or 0) * float(coach["last_price"])
-                        merged.append({**h, "source_kind": "user", "coach": coach})
+                        merged.append({**h, "source_kind": "user", "quote_freshness": h_qf, "coach": coach})
                     for p in paper_rows:
                         ph = {
                             "id": None,
@@ -653,8 +745,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         }
                         try:
                             ana = ctx.analyze_symbol(p["code"], period="1d", force_refresh=False)
+                            p_qf = ana.get("quote_freshness") if isinstance(ana.get("quote_freshness"), dict) else evaluate_quote_freshness(ana)
                             coach = evaluate_holding_coach(ph, ana, usable_budget=paper_cash, risk_cfg=risk_cfg, budget_known=True)
                         except Exception:
+                            p_qf = evaluate_quote_freshness(None)
                             coach = {
                                 "coach_action": "UNKNOWN",
                                 "coach_badge": "⚠️ 行情暂不可用（估值未知）",
@@ -671,7 +765,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                                 "suggest_raise_be": False,
                                 "suggested_add_qty": 0,
                             }
-                        merged.append({**ph, "coach": coach})
+                        merged.append({**ph, "quote_freshness": p_qf, "coach": coach})
 
                     # H02：仅当全部实盘持仓均有有效行情时才更新当日资产快照，绝不用成本价覆盖真实净值
                     if real_quote_failed == 0:
@@ -1453,6 +1547,68 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res)
                     return
 
+                if path == "/api/backtest/verify-evidence":
+                    pool = str(body.get("pool") or "etf")
+                    cap = max(500.0, float(body.get("initial_cash") or 10000.0))
+                    style = str(body.get("style") or "short")
+                    slip = max(0.0, float(body.get("slippage_bps") or 0.0))
+                    res = verify_backtest_evidence_for_ctx(ctx, pool=pool, initial_cash=cap, style=style, slippage_bps=slip)
+                    self._send_json(res)
+                    return
+
+                if path == "/api/backtest/walkforward":
+                    pool = str(body.get("pool") or "etf")
+                    cap = max(500.0, float(body.get("initial_cash") or 10000.0))
+                    style = str(body.get("style") or "short")
+                    train_days = max(20, int(body.get("train_days") or 60))
+                    test_days = max(10, int(body.get("test_days") or 30))
+                    step_days = max(10, int(body.get("step_days") or 30))
+                    slip = max(0.0, float(body.get("slippage_bps") or 0.0))
+                    res = run_walkforward_for_ctx(
+                        ctx,
+                        pool=pool,
+                        initial_cash=cap,
+                        style=style,
+                        train_days=train_days,
+                        test_days=test_days,
+                        step_days=step_days,
+                        slippage_bps=slip,
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/rules/draft":
+                    res = parse_nl_to_rule_draft(
+                        str(body.get("text") or ""),
+                        name=str(body.get("name") or ""),
+                        raw_draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
+                    )
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/rules":
+                    ok_v, norm, errs = validate_rule_draft(body)
+                    if not ok_v:
+                        self._send_json({"ok": False, "errors": errs, "error": "；".join(errs)}, status=400)
+                        return
+                    saved = ctx.db.save_custom_rule(
+                        name=norm["name"],
+                        description=norm["description"],
+                        raw_prompt=norm["raw_prompt"],
+                        conditions=norm["conditions"],
+                        scope=norm["scope"],
+                        enabled=bool(body.get("enabled", True)),
+                    )
+                    self._send_json({"ok": True, "rule": saved, "message": f"已保存并启用自定义规则「{saved['name']}」"})
+                    return
+
+                if path == "/api/rules/toggle":
+                    rid = int(body.get("id") or 0)
+                    en = bool(body.get("enabled", True))
+                    ok_t = ctx.db.toggle_custom_rule(rid, en)
+                    self._send_json({"ok": ok_t, "message": "已更新规则开关" if ok_t else "未找到规则"})
+                    return
+
                 if path == "/api/intel/record":
                     code = normalize_code(str(body.get("code") or ""))
                     if not code or len(code) != 6:
@@ -1664,6 +1820,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_hdel:
                 removed = ctx.db.delete_holding(int(m_hdel.group(1)))
                 self._send_json({"ok": removed, "message": "已删除该持仓记录"})
+                return
+            m_rule_del = re.fullmatch(r"/api/rules/(\d+)", path)
+            if m_rule_del:
+                removed = ctx.db.delete_custom_rule(int(m_rule_del.group(1)))
+                self._send_json({"ok": removed, "message": "已删除自定义规则" if removed else "未找到该规则"})
                 return
             m_plan = re.fullmatch(r"/api/plans/(\d+)", path)
             if m_plan:

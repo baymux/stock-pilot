@@ -60,13 +60,12 @@ DEFAULT_PROMPTS: dict[str, str] = {
     ),
     "strategy_pick": (
         "你是【模拟盘精选助手】。只能从我提供的【预算内真实候选清单】挑选，绝不编造代码或价格。\n"
-        "【最高格式纪律】：严禁长篇演算凑数！直接输出结论，总字数 ≤ 240 字！\n"
-        "严格格式：\n"
-        "今日定调：<一句话大盘环境 + 建议总仓位>\n"
-        "1. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由（若单笔<¥300提醒注意佣金）\n"
-        "2. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由\n"
-        "3. 名称(6位代码)｜建议X手｜止损¥xx｜目标¥xx｜一句话理由\n"
-        "（全员不合格时只写：今日定调：建议空仓观望，原因……）"
+        "【最高格式纪律】：严禁长篇演算凑数！必须先输出一段严格 JSON 决策合同，再附 ≤150 字中文说明：\n"
+        '{"decision":"PICK或ABSTAIN","selected":["6位代码"],"excluded":[{"code":"6位代码","reason":"原因"}],'
+        '"evidence_ids":["代码:依据"],"as_of":"YYYY-MM-DD HH:MM"}\n'
+        "说明要求：\n"
+        "• 入选与排除列表不得重叠；若全员不合格，decision 必须写 ABSTAIN 且 selected 必须为空 []。\n"
+        "• 中文说明列出 1 句大盘仓位定调 + 每个入选标的的止损/目标/佣金提示。"
     ),
     "holding_coach": (
         "你是【A股/ETF 持仓加减仓教练】。\n"
@@ -635,46 +634,100 @@ def ai_dual_model_debate(
     }
 
 
-def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """严格提取 AI 正文明确入选的标的（H13/H14）：
-      1. 优先支持 JSON 决策合同（decision/selected/excluded）；
-      2. 自然语言按子句识别排除/否定/空仓语境，被排除代码绝不入选；
-      3. 彻底取消空结果回填前三名（模型说空仓则严格返回 []）。
-    """
+def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    """解析并校验 AI 精选结构化决策合同（TSP 借鉴：分离入选/排除/弃权/无法确认）。"""
     cmap = {it["code"]: it for it in candidates}
     txt = str(content or "").strip()
     if not txt:
-        return []
+        return {
+            "parse_status": "unverified",
+            "decision_enum": "UNVERIFIED",
+            "selected_items": [],
+            "excluded_items": [],
+            "evidence_ids": [],
+            "as_of": "",
+            "overlap_detected": False,
+        }
 
     selected_codes: list[str] = []
+    excluded_items: list[dict[str, str]] = []
     excluded_codes: set[str] = set()
+    evidence_ids: list[str] = []
+    as_of = ""
+    overlap_detected = False
 
-    # 1. 尝试解析结构化 JSON 输出
+    # 1. 尝试解析严格 JSON 合同（支持 nested excluded 对象）
     parsed_json = None
-    m_json = re.search(r"\{[\s\S]*\"decision\"[\s\S]*\}", txt)
-    if m_json:
+    decoder = json.JSONDecoder()
+    for m_open in re.finditer(r"\{", txt):
         try:
-            obj = json.loads(m_json.group(0))
-            if isinstance(obj, dict):
+            obj, _ = decoder.raw_decode(txt[m_open.start():])
+            if isinstance(obj, dict) and "decision" in obj:
                 parsed_json = obj
+                break
         except Exception:
-            parsed_json = None
+            continue
+
     if parsed_json is not None:
-        dec_val = str(parsed_json.get("decision") or "").upper()
+        dec_val = str(parsed_json.get("decision") or "").upper().strip()
+        as_of = str(parsed_json.get("as_of") or "").strip()
+        ev_raw = parsed_json.get("evidence_ids")
+        if isinstance(ev_raw, list):
+            evidence_ids = [str(e) for e in ev_raw[:12] if e]
         for ex in parsed_json.get("excluded") or []:
             ex_c = normalize_code(str(ex.get("code") if isinstance(ex, dict) else ex))
-            if ex_c:
+            ex_r = str(ex.get("reason") if isinstance(ex, dict) else "未通过AI复核")
+            if ex_c and ex_c in cmap and ex_c not in excluded_codes:
                 excluded_codes.add(ex_c)
-        if dec_val not in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY"):
-            for sel in parsed_json.get("selected") or []:
-                sel_c = normalize_code(str(sel.get("code") if isinstance(sel, dict) else sel))
-                if sel_c in cmap and sel_c not in excluded_codes and sel_c not in selected_codes and not cmap[sel_c].get("hard_veto"):
-                    selected_codes.append(sel_c)
-                if len(selected_codes) >= 3:
-                    break
+                excluded_items.append({"code": ex_c, "name": cmap[ex_c]["name"], "reason": ex_r})
+        if dec_val in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY"):
+            return {
+                "parse_status": "abstain",
+                "decision_enum": "ABSTAIN",
+                "selected_items": [],
+                "excluded_items": excluded_items,
+                "evidence_ids": evidence_ids,
+                "as_of": as_of,
+                "overlap_detected": False,
+            }
+        if dec_val not in ("PICK", "BUY", "SELECT"):
+            return {
+                "parse_status": "unverified",
+                "decision_enum": "UNVERIFIED",
+                "selected_items": [],
+                "excluded_items": excluded_items,
+                "evidence_ids": evidence_ids,
+                "as_of": as_of,
+                "overlap_detected": False,
+            }
+        for sel in parsed_json.get("selected") or []:
+            sel_c = normalize_code(str(sel.get("code") if isinstance(sel, dict) else sel))
+            if not sel_c or sel_c not in cmap:
+                continue
+            if sel_c in excluded_codes:
+                overlap_detected = True
+                continue
+            if sel_c not in selected_codes and not cmap[sel_c].get("hard_veto"):
+                selected_codes.append(sel_c)
+            if len(selected_codes) >= 3:
+                break
+        if overlap_detected:
+            return {
+                "parse_status": "unverified",
+                "decision_enum": "UNVERIFIED",
+                "selected_items": [],
+                "excluded_items": excluded_items,
+                "evidence_ids": evidence_ids,
+                "as_of": as_of,
+                "overlap_detected": True,
+            }
+        parse_status = "structured_ok"
+        decision_enum = "PICK" if selected_codes else "ABSTAIN"
     else:
-        # 2. 按句号/分号/换行分句，区分明确排除与正面入选
+        # 2. 非 JSON 文本：按子句识别排除/否定/空仓语境
+        abstain_terms = ("空仓", "无合格", "今日无", "建议观望", "暂不买", "不建议买入", "放弃本次")
         exclude_terms = ("排除", "剔除", "放弃", "不选", "不建议", "规避", "否决", "淘汰", "禁止", "空仓", "无合格", "不考虑", "不推荐")
+        has_abstain_only = any(t in txt for t in abstain_terms)
         for clause in re.split(r"[。；;\n]+", txt):
             cl = clause.strip()
             if not cl:
@@ -684,7 +737,9 @@ def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) 
                 continue
             if any(t in cl for t in exclude_terms):
                 for c in codes_in_clause:
-                    excluded_codes.add(c)
+                    if c in cmap and c not in excluded_codes:
+                        excluded_codes.add(c)
+                        excluded_items.append({"code": c, "name": cmap[c]["name"], "reason": "正文子句明确排除"})
                 continue
             for c in codes_in_clause:
                 if c in cmap and c not in excluded_codes and c not in selected_codes and not cmap[c].get("hard_veto"):
@@ -692,11 +747,20 @@ def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) 
                 if len(selected_codes) >= 3:
                     break
         selected_codes = [c for c in selected_codes if c not in excluded_codes]
+        if selected_codes:
+            parse_status = "text_verified"
+            decision_enum = "PICK"
+        elif has_abstain_only:
+            parse_status = "abstain"
+            decision_enum = "ABSTAIN"
+        else:
+            parse_status = "unverified"
+            decision_enum = "UNVERIFIED"
 
-    out: list[dict[str, Any]] = []
+    selected_items: list[dict[str, Any]] = []
     for c in selected_codes:
         it = cmap[c]
-        out.append(
+        selected_items.append(
             {
                 "code": c,
                 "name": it["name"],
@@ -711,7 +775,20 @@ def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) 
                 "reason": (it.get("reasons") or [it.get("headline", "")])[0],
             }
         )
-    return out
+    return {
+        "parse_status": parse_status,
+        "decision_enum": decision_enum,
+        "selected_items": selected_items,
+        "excluded_items": excluded_items,
+        "evidence_ids": evidence_ids,
+        "as_of": as_of,
+        "overlap_detected": overlap_detected,
+    }
+
+
+def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """兼容旧调用签名，返回经严格合同校验的入选列表。"""
+    return list(parse_ai_pick_contract(content, candidates)["selected_items"])
 
 
 def ai_pick_recommendations(
@@ -760,23 +837,40 @@ def ai_pick_recommendations(
         content = "\n".join(lines)
         res["content"] = content
 
-    picked_items = _extract_picks_from_content(content, cand_items)
-    saved = ctx.db.add_ai_pick_history(
-        {
-            "style": scr["style"],
-            "style_label": scr["style_label"],
-            "asset_type": scr["asset_type"],
-            "budget_yuan": budget,
-            "model_alias": res.get("model_alias", ""),
-            "model_name": res.get("model", ""),
-            "market_regime": scr.get("market_regime", {}).get("label", ""),
-            "picks": picked_items,
-            "content": content,
-        }
-    )
-    res["history_id"] = saved["id"]
-    res["pick_date"] = saved["pick_date"]
+    contract = parse_ai_pick_contract(content, cand_items)
+    picked_items = contract["selected_items"]
+    parse_status = contract["parse_status"]
+
+    # v2.1：仅在结构化或文本明确校验通过（PICK/ABSTAIN）时写入历史；无法确认（unverified）保留原文但不污染 AI 入选历史
+    if parse_status in ("structured_ok", "text_verified", "abstain"):
+        saved = ctx.db.add_ai_pick_history(
+            {
+                "style": scr["style"],
+                "style_label": scr["style_label"],
+                "asset_type": scr["asset_type"],
+                "budget_yuan": budget,
+                "model_alias": res.get("model_alias", ""),
+                "model_name": res.get("model", ""),
+                "market_regime": scr.get("market_regime", {}).get("label", ""),
+                "picks": picked_items,
+                "content": content,
+            }
+        )
+        res["history_id"] = saved["id"]
+        res["pick_date"] = saved["pick_date"]
+        res["history_saved"] = True
+    else:
+        res["history_id"] = None
+        res["pick_date"] = ""
+        res["history_saved"] = False
+
     res["picked_items"] = picked_items
+    res["parse_status"] = parse_status
+    res["decision_enum"] = contract["decision_enum"]
+    res["excluded_items"] = contract["excluded_items"]
+    res["evidence_ids"] = contract["evidence_ids"]
+    res["as_of"] = contract["as_of"]
+    res["overlap_detected"] = contract["overlap_detected"]
     res["usable_budget"] = budget
     res["market_regime"] = scr.get("market_regime")
     res["filtered_out_count"] = scr.get("filtered_out_count", 0)

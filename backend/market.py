@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from .calendar_cn import now_cn
+from .calendar_cn import is_trading_day as is_cn_trading_day, now_cn
 from .config import (
     CACHE_TTL_BY_PERIOD,
     PERIOD_TO_KLT,
@@ -655,6 +656,552 @@ def is_executable_quote(
     return True, ""
 
 
+_CAP_LOCK = threading.RLock()
+_CAP_TELEMETRY: dict[str, dict[str, Any]] = {}
+
+_CAP_META: list[tuple[str, str, str]] = [
+    ("daily_kline", "日线 K 线", "东财/腾讯前复权（同花顺未复权备援）"),
+    ("realtime_quote", "盘中实时报价", "东财/腾讯批量快照"),
+    ("market_snapshot", "全市场分层快筛", "东财全量分页快照"),
+    ("announcements", "官方公告 / 龙虎榜 / 解禁", "巨潮资讯 / 东方财富"),
+    ("etf_shares", "ETF 每日份额规模", "上交所 / 深交所（分日期）"),
+    ("etf_pcf", "ETF 申赎清单（PCF）", "上交所 / 深交所官方清单"),
+    ("calendar", "A 股交易日历与停复牌", "内置法定日历 / 深交所月历 / 停复牌"),
+    ("tushare", "Tushare Pro 增强财务", "需在配置中心填写 Token"),
+    ("tavily", "Tavily 全网与 X/微博搜索", "需在配置中心填写 API Key"),
+]
+
+_CAP_STATUS_LABELS: dict[str, str] = {
+    "ready": "正常可用",
+    "degraded": "降级运行",
+    "unavailable": "暂不可用",
+    "unconfigured": "未配置",
+    "idle": "待首次探测",
+}
+
+
+def record_data_capability(
+    purpose: str,
+    *,
+    status: str,
+    source: str = "",
+    adjust: str = "",
+    effective_date: str = "",
+    ok_count: int = 0,
+    fail_count: int = 0,
+    detail: str = "",
+) -> None:
+    """记录某类数据用途的最近运行健康状态，供顶部横幅与数据能力矩阵展示。"""
+    key = str(purpose or "").strip()
+    if not key:
+        return
+    st = status if status in _CAP_STATUS_LABELS else "idle"
+    ts = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    with _CAP_LOCK:
+        prev = _CAP_TELEMETRY.get(key) or {}
+        _CAP_TELEMETRY[key] = {
+            "purpose": key,
+            "status": st,
+            "status_label": _CAP_STATUS_LABELS[st],
+            "source": source or str(prev.get("source") or ""),
+            "adjust": adjust or str(prev.get("adjust") or ""),
+            "effective_date": effective_date or str(prev.get("effective_date") or ""),
+            "ok_count": int(ok_count),
+            "fail_count": int(fail_count),
+            "total_ok": int(prev.get("total_ok") or 0) + (1 if st in ("ready", "degraded") and ok_count >= 0 and fail_count == 0 else (ok_count if ok_count > 0 else 0)),
+            "total_fail": int(prev.get("total_fail") or 0) + (1 if st == "unavailable" and fail_count == 0 else max(0, int(fail_count))),
+            "updated_at": ts,
+            "detail": str(detail or ""),
+        }
+
+
+def get_data_capability_matrix(db: Database | None = None) -> list[dict[str, Any]]:
+    """返回按用途划分的数据能力与健康矩阵。"""
+    ds_cfg: dict[str, Any] = {}
+    if db is not None:
+        try:
+            ds_cfg = db.get_datasource_config() or {}
+        except Exception:
+            ds_cfg = {}
+
+    with _CAP_LOCK:
+        snap = {k: dict(v) for k, v in _CAP_TELEMETRY.items()}
+
+    items: list[dict[str, Any]] = []
+    for purpose, title, default_desc in _CAP_META:
+        rec = snap.get(purpose) or {}
+        status = str(rec.get("status") or "idle")
+        detail = str(rec.get("detail") or default_desc)
+        source = str(rec.get("source") or "")
+        adjust = str(rec.get("adjust") or "")
+        if purpose == "tushare":
+            has_key = bool(str(ds_cfg.get("tushare_token") or "").strip())
+            if not has_key:
+                status = "unconfigured"
+                detail = "未填写 Tushare Token（免费源可正常运行）"
+            elif status == "idle":
+                status = "ready"
+                source = source or "tushare"
+                detail = "已配置 Token，按需作为财务估值与备用日线源"
+        elif purpose == "tavily":
+            has_key = bool(str(ds_cfg.get("tavily_api_key") or "").strip())
+            if not has_key:
+                status = "unconfigured"
+                detail = "未填写 Tavily Key（可仍使用免费快讯与东财源）"
+            elif status == "idle":
+                status = "ready"
+                source = source or "tavily"
+                detail = "已配置 API Key，支持自动检索 X 与微博观点"
+        elif purpose == "calendar" and status == "idle":
+            status = "ready"
+            source = source or "cn_calendar_builtin"
+            detail = "内置 2025–2027 年 A 股法定日历；停复牌按日在线核验"
+
+        items.append(
+            {
+                "purpose": purpose,
+                "title": title,
+                "status": status,
+                "status_label": _CAP_STATUS_LABELS.get(status, status),
+                "source": source,
+                "adjust": adjust or ("unknown" if purpose in ("daily_kline", "realtime_quote") else "—"),
+                "effective_date": str(rec.get("effective_date") or ""),
+                "ok_count": int(rec.get("ok_count") or 0),
+                "fail_count": int(rec.get("fail_count") or 0),
+                "updated_at": str(rec.get("updated_at") or ""),
+                "detail": detail,
+            }
+        )
+    return items
+
+
+def _infer_adjust_label(obj: dict[str, Any], source: str) -> str:
+    raw = str(obj.get("adjust") or "").strip().lower()
+    if raw in ("qfq", "hfq", "none"):
+        return raw
+    if "未复权" in source or "同花顺" in source or "ths" in source.lower():
+        return "none"
+    if "前复权" in source or "qfq" in source.lower() or "eastmoney" in source.lower() or "tencent" in source.lower() or "东财" in source or "腾讯" in source:
+        return "qfq"
+    return "unknown"
+
+
+def _extract_price_value(obj: dict[str, Any]) -> float | None:
+    dec = obj.get("decision") if isinstance(obj.get("decision"), dict) else {}
+    for cand in (obj.get("last_price"), obj.get("price"), dec.get("last_price")):
+        if cand not in (None, "", "-"):
+            try:
+                val = float(cand)
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+    bars = obj.get("bars")
+    if isinstance(bars, list) and bars:
+        last_b = bars[-1] or {}
+        if last_b.get("close") not in (None, "", "-"):
+            try:
+                val = float(last_b["close"])
+                if val > 0:
+                    return val
+            except Exception:
+                pass
+    return None
+
+
+def _extract_price_date_strict(obj: dict[str, Any]) -> str:
+    """严格提取价格所属交易日（与实时时间戳分开，防止 H22 日期错配）。"""
+    dec = obj.get("decision") if isinstance(obj.get("decision"), dict) else {}
+    for key_val in (obj.get("price_date"), obj.get("last_bar_date"), dec.get("last_date"), obj.get("market_date")):
+        s = str(key_val or "").strip()
+        if len(s) >= 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", s[:10]):
+            return s[:10]
+    bars = obj.get("bars")
+    if isinstance(bars, list) and bars:
+        last_t = str((bars[-1] or {}).get("time") or "").strip()
+        if len(last_t) >= 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", last_t[:10]):
+            return last_t[:10]
+    return ""
+
+
+def evaluate_quote_freshness(
+    quote_or_analysis: Any,
+    *,
+    now_dt: datetime | None = None,
+    poll_interval_sec: int = 300,
+    max_intraday_lag_min: int = 15,
+    max_historical_age_days: int = 12,
+) -> dict[str, Any]:
+    """统一逐标的行情新鲜度状态机（借鉴 Tick Stock Panel QuoteFreshness 设计）。
+
+    区分 7 种明确状态：
+      - live：盘中有效实时行情
+      - delayed：盘中略滞后（未超失效上限），提示旧价延迟
+      - closed：午休或收盘后当日行情（绝不误报为故障）
+      - historical：近期历史收盘日线（仅可用于研究，不可触发盘中买入/止损）
+      - stale：明确过期、未来时间/时钟异常、或日线日期与实时时间戳错配（H22）
+      - missing：缺少有效价格
+      - unknown：有当日价但缺时间戳，或无法判断时间口径
+    """
+    cur_raw = now_dt or now_cn()
+    cur_dt = cur_raw.replace(tzinfo=None) if cur_raw.tzinfo is not None else cur_raw
+    today_d = cur_dt.date()
+    fetched_at_default = cur_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _pack(
+        state: str,
+        label: str,
+        badge_class: str,
+        reason: str,
+        *,
+        price_date: str = "",
+        quote_time: str = "",
+        fetched_at: str = fetched_at_default,
+        source: str = "",
+        adjust: str = "unknown",
+        tradable_for_signal: bool = False,
+        research_usable: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "state": state,
+            "label": label,
+            "badge_class": badge_class,
+            "price_date": price_date,
+            "quote_time": quote_time,
+            "fetched_at": fetched_at,
+            "source": source,
+            "adjust": adjust,
+            "reason": reason,
+            "tradable_for_signal": tradable_for_signal,
+            "research_usable": research_usable,
+        }
+
+    if not isinstance(quote_or_analysis, dict):
+        return _pack("missing", "缺价", "qf-missing", "未获取到有效的行情对象")
+
+    source = str(quote_or_analysis.get("source") or "")
+    adjust = _infer_adjust_label(quote_or_analysis, source)
+    fetched_at = str(quote_or_analysis.get("fetched_at") or fetched_at_default)
+    price = _extract_price_value(quote_or_analysis)
+    price_date = _extract_price_date_strict(quote_or_analysis)
+    quote_time = _extract_market_time(quote_or_analysis)
+
+    # 若显式缺失价格（含 price=0/None）
+    if price is None:
+        return _pack(
+            "missing",
+            "缺价",
+            "qf-missing",
+            "缺少有效价格，已保留上次有效估值",
+            price_date=price_date,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    # 若明确标记为过期/旧缓存/不可用
+    if (
+        bool(quote_or_analysis.get("is_stale"))
+        or str(quote_or_analysis.get("quote_quality") or "").lower() in ("stale", "expired", "invalid", "unavailable")
+        or ("旧缓存" in source)
+        or ("stale" in source.lower())
+        or ("expired" in source.lower())
+    ):
+        return _pack(
+            "stale",
+            "行情过期",
+            "qf-stale",
+            "行情已标记过期或来自旧缓存，暂停触发买卖与参考卡",
+            price_date=price_date,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    # 非空但非法格式的 market_time
+    dec_obj = quote_or_analysis.get("decision") if isinstance(quote_or_analysis.get("decision"), dict) else {}
+    for raw_mt in (quote_or_analysis.get("market_time"), dec_obj.get("market_time")):
+        if raw_mt not in (None, "") and str(raw_mt).strip() != "" and not quote_time:
+            return _pack(
+                "stale",
+                "行情过期",
+                "qf-stale",
+                f"行情时间戳格式异常（{raw_mt}）",
+                price_date=price_date,
+                quote_time="",
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+            )
+
+    # H22：日线价格日期与实时时间戳日期错配
+    if price_date and quote_time and quote_time[:10] != price_date:
+        return _pack(
+            "stale",
+            "日期错配",
+            "qf-stale",
+            f"价格所属日期（{price_date}）与实时时间戳（{quote_time[:10]}）不一致，禁止当作实时价",
+            price_date=price_date,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    eff_date_str = price_date or (quote_time[:10] if quote_time else "")
+    if not eff_date_str:
+        return _pack(
+            "unknown",
+            "时间未知",
+            "qf-unknown",
+            "有价格但缺少日期和时间戳，仅用于研究参考",
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=False,
+            research_usable=True,
+        )
+
+    try:
+        eff_d = datetime.strptime(eff_date_str, "%Y-%m-%d").date()
+    except Exception:
+        return _pack(
+            "stale",
+            "行情过期",
+            "qf-stale",
+            f"行情日期格式非法（{eff_date_str}）",
+            price_date=price_date,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    if eff_d > today_d:
+        return _pack(
+            "stale",
+            "时钟异常",
+            "qf-stale",
+            f"行情日期（{eff_date_str}）超前于当前北京时间（{today_d.strftime('%Y-%m-%d')}）",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    if quote_time:
+        try:
+            qt_dt = datetime.strptime(quote_time, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return _pack(
+                "stale",
+                "行情过期",
+                "qf-stale",
+                f"无法解析时间戳（{quote_time}）",
+                price_date=price_date,
+                quote_time=quote_time,
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+            )
+        if qt_dt > cur_dt + timedelta(minutes=5):
+            return _pack(
+                "stale",
+                "时钟异常",
+                "qf-stale",
+                f"行情时间戳（{quote_time}）超前于当前时间",
+                price_date=price_date or eff_date_str,
+                quote_time=quote_time,
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+            )
+    else:
+        qt_dt = None
+
+    if eff_d < today_d:
+        age_days = (today_d - eff_d).days
+        if max_historical_age_days > 0 and age_days > max_historical_age_days:
+            return _pack(
+                "stale",
+                "行情过期",
+                "qf-stale",
+                f"行情停留在 {eff_date_str}（已滞后 {age_days} 天），超过有效期",
+                price_date=price_date or eff_date_str,
+                quote_time=quote_time,
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+            )
+        # 收盘后/休市日若仍为上一交易日日线，标注“历史收盘”，可用于研究但不可触发盘中买入
+        return _pack(
+            "historical",
+            "历史收盘",
+            "qf-hist",
+            f"价格所属 {eff_date_str}（早于今日），可用于指标研究，不可触发盘中实时指令",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=False,
+            research_usable=True,
+        )
+
+    # eff_d == today_d
+    hm = cur_dt.hour * 100 + cur_dt.minute
+    trading_today = is_cn_trading_day(today_d)
+
+    if qt_dt is None:
+        if (not trading_today) or hm >= 1500:
+            return _pack(
+                "closed",
+                "已收盘(当日)",
+                "qf-closed",
+                "当日收盘日线，休盘状态不视为故障",
+                price_date=price_date or eff_date_str,
+                quote_time="",
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+                tradable_for_signal=True,
+                research_usable=True,
+            )
+        return _pack(
+            "unknown",
+            "时间未知",
+            "qf-unknown",
+            "有当日价格但缺实时时间戳，仅用于研究参考",
+            price_date=price_date or eff_date_str,
+            quote_time="",
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=False,
+            research_usable=True,
+        )
+
+    # 非交易日、盘前
+    if (not trading_today) or hm < 930:
+        return _pack(
+            "closed",
+            "非交易时段",
+            "qf-closed",
+            f"当前非连续竞价时段，保留当日数据（{quote_time}）",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=True,
+            research_usable=True,
+        )
+
+    # 午间休盘（11:30–13:00）：以 11:30 为基准，不把午休误判为延迟
+    if 1130 <= hm < 1300:
+        morning_end = cur_dt.replace(hour=11, minute=30, second=0, microsecond=0)
+        if qt_dt >= morning_end - timedelta(minutes=max(5, max_intraday_lag_min)):
+            return _pack(
+                "closed",
+                "午间休盘",
+                "qf-closed",
+                f"午间休市（数据停在 {quote_time[11:16]}），非数据源故障",
+                price_date=price_date or eff_date_str,
+                quote_time=quote_time,
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+                tradable_for_signal=True,
+                research_usable=True,
+            )
+        return _pack(
+            "stale",
+            "行情过期",
+            "qf-stale",
+            f"午间休盘但早盘报价停留在 {quote_time[11:16]}，已显著滞后",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    # 收盘后（>= 15:00）：以 15:00 为基准，不把收盘误判为故障
+    if hm >= 1500:
+        close_end = cur_dt.replace(hour=15, minute=0, second=0, microsecond=0)
+        if qt_dt >= close_end - timedelta(minutes=max(5, max_intraday_lag_min)):
+            return _pack(
+                "closed",
+                "已收盘(当日)",
+                "qf-closed",
+                f"当日已收盘（报价 {quote_time[11:16]}），支持收盘研究与计划复核",
+                price_date=price_date or eff_date_str,
+                quote_time=quote_time,
+                fetched_at=fetched_at,
+                source=source,
+                adjust=adjust,
+                tradable_for_signal=True,
+                research_usable=True,
+            )
+        return _pack(
+            "stale",
+            "行情过期",
+            "qf-stale",
+            f"已收盘但报价停留在 {quote_time[11:16]}，早于收盘时点",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+        )
+
+    # 连续竞价时段（09:30–11:30 或 13:00–15:00）
+    lag_sec = max(0.0, (cur_dt - qt_dt).total_seconds())
+    live_thresh = max(60, min(int(poll_interval_sec), max_intraday_lag_min * 60))
+    if lag_sec <= live_thresh:
+        return _pack(
+            "live",
+            "实时有效",
+            "qf-live",
+            f"报价更新于 {int(lag_sec)} 秒前（{quote_time[11:19]}）",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=True,
+            research_usable=True,
+        )
+    if lag_sec <= max_intraday_lag_min * 60:
+        return _pack(
+            "delayed",
+            "盘中延迟",
+            "qf-delayed",
+            f"报价滞后 {int(lag_sec)} 秒（{quote_time[11:19]}），暂缓有时效要求的提醒",
+            price_date=price_date or eff_date_str,
+            quote_time=quote_time,
+            fetched_at=fetched_at,
+            source=source,
+            adjust=adjust,
+            tradable_for_signal=False,
+            research_usable=True,
+        )
+    return _pack(
+        "stale",
+        "行情过期",
+        "qf-stale",
+        f"盘中报价已滞后 {int(lag_sec // 60)} 分钟（{quote_time}），拒绝触发委托或提醒",
+        price_date=price_date or eff_date_str,
+        quote_time=quote_time,
+        fetched_at=fetched_at,
+        source=source,
+        adjust=adjust,
+    )
+
+
 def fetch_klines(
     db: Database,
     code: str,
@@ -696,6 +1243,8 @@ def fetch_klines(
         data = _finalize_fresh(_fetch_eastmoney_klines(norm_code, period, limit))
         if not data["is_stale"]:
             db.set_kline_cache(cache_key, data)
+            if period == "1d":
+                record_data_capability("daily_kline", status="ready", source=str(data.get("source") or "eastmoney"), adjust="qfq", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="主源东财前复权日线正常")
             return data
         _record_stale(data)
         errors.append(f"eastmoney: stale({data.get('last_bar_date', '')})")
@@ -711,6 +1260,7 @@ def fetch_klines(
             data = _finalize_fresh(data)
             if not data["is_stale"]:
                 db.set_kline_cache(cache_key, data)
+                record_data_capability("daily_kline", status="ready", source=str(data.get("source") or "tencent"), adjust="qfq", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="腾讯前复权日线正常（东财切换）")
                 return data
             _record_stale(data)
             errors.append(f"tencent: stale({data.get('last_bar_date', '')})")
@@ -725,6 +1275,7 @@ def fetch_klines(
             data = _finalize_fresh(data)
             if not data["is_stale"]:
                 db.set_kline_cache(cache_key, data)
+                record_data_capability("daily_kline", status="degraded", source=str(data.get("source") or "ths"), adjust="none", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="降级至同花顺未复权日线，注意口径差异")
                 return data
             _record_stale(data)
             errors.append(f"ths: stale({data.get('last_bar_date', '')})")
@@ -742,6 +1293,8 @@ def fetch_klines(
                 ts_data = _finalize_fresh(ts_data)
                 if not ts_data["is_stale"]:
                     db.set_kline_cache(cache_key, ts_data)
+                    record_data_capability("daily_kline", status="degraded", source=str(ts_data.get("source") or "tushare"), adjust="qfq", effective_date=str(ts_data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="回退至 Tushare 备用日线")
+                    record_data_capability("tushare", status="ready", source="tushare", effective_date=str(ts_data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="Tushare 日线拉取成功")
                     return ts_data
                 _record_stale(ts_data)
                 errors.append(f"tushare: stale({ts_data.get('last_bar_date', '')})")
@@ -749,6 +1302,8 @@ def fetch_klines(
             errors.append(f"tushare: {exc}")
 
     if stale_candidate is not None:
+        if period == "1d":
+            record_data_capability("daily_kline", status="degraded", source=str(stale_candidate.get("source") or ""), adjust=_infer_adjust_label(stale_candidate, str(stale_candidate.get("source") or "")), effective_date=str(stale_candidate.get("last_bar_date") or ""), ok_count=0, fail_count=1, detail="仅返回过期日线，暂停信号触发")
         return stale_candidate
 
     if cached:
@@ -758,8 +1313,12 @@ def fetch_klines(
         stale_payload["source"] = base_src if "旧缓存" in base_src else f"{base_src}(旧缓存)"
         stale_payload["is_stale"] = True
         stale_payload["quote_quality"] = "stale"
+        if period == "1d":
+            record_data_capability("daily_kline", status="degraded", source=stale_payload["source"], adjust=_infer_adjust_label(stale_payload, base_src), effective_date=str(stale_payload.get("last_bar_date") or ""), ok_count=0, fail_count=1, detail="在线源全部失败，回退旧缓存")
         return stale_payload
 
+    if period == "1d":
+        record_data_capability("daily_kline", status="unavailable", ok_count=0, fail_count=1, detail=" | ".join(errors)[:160])
     raise RuntimeError(f"无法获取 {norm_code} ({period}) 行情：" + " | ".join(errors))
 
 
@@ -824,7 +1383,11 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
         f"?fltt=2&secids={urllib.parse.quote(joined)}"
         "&fields=f2,f3,f4,f6,f8,f12,f14,f104,f105,f106"
     )
-    payload = _http_get_json(url, timeout=timeout)
+    try:
+        payload = _http_get_json(url, timeout=timeout)
+    except Exception as exc:
+        record_data_capability("realtime_quote", status="unavailable", source="eastmoney", ok_count=0, fail_count=len(clean), detail=str(exc)[:120])
+        raise
     rows = ((payload.get("data") or {}).get("diff")) or []
     out: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -843,6 +1406,16 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
             "down_count": int(row["f105"]) if row.get("f105") not in (None, "-") else 0,
             "flat_count": int(row["f106"]) if row.get("f106") not in (None, "-") else 0,
         }
+    record_data_capability(
+        "realtime_quote",
+        status="ready" if out else "degraded",
+        source="eastmoney",
+        adjust="qfq",
+        effective_date=now_cn().strftime("%Y-%m-%d"),
+        ok_count=len(out),
+        fail_count=max(0, len(clean) - len(out)),
+        detail=f"批量快照返回 {len(out)}/{len(clean)} 只",
+    )
     return out
 
 
