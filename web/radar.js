@@ -267,6 +267,12 @@ function showRadarContext(context) {
       if (key === "lhb" && typeof window.openLhbTab === "function") {
         window.openLhbTab();
       }
+      if (key === "hot" && typeof window.openHotCenterTab === "function") {
+        window.openHotCenterTab();
+      }
+      if (key === "notices" && typeof window.openNoticesTab === "function") {
+        window.openNoticesTab();
+      }
       if (area.hidden) {
         window.dispatchEvent(new Event("resize"));
         return;

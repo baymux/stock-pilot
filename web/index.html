@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock Pilot · 行情与交易计划 v3.8</title>
+  <title>Stock Pilot · 行情与交易计划 v3.9</title>
   <link rel="icon" href="/pilot.svg">
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/desk.css">
@@ -66,6 +66,8 @@
         <button class="subtab-btn" data-mtab="boards">涨停与板块</button>
         <button class="subtab-btn" data-mtab="fundflow">资金流向</button>
         <button class="subtab-btn" data-mtab="lhb">龙虎榜</button>
+        <button class="subtab-btn" data-mtab="hot">当前热门</button>
+        <button class="subtab-btn" data-mtab="notices">公司公告</button>
         <button class="subtab-btn" data-mtab="policy">政策新闻</button>
         <button id="accountToggle" aria-controls="accountStrip" aria-expanded="false">账户预算</button>
       </nav>
@@ -157,6 +159,12 @@
       </section>
       <section class="subtab-panel" id="mtab-lhb" aria-label="龙虎榜">
         <div id="lhbRoot" class="lhb-shell"></div>
+      </section>
+      <section class="subtab-panel" id="mtab-hot" aria-label="当前热门">
+        <div id="hotCenterRoot" class="hc-shell"></div>
+      </section>
+      <section class="subtab-panel" id="mtab-notices" aria-label="公司公告">
+        <div id="noticesRoot" class="nt-shell"></div>
       </section>
       <section class="subtab-panel" id="mtab-policy" aria-label="政策新闻">
         <div id="policyRoot" class="pol-shell"></div>
@@ -1525,7 +1533,7 @@
   </main>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 3.8.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot 3.9.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">
@@ -1868,6 +1876,8 @@
   <script src="/policy.js"></script>
   <script src="/fundflow.js"></script>
   <script src="/lhb.js"></script>
+  <script src="/notices.js"></script>
+  <script src="/hotcenter.js"></script>
   <script src="/overview.js"></script>
   <script src="/desktop.js"></script>
   <script src="/coach.js"></script>

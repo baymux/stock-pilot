@@ -110,6 +110,14 @@ from .lhb import (
     fetch_lhb_daily,
     fetch_lhb_seats,
 )
+from .notices import fetch_stock_notices
+from .hot_center import (
+    fetch_cls_calendar,
+    fetch_concept_events,
+    fetch_hot_stocks_cn,
+    fetch_hot_topics,
+    fetch_invest_timeline,
+)
 from .recommender import (
     _detect_market_regime,
     build_daily_capital_plan,
@@ -748,6 +756,58 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     code = qs.get("code", [""])[0]
                     q_date = qs.get("date", [""])[0]
                     res = fetch_lhb_seats(code, date=q_date)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/notices":
+                    q_kw = qs.get("q", [""])[0]
+                    q_list = qs.get("stock_list", [""])[0]
+                    q_scope = qs.get("scope", ["all"])[0]
+                    try:
+                        q_page = int(qs.get("page", ["1"])[0])
+                    except ValueError:
+                        q_page = 1
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_stock_notices(
+                        ctx.db,
+                        stock_list=q_list,
+                        scope=q_scope,
+                        keyword=q_kw,
+                        page=q_page,
+                        refresh=refresh,
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/hot/stocks":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_hot_stocks_cn(limit=50, refresh=refresh)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/hot/themes":
+                    q_date = qs.get("date", [""])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_concept_events(date=q_date, refresh=refresh)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/hot/topics":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_hot_topics(size=20, refresh=refresh)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/hot/timeline":
+                    q_month = qs.get("month", [""])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_invest_timeline(year_month=q_month, refresh=refresh)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/hot/calendar":
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_cls_calendar(refresh=refresh)
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 

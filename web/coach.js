@@ -63,6 +63,28 @@
       target: () => $("mtab-lhb"),
       mode: "prepend",
     },
+    hot: {
+      title: "当前热门",
+      see: "沪深热股（实时价）、每日炒作题材、股吧热议、重大事件时间轴与财经日历",
+      how: "热度高只代表关注度高，绝不等于能买；先看催化持续性，再点「看图体检 ›」核对红绿灯",
+      tips: [
+        "Top 3 高人气股往往波动剧烈，小白优先借「每日炒作题材」找方向、用 ETF 降风险。",
+        "重大事件时间轴和财经日历适合提前做功课，避免在重要数据公布前重仓。",
+      ],
+      target: () => $("mtab-hot"),
+      mode: "prepend",
+    },
+    notices: {
+      title: "公司公告",
+      see: "全市场或自选股最新官方公告，已自动标出「偏利好」与「排雷警示」",
+      how: "优先看自选股公告！遇到减持、预亏、立案、问询函立刻警惕，常规决议不必过度解读",
+      tips: [
+        "切到「仅看我的自选」可一键巡检你关注或持仓股票有没有突然爆雷。",
+        "点任意公告右侧「AI 拆解」用大白话判断公告真实分量。",
+      ],
+      target: () => $("mtab-notices"),
+      mode: "prepend",
+    },
     policy: {
       title: "政策情报台",
       see: "重点部委直采政策、关联 A 股板块、代表 ETF 与 AI 拆解",
@@ -174,6 +196,12 @@
         return `${nm}(${cd}) ${chg} 净${net} ${rsn}${inst ? ` [${inst}]` : ""}`;
       });
       return `${head}\n${top.join("\n")}`;
+    }
+    if (modKey === "hot") {
+      return pickText($("hotCenterRoot"), 2600);
+    }
+    if (modKey === "notices") {
+      return pickText($("noticesRoot"), 2600);
     }
     if (modKey === "policy") {
       const head = document.querySelector("#policyRoot .pol-head-summary");

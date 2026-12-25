@@ -21,7 +21,7 @@ class V350UxAiTests(unittest.TestCase):
         self.ctx = SimpleNamespace(db=self.db)
 
     def test_version_and_removed_tabs(self) -> None:
-        self.assertEqual(operations.VERSION, "3.8.0")
+        self.assertEqual(operations.VERSION, "3.9.0")
         html = Path("web/index.html").read_text(encoding="utf-8")
         radar_js = Path("web/radar.js").read_text(encoding="utf-8")
         overview_js = Path("web/overview.js").read_text(encoding="utf-8")
@@ -49,7 +49,9 @@ class V350UxAiTests(unittest.TestCase):
         self.assertNotIn("universeForm", desktop_js)
 
     def test_ai_analyze_module_all_keys_and_invalid(self) -> None:
-        self.assertEqual(len(llm.MODULE_COACH_META), 13)
+        self.assertEqual(len(llm.MODULE_COACH_META), 15)
+        self.assertIn("hot", llm.MODULE_COACH_META)
+        self.assertIn("notices", llm.MODULE_COACH_META)
         self.assertIn("lhb", llm.MODULE_COACH_META)
         self.assertIn("fundflow", llm.MODULE_COACH_META)
         self.assertIn("policy", llm.MODULE_COACH_META)
@@ -63,7 +65,7 @@ class V350UxAiTests(unittest.TestCase):
                 res = llm.ai_analyze_module(self.ctx, key, f"{key} 样本数据")
                 self.assertTrue(res["ok"], key)
                 self.assertEqual(res["module"], key)
-            self.assertEqual(mocked.call_count, 13)
+            self.assertEqual(mocked.call_count, 15)
 
 
 if __name__ == "__main__":
