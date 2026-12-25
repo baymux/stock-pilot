@@ -41,7 +41,7 @@ from .datasources import (
     test_datasource,
 )
 from .db import Database, today_str
-from .indicators import compute_indicators
+from .indicators import compute_indicators, compute_kline_signals
 from .kline_patterns import detect_kline_patterns
 from .decision_tree import build_decision_tree
 from .etf_data import calc_etf_basket_overlap, fetch_etf_pcf, fetch_etf_shares_overview
@@ -217,6 +217,7 @@ class AppContext:
             "bars": bars,
             "volume_pace": pace, "same_clock":same_clock,
             "indicators": ind,
+            "kline_studio": compute_kline_signals(bars, ind),
             "chanlun": {
                 "std_count": chan["std_count"],
                 "pens": chan["pens"],

@@ -19,7 +19,7 @@ from backend.server import create_server
 
 class V390NoticesHotTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "3.9.0")
+        self.assertEqual(operations.VERSION, "4.0.0")
 
     def test_classify_notice(self) -> None:
         self.assertEqual(notices.classify_notice("公司关于控股股东减持股份预披露公告")["signal"], "risk")

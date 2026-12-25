@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock Pilot · 行情与交易计划 v3.9</title>
+  <title>Stock Pilot · 行情与交易计划 v4.0</title>
   <link rel="icon" href="/pilot.svg">
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/desk.css">
@@ -1045,12 +1045,37 @@
         <div class="chart-col">
           <div class="card chart-card">
             <div class="chart-controls">
-              <div class="toggle-group" id="klineToggles">
-                <label class="toggle-chip"><input type="checkbox" id="chkMA" checked /> 均线</label>
-                <label class="toggle-chip"><input type="checkbox" id="chkChan" /> 缠论箱体</label>
-                <label class="toggle-chip"><input type="checkbox" id="chkMarkers" checked /> 买卖提示</label>
-                <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> K线大白话</label>
+              <div id="klineStudioBar" class="ks-bar">
+                <div class="ks-preset-row">
+                  <div class="ks-preset-group" id="klinePresetGroup" role="tablist" aria-label="常用K线分析预设">
+                    <button type="button" class="ks-preset-btn active" data-kpreset="steady" title="MA均线 + 买卖状态标 + MACD">🎯 小白稳赚</button>
+                    <button type="button" class="ks-preset-btn" data-kpreset="pullback" title="MA + 布林带 + RSI 找回踩低吸位">📐 回踩低吸</button>
+                    <button type="button" class="ks-preset-btn" data-kpreset="trend" title="SuperTrend红绿趋势线 + VWAP成本 + KDJ">🔥 趋势追踪</button>
+                    <button type="button" class="ks-preset-btn" data-kpreset="volume" title="BOLL + VWAP成本 + OBV能量潮">⚡ 量价异动</button>
+                    <button type="button" class="ks-preset-btn" data-kpreset="chan" title="缠论笔段/中枢 + MACD">🧭 缠论结构</button>
+                  </div>
+                  <button type="button" id="btnKlineAiAdvice" class="ks-ai-btn">🤖 AI 读图给建议</button>
+                </div>
+                <div class="ks-options-row">
+                  <div class="toggle-group" id="klineToggles">
+                    <label class="toggle-chip"><input type="checkbox" id="chkMA" checked /> 均线</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkBOLL" /> BOLL布林</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkSuperTrend" /> SuperTrend</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkVWAP" /> VWAP成本</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkChan" /> 缠论箱体</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkMarkers" checked /> 买卖提示</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkStateMarkers" checked /> 卖点/状态标</label>
+                    <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> K线大白话</label>
+                  </div>
+                  <div class="ks-subchart-seg" id="subchartSeg" role="tablist" aria-label="副图指标">
+                    <button type="button" class="ks-sub-btn active" data-subchart="macd">MACD</button>
+                    <button type="button" class="ks-sub-btn" data-subchart="rsi">RSI</button>
+                    <button type="button" class="ks-sub-btn" data-subchart="kdj">KDJ</button>
+                    <button type="button" class="ks-sub-btn" data-subchart="obv">OBV</button>
+                  </div>
+                </div>
               </div>
+              <div id="klineStatusStrip" class="ks-status-strip"></div>
             </div>
 
             <div id="intradayTipBox" class="intraday-tip hidden">
@@ -1081,7 +1106,7 @@
             </div>
 
             <div id="macdSection">
-              <div class="subchart-title">MACD 动能（红柱变强=涨势有力，新高但红柱变短=涨不动了）</div>
+              <div id="subchartTitle" class="subchart-title">MACD 动能（红柱变强=涨势有力，新高但红柱变短=涨不动了）</div>
               <div id="macdChart" class="macd-chart"></div>
             </div>
             <div id="markerFeed" class="marker-feed"></div>
@@ -1533,7 +1558,7 @@
   </main>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 3.9.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot 4.0.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">

@@ -582,6 +582,8 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
   $("decisionBanner").className = "decision-banner decision-wait";
   const isIntra = period === "intraday";
   $("klineToggles").classList.toggle("hidden", isIntra);
+  if ($("klineStudioBar")) $("klineStudioBar").classList.toggle("hidden", isIntra);
+  if ($("klineStatusStrip")) $("klineStatusStrip").classList.toggle("hidden", isIntra);
   $("klineLegend").classList.toggle("hidden", isIntra);
   $("intradayLegend").classList.toggle("hidden", !isIntra);
   $("intradayTipBox").classList.toggle("hidden", !isIntra);
@@ -1101,17 +1103,30 @@ function renderKlineCharts(data) {
 
   const period = data.period;
   const unit={"1d":"日","1w":"周","1mo":"月"}[period]||"根";
-  [5,20,60].forEach((n,i)=>{
-    $("klineLegend").children[i].lastChild.textContent=n+unit+"均线";
-  });
   const etf = Boolean(data.is_etf);
   const bars = data.bars || [];
   const ind = data.indicators || {};
   const chan = data.chanlun || {};
   const showMA = $("chkMA").checked;
+  const showBOLL = Boolean($("chkBOLL")?.checked);
+  const showST = Boolean($("chkSuperTrend")?.checked);
+  const showVWAP = Boolean($("chkVWAP")?.checked);
   const showChan = $("chkChan").checked;
   const showMarkers = $("chkMarkers").checked;
+  const showStateMarkers = $("chkStateMarkers") ? $("chkStateMarkers").checked : true;
   const showPatterns = $("chkPatterns").checked;
+  const subchartMode = state.subchart || "macd";
+  const ks = data.kline_studio || { current_state: null, state_markers: [], consensus: null };
+  renderKlineStudioStatus(data, ks);
+  const legItems = [];
+  if (showMA) {
+    legItems.push(["#f59e0b", `5${unit}均线`], ["#2563eb", `20${unit}均线`], ["#7c3aed", `60${unit}均线`]);
+  }
+  if (showST) legItems.push(["#dc2626", "SuperTrend看多"], ["#16a34a", "SuperTrend防守"]);
+  if (showVWAP) legItems.push(["#db2777", "VWAP成本线"]);
+  if (showBOLL) legItems.push(["#ea580c", "BOLL上轨"], ["#0d9488", "BOLL下轨"]);
+  legItems.push(["#047857", "买点"], ["#be123c", "卖点"], ["#ea580c", "大涨别追"]);
+  $("klineLegend").innerHTML = legItems.map(([c, lbl]) => `<span class="leg-item"><i class="dot" style="background:${c}"></i>${escapeHtml(lbl)}</span>`).join("");
 
   const kpData = data.kline_patterns || { patterns: [], recent_patterns: [], latest_explain: null };
   const patByChartTime = new Map();
@@ -1161,6 +1176,63 @@ function renderKlineCharts(data) {
     addMa(ind.ma60 || [], "#7c3aed", 1.5);
   }
 
+  if (showBOLL && ind.boll) {
+    const addBand = (arr, color, style, width = 1.2) => {
+      const s = mainChart.addLineSeries({ color, lineWidth: width, lineStyle: style, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      const pts = [];
+      for (let i = 0; i < bars.length; i++) if (arr[i] !== null && arr[i] !== undefined) pts.push({ time: times[i], value: Number(arr[i]) });
+      s.setData(pts);
+    };
+    addBand(ind.boll.upper || [], "rgba(234,88,12,0.8)", LightweightCharts.LineStyle.Dashed, 1.3);
+    addBand(ind.boll.mid || [], "rgba(14,165,233,0.7)", LightweightCharts.LineStyle.Dotted, 1.1);
+    addBand(ind.boll.lower || [], "rgba(13,148,136,0.8)", LightweightCharts.LineStyle.Dashed, 1.3);
+  }
+
+  if (showVWAP && Array.isArray(ind.vwap20)) {
+    const vwapS = mainChart.addLineSeries({ color: "#db2777", lineWidth: 1.7, lineStyle: LightweightCharts.LineStyle.Solid, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+    const vPts = [];
+    for (let i = 0; i < bars.length; i++) if (ind.vwap20[i] !== null && ind.vwap20[i] !== undefined) vPts.push({ time: times[i], value: Number(ind.vwap20[i]) });
+    vwapS.setData(vPts);
+  }
+
+  if (showST && ind.supertrend && Array.isArray(ind.supertrend.line)) {
+    const stLine = ind.supertrend.line;
+    const stDir = ind.supertrend.dir || [];
+    let segPts = [];
+    let segDir = 0;
+    const flushSeg = () => {
+      if (segPts.length >= 2 && segDir !== 0) {
+        const s = mainChart.addLineSeries({
+          color: segDir === 1 ? "#dc2626" : "#16a34a",
+          lineWidth: 2.1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        s.setData(segPts);
+      }
+      segPts = [];
+    };
+    for (let i = 0; i < bars.length; i++) {
+      const val = stLine[i];
+      const dr = Number(stDir[i] || 0);
+      if (val === null || val === undefined || dr === 0) {
+        flushSeg();
+        segDir = 0;
+        continue;
+      }
+      if (segDir !== 0 && dr !== segDir) {
+        flushSeg();
+        segPts = [{ time: times[i], value: Number(val) }];
+        segDir = dr;
+      } else {
+        segPts.push({ time: times[i], value: Number(val) });
+        segDir = dr;
+      }
+    }
+    flushSeg();
+  }
+
   if (showChan) {
     const pens = chan.pens || [];
     if (pens.length) {
@@ -1201,8 +1273,24 @@ function renderKlineCharts(data) {
     }
   }
 
-  // ★ 严格稀疏防重叠：合并买卖提示与 K 线大白话形态（间距 >= 6 根，最多保留最近 10 个核心标记！）
+  // ★ 合并买卖提示 + 卖点/K线状态预警 + K 线大白话形态（最新关键状态必显，其余稀疏防重叠）
   const candidates = [];
+  if (showStateMarkers) {
+    (ks.state_markers || []).forEach((m) => {
+      const isSell = m.kind === "sell";
+      const isWarn = m.kind === "warn";
+      const isLast = Number(m.bar_idx) === bars.length - 1;
+      candidates.push({
+        bar_idx: Number(m.bar_idx),
+        time: toChartTime(m.time, period),
+        priority: isLast ? 5 : 4,
+        position: isSell || isWarn ? "aboveBar" : "belowBar",
+        color: isSell ? "#be123c" : isWarn ? "#ea580c" : "#047857",
+        shape: isSell ? "arrowDown" : isWarn ? "circle" : "arrowUp",
+        text: m.label,
+      });
+    });
+  }
   if (showMarkers) {
     (data.decision.chart_markers || []).forEach((m) => {
       candidates.push({
@@ -1232,16 +1320,16 @@ function renderKlineCharts(data) {
     });
   }
 
-  // 只看最近 120 根视口范围，倒序贪心挑选间距 >= 6 根且不超过 10 个的标记
+  // 只看最近 120 根视口范围，倒序贪心挑选间距 >= 4 根且不超过 12 个的核心标记
   const minBar = Math.max(0, bars.length - 115);
   const filtered = candidates
     .filter((c) => c.bar_idx >= minBar)
-    .sort((a, b) => (b.bar_idx !== a.bar_idx ? b.bar_idx - a.bar_idx : b.priority - a.priority));
+    .sort((a, b) => (b.priority !== a.priority ? b.priority - a.priority : b.bar_idx - a.bar_idx));
 
   const picked = [];
   for (const c of filtered) {
-    if (picked.length >= 10) break;
-    if (picked.some((p) => Math.abs(p.bar_idx - c.bar_idx) < 6)) continue;
+    if (picked.length >= 12) break;
+    if (picked.some((p) => Math.abs(p.bar_idx - c.bar_idx) < 4)) continue;
     picked.push(c);
   }
   picked.sort((a, b) => a.bar_idx - b.bar_idx);
@@ -1249,18 +1337,59 @@ function renderKlineCharts(data) {
     candleSeries.setMarkers(picked.map(({ time, position, color, shape, text }) => ({ time, position, color, shape, text })));
   }
 
-  const recentFeed = (data.decision.chart_markers || []).slice(-4).reverse();
-  $("markerFeed").innerHTML = recentFeed.length
-    ? recentFeed.map((m) => `<span class="marker-chip" title="${escapeHtml(m.reason)}"><strong>${escapeHtml(m.label)}</strong> · ${escapeHtml(m.time)} · ¥${fmtPrice(m.price, etf)}</span>`).join("")
-    : '<span class="muted small">当前区间暂无显著买卖提示</span>';
+  const combinedFeed = [
+    ...(ks.state_markers || []).slice(-4).map((m) => ({
+      label: m.label, time: m.time, price: m.price, reason: m.reason, tone: m.kind,
+    })),
+    ...(data.decision.chart_markers || []).slice(-3).map((m) => ({
+      label: m.label, time: m.time, price: m.price, reason: m.reason, tone: m.action === "BUY" ? "buy" : "sell",
+    })),
+  ].sort((a, b) => (String(a.time) < String(b.time) ? 1 : -1)).slice(0, 6);
+  $("markerFeed").innerHTML = combinedFeed.length
+    ? combinedFeed.map((m) => `<span class="marker-chip mc-${escapeHtml(m.tone || "neutral")}" title="${escapeHtml(m.reason)}"><strong>${escapeHtml(m.label)}</strong> · ${escapeHtml(m.time)} · ¥${fmtPrice(m.price, etf)}</span>`).join("")
+    : '<span class="muted small">当前区间暂无显著买卖或预警提示</span>';
 
-  const macd = ind.macd || { dif: [], dea: [], hist: [] };
-  const histSeries = macdChart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
-  histSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.hist[i] || 0), color: Number(macd.hist[i] || 0) >= 0 ? "rgba(220,38,38,0.72)" : "rgba(22,163,74,0.72)" })));
-  const difSeries = macdChart.addLineSeries({ color: "#2563eb", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-  difSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dif[i] || 0) })));
-  const deaSeries = macdChart.addLineSeries({ color: "#f59e0b", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
-  deaSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dea[i] || 0) })));
+  const subTitleEl = $("subchartTitle");
+  if (subchartMode === "rsi") {
+    if (subTitleEl) subTitleEl.textContent = "RSI14 强弱摆动（≥70 偏热防追高，≤30 超卖等企稳收阳）";
+    const rsiArr = ind.rsi14 || [];
+    const rsiS = macdChart.addLineSeries({ color: "#7c3aed", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: true });
+    rsiS.setData(bars.map((_, i) => (rsiArr[i] != null ? { time: times[i], value: Number(rsiArr[i]) } : null)).filter(Boolean));
+    rsiS.createPriceLine({ price: 70, color: "#ef4444", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "70超买" });
+    rsiS.createPriceLine({ price: 30, color: "#10b981", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "30超卖" });
+  } else if (subchartMode === "kdj" && ind.kdj) {
+    if (subTitleEl) subTitleEl.textContent = "KDJ 随机指标（K上穿D金叉偏多，J>95 短线偏热勿追）";
+    const addSub = (arr, color, w = 1.4) => {
+      const s = macdChart.addLineSeries({ color, lineWidth: w, priceLineVisible: false, lastValueVisible: false });
+      s.setData(bars.map((_, i) => (arr[i] != null ? { time: times[i], value: Number(arr[i]) } : null)).filter(Boolean));
+      return s;
+    };
+    const kS = addSub(ind.kdj.k || [], "#2563eb", 1.6);
+    addSub(ind.kdj.d || [], "#f59e0b", 1.5);
+    addSub(ind.kdj.j || [], "#9333ea", 1.2);
+    kS.createPriceLine({ price: 80, color: "#ef4444", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: false });
+    kS.createPriceLine({ price: 20, color: "#10b981", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: false });
+  } else if (subchartMode === "obv" && Array.isArray(ind.obv)) {
+    if (subTitleEl) subTitleEl.textContent = "OBV 能量潮（价格横盘但 OBV 持续向上=主力悄悄吸筹）";
+    const obvS = macdChart.addAreaSeries({
+      lineColor: "#0284c7",
+      topColor: "rgba(2,132,199,0.22)",
+      bottomColor: "rgba(2,132,199,0.02)",
+      lineWidth: 1.8,
+      priceLineVisible: false,
+      lastValueVisible: true,
+    });
+    obvS.setData(bars.map((_, i) => ({ time: times[i], value: Number(ind.obv[i] || 0) })));
+  } else {
+    if (subTitleEl) subTitleEl.textContent = "MACD 动能（红柱变强=涨势有力，新高但红柱变短=涨不动了）";
+    const macd = ind.macd || { dif: [], dea: [], hist: [] };
+    const histSeries = macdChart.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false });
+    histSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.hist[i] || 0), color: Number(macd.hist[i] || 0) >= 0 ? "rgba(220,38,38,0.72)" : "rgba(22,163,74,0.72)" })));
+    const difSeries = macdChart.addLineSeries({ color: "#2563eb", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    difSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dif[i] || 0) })));
+    const deaSeries = macdChart.addLineSeries({ color: "#f59e0b", lineWidth: 1.5, priceLineVisible: false, lastValueVisible: false });
+    deaSeries.setData(bars.map((_, i) => ({ time: times[i], value: Number(macd.dea[i] || 0) })));
+  }
 
   if (bars.length > 110) {
     const range = { from: bars.length - 110, to: bars.length + 3 };
@@ -2757,11 +2886,12 @@ function bindEvents() {
       loadChartView(state.currentCode, state.currentPeriod, false);
     });
   });
-  ["chkMA", "chkChan", "chkMarkers", "chkPatterns"].forEach((id) => {
-    $(id).addEventListener("change", () => {
+  ["chkMA", "chkBOLL", "chkSuperTrend", "chkVWAP", "chkChan", "chkMarkers", "chkStateMarkers", "chkPatterns"].forEach((id) => {
+    $(id)?.addEventListener("change", () => {
       if (state.currentPeriod !== "intraday" && state.currentAnalysis) renderKlineCharts(state.currentAnalysis);
     });
   });
+  initKlineStudioControls();
   $("btnKlineHelp").addEventListener("click", () => openGlossary("kline_basic"));
   $("buyQty").addEventListener("input", updateOrderEstimate);
 
@@ -4425,3 +4555,121 @@ function bindV21Events() {
 document.addEventListener("pilot-ready", () => {
   bindV21Events();
 });
+
+/* ==================== K 线分析工作台 v4.0.0 ==================== */
+const KLINE_PRESETS = {
+  steady: { label: "小白稳赚", ma: true, boll: false, st: false, vwap: false, chan: false, markers: true, stateMarkers: true, patterns: true, sub: "macd" },
+  pullback: { label: "回踩低吸", ma: true, boll: true, st: false, vwap: false, chan: false, markers: true, stateMarkers: true, patterns: false, sub: "rsi" },
+  trend: { label: "趋势追踪", ma: false, boll: false, st: true, vwap: true, chan: false, markers: true, stateMarkers: true, patterns: false, sub: "kdj" },
+  volume: { label: "量价异动", ma: false, boll: true, st: false, vwap: true, chan: false, markers: true, stateMarkers: true, patterns: false, sub: "obv" },
+  chan: { label: "缠论结构", ma: false, boll: false, st: false, vwap: false, chan: true, markers: true, stateMarkers: true, patterns: false, sub: "macd" },
+};
+
+function renderKlineStudioStatus(data, ks) {
+  const el = $("klineStatusStrip");
+  if (!el) return;
+  const cs = ks?.current_state;
+  const con = ks?.consensus;
+  if (!cs || !con) {
+    el.innerHTML = "";
+    return;
+  }
+  const total = Math.max(1, Number(con.total || 8));
+  const bullPct = (Number(con.bull || 0) / total) * 100;
+  const neutPct = (Number(con.neutral || 0) / total) * 100;
+  const bearPct = Math.max(0, 100 - bullPct - neutPct);
+  const items = Array.isArray(con.items) ? con.items : [];
+  el.innerHTML = `
+    <div class="ks-status-top">
+      <div class="ks-state-left">
+        <span class="ks-state-pill tone-${escapeHtml(cs.tone || "neutral")}">${escapeHtml(cs.label || "观望")}</span>
+        <span class="ks-state-reason">${escapeHtml(cs.reason || "")}</span>
+        <span class="ks-state-hint">${escapeHtml(cs.action_hint || "")}</span>
+      </div>
+      <div class="ks-meter-wrap" title="8 项技术指标实时多空投票">
+        <span class="ks-meter-label">${escapeHtml(con.verdict || "中性")} (${con.bull || 0}多/${con.neutral || 0}中/${con.bear || 0}空)</span>
+        <div class="ks-meter-bar">
+          <span class="bull" style="width:${bullPct.toFixed(1)}%"></span>
+          <span class="neutral" style="width:${neutPct.toFixed(1)}%"></span>
+          <span class="bear" style="width:${bearPct.toFixed(1)}%"></span>
+        </div>
+      </div>
+    </div>
+    ${items.length ? `<div class="ks-ind-chips">${items.map((x) => `<span class="ks-ind-chip ${escapeHtml(x.state || "neutral")}" title="${escapeHtml(x.plain_tip || "")}"><b>${escapeHtml(x.name)}</b> ${escapeHtml(x.value_text)}</span>`).join("")}</div>` : ""}
+  `;
+}
+
+function applyKlinePreset(key, rerender = true) {
+  const p = KLINE_PRESETS[key] || KLINE_PRESETS.steady;
+  state.klinePreset = key in KLINE_PRESETS ? key : "steady";
+  state.subchart = p.sub;
+  const setChk = (id, val) => { const n = $(id); if (n) n.checked = Boolean(val); };
+  setChk("chkMA", p.ma);
+  setChk("chkBOLL", p.boll);
+  setChk("chkSuperTrend", p.st);
+  setChk("chkVWAP", p.vwap);
+  setChk("chkChan", p.chan);
+  setChk("chkMarkers", p.markers);
+  setChk("chkStateMarkers", p.stateMarkers);
+  setChk("chkPatterns", p.patterns);
+  document.querySelectorAll("#klinePresetGroup .ks-preset-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.kpreset === state.klinePreset);
+  });
+  document.querySelectorAll("#subchartSeg .ks-sub-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.subchart === state.subchart);
+  });
+  try { localStorage.setItem("sp_kline_preset", state.klinePreset); } catch (_) {}
+  if (rerender && state.currentPeriod !== "intraday" && state.currentAnalysis) {
+    renderKlineCharts(state.currentAnalysis);
+  }
+}
+
+function initKlineStudioControls() {
+  if (initKlineStudioControls._done) return;
+  initKlineStudioControls._done = true;
+  let saved = "steady";
+  try { saved = localStorage.getItem("sp_kline_preset") || "steady"; } catch (_) {}
+  applyKlinePreset(saved, false);
+
+  $("klinePresetGroup")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-kpreset]");
+    if (btn) applyKlinePreset(btn.dataset.kpreset, true);
+  });
+
+  $("subchartSeg")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-subchart]");
+    if (!btn) return;
+    state.subchart = btn.dataset.subchart || "macd";
+    document.querySelectorAll("#subchartSeg .ks-sub-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.subchart === state.subchart);
+    });
+    if (state.currentPeriod !== "intraday" && state.currentAnalysis) {
+      renderKlineCharts(state.currentAnalysis);
+    }
+  });
+
+  $("btnKlineAiAdvice")?.addEventListener("click", () => {
+    const a = state.currentAnalysis;
+    if (!a || typeof window.openCoachAiModal !== "function") {
+      if (typeof toast === "function") toast("请先等待 K 线数据加载完成");
+      return;
+    }
+    const presetName = (KLINE_PRESETS[state.klinePreset] || KLINE_PRESETS.steady).label;
+    const ks = a.kline_studio || {};
+    const cs = ks.current_state || {};
+    const con = ks.consensus || {};
+    const dec = a.decision || {};
+    const inds = (con.items || []).map((x) => `${x.name}：${x.value_text}（${x.state === "bull" ? "偏多" : x.state === "bear" ? "偏空" : "中性"}）`).join("\n");
+    const markers = (ks.state_markers || []).slice(-6).map((m) => `${m.time} ${m.label}（¥${m.price}）`).join("；");
+    const ctxText = [
+      `标的：${a.name} (${a.code})，周期：${a.period}，当前分析预设：${presetName}（副图：${String(state.subchart || "macd").toUpperCase()}）`,
+      `现价：¥${dec.last_price ?? "--"}，系统结论：${dec.badge || dec.action || "--"}`,
+      `当前K线状态：${cs.label || "--"} — ${cs.reason || ""}`,
+      `8项指标多空共振：${con.verdict || "--"}（多${con.bull || 0} / 中${con.neutral || 0} / 空${con.bear || 0}）`,
+      `指标明细：\n${inds || "暂无"}`,
+      `近期买卖/预警标注：${markers || "暂无"}`,
+      "请结合以上指标与 K 线状态，用小白能听懂的 4 段话给出明确建议：能不能买、该等什么买点、哪里止损/止盈、绝不能犯什么错（如大涨别追）。",
+    ].join("\n");
+    window.openCoachAiModal("chart", ctxText, `K线图诊 · ${a.name}`);
+  });
+}

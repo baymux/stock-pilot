@@ -218,13 +218,22 @@
     if (modKey === "chart") {
       const a = state.currentAnalysis || {};
       const dec = a.decision || {};
+      const ks = a.kline_studio || {};
+      const cs = ks.current_state || {};
+      const con = ks.consensus || {};
+      const indLine = (con.items || []).map((x) => `${x.name}:${x.value_text}(${x.state})`).join(" / ");
+      const stMarkers = (ks.state_markers || []).slice(-5).map((m) => `${m.time} ${m.label}`).join("；");
       const parts = [
         `标的：${a.name || ""} (${a.code || state.currentCode})`,
         `现价：${dec.last_price ?? "--"}，结论：${dec.badge || dec.action || "--"}`,
+        `当前K线状态：${cs.label || "--"} — ${cs.reason || ""}`,
+        `8指标多空共振：${con.verdict || "--"}（多${con.bull ?? 0}/中${con.neutral ?? 0}/空${con.bear ?? 0}）`,
+        indLine ? `各指标明细：${indLine}` : "",
+        stMarkers ? `近期买卖/状态标：${stMarkers}` : "",
         `标题：${dec.headline || ""}`,
         `摘要：${dec.summary || ""}`,
         `周期：${a.period || "1d"}`,
-      ];
+      ].filter(Boolean);
       return parts.join("\n") + "\n" + pickText($("simpleGatesList"), 900);
     }
     const cfg = MODULES[modKey];

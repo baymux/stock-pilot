@@ -2605,3 +2605,172 @@ details > summary::-webkit-details-marker {
   .nt-actions { justify-content: flex-end; }
   .hc-src-inline { margin-left: 0; width: 100%; }
 }
+
+/* ==================== K 线分析工作台（v4.0.0） ==================== */
+.ks-bar {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ks-preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ks-preset-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ks-preset-btn {
+  padding: 5.5px 12px;
+  border-radius: 999px;
+  border: 1px solid #e2def5;
+  background: #f8f7fe;
+  color: #475569;
+  font: inherit;
+  font-size: 12.2px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s;
+}
+.ks-preset-btn:hover {
+  border-color: #c4b5fd;
+  background: #f1eeff;
+  color: #4f35d2;
+}
+.ks-preset-btn.active {
+  border-color: #5b40e6;
+  background: #5b40e6;
+  color: #fff;
+  box-shadow: 0 2px 6px rgba(91, 64, 230, 0.22);
+}
+.ks-ai-btn {
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(120deg, #5d3de8, #7c3aed);
+  color: #fff;
+  font: inherit;
+  font-size: 12.4px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(93, 61, 232, 0.25);
+}
+.ks-ai-btn:hover { filter: brightness(1.06); }
+.ks-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ks-subchart-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: #f1f0fa;
+  border: 1px solid #e4e1f7;
+  gap: 2px;
+}
+.ks-sub-btn {
+  padding: 3.5px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #475569;
+  font: inherit;
+  font-size: 11.8px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.ks-sub-btn.active {
+  background: #fff;
+  color: #5336dc;
+  box-shadow: 0 1px 3px rgba(79, 53, 210, 0.14);
+}
+.ks-status-strip {
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 13px;
+  border-radius: 12px;
+  background: #fafafe;
+  border: 1px solid #eae7f6;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ks-status-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ks-state-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ks-state-pill {
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12.4px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.ks-state-pill.tone-buy { background: #ecfdf5; border: 1px solid #6ee7b7; color: #047857; }
+.ks-state-pill.tone-sell { background: #fff1f2; border: 1px solid #fda4af; color: #be123c; }
+.ks-state-pill.tone-warn { background: #fff7ed; border: 1px solid #fdba74; color: #c2410c; }
+.ks-state-pill.tone-info { background: #eff6ff; border: 1px solid #93c5fd; color: #1d4ed8; }
+.ks-state-pill.tone-neutral { background: #f1f5f9; border: 1px solid #cbd5e1; color: #475569; }
+.ks-state-reason { font-size: 12.4px; color: #334155; font-weight: 560; }
+.ks-state-hint { font-size: 11.8px; color: #64748b; }
+.ks-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 210px;
+}
+.ks-meter-label { font-size: 11.8px; font-weight: 700; color: #334155; white-space: nowrap; }
+.ks-meter-bar {
+  flex: 1;
+  height: 7px;
+  min-width: 88px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  background: #e2e8f0;
+}
+.ks-meter-bar .bull { background: #dc2626; }
+.ks-meter-bar .neutral { background: #cbd5e1; }
+.ks-meter-bar .bear { background: #16a34a; }
+.ks-ind-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ks-ind-chip {
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 11.3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  color: #475569;
+}
+.ks-ind-chip.bull { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+.ks-ind-chip.bear { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.ks-ind-chip b { font-weight: 650; }
+.marker-chip.mc-buy { background: #ecfdf5; border-color: #a7f3d0; color: #047857; }
+.marker-chip.mc-sell { background: #fff1f2; border-color: #fecdd3; color: #be123c; }
+.marker-chip.mc-warn { background: #fff7ed; border-color: #fed7aa; color: #c2410c; }
