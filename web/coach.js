@@ -40,13 +40,13 @@
       mode: "afterTools",
     },
     policy: {
-      title: "政策新闻",
-      see: "各部委官网直采的最新政策动态、关联行业与原文链接",
-      how: "重点盯发改委、央行、证监会、财政部与工信部；区分实质利好与常规会议",
+      title: "政策情报台",
+      see: "重点部委直采政策、关联 A 股板块、代表 ETF 与 AI 拆解",
+      how: "默认聚焦金融/产业重点部委；切「仅看A股相关」或点热门板块可快速过滤",
       tips: [
-        "左侧可点击重点部门筛选，点「×」移除，或点「+ 自定义重点部门」从 80+ 部委中自由增删。",
-        "右上角关键词可离线搜索已入库的历史政策，点「刷新」实时同步各部委官网。",
-        "点「原文 ↗」直达官方全文，点「AI 一键解读」快速拆解对 A 股/ETF 的潜在影响。",
+        "点政策卡片上的「ETF 代码 ›」直接进入个股分析做三关红绿灯体检。",
+        "点任意政策右侧「AI 拆解」，弹出居中窗口拆解真利好与防追高纪律。",
+        "右上角「82个部委」可随时切换任意部委官网，或增删顶部快捷胶囊。",
       ],
       target: () => $("mtab-policy"),
       mode: "prepend",
@@ -119,16 +119,16 @@
       return pickText($("radarBody"), 2800);
     }
     if (modKey === "policy") {
-      const head = document.querySelector("#policyRoot .pol-header-left");
-      const rows = Array.from(document.querySelectorAll("#policyRoot .pol-row")).slice(0, 25);
-      const lines = rows.map((r) => {
-        const dt = r.querySelector(".pol-date")?.textContent?.trim() || "";
-        const src = r.querySelector(".pol-src")?.textContent?.trim() || "";
-        const title = r.querySelector(".pol-title")?.textContent?.trim() || "";
-        const secs = Array.from(r.querySelectorAll(".pol-sector")).map((x) => x.textContent.trim()).join("/");
+      const head = document.querySelector("#policyRoot .pol-head-summary");
+      const cards = Array.from(document.querySelectorAll("#policyRoot .pol-card")).slice(0, 22);
+      const lines = cards.map((r) => {
+        const dt = r.dataset.date || "";
+        const src = r.querySelector(".pol-badge-dept")?.textContent?.trim() || "";
+        const title = r.querySelector(".pol-card-title")?.textContent?.trim() || "";
+        const secs = Array.from(r.querySelectorAll(".pol-sector-chip")).map((x) => x.textContent.trim()).join("/");
         return `[${dt}] [${src}] ${title}${secs ? `（关联：${secs}）` : ""}`;
       });
-      return `${head ? head.innerText.replace(/\s+/g, " ").trim() : "全部部门"}\n` + lines.join("\n");
+      return `${head ? head.textContent.replace(/\s+/g, " ").trim() : "政策情报台"}\n` + lines.join("\n");
     }
     if (modKey === "chart") {
       const a = state.currentAnalysis || {};
@@ -197,6 +197,8 @@
 
   // 单例居中弹窗
   let activeModuleKey = "";
+  let activeCustomContext = null;
+  let activeCustomTitle = "";
   let modalEl = null;
 
   function ensureModal() {
@@ -228,7 +230,7 @@
       if (e.target.closest("[data-coach-close]")) closeModal();
     });
     modalEl.querySelector("#coachModalRerun").onclick = () => {
-      if (activeModuleKey) runAiModal(activeModuleKey);
+      if (activeModuleKey) runAiModal(activeModuleKey, activeCustomContext, activeCustomTitle);
     };
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && modalEl && !modalEl.classList.contains("hidden")) {
@@ -242,25 +244,28 @@
     if (modalEl) modalEl.classList.add("hidden");
   }
 
-  async function runAiModal(modKey) {
+  async function runAiModal(modKey, customContext = null, customTitle = "") {
     const meta = MODULES[modKey];
     if (!meta) return;
     activeModuleKey = modKey;
+    activeCustomContext = customContext;
+    activeCustomTitle = customTitle;
     const modal = ensureModal();
     const titleEl = modal.querySelector("#coachModalTitle");
     const badgeEl = modal.querySelector("#coachModalModel");
     const bodyEl = modal.querySelector("#coachModalBody");
     const rerunBtn = modal.querySelector("#coachModalRerun");
 
-    titleEl.textContent = `🤖 AI 教练解读 · ${meta.title}`;
+    const displayTitle = customTitle || meta.title;
+    titleEl.textContent = `🤖 AI 教练解读 · ${displayTitle}`;
     badgeEl.classList.add("hidden");
     rerunBtn.disabled = true;
-    bodyEl.innerHTML = `<div class="coach-ai-loading">正在解读「${esc(meta.title)}」当前实时数据，请稍候…</div>`;
+    bodyEl.innerHTML = `<div class="coach-ai-loading">正在解读「${esc(displayTitle)}」当前数据，请稍候…</div>`;
     modal.classList.remove("hidden");
 
     try {
       const modelId = $("quickModelPick")?.value || null;
-      const context = collectContext(modKey);
+      const context = customContext != null ? String(customContext) : collectContext(modKey);
       const res = await apiPost("/api/ai/module-analyze", {
         module: modKey,
         context,
@@ -310,9 +315,13 @@
     bar.querySelector(".coach-help-btn").onclick = () => {
       tipsEl.hidden = !tipsEl.hidden;
     };
-    bar.querySelector(".coach-ai-btn").onclick = () => runAiModal(modKey);
+    bar.querySelector(".coach-ai-btn").onclick = () => runAiModal(modKey, null, "");
     return bar;
   }
+
+  window.openCoachAiModal = (modKey, customContext = null, customTitle = "") => {
+    runAiModal(modKey, customContext, customTitle);
+  };
 
   function mountAll() {
     ensureModal();

@@ -685,6 +685,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/policy/news":
                     dept = qs.get("dept", [""])[0]
                     keyword = qs.get("q", [""])[0]
+                    scope = qs.get("scope", ["all"])[0]
+                    sector = qs.get("sector", [""])[0]
                     try:
                         limit_n = int(qs.get("limit", ["100"])[0])
                     except ValueError:
@@ -694,6 +696,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         ctx.db,
                         dept=dept,
                         keyword=keyword,
+                        scope=scope,
+                        sector=sector,
                         limit=limit_n,
                         refresh=refresh,
                     )

@@ -3770,16 +3770,23 @@ class Database:
         department: str = "",
         keyword: str = "",
         *,
+        departments: list[str] | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """按部委与历史关键词查询政策新闻（按日期倒序），返回 (rows, total)。"""
+        """按部委、重点部委集合与历史关键词查询政策新闻（按日期倒序），返回 (rows, total)。"""
         clauses: list[str] = []
         params: list[Any] = []
         dept = str(department or "").strip()
         if dept and dept != "全部部门":
             clauses.append("(source = ? OR source LIKE ?)")
             params.extend([dept, f"%{dept}%"])
+        elif departments:
+            clean_depts = [str(x).strip() for x in departments if str(x).strip()]
+            if clean_depts:
+                placeholders = ",".join("?" for _ in clean_depts)
+                clauses.append(f"source IN ({placeholders})")
+                params.extend(clean_depts)
         kw = str(keyword or "").strip()
         if kw:
             like = f"%{kw}%"

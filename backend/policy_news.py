@@ -130,11 +130,34 @@ _TITLE_NORM_DROP = set(
     " \t\n\r《》〈〉“”‘’【】[]（）(),，。、：:！!？?—-－·"
 )
 
-_SECTOR_RULES: list[tuple[str, tuple[str, ...]]] = [
-    (str(item["sector"]), tuple(str(k) for k in item.get("keywords", ())))
+_SECTOR_RULES: list[tuple[str, tuple[str, ...], dict[str, str]]] = [
+    (
+        str(item["sector"]),
+        tuple(str(k) for k in item.get("keywords", ())),
+        dict(item["etf"]) if isinstance(item.get("etf"), dict) else {},
+    )
     for item in INDUSTRY_KNOWLEDGE
     if item.get("sector") and item.get("keywords")
 ]
+
+_ACTIVE_ECON_DEPTS: tuple[str, ...] = (
+    "科学技术部",
+    "农业农村部",
+    "自然资源部",
+    "生态环境部",
+    "市场监督管理总局",
+    "国家税务总局",
+    "应急管理部",
+    "国家金融监督管理总局",
+)
+
+_FINANCE_KEYS = ("银行", "证券", "金融", "外汇")
+_MACRO_KEYS = ("发改", "发展", "改革", "财政", "统计", "商务", "国资", "税务", "海关", "全国人大", "全国政协")
+_INDUSTRY_KEYS = (
+    "工业", "信息化", "能源", "数据", "科技", "科学", "住房", "建设", "交通",
+    "农业", "自然资源", "生态", "环境", "卫生", "疾控", "疾病", "航天", "原子能",
+    "国防", "矿山", "应急", "市场监督", "气象", "药品", "医疗", "医保",
+)
 
 _CACHE_LOCK = threading.RLock()
 _DEPT_CACHE: list[dict[str, str]] = []
@@ -257,31 +280,62 @@ def find_date_in_url(path: str, now: datetime | None = None) -> str:
     return ""
 
 
-def tag_policy_sectors(title: str, max_tags: int = 2) -> list[str]:
-    """根据政策标题匹配 A 股行业标签（最多返回 2 个，纯政务会议不强行打标）。"""
+def dept_category(dept_name: str) -> str:
+    """将部委划分为 finance / macro / industry / other，用于前端柔和色系标签区分。"""
+    name = str(dept_name or "")
+    if any(k in name for k in _FINANCE_KEYS):
+        return "finance"
+    if any(k in name for k in _MACRO_KEYS):
+        return "macro"
+    if any(k in name for k in _INDUSTRY_KEYS):
+        return "industry"
+    return "other"
+
+
+_NON_MARKET_NOISE_KW = ("行政处罚决定书", "送达公告", "处分决定", "遗失声明", "干部任免", "招考公告", "招聘公告", "笔试", "面试")
+
+
+def tag_policy_impacts(title: str, max_tags: int = 2) -> tuple[list[str], list[dict[str, str]]]:
+    """匹配政策标题涉及的 A 股板块及对应代表 ETF（最多 2 个）；跳过纯行政处罚/人事招考噪音。"""
     t = str(title or "")
-    if not t:
-        return []
+    if not t or any(k in t for k in _NON_MARKET_NOISE_KW):
+        return [], []
     low = t.lower()
-    hits: list[str] = []
-    for sector, kws in _SECTOR_RULES:
+    sectors: list[str] = []
+    etfs: list[dict[str, str]] = []
+    seen_etf: set[str] = set()
+    for sector, kws, etf in _SECTOR_RULES:
+        matched = False
         for kw in kws:
             if not kw:
                 continue
             if kw.isascii():
                 if len(kw) <= 2:
                     if re.search(rf"(?<![a-z0-9]){re.escape(kw.lower())}(?![a-z0-9])", low):
-                        hits.append(sector)
+                        matched = True
                         break
                 elif kw.lower() in low:
-                    hits.append(sector)
+                    matched = True
                     break
             elif kw in t:
-                hits.append(sector)
+                matched = True
                 break
-        if len(hits) >= max_tags:
+        if matched:
+            sectors.append(sector)
+            code = str(etf.get("code") or "").strip()
+            name = str(etf.get("name") or "").strip()
+            if code and name and code not in seen_etf:
+                seen_etf.add(code)
+                etfs.append({"code": code, "name": name, "sector": sector})
+        if len(sectors) >= max_tags:
             break
-    return hits
+    return sectors, etfs
+
+
+def tag_policy_sectors(title: str, max_tags: int = 2) -> list[str]:
+    """根据政策标题匹配 A 股行业标签（最多返回 2 个，纯政务会议不强行打标）。"""
+    sectors, _ = tag_policy_impacts(title, max_tags=max_tags)
+    return sectors
 
 
 def _decode_bytes(raw: bytes, content_type: str = "") -> str:
@@ -457,6 +511,7 @@ def dedupe_and_sort_policy_news(items: list[dict[str, Any]], limit: int = 100) -
         if norm_title:
             seen_title.add(norm_title)
         source = str(item.get("source") or "").strip()
+        sectors, etfs = tag_policy_impacts(title)
         out.append(
             {
                 "title": title,
@@ -464,7 +519,9 @@ def dedupe_and_sort_policy_news(items: list[dict[str, Any]], limit: int = 100) -
                 "date": str(item.get("date") or "").strip(),
                 "source": source,
                 "source_short": short_dept_name(source),
-                "sectors": item.get("sectors") if isinstance(item.get("sectors"), list) else tag_policy_sectors(title),
+                "category": dept_category(source),
+                "sectors": item.get("sectors") if isinstance(item.get("sectors"), list) else sectors,
+                "etfs": item.get("etfs") if isinstance(item.get("etfs"), list) else etfs,
             }
         )
     out.sort(key=lambda x: x.get("date") or "", reverse=True)
@@ -882,13 +939,11 @@ def crawl_key_and_active_departments(
     key_list = db.get_policy_key_depts(DEFAULT_KEY_DEPARTMENTS) if db is not None else list(DEFAULT_KEY_DEPARTMENTS)
     priority: list[str] = []
     seen: set[str] = set()
-    for name in list(key_list) + list(API_FETCHERS.keys()) + list(POLICY_PAGE_OVERRIDES.keys()):
+    for name in list(key_list) + list(API_FETCHERS.keys()) + list(_ACTIVE_ECON_DEPTS):
         if name and name not in seen:
             seen.add(name)
             priority.append(name)
-    # 补充少量其他有官网地址的部委（最多再取 8 个）
-    extras = [d["name"] for d in all_depts if d.get("name") and d["name"] not in seen][:8]
-    targets = priority + extras
+    targets = priority
     if not targets:
         return []
 
@@ -926,14 +981,32 @@ def crawl_key_and_active_departments(
 def _enrich_item(row: dict[str, Any]) -> dict[str, Any]:
     title = clean_policy_title(str(row.get("title") or ""))
     source = str(row.get("source") or "").strip()
+    sectors, etfs = tag_policy_impacts(title)
     return {
         "title": title,
         "url": str(row.get("url") or "").strip(),
         "date": str(row.get("pub_date") or row.get("date") or "").strip(),
         "source": source,
         "source_short": short_dept_name(source),
-        "sectors": tag_policy_sectors(title),
+        "category": dept_category(source),
+        "sectors": sectors,
+        "etfs": etfs,
     }
+
+
+def _build_sector_summary(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    counts: dict[str, dict[str, Any]] = {}
+    for it in items:
+        etf_by_sec = {str(e.get("sector") or ""): e for e in (it.get("etfs") or []) if isinstance(e, dict)}
+        for sec in it.get("sectors") or []:
+            entry = counts.get(sec)
+            if entry is None:
+                entry = {"sector": sec, "count": 0, "etf": etf_by_sec.get(sec) or {}}
+                counts[sec] = entry
+            entry["count"] += 1
+    out = list(counts.values())
+    out.sort(key=lambda x: (-x["count"], x["sector"]))
+    return out[:12]
 
 
 def _find_dept_url(dept: str, depts: list[dict[str, str]]) -> str:
@@ -950,40 +1023,92 @@ def get_policy_news_view(
     *,
     dept: str = "",
     keyword: str = "",
+    scope: str = "all",
+    sector: str = "",
     limit: int = 100,
     refresh: bool = False,
 ) -> dict[str, Any]:
-    """政策新闻统一查询接口：读库秒开 + 空库/刷新时实时抓取并入库 + 关键词历史搜索。"""
+    """政策新闻统一查询接口：支持全部/重点部委/仅看A股相关/板块筛选 + 历史关键词搜索。"""
     t0 = time.monotonic()
     clean_dept = str(dept or "").strip()
     if clean_dept == "全部部门":
         clean_dept = ""
     clean_kw = str(keyword or "").strip()
+    clean_scope = str(scope or "all").strip().lower()
+    if clean_scope not in ("all", "key", "market"):
+        clean_scope = "all"
+    clean_sector = str(sector or "").strip()
     safe_limit = max(1, min(int(limit or 100), 200))
     cache_key = clean_dept or "__all__"
 
     depts = fetch_gov_departments(db)
+    key_depts = db.get_policy_key_depts(DEFAULT_KEY_DEPARTMENTS) if db is not None else list(DEFAULT_KEY_DEPARTMENTS)
     dept_url = _find_dept_url(clean_dept, depts)
 
-    if clean_kw:
-        rows, total = db.query_policy_news(department=clean_dept, keyword=clean_kw, limit=min(safe_limit, 200))
-        items = [_enrich_item(r) for r in rows]
+    # 统计全部入库与重点部委基线，用于前端分段胶囊徽章
+    _, total_stored = db.query_policy_news(limit=1)
+    key_pool_rows, key_count = db.query_policy_news(departments=key_depts, limit=200)
+    key_pool_enriched = [_enrich_item(r) for r in key_pool_rows]
+
+    def _compute_response(rows: list[dict[str, Any]], total_raw: int, mode: str, fetched_new: int, stale: bool) -> dict[str, Any]:
+        enriched_all = [_enrich_item(r) for r in rows]
+        market_all = [it for it in enriched_all if it.get("sectors")]
+        sector_counts = _build_sector_summary(enriched_all)
+
+        filtered = enriched_all
+        if clean_scope == "market":
+            filtered = market_all
+        if clean_sector:
+            filtered = [it for it in filtered if clean_sector in (it.get("sectors") or [])]
+
+        display_items = filtered[:safe_limit]
+        display_total = len(filtered) if (clean_scope == "market" or clean_sector) else total_raw
         return {
             "ok": True,
-            "items": items,
-            "total": total,
-            "mode": "search",
+            "items": display_items,
+            "total": display_total,
+            "mode": mode,
+            "scope": clean_scope,
+            "sector": clean_sector,
             "dept": clean_dept or "全部部门",
             "dept_short": short_dept_name(clean_dept) if clean_dept else "全部部门",
             "dept_url": dept_url,
             "q": clean_kw,
-            "fetched_new": 0,
-            "stale": False,
+            "fetched_new": fetched_new,
+            "stale": stale,
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "summary": {
+                "total_stored": total_stored,
+                "key_count": key_count,
+                "market_count": global_market_count,
+                "key_market_count": sum(1 for it in key_pool_enriched if it.get("sectors")),
+                "sector_counts": sector_counts,
+            },
         }
 
-    existing_rows, existing_total = db.query_policy_news(department=clean_dept, keyword="", limit=safe_limit)
+    scope_depts = key_depts if (not clean_dept and clean_scope == "key") else None
+    query_cap = 200
+
+    # 用完整 200 条基线池计算「仅看A股相关」总数，确保切换 tab 时徽章数字稳定不跳变
+    all_pool_rows, _ = db.query_policy_news(limit=200)
+    global_market_count = sum(1 for r in all_pool_rows if _enrich_item(r).get("sectors"))
+
+    if clean_kw:
+        rows, total = db.query_policy_news(
+            department=clean_dept,
+            departments=scope_depts,
+            keyword=clean_kw,
+            limit=200,
+        )
+        return _compute_response(rows, total, "search", 0, False)
+
+    existing_rows, existing_total = db.query_policy_news(
+        department=clean_dept,
+        departments=scope_depts,
+        keyword="",
+        limit=query_cap,
+    )
     fetched_new = 0
     mode = "cache"
     should_fetch = bool(refresh or existing_total == 0)
@@ -998,24 +1123,19 @@ def get_policy_news_view(
             fetched_new = int(db.upsert_policy_news(live_items) or 0)
         with _CACHE_LOCK:
             _FETCH_AT[cache_key] = time.time()
-        existing_rows, existing_total = db.query_policy_news(department=clean_dept, keyword="", limit=safe_limit)
+        _, total_stored = db.query_policy_news(limit=1)
+        all_pool_rows, _ = db.query_policy_news(limit=200)
+        global_market_count = sum(1 for r in all_pool_rows if _enrich_item(r).get("sectors"))
+        key_pool_rows, key_count = db.query_policy_news(departments=key_depts, limit=200)
+        key_pool_enriched = [_enrich_item(r) for r in key_pool_rows]
+        existing_rows, existing_total = db.query_policy_news(
+            department=clean_dept,
+            departments=scope_depts,
+            keyword="",
+            limit=query_cap,
+        )
 
     with _CACHE_LOCK:
         last_at = _FETCH_AT.get(cache_key, 0.0)
     stale = (time.time() - last_at) > POLICY_STALE_SECONDS if last_at > 0 else (existing_total > 0)
-
-    items = [_enrich_item(r) for r in existing_rows]
-    return {
-        "ok": True,
-        "items": items,
-        "total": existing_total,
-        "mode": mode,
-        "dept": clean_dept or "全部部门",
-        "dept_short": short_dept_name(clean_dept) if clean_dept else "全部部门",
-        "dept_url": dept_url,
-        "q": "",
-        "fetched_new": fetched_new,
-        "stale": stale,
-        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
+    return _compute_response(existing_rows, existing_total, mode, fetched_new, stale)

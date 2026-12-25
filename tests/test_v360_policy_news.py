@@ -188,6 +188,59 @@ class PolicyNewsUnitTests(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_scope_key_market_sector_and_etf_mapping(self) -> None:
+        self.assertEqual(policy_news.dept_category("中国证券监督管理委员会"), "finance")
+        self.assertEqual(policy_news.dept_category("财政部"), "macro")
+        self.assertEqual(policy_news.dept_category("国家能源局"), "industry")
+        self.assertEqual(policy_news.dept_category("民政部"), "other")
+
+        secs, etfs = policy_news.tag_policy_impacts("全国电动汽车充电基础设施突破两千万个，人工智能赋能能源")
+        self.assertIn("AI算力", secs)
+        self.assertIn("汽车智驾", secs)
+        self.assertTrue(any(e["code"] == "516110" for e in etfs))
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "test.db")
+            try:
+                db.upsert_policy_news(
+                    [
+                        {
+                            "title": "国家能源局推动电动汽车充电设施建设",
+                            "url": "https://www.nea.gov.cn/1.html",
+                            "date": "2026-12-25",
+                            "source": "国家能源局",
+                        },
+                        {
+                            "title": "民政部举办社区居家养老服务交流活动",
+                            "url": "https://www.mca.gov.cn/2.html",
+                            "date": "2026-12-25",
+                            "source": "民政部",
+                        },
+                        {
+                            "title": "中国证监会召开资本市场深化改革会议",
+                            "url": "https://www.csrc.gov.cn/3.html",
+                            "date": "2026-12-24",
+                            "source": "中国证券监督管理委员会",
+                        },
+                    ]
+                )
+                with mock.patch.object(policy_news, "fetch_gov_departments", return_value=[]):
+                    v_key = policy_news.get_policy_news_view(db, scope="key")
+                    self.assertEqual(v_key["total"], 2)
+                    self.assertEqual(v_key["summary"]["total_stored"], 3)
+                    self.assertEqual(v_key["summary"]["key_count"], 2)
+                    self.assertTrue(any(s["sector"] == "汽车智驾" for s in v_key["summary"]["sector_counts"]))
+
+                    v_mkt = policy_news.get_policy_news_view(db, scope="market")
+                    self.assertEqual(v_mkt["total"], 2)
+                    self.assertTrue(all(x["sectors"] for x in v_mkt["items"]))
+
+                    v_sec = policy_news.get_policy_news_view(db, scope="all", sector="券商金融")
+                    self.assertEqual(v_sec["total"], 1)
+                    self.assertEqual(v_sec["items"][0]["etfs"][0]["code"], "512880")
+            finally:
+                db.close()
+
     def test_ai_coach_policy_module(self) -> None:
         self.assertIn("policy", MODULE_COACH_META)
         with tempfile.TemporaryDirectory() as td:
