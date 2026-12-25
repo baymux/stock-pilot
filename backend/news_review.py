@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import is_etf_code, normalize_code, secid_of
 from .db import Database, today_str
-from .market import fetch_batch_quotes
+from .market import fetch_batch_quotes, fetch_tencent_batch_quotes, fetch_tencent_index_quotes
 from .news_analyzer import analyze_news_item
 
 HEADERS = {
@@ -159,11 +159,13 @@ def fetch_hot_stocks(db: Database, mode: str = "rank", force_refresh: bool = Fal
                 meta.append({"code": code, "rank": int(row.get("rk") or len(meta) + 1), "rank_delta": int(row.get("hisRc") or 0)})
             try:
                 quotes = fetch_batch_quotes(secids, timeout=6)
-            except (OSError,ValueError,RuntimeError):
-                quotes={}
+            except (OSError, ValueError, RuntimeError):
+                quotes = {}
             if not quotes and meta:
-                from .market import fetch_tencent_batch_quotes
-                quotes=fetch_tencent_batch_quotes([x["code"] for x in meta],timeout=6)
+                try:
+                    quotes = fetch_tencent_batch_quotes([x["code"] for x in meta], timeout=6)
+                except Exception:
+                    quotes = {}
             for info in meta:
                 q = quotes.get(info["code"]) or {}
                 if not q:
@@ -243,37 +245,50 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
     if hit is not None:
         return hit
 
+    source_label = "东方财富实时指数、涨跌家数与行业板块行情"
     try:
-        quotes = fetch_batch_quotes(["1.000001", "0.399001", "0.399006", "1.000300"], timeout=8)
+        quotes = fetch_batch_quotes(["1.000001", "0.399001", "0.399006", "1.000300"], timeout=6)
     except Exception:
-        stale = db.get_kline_cache(cache_key)
-        if stale:
-            return stale[0]
         quotes = {}
+    if not quotes:
+        try:
+            quotes = fetch_tencent_index_quotes(["000001", "399001", "399006", "000300"], timeout=6)
+            if quotes:
+                source_label = "腾讯财经实时指数（东财涨跌家数暂不可用）"
+        except Exception:
+            stale = db.get_kline_cache(cache_key)
+            if stale:
+                return stale[0]
+            quotes = {}
     order = ["000001", "399001", "399006", "000300"]
     indices = [quotes[c] for c in order if c in quotes]
 
-    # 上证 + 深证涨跌平家数（粗估全市场赚钱效应）
+    # 上证 + 深证涨跌平家数（粗估全市场赚钱效应）；缺数据时绝不伪装成冰点！
     sh = quotes.get("000001") or {}
     sz = quotes.get("399001") or {}
     up_total = int(sh.get("up_count") or 0) + int(sz.get("up_count") or 0)
     down_total = int(sh.get("down_count") or 0) + int(sz.get("down_count") or 0)
     flat_total = int(sh.get("flat_count") or 0) + int(sz.get("flat_count") or 0)
-    denom = max(1, up_total + down_total)
-    temp_score = int(round(up_total / denom * 100))
-
-    if temp_score < 25:
-        temp_label = "冰点"
-        temp_tip = "绝大多数股票都在跌，管住手别抄底，保住本金最要紧。"
-    elif temp_score < 45:
-        temp_label = "偏冷"
-        temp_tip = "市场赚钱效应偏弱，只看最稳的绿灯位置，切忌追高接盘。"
-    elif temp_score < 68:
-        temp_label = "温和"
-        temp_tip = "多空相对均衡，按纪律找回踩企稳的标的，赚小钱就落袋。"
+    breadth_available = (up_total + down_total + flat_total) > 0
+    if not breadth_available:
+        temp_score: int | None = None
+        temp_label = "⚠️ 广度暂不可用"
+        temp_tip = "全市场涨跌家数接口暂不可用，请勿据此误判为市场冰点或盲目抄底。"
     else:
-        temp_label = "火热"
-        temp_tip = "普涨情绪高涨！越是热闹越要防追高站岗，持仓盈利注意分批落袋。"
+        denom = max(1, up_total + down_total)
+        temp_score = int(round(up_total / denom * 100))
+        if temp_score < 25:
+            temp_label = "冰点"
+            temp_tip = "绝大多数股票都在跌，管住手别抄底，保住本金最要紧。"
+        elif temp_score < 45:
+            temp_label = "偏冷"
+            temp_tip = "市场赚钱效应偏弱，只看最稳的绿灯位置，切忌追高接盘。"
+        elif temp_score < 68:
+            temp_label = "温和"
+            temp_tip = "多空相对均衡，按纪律找回踩企稳的标的，赚小钱就落袋。"
+        else:
+            temp_label = "火热"
+            temp_tip = "普涨情绪高涨！越是热闹越要防追高站岗，持仓盈利注意分批落袋。"
 
     # 行业板块领涨 / 领跌 Top 5
     def _fetch_sectors(po: int) -> list[dict[str, Any]]:
@@ -306,6 +321,7 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
     res = {
         "indices": indices,
         "breadth": {
+            "breadth_available": breadth_available,
             "up": up_total,
             "down": down_total,
             "flat": flat_total,
@@ -315,7 +331,7 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
         },
         "top_sectors": top_sectors,
         "worst_sectors": worst_sectors,
-        "source_label": "东方财富实时指数、涨跌家数与行业板块行情",
+        "source_label": source_label,
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     db.set_kline_cache(cache_key, res)

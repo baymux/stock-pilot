@@ -87,29 +87,18 @@
     }
   }
 
-  // ==================== v1.4 组合级逐日回测 & 小资金对照实验 ====================
-  function trendComparison(r) {
-    const b = r.short_reference;
-    if (r.style !== "trend" || !b) return "";
-    const pct = x => Number.isFinite(x) ? x.toFixed(2) + "%" : "未知";
-    const delta = r.total_return_pct - b.total_return_pct;
-    const cells = x => `<td class="num">${pct(x.total_return_pct)}</td>
-      <td class="num">${pct(x.max_drawdown_pct)}</td><td class="num">${pct(x.avg_utilization_pct)}</td>
-      <td class="num">${Number(x.entry_filled_count)}</td><td class="num">${Number(x.total_fees).toFixed(2)}</td>`;
-    const blocked = r.rejection_counts?.cost_limit || 0;
-    const summary = !r.trading_days ? "缺少有效样本" : !r.entry_filled_count ? "过滤后没有成交" :
-      !b.entry_filled_count ? "原短线没有成交" : `收益差 ${delta > 0 ? "+" : ""}${delta.toFixed(2)} 个百分点`;
-    return `<section id="trendCompare" class="mt-8" aria-label="组合策略对照">
-      <strong>同一批行情 · ${summary}</strong>
-      <div class="table-card mt-8"><table class="data-table">
-        <thead><tr><th>策略</th><th class="num">净收益率</th><th class="num">最大回撤</th><th class="num">平均仓位</th><th class="num">买入次数</th><th class="num">费用（元）</th></tr></thead>
-        <tbody><tr><td>原短线</td>${cells(b)}</tr><tr><td>趋势与成本过滤</td>${cells(r)}</tr></tbody>
-      </table></div>
-      <p class="small muted">只在 20 日均线高于走升的 60 日均线时参与。预计往返费用和滑点超过 0.80% 时跳过，本次拦截 ${Number(blocked)} 次。卖出当日及下一交易日不再入场。</p>
-      <p class="small muted">收盘触及 3% 止损、6% 止盈、跌破 20 日线或持有满 20 个交易日后，下一可交易日开盘模拟卖出。空仓和低仓位也可能减少亏损。仅用于历史研究。</p>
-    </section>`;
+  async function cleanupDbBloat() {
+    const btn = $("btnDbCleanup");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await reqJson("/api/db/cleanup-bloat", { method: "POST", body: "{}" });
+      toast(res.message || res.error || "清理完成", res.ok ? "ok" : "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
+  // ==================== v1.4 组合级逐日回测 & 小资金对照实验 ====================
   function renderPortfolioBt(r) {
     const el = $("labBtSummary");
     if (!el) return;
@@ -136,16 +125,14 @@
       <div class="kpi-grid mt-8">
         <div class="card kpi-card"><div class="kpi-label">期末净值 / 收益率</div><div class="kpi-val small-val">¥${Number(r.final_equity).toLocaleString()}</div><div class="kpi-sub">${r.total_return_pct >= 0 ? "+" : ""}${r.total_return_pct}% ｜ ${esc(benchTxt)}</div></div>
         <div class="card kpi-card"><div class="kpi-label">最大回撤 / 持续期</div><div class="kpi-val small-val">-${r.max_drawdown_pct}%</div><div class="kpi-sub">最长回撤 ${r.max_drawdown_days} 交易日</div></div>
-        <div class="card kpi-card"><div class="kpi-label">样本内 vs 样本外 (OOS)</div><div class="kpi-val small-val">${is.return_pct}% / ${oos.return_pct}%</div><div class="kpi-sub">样本外胜率 ${oos.win_rate == null ? "暂无样本" : oos.win_rate + "%"}（${oos.trade_count}笔）</div></div>
+        <div class="card kpi-card"><div class="kpi-label">样本内 vs 样本外 (OOS)</div><div class="kpi-val small-val">${is.return_pct}% / ${oos.return_pct}%</div><div class="kpi-sub">OOS胜率 ${oos.win_rate}%（${oos.trade_count}笔）</div></div>
         <div class="card kpi-card"><div class="kpi-label">成交 / 拒单 / 利用率</div><div class="kpi-val small-val">${r.trade_count}笔 / ${r.rejected_total}拒</div><div class="kpi-sub">资金拒 ${rej.insufficient_cash || 0} / 零量拒 ${rej.zero_volume || 0} ｜ 均仓 ${r.avg_utilization_pct}%</div></div>
         <div class="card kpi-card"><div class="kpi-label">费用磨损 / 滑点</div><div class="kpi-val small-val">¥${Number(r.total_fees).toFixed(2)}</div><div class="kpi-sub">占本金 ${r.fee_drag_pct}% ｜ 滑点 ${r.slippage_bps}bps</div></div>
       </div>
       <div class="small muted mt-8">${esc(r.label)} ｜ 区间：${esc(r.date_range)}（${r.trading_days} 交易日）｜ 基准口径：${esc(bmeta.return_basis || "close_to_close")}</div>
-      <div class="small muted mt-4">每笔平均盈利与平均亏损之比 ${r.profit_loss_ratio ?? "样本不足"} · 双边成交额占初始资金 ${r.turnover_pct ?? "--"}% · 最大回撤日 ${esc(r.drawdown_date || "无")}</div>
       <div class="small muted mt-4">规则：${esc(r.execution_rules || "")}</div>
       <div class="small muted mt-4">样本溯源：${metaRows || esc((r.sample_codes || []).join(", "))}</div>
       ${r.credibility_evidence ? `<div class="fp-strip"><strong>🧾 回测输入指纹：</strong><code>${esc(r.credibility_evidence.fingerprint_sha256)}</code> ｜ 规则版本 <code>${esc(r.credibility_evidence.rule_version)}</code> ｜ 费率模板 <code>${esc(r.credibility_evidence.fee_profile)}</code> ｜ 缺失量拒撮 <strong>${r.credibility_evidence.missing_volume_rejected || 0}</strong> ｜ 零量拒撮 <strong>${r.credibility_evidence.zero_volume_rejected || 0}</strong></div>` : ""}
-      ${trendComparison(r)}
       ${adjWarn}
     `;
   }
@@ -161,7 +148,6 @@
         body: JSON.stringify({
           pool: $("labPool") ? $("labPool").value : "etf",
           style: $("labStyle") ? $("labStyle").value : "short",
-          profile: $("labProfile").value,
           initial_cash: Number($("labCash") ? $("labCash").value : 10000),
           slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
           benchmark: $("labBench") ? $("labBench").value : "000300",
@@ -183,7 +169,6 @@
         method: "POST",
         body: JSON.stringify({
           pool: $("labPool") ? $("labPool").value : "etf",
-          profile: $("labProfile").value,
           style: $("labStyle") ? $("labStyle").value : "short",
           benchmark: $("labBench") ? $("labBench").value : "000300",
         }),
@@ -276,23 +261,15 @@
   }
 
   // ==================== v1.8 全市场快照分层快筛 ====================
-  async function runMarketSnapshot(force = false) {
-    const controls = ["btnRunSnapshot", "btnForceSnapshot", "snapScope", "snapBudget"].map($).filter(Boolean);
+  async function runMarketSnapshot() {
+    const btn = $("btnRunSnapshot");
     const wrap = $("labSnapshotWrap");
-    if (!wrap || wrap.getAttribute("aria-busy") === "true") return;
-    const scope = $("snapScope").value;
-    const budgetEl = $("snapBudget");
-    if (budgetEl.validity.badInput || Number(budgetEl.value) < 0) {
-      wrap.textContent = "预算必须是非负金额";
-      return;
-    }
-    const params = new URLSearchParams({scope, limit: "25", refresh: force ? "1" : "0"});
-    if (budgetEl.value !== "") params.set("budget", budgetEl.value);
-    controls.forEach(el => el.disabled = true);
-    wrap.setAttribute("aria-busy", "true");
-    wrap.textContent = "正在核验名单、行情和停牌信息，整批完成后展示结果…";
+    if (btn) btn.disabled = true;
+    if (wrap) wrap.textContent = "正在分页拉取全市场完整快照并核验停复牌列表…";
     try {
-      const r = await reqJson("/api/market/snapshot?" + params);
+      const scope = $("snapScope") ? $("snapScope").value : "ashare";
+      const budget = $("snapBudget") && $("snapBudget").value !== "" ? `&budget=${encodeURIComponent($("snapBudget").value)}` : "";
+      const r = await reqJson(`/api/market/snapshot?scope=${encodeURIComponent(scope)}${budget}&limit=25`);
       if (!r || !r.ok) {
         const m = (r && r.meta) || {};
         const keepMsg = r && r.last_complete_meta
@@ -305,7 +282,7 @@
       }
       const m = r.meta || {};
       const ex = r.excluded || {};
-      const exTxt = `缺价 ${ex.invalid_price || 0} · 范围外 ${ex.out_of_scope || 0} · ST/退市 ${ex.st_or_delist || 0} · 停牌 ${ex.suspended || 0} · 零量 ${ex.zero_volume || 0} · 低流动性 ${ex.low_liquidity || 0} · 异动 ${ex.extreme_move || 0} · 买不起 ${ex.unaffordable || 0}`;
+      const exTxt = `ST/退市 ${ex.st_or_delist || 0} · 停牌 ${ex.suspended || 0} · 零量 ${ex.zero_volume || 0} · 低流动性 ${ex.low_liquidity || 0} · 异动 ${ex.extreme_move || 0} · 买不起 ${ex.unaffordable || 0}`;
       const rows = (r.items || [])
         .map(
           (it) => `<tr>
@@ -321,29 +298,15 @@
       if (wrap) {
         wrap.innerHTML = `
           <div class="small muted" style="margin-bottom:6px">
-            <strong>${scope === "etf" ? "场内 ETF" : "沪深股票板块"} · ${r.from_cache ? "缓存" : "本次采集"}</strong>
-            · ${m.source === "sse_szse_list+tencent_quote" ? "沪深交易所名单 + 腾讯报价" : esc(m.source === "eastmoney_clist" ? "东方财富" : m.source || "来源未知")}
-            · 报价日 ${esc((m.price_dates || []).join("、") || "未知")} · 完成时间 ${esc(m.finished_at || "未知")}<br>
-            ${m.complete ? "完整批次" : "覆盖受限"} · 唯一代码 <strong>${m.unique_count}</strong> / ${m.declared_total}
-            · 有价且带时间 ${m.priced_count ?? "未知"} · ${m.pages_fetched}/${m.pages_expected} 批 · 重复 ${m.duplicate_count || 0} · 缺失 ${m.missing_count ?? "未知"}
-            · ${esc(m.batch_id)}<br>
-            ${m.primary_error ? "主源未连接，已对备用来源整批核验。 " : ""}
-            ${m.cdr_count ? "含 " + Number(m.cdr_count) + " 只存托凭证，已从筛选范围排除。 " : ""}
-            ${m.money_etf_count ? "含 " + Number(m.money_etf_count) + " 只货币 ETF。 " : ""}
-            ${esc(r.suspension_note || "")}<br>
-            ${r.budget_yuan > 0 ? "预算 ¥" + Number(r.budget_yuan).toFixed(2) : "预算为零，仅展示研究数据"}
-            · ${exTxt} · 通过初筛 <strong>${r.passed_count}</strong> 只
-            · 展示前 ${(r.items || []).length} 只
+            批次 <strong>${esc(m.batch_id)}</strong>（${m.complete ? "完整" : "受限"}）｜去重 <strong>${m.unique_count}</strong> / 声明 ${m.declared_total}（${m.pages_fetched}/${m.pages_expected} 页）｜预算 ¥${Number(r.budget_yuan || 0).toLocaleString()}｜${esc(r.suspension_note || "")}<br/>
+            排除明细：${exTxt} → 通过初筛 <strong>${r.passed_count}</strong> 只
           </div>
           <div class="table-card"><table class="data-table"><thead><tr><th>标的</th><th class="num">现价</th><th class="num">涨跌</th><th class="num">成交额</th><th class="num">1手门槛</th><th class="num">可买手数</th></tr></thead><tbody>${rows || `<tr><td colspan="6" class="center muted pad-lg">当前预算与条件无符合标的。</td></tr>`}</tbody></table></div>
           <div class="small muted mt-8">${esc(r.disclaimer || "")}</div>
         `;
       }
-    } catch {
-      wrap.textContent = "未收到完整快照，请检查本地服务后重试。";
     } finally {
-      wrap.removeAttribute("aria-busy");
-      controls.forEach(el => el.disabled = false);
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -435,14 +398,13 @@
         body: JSON.stringify({
           pool: $("labPool") ? $("labPool").value : "etf",
           style: $("labStyle") ? $("labStyle").value : "short",
-          profile: $("labProfile").value,
           initial_cash: Number($("labCash") ? $("labCash").value : 10000),
           slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
         }),
       });
       if (!wrap) return;
       const items = (r.checks || [])
-        .map((c) => `<li>${c.covered === false ? "未覆盖" : c.ok ? "通过" : "失败"} <strong>${esc(c.label)}</strong> — ${esc(c.detail)}${(c.failures || []).map(f => `<div>${esc([f.code,f.signal_date,f.entry_date,f.exit_date,f.reason].join(" · "))}</div>`).join("")}</li>`)
+        .map((c) => `<li>${c.ok ? "✅" : "❌"} <strong>${esc(c.label)}</strong> — ${esc(c.detail)}</li>`)
         .join("");
       wrap.innerHTML = `<div class="${r.ok ? "verify-ok" : "verify-bad"}"><strong>${esc(r.summary || r.error || "核验结束")}</strong><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${items}</ul></div>`;
     } finally {
@@ -461,7 +423,6 @@
         body: JSON.stringify({
           pool: $("labPool") ? $("labPool").value : "etf",
           style: $("labStyle") ? $("labStyle").value : "short",
-          profile: $("labProfile").value,
           initial_cash: Number($("labCash") ? $("labCash").value : 10000),
           slippage_bps: Number($("labSlip") ? $("labSlip").value : 0),
         }),
@@ -493,21 +454,16 @@
   function bindLabEvents() {
     if ($("btnRunReconcile")) $("btnRunReconcile").addEventListener("click", runReconcileNow);
     if ($("btnDbBackup")) $("btnDbBackup").addEventListener("click", backupDbNow);
+    if ($("btnDbCleanup")) $("btnDbCleanup").addEventListener("click", cleanupDbBloat);
     if ($("btnRunPortfolioBt")) $("btnRunPortfolioBt").addEventListener("click", runPortfolioBt);
     if ($("btnRunCapExp")) $("btnRunCapExp").addEventListener("click", runCapExperiments);
     if ($("btnVerifyBacktest")) $("btnVerifyBacktest").addEventListener("click", runVerifyBacktest);
     if ($("btnRunWalkforward")) $("btnRunWalkforward").addEventListener("click", runWalkforward);
     if ($("btnRefreshIntelEval")) $("btnRefreshIntelEval").addEventListener("click", loadIntelEval);
-    $("btnRunSnapshot")?.addEventListener("click", () => runMarketSnapshot(false));
-    $("btnForceSnapshot")?.addEventListener("click", () => runMarketSnapshot(true));
-    for (const id of ["snapScope", "snapBudget"]) {
-      $(id)?.addEventListener("input", () => {
-        $("labSnapshotWrap").textContent = "范围或预算已变化，请重新查看快筛。";
-      });
-    }
+    if ($("btnRunSnapshot")) $("btnRunSnapshot").addEventListener("click", runMarketSnapshot);
     if ($("btnLoadEtfShares")) $("btnLoadEtfShares").addEventListener("click", loadEtfShares);
     if ($("btnCalcPcfOverlap")) $("btnCalcPcfOverlap").addEventListener("click", calcPcfOverlap);
   }
 
-  document.addEventListener("pilot-ready", bindLabEvents);
+  document.addEventListener("DOMContentLoaded", bindLabEvents);
 })();

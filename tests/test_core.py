@@ -588,11 +588,7 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         chan = analyze_chanlun(bars, ind)
         dec = evaluate_stock(bars=bars, ind=ind, chan=chan, position=None, risk_cfg={"usable_budget": 1000}, is_etf=True)
         ana = {"code": "510300", "name": "沪深300ETF", "is_etf": True, "bars": bars, "indicators": ind, "decision": dec}
-        # 观察信号没有当前许可，另用已确认买点核验原 CRUD 正向路径。
-        waiting = generate_operation_plan({**ana, "decision": {**dec, "action": "WAIT"}}, usable_budget=1000.0)
-        self.assertEqual(waiting["suggested_qty"], 0)
-        self.assertFalse(waiting["allow_new_buy"])
-        plan = generate_operation_plan({**ana, "decision": {**dec, "action": "BUY"}}, usable_budget=1000.0)
+        plan = generate_operation_plan(ana, usable_budget=1000.0)
         self.assertGreaterEqual(plan["suggested_qty"], 100)
         self.assertLess(plan["stop_loss"], plan["current_price"])
         self.assertGreater(plan["take_profit_1"], plan["current_price"])

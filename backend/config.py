@@ -80,30 +80,17 @@ DEFAULT_INITIAL_CASH = 100000.0
 # 默认风控保险丝配置
 DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "emergency_stop": False,         # 一键急停开关
-    "real_one_lot": False,           # 每只每次实盘参考最多一手
-    "real_position_limits": None,    # 实盘独立单只与总仓百分比，空值跟随偏好
     "max_single_pos_pct": 0.20,      # 单只股票最大仓位占比（20%）
     "max_single_order_yuan": 20000,  # 单笔最大委托金额（2 万元）
     "max_daily_loss_pct": 0.02,      # 当日累计亏损熔断线（总资产 2%）
     "duplicate_cooldown_sec": 60,    # 同标的防重复下单冷却时间（秒）
     "enforce_gate": True,            # 是否强制执行红灯（不抄底/不追高）拦截
-    "auto_pilot_enabled": False,     # 模拟自动交易开关
+    "auto_pilot_enabled": False,     # 模拟自动巡检托管开关（预留定时巡检）
     "min_take_profit_pct": 1.0,      # 自动止盈触发参考（净盈利 ≥ 1% 即可按卖点/回撤落袋）
     "trail_drawdown_pct": 0.30,      # 盈利回撤止盈比例（从最高盈利回落 30% 自动落袋）
     "default_stop_loss_pct": 3.0,    # 默认硬止损幅度（%）
-    "usable_budget": 10000,          # 可用入场资金（元，0 暂停人工计划新增仓位）
+    "usable_budget": 10000,          # 可用入场资金（元，0 表示不限，用于过滤买不起 1 手的票）
     "breakeven_trigger_pct": 1.2,    # 浮盈达到该幅度（%）提醒将止损抬升至保本价
-    "radar_enabled": True,
-    "breadth_enabled": False, "breadth_interval_sec": 300,
-    "sector_enabled": False, "sector_interval_sec": 60,
-    "radar_interval_sec": 60,
-    "watch_auto_enabled": False, "watch_auto_interval_sec": 600,
-    "watch_auto_ranked": False, "watch_rank_enter": 10, "watch_rank_exit": 20,
-    "watch_auto_limit": 8, "watch_auto_enter": 70, "watch_auto_exit": 60,
-    "watch_enabled": True, "watch_interval_sec": 60,
-    "analysis_enabled": False, "analysis_interval_sec": 600,
-    "condition_interval_sec": 30,
-    "recap_enabled": True, "recap_interval_sec": 1800,
     "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
@@ -112,9 +99,9 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "etf_min_commission": 0.0,       # ETF 最低佣金（0 表示免5，成交后按最低 ¥0.01 计）
     "stock_commission_rate": 0.00025,  # 股票佣金费率（默认万 2.5）
     "stock_min_commission": 5.0,     # 股票最低佣金（默认 ¥5）
-    "auto_strategy": "etf_rotation", # adaptive / etf_rotation / ashare_steady / watchlist
+    "auto_strategy": "etf_rotation", # etf_rotation / ashare_steady / watchlist
     "auto_interval_sec": 300,        # 自动策略扫描间隔（秒）
-    "auto_max_daily_buys": 0,        # 每日自动新开仓最多笔数
+    "auto_max_daily_buys": 2,        # 每日自动新开仓最多笔数
     "auto_attach_conditions": True,  # 自动买入后自动挂载止损与回撤止盈条件单
     "intel_channel_daily_limit": 50, # 单情报渠道每日请求上限（0 为不限）
     "reconcile_pause_on_mismatch": True,  # 账务对账发现差额时暂停新增模拟买单
@@ -123,7 +110,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
 }
 
 PERIOD_TO_KLT: dict[str, int] = {
-    "1d": 101, "1w":102, "1mo":103, "1m":1, "5m":5, "15m":15,
+    "1d": 101,
     "60m": 60,
     "30m": 30,
 }

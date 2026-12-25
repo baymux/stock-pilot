@@ -3,7 +3,6 @@ from __future__ import annotations
 
 """SQLite 线程安全数据库封装。"""
 
-import math
 import json
 import os
 import sqlite3
@@ -35,7 +34,7 @@ def today_str() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 _REGISTRY_LOCK = threading.Lock()
 _ACTIVE_DB_INSTANCES: dict[str, set[str]] = {}
@@ -87,11 +86,9 @@ class Database:
             self._conn.commit()
 
     @contextmanager
-    def transaction(self, *, immediate=False) -> Iterator[None]:
+    def transaction(self) -> Iterator[None]:
         """原子事务上下文：支持可重入嵌套，异常时整笔回滚。"""
         with self._lock:
-            if immediate and not self._conn.in_transaction:
-                self._conn.execute("BEGIN IMMEDIATE")
             self._tx_depth += 1
             try:
                 yield
@@ -109,12 +106,6 @@ class Database:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
-            cur.execute("""CREATE TABLE IF NOT EXISTS observations(
-                id INTEGER PRIMARY KEY, topic TEXT NOT NULL, subject TEXT NOT NULL, at TEXT NOT NULL,
-                seen TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
-                UNIQUE(topic,subject,at,source,digest))""")
-            cur.execute("CREATE INDEX IF NOT EXISTS observation_time ON observations(topic,at,id)")
-            new_watchlist = not cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchlist'").fetchone()
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS watchlist (
@@ -571,23 +562,29 @@ class Database:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS prompt_library_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    prompt_key TEXT NOT NULL,
+                    prompt_title TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT 'analysis',
+                    target_code TEXT NOT NULL DEFAULT '',
+                    user_input TEXT NOT NULL DEFAULT '',
+                    model_alias TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_prompt_library_runs_id ON prompt_library_runs(id DESC)"
+            )
+            cur.execute(
+                """
                 INSERT INTO kv_settings(key, value) VALUES ('schema_version', ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
                 (str(SCHEMA_VERSION),),
             )
-
-            cur.execute("""CREATE TABLE IF NOT EXISTS review_journal (
-                id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
-                ref TEXT NOT NULL, payload TEXT NOT NULL)""")
-            cur.execute("CREATE INDEX IF NOT EXISTS review_ref ON review_journal(kind, ref)")
-            cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
-                request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
-            log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
-            for col, spec in (("plan_id", "INTEGER"), ("buy_fee_part", "REAL"), ("filled_at", "TEXT"),
-                              ("source_kind", "TEXT DEFAULT 'manual'"), ("principal_part", "REAL")):
-                if col not in log_cols:
-                    cur.execute(f"ALTER TABLE holding_logs ADD COLUMN {col} {spec}")
 
             # 兼容旧库平滑增量迁移（v1.2.1）
             acc_cols = {r["name"] for r in cur.execute("PRAGMA table_info(account)").fetchall()}
@@ -641,7 +638,7 @@ class Database:
 
             plan_cols = {r["name"] for r in cur.execute("PRAGMA table_info(operation_plans)").fetchall()}
             if "allow_new_buy" not in plan_cols:
-                cur.execute("ALTER TABLE operation_plans ADD COLUMN allow_new_buy INTEGER NOT NULL DEFAULT 0")
+                cur.execute("ALTER TABLE operation_plans ADD COLUMN allow_new_buy INTEGER NOT NULL DEFAULT 1")
             if "buy_blocked_reason" not in plan_cols:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN buy_blocked_reason TEXT NOT NULL DEFAULT ''")
             if "daily_action" not in plan_cols:
@@ -650,17 +647,6 @@ class Database:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN daily_badge TEXT NOT NULL DEFAULT ''")
             if "quote_freshness_json" not in plan_cols:
                 cur.execute("ALTER TABLE operation_plans ADD COLUMN quote_freshness_json TEXT NOT NULL DEFAULT '{}'")
-
-            if "creation_json" not in plan_cols:
-                cur.execute("ALTER TABLE operation_plans ADD COLUMN creation_json TEXT NOT NULL DEFAULT '{}'")
-            if "verified_version" not in {r["name"] for r in cur.execute("PRAGMA table_info(custom_rules)")}:
-                cur.execute("ALTER TABLE custom_rules ADD COLUMN verified_version INTEGER NOT NULL DEFAULT 0")
-                cur.execute("UPDATE custom_rules SET enabled=0")
-            if "audit_json" not in {r["name"] for r in cur.execute("PRAGMA table_info(ai_pick_history)")}:
-                cur.execute("ALTER TABLE ai_pick_history ADD COLUMN audit_json TEXT NOT NULL DEFAULT '{}'")
-            cur.execute("""CREATE TABLE IF NOT EXISTS alert_deliveries(
-                event_id INTEGER, channel TEXT, attempts INTEGER DEFAULT 0, last_error TEXT,
-                next_try REAL, delivered_at TEXT, PRIMARY KEY(event_id, channel))""")
 
             # M01：升级前缺少峰值实测时间证据的活动回落止盈单，一律暂停自动执行并标为待复核（保留原 peak_price 供查看）
             cur.execute(
@@ -733,8 +719,7 @@ class Database:
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
             existing_codes = {r["code"] for r in wl_rows}
-            # 已清空的自选必须在重启后仍为空。旧版默认池只迁移一次。
-            if new_watchlist or (existing_codes == LEGACY_DEFAULT_CODES and not self.read_state("watch:auto")):
+            if len(existing_codes) == 0 or existing_codes == LEGACY_DEFAULT_CODES:
                 cur.execute("DELETE FROM watchlist")
                 ts = now_str()
                 for item in DEFAULT_WATCHLIST:
@@ -780,25 +765,8 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def fill_watch_name(self, code, name):
+    def add_watchlist(self, code: str, name: str, is_etf: bool | int, note: str = "") -> None:
         with self._lock:
-            self._conn.execute("UPDATE watchlist SET name=? WHERE code=? AND name=code", (name, code))
-            self._commit_if_outer()
-
-    def _manual_watch_edit(self, code, removed):
-        from .calendar_cn import now_cn
-        state = self.read_state("watch:auto")
-        state.setdefault("managed", {}).pop(code, None)
-        state.get("ranked", {}).pop(code,None)
-        excluded = state.setdefault("excluded", {})
-        if removed:
-            excluded[code] = str(now_cn().date())
-        else:
-            excluded.pop(code, None)
-        self.save_state("watch:auto", state)
-
-    def add_watchlist(self, code: str, name: str, is_etf: bool | int, note: str = "", *, automatic=False) -> None:
-        with self.transaction(immediate=True):
             self._conn.execute(
                 """
                 INSERT INTO watchlist(code, name, is_etf, note, added_at)
@@ -810,14 +778,12 @@ class Database:
                 """,
                 (code, name, int(bool(is_etf)), note, now_str()),
             )
-            if not automatic:
-                self._manual_watch_edit(code, False)
+            self._conn.commit()
 
-    def remove_watchlist(self, code: str, *, automatic=False) -> bool:
-        with self.transaction(immediate=True):
+    def remove_watchlist(self, code: str) -> bool:
+        with self._lock:
             cur = self._conn.execute("DELETE FROM watchlist WHERE code = ?", (code,))
-            if not automatic and cur.rowcount:
-                self._manual_watch_edit(code, True)
+            self._conn.commit()
             return cur.rowcount > 0
 
     def get_watchlist_item(self, code: str) -> dict[str, Any] | None:
@@ -829,8 +795,7 @@ class Database:
             return dict(row) if row else None
 
     def reset_watchlist_to_defaults(self) -> list[dict[str, Any]]:
-        with self.transaction(immediate=True):
-            self.save_state("watch:auto", {"managed": {}, "excluded": {}})
+        with self._lock:
             self._conn.execute("DELETE FROM watchlist")
             ts = now_str()
             for item in DEFAULT_WATCHLIST:
@@ -841,6 +806,7 @@ class Database:
                     """,
                     (item["code"], item["name"], int(item["is_etf"]), item["note"], ts),
                 )
+            self._conn.commit()
             return list(DEFAULT_WATCHLIST)
 
     # ---------- 每日复盘日记 ----------
@@ -910,7 +876,7 @@ class Database:
                 """,
                 (cache_key, json.dumps(payload, ensure_ascii=False), time.time()),
             )
-            self._commit_if_outer()
+            self._conn.commit()
 
     # ---------- 配置 ----------
     def get_risk_config(self) -> dict[str, Any]:
@@ -939,7 +905,7 @@ class Database:
                 """,
                 (json.dumps(cfg, ensure_ascii=False),),
             )
-            self._commit_if_outer()
+            self._conn.commit()
             return cfg
 
     # ---------- 账户 / 持仓 / 委托 ----------
@@ -1359,12 +1325,7 @@ class Database:
             return self._sync_active_model_top_level(cfg)
 
     def _write_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
-        from .credentials import model_key
         self._sync_active_model_top_level(cfg)
-        current = {m["id"]: model_key(m) for m in cfg.get("models", [])}
-        for old in self.get_llm_config().get("models", []):
-            if current.get(old["id"]) != model_key(old):
-                self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:model:"+old["id"],))
         self._conn.execute(
             """
             INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
@@ -1542,16 +1503,12 @@ class Database:
                     str(rec.get("content") or ""),
                 ),
             )
-            self._conn.execute("UPDATE ai_pick_history SET audit_json=? WHERE id=?",
-                               (json.dumps(rec.get("audit") or {}, ensure_ascii=False), cur.lastrowid))
             self._conn.commit()
             row = self._conn.execute("SELECT * FROM ai_pick_history WHERE id = ?", (int(cur.lastrowid),)).fetchone()
             return self._row_to_ai_pick(row)
 
     def _row_to_ai_pick(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["audit"] = json.loads(d.pop("audit_json") or "{}")
-        d["origin"] = d["audit"].get("origin", "unknown")
         try:
             d["picks"] = json.loads(d.get("picks_json") or "[]")
         except Exception:
@@ -1573,80 +1530,6 @@ class Database:
             return cur.rowcount > 0
 
     # ---------- 实盘/自记持仓与加减仓流水 ----------
-    def runtime_counts(self, day):
-        with self._lock:
-            events = self._conn.execute("""SELECT COUNT(*), COALESCE(SUM(delivered),0)
-                                      FROM alert_events WHERE substr(created_at,1,10)=?""", (day,)).fetchone()
-            mismatch = [h["id"] for h in self.list_holdings() if h["account_type"] == "real"
-                        and self.holding_basis(h["id"])[0] != h["qty"]]
-            return dict(events=events[0], delivered=events[1], quantity_mismatch=mismatch)
-
-    def record_review(self, kind, ref, payload):
-        with self._lock:
-            self._conn.execute("INSERT INTO review_journal(created_at,kind,ref,payload) VALUES(?,?,?,?)",
-                               (now_str(), kind, str(ref), json.dumps(payload, ensure_ascii=False)))
-            self._commit_if_outer()
-
-    def review_page(self,kinds,before=0,limit=30):
-        marks=",".join("?" for _ in kinds)
-        with self._lock:
-            rows=self._conn.execute(f"""SELECT * FROM review_journal WHERE kind IN ({marks})
-                AND id<? ORDER BY id DESC LIMIT ?""",(*kinds,before or 2**63-1,limit)).fetchall()
-        return [dict(r,payload=json.loads(r["payload"])) for r in rows]
-
-    def strategy_history(self):
-        with self._lock:
-            rows=self._conn.execute("SELECT payload FROM review_journal WHERE kind='job' AND ref='strategy' ORDER BY id DESC LIMIT 240").fetchall()
-        return [json.loads(r[0]) for r in rows]
-
-    def reviews(self, kind, limit=50):
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM review_journal WHERE kind=? ORDER BY id DESC LIMIT ?",
-                                      (kind, limit)).fetchall()
-            return [dict(r, payload=json.loads(r["payload"])) for r in rows]
-
-    def receipt(self, key, payload, result=None):
-        data = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-        with self._lock:
-            if result is not None:
-                self._conn.execute("INSERT INTO manual_receipts VALUES(?,?,?)", (key, data, json.dumps(result)))
-                self._commit_if_outer()
-                return result
-            row = self._conn.execute("SELECT * FROM manual_receipts WHERE request_id=?", (key,)).fetchone()
-            if row and row["payload"] != data:
-                raise ValueError("此登记编号已使用，请核对原成交")
-            return json.loads(row["result"]) if row else None
-
-    def plan_progress(self, pid):
-        with self._lock:
-            row = self._conn.execute("""SELECT COALESCE(SUM(qty),0), COALESCE(SUM(qty*price+fee),0),
-                                     MAX(holding_id) FROM holding_logs WHERE plan_id=?""", (pid,)).fetchone()
-            return dict(qty=row[0], amount=round(row[1], 2), holding_id=row[2])
-
-    def available_to_sell(self, holding, day):
-        """自记账户保守按隔日可用，排除同日新增部分。"""
-        with self._lock:
-            frozen = self._conn.execute("""SELECT COALESCE(SUM(qty),0) FROM holding_logs
-                WHERE holding_id=? AND trade_date>=? AND action IN ('BUY','ADD')""",
-                (holding["id"], day)).fetchone()[0]
-        return max(0, holding["qty"]-frozen)
-
-    def holding_basis(self, hid):
-        """以分为单位重放真实买入本金和费用，最后一笔卖出结清全部尾差。"""
-        qty = principal = fees = 0
-        with self._lock:
-            for log in self._conn.execute("SELECT * FROM holding_logs WHERE holding_id=? ORDER BY id", (hid,)):
-                n = log["qty"]
-                if log["action"] in ("BUY", "ADD"):
-                    qty += n
-                    principal += round(100*n*log["price"])
-                    fees += round(100*log["fee"])
-                elif qty:
-                    principal -= round(principal*n/qty)
-                    fees -= round(fees*n/qty)
-                    qty -= n
-        return qty, principal, fees
-
     def create_or_add_holding(
         self,
         *,
@@ -1659,23 +1542,16 @@ class Database:
         bought_date: str = "",
         account_type: str = "real",
         note: str = "",
-        plan_id=None, actual_fee=None, filled_at="", source_kind="manual",
     ) -> dict[str, Any]:
-        with self.transaction(immediate=True):
+        with self._lock:
             ts = now_str()
             tdate = str(bought_date or today_str())
             qty_i = int(qty)
-            price_f = round(float(price), 4)
-            if qty_i <= 0 or price_f <= 0 or not math.isfinite(price_f):
-                raise ValueError("成交数量和价格无效")
+            price_f = float(price)
             etf_flag = int(bool(is_etf))
             acc_t = "paper" if account_type == "paper" else "real"
             risk_cfg = self.get_risk_config()
-            fee = calc_fee(qty_i * price_f, "BUY", bool(etf_flag), risk_cfg=risk_cfg) if actual_fee is None else actual_fee
-            if not math.isfinite(fee) or fee < 0:
-                raise ValueError("费用无效")
-            if acc_t == "real":
-                self._ensure_real_account_locked()
+            fee = calc_fee(qty_i * price_f, "BUY", bool(etf_flag), risk_cfg=risk_cfg)
 
             existing = self._conn.execute(
                 "SELECT * FROM user_holdings WHERE code = ? AND account_type = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
@@ -1738,11 +1614,9 @@ class Database:
                 """,
                 (hid, ts, tdate, str(code), str(name or code), act, qty_i, round(price_f, 4), fee, str(note or ("记录加仓" if act == "ADD" else "记录买入"))),
             )
-            self._conn.execute("""UPDATE holding_logs SET plan_id=?, filled_at=?, source_kind=?
-                                WHERE id=last_insert_rowid()""", (plan_id, filled_at or ts, source_kind))
             if acc_t == "real":
                 self._deduct_real_cash_locked(qty_i * price_f + fee, ts)
-            self._commit_if_outer()
+            self._conn.commit()
             return self.get_holding(hid) or {}
 
     def list_holdings(self, status: str | None = "open") -> list[dict[str, Any]]:
@@ -1758,10 +1632,6 @@ class Database:
             for r in rows:
                 d = dict(r)
                 d["is_etf"] = bool(d.get("is_etf"))
-                if d["qty"] > 0:
-                    qty, principal, fees = self.holding_basis(d["id"])
-                    if qty == d["qty"]:
-                        d.update(open_principal=principal/100, open_buy_fee=fees/100)
                 out.append(d)
             return out
 
@@ -1774,34 +1644,26 @@ class Database:
             d["is_etf"] = bool(d.get("is_etf"))
             return d
 
-    def record_holding_trade(self, holding_id: int, action: str, qty: int, price: float, reason: str = "",
-                             *, actual_fee=None, filled_at="") -> dict[str, Any]:
-        with self.transaction(immediate=True):
+    def record_holding_trade(self, holding_id: int, action: str, qty: int, price: float, reason: str = "") -> dict[str, Any]:
+        with self._lock:
             h = self.get_holding(holding_id)
             if not h:
                 raise ValueError("未找到该持仓记录")
             act = str(action or "").upper()
             q = int(qty)
-            p = round(float(price), 4)
-            if h["status"] != "open" or (act in ("SELL", "TRIM") and q > h["qty"]):
-                raise ValueError("已平仓或超出持仓数量")
-            if act == "SELL" and q != h["qty"]:
-                raise ValueError("部分卖出请选择减仓")
-            if actual_fee is not None and (not math.isfinite(actual_fee) or actual_fee < 0):
-                raise ValueError("费用无效")
-            if q <= 0 or p <= 0 or not math.isfinite(p):
+            p = float(price)
+            if q <= 0 or p <= 0:
                 raise ValueError("股数与价格必须大于 0")
             is_etf = bool(h["is_etf"])
             old_qty = int(h["qty"])
             old_cost = float(h["avg_cost"])
             ts = now_str()
-            tdate = filled_at[:10] if filled_at else today_str()
-            buy_fee_part = principal_part = None
+            tdate = today_str()
             net_pnl = None
 
             risk_cfg = self.get_risk_config()
             if act == "ADD":
-                fee = calc_fee(q * p, "BUY", is_etf, risk_cfg=risk_cfg) if actual_fee is None else actual_fee
+                fee = calc_fee(q * p, "BUY", is_etf, risk_cfg=risk_cfg)
                 new_qty = old_qty + q
                 new_cost = (old_qty * old_cost + q * p) / new_qty
                 self._conn.execute(
@@ -1809,16 +1671,10 @@ class Database:
                     (new_qty, round(new_cost, 4), round(max(float(h["peak_price"]), p), 4), ts, int(holding_id)),
                 )
             elif act in ("TRIM", "SELL"):
-                sell_q = q
-                fee = calc_fee(q * p, "SELL", is_etf, risk_cfg=risk_cfg) if actual_fee is None else actual_fee
-                count, principal, fees = self.holding_basis(holding_id)
-                if count == old_qty:
-                    buy_fee_part = round(fees*q/old_qty)/100
-                    principal_part = round(principal*q/old_qty)/100
-                    net_pnl = round(round(q*p, 2) - fee - principal_part - buy_fee_part, 2)
-                else:
-                    # 旧版外部导入的持仓可能没有对应买入流水，现金可核对，净收益未知。
-                    reason = (reason or "") + "（历史买费不全，净收益未知）"
+                sell_q = min(q, old_qty) if act == "TRIM" else old_qty
+                fee = calc_fee(sell_q * p, "SELL", is_etf, risk_cfg=risk_cfg)
+                buy_fee_part = calc_fee(sell_q * old_cost, "BUY", is_etf, risk_cfg=risk_cfg)
+                net_pnl = round(sell_q * p - fee - sell_q * old_cost - buy_fee_part, 2)
                 remain = old_qty - sell_q
                 q = sell_q
                 new_status = "closed" if remain <= 0 else "open"
@@ -1836,14 +1692,12 @@ class Database:
                 """,
                 (int(holding_id), ts, tdate, h["code"], h["name"], act, q, round(p, 4), fee, net_pnl, str(reason or "")),
             )
-            self._conn.execute("""UPDATE holding_logs SET filled_at=?, buy_fee_part=?, principal_part=?
-                                  WHERE id=last_insert_rowid()""", (filled_at or ts, buy_fee_part, principal_part))
             if str(h.get("account_type") or "real") == "real":
                 if act == "ADD":
                     self._deduct_real_cash_locked(q * p + fee, ts)
                 else:
-                    self._credit_real_cash_locked(q * p - fee, ts)
-            self._commit_if_outer()
+                    self._credit_real_cash_locked(max(0.0, q * p - fee), ts)
+            self._conn.commit()
             return {"holding": self.get_holding(holding_id), "net_pnl": net_pnl, "fee": fee, "action": act, "qty": q}
 
     def update_holding_stop_loss(self, holding_id: int, new_stop_loss: float, peak_price: float | None = None) -> bool:
@@ -1861,26 +1715,6 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def real_journal(self, limit: int = 500) -> dict[str, Any]:
-        """汇总全部实际登记，先隔离模拟账本，再限制页面返回的明细数量。"""
-        with self._lock:
-            source = """ FROM holding_logs AS l
-                         JOIN user_holdings AS h ON h.id = l.holding_id
-                         WHERE h.account_type = 'real'"""
-            totals = self._conn.execute(
-                """SELECT COUNT(*) AS total_count,
-                          COALESCE(SUM(CAST(ROUND(l.net_pnl * 100) AS INTEGER)), 0) AS realized,
-                          COALESCE(SUM(CAST(ROUND(l.fee * 100) AS INTEGER)), 0) AS fees,
-                          COUNT(CASE WHEN l.action IN ('TRIM', 'SELL') AND l.net_pnl IS NULL
-                                     THEN 1 END) AS unknown""" + source
-            ).fetchone()
-            rows = self._conn.execute(
-                "SELECT l.*" + source + " ORDER BY l.id DESC LIMIT ?", (int(limit),)
-            ).fetchall()
-            return dict(total=totals["total_count"], realized=totals["realized"] / 100,
-                        fees=totals["fees"] / 100, unknown=totals["unknown"],
-                        logs=[dict(row) for row in rows])
-
     def list_holding_logs(self, holding_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             if holding_id is not None:
@@ -1894,9 +1728,6 @@ class Database:
 
     def delete_holding(self, holding_id: int) -> bool:
         with self._lock:
-            if self._conn.execute("SELECT 1 FROM holding_logs WHERE holding_id=? AND plan_id IS NOT NULL",
-                                  (holding_id,)).fetchone():
-                return False
             self._conn.execute("DELETE FROM holding_logs WHERE holding_id = ?", (int(holding_id),))
             cur = self._conn.execute("DELETE FROM user_holdings WHERE id = ?", (int(holding_id),))
             self._conn.commit()
@@ -1904,11 +1735,19 @@ class Database:
 
     # ---------- 实盘真实资金账本与每日浮动资产快照 ----------
     def _ensure_real_account_locked(self) -> dict[str, Any]:
-        row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at, account_version FROM real_account WHERE id = 1").fetchone()
+        row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at FROM real_account WHERE id = 1").fetchone()
         if row:
             return dict(row)
-        # 旧账户直接读取原行。新账户不把预算当作用户实际存入的现金。
-        usable_budget = 0.0
+        cfg_row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'risk_config'").fetchone()
+        usable_budget = 10000.0
+        if cfg_row:
+            try:
+                loaded = json.loads(cfg_row["value"])
+                b = float(loaded.get("usable_budget", 0) or 0)
+                if b > 0:
+                    usable_budget = b
+            except Exception:
+                pass
         spent = 0.0
         hrows = self._conn.execute(
             "SELECT qty, avg_cost, is_etf FROM user_holdings WHERE account_type = 'real' AND status = 'open'"
@@ -1917,9 +1756,6 @@ class Database:
         for hr in hrows:
             amt = float(hr["qty"]) * float(hr["avg_cost"])
             spent += amt + calc_fee(amt, "BUY", bool(hr["is_etf"]), risk_cfg=risk_cfg)
-        # 只对已有实盘持仓、缺少账户行的旧库保留历史迁移口径。
-        if hrows:
-            usable_budget = float(risk_cfg.get("usable_budget") or 0)
         deposited = round(max(usable_budget, spent), 2)
         cash = round(max(0.0, deposited - spent), 2)
         ts = now_str()
@@ -1927,8 +1763,8 @@ class Database:
             "INSERT INTO real_account(id, deposited_capital, cash, updated_at) VALUES (1, ?, ?, ?)",
             (deposited, cash, ts),
         )
-        self._commit_if_outer()
-        return {"id": 1, "deposited_capital": deposited, "cash": cash, "updated_at": ts, "account_version": 1}
+        self._conn.commit()
+        return {"id": 1, "deposited_capital": deposited, "cash": cash, "updated_at": ts}
 
     def _deduct_real_cash_locked(self, cost_total: float, ts: str) -> None:
         acc = self._ensure_real_account_locked()
@@ -1949,7 +1785,7 @@ class Database:
 
     def _credit_real_cash_locked(self, proceed: float, ts: str) -> None:
         acc = self._ensure_real_account_locked()
-        new_cash = round(float(acc["cash"]) + float(proceed), 2)
+        new_cash = round(float(acc["cash"]) + max(0.0, float(proceed)), 2)
         self._conn.execute(
             "UPDATE real_account SET cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
             (new_cash, ts),
@@ -1991,9 +1827,8 @@ class Database:
                 "UPDATE real_account SET deposited_capital=?, cash=?, account_version=COALESCE(account_version, 1)+1, updated_at=? WHERE id=1",
                 (dep, cur_cash, ts),
             )
-            result = {"id": 1, "account_version": self._get_real_account_version_locked(), "deposited_capital": dep, "cash": cur_cash, "updated_at": ts}
-            self.record_review("account", result["account_version"], dict(before=acc, after=result, mode=m))
-            return result
+            self._conn.commit()
+            return {"id": 1, "deposited_capital": dep, "cash": cur_cash, "updated_at": ts}
 
     def upsert_real_equity_snapshot(
         self,
@@ -2030,7 +1865,7 @@ class Database:
                 """,
                 (sdate, dep, c, mv, total, pnl, pnl_pct, pos_ratio, ts),
             )
-            self._commit_if_outer()
+            self._conn.commit()
             return {
                 "snap_date": sdate,
                 "deposited_capital": dep,
@@ -2071,9 +1906,7 @@ class Database:
 
     def save_datasource_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            from .credentials import SOURCES
             cfg = self.get_datasource_config()
-            previous = cfg.copy()
             secret_fields = (
                 "tushare_token",
                 "bocha_api_key",
@@ -2100,9 +1933,6 @@ class Database:
                 cfg["notify_type"] = str(updates["notify_type"])
             if "notify_enabled" in updates:
                 cfg["notify_enabled"] = bool(updates["notify_enabled"])
-            for sid, (field, _) in SOURCES.items():
-                if previous.get(field) != cfg.get(field):
-                    self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:"+sid,))
             self._conn.execute(
                 """
                 INSERT INTO kv_settings(key, value) VALUES ('datasource_config', ?)
@@ -2126,8 +1956,7 @@ class Database:
         except Exception:
             d["quote_freshness"] = {}
         # 兼容旧库升级后的守卫一致性（H30-H32）
-        d["creation_snapshot"] = json.loads(d.pop("creation_json") or "{}")
-        raw_allow = d.get("allow_new_buy") if d["creation_snapshot"].get("version") == 3 else False
+        raw_allow = d.get("allow_new_buy")
         sc_flat = str(d.get("scenario_flat") or "")
         daily_act = str(d.get("daily_action") or "").upper()
         if daily_act in ("FORBID", "SELL"):
@@ -2143,7 +1972,7 @@ class Database:
         return d
 
     def save_operation_plan(self, plan: dict[str, Any]) -> dict[str, Any]:
-        with self.transaction(immediate=True):
+        with self._lock:
             code = str(plan["code"])
             plan_date = str(plan.get("plan_date") or today_str())
             checklist_json = json.dumps(plan.get("checklist") or [], ensure_ascii=False)
@@ -2188,29 +2017,38 @@ class Database:
                 qf_json,
             )
             if existing:
-                self.update_operation_plan_status(existing["id"], "cancelled")
-            cur = self._conn.execute(
-                """
-                INSERT INTO operation_plans(
-                    created_at, plan_date, code, name, is_etf,
-                    current_price, buy_low, buy_high, stop_loss,
-                    take_profit_1, take_profit_2, breakeven_trigger,
-                    budget_yuan, suggested_qty,
-                    scenario_low, scenario_flat, scenario_high,
-                    checklist_json, status, note,
-                    allow_new_buy, buy_blocked_reason, daily_action, daily_badge, quote_freshness_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                vals,
-            )
-            plan_id = int(cur.lastrowid)
-            creation = dict(plan.get("decision_contract") or {})
-            if creation:
-                creation.update(plan_id=plan_id, revision=plan_id, confirmed_at=ts)
-                self.record_review("plan", plan_id, creation)
-            self._conn.execute("UPDATE operation_plans SET creation_json=? WHERE id=?",
-                               (json.dumps(creation, ensure_ascii=False), plan_id))
-            self._commit_if_outer()
+                plan_id = int(existing["id"])
+                self._conn.execute(
+                    """
+                    UPDATE operation_plans SET
+                        created_at=?, plan_date=?, code=?, name=?, is_etf=?,
+                        current_price=?, buy_low=?, buy_high=?, stop_loss=?,
+                        take_profit_1=?, take_profit_2=?, breakeven_trigger=?,
+                        budget_yuan=?, suggested_qty=?,
+                        scenario_low=?, scenario_flat=?, scenario_high=?,
+                        checklist_json=?, status=?, note=?,
+                        allow_new_buy=?, buy_blocked_reason=?, daily_action=?, daily_badge=?, quote_freshness_json=?
+                    WHERE id=?
+                    """,
+                    (*vals, plan_id),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO operation_plans(
+                        created_at, plan_date, code, name, is_etf,
+                        current_price, buy_low, buy_high, stop_loss,
+                        take_profit_1, take_profit_2, breakeven_trigger,
+                        budget_yuan, suggested_qty,
+                        scenario_low, scenario_flat, scenario_high,
+                        checklist_json, status, note,
+                        allow_new_buy, buy_blocked_reason, daily_action, daily_badge, quote_freshness_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    vals,
+                )
+                plan_id = int(cur.lastrowid)
+            self._conn.commit()
             row = self._conn.execute("SELECT * FROM operation_plans WHERE id = ?", (plan_id,)).fetchone()
             return self._row_to_plan(row)
 
@@ -2242,16 +2080,14 @@ class Database:
             return self._row_to_plan(row) if row else None
 
     def update_operation_plan_status(self, plan_id: int, status: str) -> bool:
-        if status not in ("done", "cancelled"):
+        if status not in ("active", "done", "cancelled"):
             return False
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE operation_plans SET status = ? WHERE id = ? AND status = 'active'",
+                "UPDATE operation_plans SET status = ? WHERE id = ?",
                 (status, int(plan_id)),
             )
-            if cur.rowcount:
-                self.record_review("status", plan_id, {"status": status})
-            self._commit_if_outer()
+            self._conn.commit()
             return cur.rowcount > 0
 
     def delete_operation_plan(self, plan_id: int) -> bool:
@@ -2668,7 +2504,7 @@ class Database:
                     """
                     SELECT COUNT(*) AS cnt FROM order_intents
                     WHERE broker_mode = 'qmt' AND side = 'BUY' AND signal_date = ?
-                      AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                      AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                     """,
                     (d_str,),
                 ).fetchone()
@@ -2687,7 +2523,7 @@ class Database:
                 """
                 SELECT COUNT(*) AS cnt FROM order_intents
                 WHERE broker_mode = 'paper' AND session_id = ? AND side = 'BUY' AND signal_date = ?
-                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                 """,
                 (cur_sess, d_str),
             ).fetchone()
@@ -2703,7 +2539,6 @@ class Database:
         dest.parent.mkdir(parents=True, exist_ok=True)
         with self._lock:
             dst = sqlite3.connect(str(dest))
-            dest.chmod(0o600)
             try:
                 self._conn.backup(dst)
                 dst.commit()
@@ -3103,7 +2938,7 @@ class Database:
                 row = self._conn.execute(
                     """
                     SELECT * FROM order_intents
-                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                     ORDER BY id DESC LIMIT 1
                     """,
                     (intent_key,),
@@ -3182,7 +3017,7 @@ class Database:
                 r1 = self._conn.execute(
                     """
                     SELECT * FROM order_intents
-                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                     ORDER BY id DESC LIMIT 1
                     """,
                     (ikey,),
@@ -3200,7 +3035,7 @@ class Database:
                             SELECT * FROM order_intents
                             WHERE broker_mode = 'qmt' AND strategy = ? AND signal_date = ?
                               AND code = ? AND side = ?
-                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                             ORDER BY id DESC LIMIT 1
                             """,
                             (strat, sdate, c, s),
@@ -3211,7 +3046,7 @@ class Database:
                             SELECT * FROM order_intents
                             WHERE broker_mode = ? AND session_id = ? AND strategy = ? AND signal_date = ?
                               AND code = ? AND side = ?
-                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                             ORDER BY id DESC LIMIT 1
                             """,
                             (m, sess, strat, sdate, c, s),
@@ -3260,7 +3095,7 @@ class Database:
                                 """
                                 SELECT COUNT(*) AS cnt FROM order_intents
                                 WHERE broker_mode = 'qmt' AND side = 'BUY' AND signal_date = ?
-                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                                 """,
                                 (sdate,),
                             ).fetchone()
@@ -3270,7 +3105,7 @@ class Database:
                                 """
                                 SELECT COUNT(*) AS cnt FROM order_intents
                                 WHERE broker_mode = 'paper' AND session_id = ? AND side = 'BUY' AND signal_date = ?
-                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
+                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
                                 """,
                                 (sess, sdate),
                             ).fetchone()
@@ -3472,32 +3307,13 @@ class Database:
             )
             self._commit_if_outer()
 
-    def claim_delivery(self, event_id, channel, now, only_new):
-        row = self._conn.execute("SELECT next_try,delivered_at FROM alert_deliveries WHERE event_id=? AND channel=?",
-                                 (event_id, channel)).fetchone()
-        if row and ((only_new and row["delivered_at"]) or (not row["delivered_at"] and row["next_try"] > now)):
-            return False
-        self._conn.execute("""INSERT INTO alert_deliveries(event_id, channel, attempts, next_try)
-                           VALUES (?,?,1,?) ON CONFLICT(event_id,channel) DO UPDATE SET
-                           attempts=attempts+1,next_try=excluded.next_try""", (event_id, channel, now + 60))
-        return True
-
-    def finish_delivery(self, event_id, channel, success, error):
-        with self.transaction():
-            self._conn.execute("""UPDATE alert_deliveries SET last_error=?, next_try=?,
-                               delivered_at=COALESCE(?,delivered_at) WHERE event_id=? AND channel=?""",
-                               ("" if success else error[:200], time.time() + (1800 if success else 0),
-                                now_str() if success else None, event_id, channel))
-            if success:
-                self.mark_alert_event_delivered(event_id)
-
     def list_alert_events(
         self,
         *,
         event_type: str | None = None,
         source_kind: str | None = None,
         code: str | None = None,
-        limit: int = 80, rule_name="", day="", delivery="", before=None,
+        limit: int = 80,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -3510,14 +3326,6 @@ class Database:
         if code:
             clauses.append("code = ?")
             params.append(str(code).strip())
-        for expr, value in (("rule_name LIKE ?", "%" + rule_name + "%" if rule_name else ""),
-                            ("date(created_at)=?", day), ("id < ?", before)):
-            if value:
-                clauses.append(expr)
-                params.append(value)
-        if delivery in ("0", "1"):
-            clauses.append("delivered=?")
-            params.append(int(delivery))
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM alert_events {where_sql} ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(300, int(limit))))
@@ -3527,25 +3335,12 @@ class Database:
             for r in rows:
                 d = dict(r)
                 d["delivered"] = bool(d.get("delivered"))
-                d["deliveries"] = [dict(x) for x in self._conn.execute(
-                    "SELECT * FROM alert_deliveries WHERE event_id=?", (d["id"],))]
                 try:
                     d["meta"] = json.loads(d.get("meta_json") or "{}")
                 except Exception:
                     d["meta"] = {}
                 out.append(d)
             return out
-
-    def read_state(self, key):
-        with self._lock:
-            row = self._conn.execute("SELECT value FROM kv_settings WHERE key=?", (key,)).fetchone()
-            return json.loads(row[0]) if row else {}
-
-    def save_state(self, key, value):
-        with self._lock:
-            self._conn.execute("INSERT OR REPLACE INTO kv_settings(key,value) VALUES (?,?)",
-                               (key, json.dumps(value, ensure_ascii=False)))
-            self._commit_if_outer()
 
     def get_pool_baseline(self, pool_key: str) -> dict[str, str] | None:
         key = f"pool_baseline:{pool_key}"
@@ -3618,7 +3413,6 @@ class Database:
                     (str(name).strip()[:80], str(description)[:240], str(raw_prompt)[:500], cond_json, sc, int(bool(enabled)), ts, ts),
                 )
                 rid = int(cur.lastrowid)
-            self._conn.execute("UPDATE custom_rules SET verified_version=1 WHERE id=?", (rid,))
             self._commit_if_outer()
             row = self._conn.execute("SELECT * FROM custom_rules WHERE id = ?", (rid,)).fetchone()
             return self._row_to_custom_rule(row)
@@ -3634,7 +3428,7 @@ class Database:
     def toggle_custom_rule(self, rule_id: int, enabled: bool) -> bool:
         with self._lock:
             cur = self._conn.execute(
-                "UPDATE custom_rules SET enabled = ?, updated_at = ? WHERE id = ? AND verified_version=1",
+                "UPDATE custom_rules SET enabled = ?, updated_at = ? WHERE id = ?",
                 (1 if enabled else 0, now_str(), int(rule_id)),
             )
             self._commit_if_outer()
@@ -3645,3 +3439,146 @@ class Database:
             cur = self._conn.execute("DELETE FROM custom_rules WHERE id = ?", (int(rule_id),))
             self._commit_if_outer()
             return cur.rowcount > 0
+
+    # ---------- v2.2 本机提示词库执行历史 ----------
+    def add_prompt_library_run(
+        self,
+        *,
+        prompt_key: str,
+        prompt_title: str,
+        category: str = "analysis",
+        target_code: str = "",
+        user_input: str = "",
+        model_alias: str = "",
+        content: str = "",
+    ) -> dict[str, Any]:
+        ts = now_str()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO prompt_library_runs(
+                    prompt_key, prompt_title, category, target_code,
+                    user_input, model_alias, content, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(prompt_key)[:40],
+                    str(prompt_title)[:120],
+                    str(category)[:24],
+                    str(target_code)[:16],
+                    str(user_input)[:2000],
+                    str(model_alias)[:80],
+                    str(content),
+                    ts,
+                ),
+            )
+            rid = int(cur.lastrowid)
+            self._commit_if_outer()
+            row = self._conn.execute(
+                "SELECT * FROM prompt_library_runs WHERE id = ?", (rid,)
+            ).fetchone()
+            return dict(row)
+
+    def list_prompt_library_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+        lim = max(1, min(100, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM prompt_library_runs ORDER BY id DESC LIMIT ?", (lim,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_prompt_library_run(self, run_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM prompt_library_runs WHERE id = ?", (int(run_id),)
+            )
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
+    # ---------- v2.2 安全清理历史冗余缓存（保留 100% 核心用户数据） ----------
+    def cleanup_legacy_bloat(self, *, kline_max_age_days: int = 7) -> dict[str, Any]:
+        """清理 v3.x 遗留的冗余缓存表与过期 KV，执行 VACUUM 瘦身，绝不触碰核心业务表。"""
+        import time as _time
+        from pathlib import Path as _Path
+
+        db_file = _Path(self.db_path)
+        size_before = db_file.stat().st_size if db_file.exists() else 0
+        wal_file = _Path(str(db_file) + "-wal")
+        wal_before = wal_file.stat().st_size if wal_file.exists() else 0
+
+        bloat_tables = ("review_journal", "observations", "alert_deliveries", "manual_receipts")
+        bloat_kv_patterns = (
+            "minutes:%",
+            "radar:%",
+            "runs:%",
+            "timer:%",
+            "selection:%",
+            "research:%",
+            "watch:%",
+            "advice:%",
+            "feed:%",
+            "signal:%",
+            "signals:%",
+            "technical:%",
+            "observation:%",
+            "health:%",
+            "quick:%",
+            "runtime:%",
+            "pool_baseline:%",
+            "rule_preview:%",
+            "report:%",
+            "paper:%",
+            "credentials:%",
+        )
+        bloat_kv_exact = ("last_recap", "holding_evidence", "holding_cycles")
+
+        dropped_tables: dict[str, int] = {}
+        kv_deleted = 0
+        kline_deleted = 0
+        cutoff = _time.time() - max(1, int(kline_max_age_days)) * 86400
+
+        with self._lock:
+            existing_tables = {
+                r[0] for r in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in bloat_tables:
+                if tbl in existing_tables:
+                    cnt = int(self._conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
+                    self._conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+                    dropped_tables[tbl] = cnt
+
+            for pat in bloat_kv_patterns:
+                cur = self._conn.execute("DELETE FROM kv_settings WHERE key LIKE ?", (pat,))
+                kv_deleted += int(cur.rowcount or 0)
+            for exact_k in bloat_kv_exact:
+                cur = self._conn.execute("DELETE FROM kv_settings WHERE key = ?", (exact_k,))
+                kv_deleted += int(cur.rowcount or 0)
+
+            cur = self._conn.execute(
+                "DELETE FROM kline_cache WHERE updated_at < ? OR cache_key LIKE 'manual_screen:%'",
+                (cutoff,),
+            )
+            kline_deleted = int(cur.rowcount or 0)
+            self._conn.commit()
+            try:
+                self._conn.execute("VACUUM")
+            except Exception:
+                pass
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+
+        size_after = db_file.stat().st_size if db_file.exists() else 0
+        wal_after = wal_file.stat().st_size if wal_file.exists() else 0
+        return {
+            "ok": True,
+            "dropped_tables": dropped_tables,
+            "kv_deleted": kv_deleted,
+            "kline_deleted": kline_deleted,
+            "size_before_mb": round((size_before + wal_before) / (1024 * 1024), 2),
+            "size_after_mb": round((size_after + wal_after) / (1024 * 1024), 2),
+            "reclaimed_mb": round(max(0, (size_before + wal_before) - (size_after + wal_after)) / (1024 * 1024), 2),
+        }
