@@ -660,7 +660,9 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
 
   const knownName =
     state.watchlist.find((w) => w.code === code)?.name ||
-    (state.currentAnalysis?.code === code ? state.currentAnalysis.name : code);
+    (state.currentAnalysis?.code === code ? state.currentAnalysis.name : "") ||
+    lruGet(state.chartCache, `${code}:1d`, 300000)?.name ||
+    "";
 
   if (!forceRefresh && !isIntra) {
     const cached = lruGet(state.chartCache, cacheKey, 60000);
@@ -987,7 +989,12 @@ async function loadStockNews(code, name, forceRefresh = false) {
     }
   }
   try {
-    const res = await apiGet(`/api/intel/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
+    const cleanName = name && name !== code ? name : "";
+    const params = new URLSearchParams();
+    if (cleanName) params.set("name", cleanName);
+    if (forceRefresh) params.set("refresh", "1");
+    const qsStr = params.toString();
+    const res = await apiGet(`/api/intel/${code}${qsStr ? "?" + qsStr : ""}`);
     const d = res.data || {};
     lruSet(state.intelCache, code, d);
     if (code !== state.currentCode) return;

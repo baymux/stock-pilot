@@ -940,8 +940,20 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 m_intel = re.fullmatch(r"/api/intel/([0-9a-zA-Z]{6})", path)
                 if m_intel:
                     code = normalize_code(m_intel.group(1))
-                    wl = ctx.db.get_watchlist_item(code)
-                    name = qs.get("name", [""])[0] or (wl["name"] if wl else code)
+                    q_name = qs.get("name", [""])[0].strip()
+                    name = q_name if (q_name and q_name != code) else ""
+                    if not name:
+                        wl = ctx.db.get_watchlist_item(code)
+                        wl_name = str((wl or {}).get("name") or "").strip()
+                        if wl_name and wl_name != code:
+                            name = wl_name
+                    if not name:
+                        cached_k = ctx.db.get_kline_cache(f"{code}:1d:240")
+                        ck_name = str((cached_k[0] or {}).get("name") or "").strip() if (cached_k and isinstance(cached_k[0], dict)) else ""
+                        if ck_name and ck_name != code:
+                            name = ck_name
+                    if not name:
+                        name = code
                     refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
                     data = fetch_enriched_stock_intel(ctx.db, code, name, limit=6, force_refresh=refresh)
                     self._send_json({"ok": True, "data": data})

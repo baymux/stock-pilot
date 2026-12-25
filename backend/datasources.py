@@ -27,6 +27,27 @@ from .news_review import fetch_stock_news
 
 HARD_RISK_TERMS = ["立案", "退市", "暴雷", "爆雷", "违规", "行政处罚", "财务造假", "警示", "大幅预亏", "停牌核查"]
 SOFT_RISK_TERMS = ["减持", "问询", "诉讼", "预亏", "亏损", "下调", "制裁", "解禁"]
+ETF_RISK_TERMS = ["清盘", "终止上市", "暂停申赎", "大幅折价", "高溢价风险"]
+
+
+def _is_item_about_symbol(text: str, code: str, name: str) -> bool:
+    """判断普通财经快讯是否真的提及当前标的（避免大盘综述提及别家退市股误报）。"""
+    hay = str(text or "")
+    if not hay:
+        return False
+    c = normalize_code(code)
+    if c and c in hay:
+        return True
+    nm_compact = re.sub(r"\s+", "", str(name or "").strip())
+    if nm_compact and nm_compact != c:
+        hay_compact = re.sub(r"\s+", "", hay)
+        if nm_compact in hay_compact:
+            return True
+        if is_etf_code(c):
+            base_nm = re.sub(r"(?i)ETF$", "", nm_compact).strip()
+            if len(base_nm) >= 3 and base_nm in hay_compact:
+                return True
+    return False
 
 
 def _mask_secret(raw: str) -> str:
@@ -669,7 +690,7 @@ def fetch_enriched_stock_intel(
     """统一多源个股情报聚合：聚合缓存(5m) + 并发拉取东财/Tushare/博查/Tavily。"""
     c = normalize_code(code)
     nm = str(name or c).strip()
-    agg_key = f"intel_agg:{c}"
+    agg_key = f"intel_agg:v2:{c}"
     if not force_refresh:
         cached = _cache_get(db, agg_key, ttl=300)
         if isinstance(cached, dict) and cached.get("code") == c:
@@ -732,23 +753,40 @@ def fetch_enriched_stock_intel(
         sources_used.append("Tavily")
         extra_news.extend(tavily_items)
 
-    all_text = " ".join(
-        [str(x.get("title") or "") + " " + str(x.get("summary") or "") for x in base_news]
-        + [str(x.get("title") or "") for x in announcements]
-        + [str(x.get("title") or "") + " " + str(x.get("summary") or "") for x in extra_news]
-    )
-    hard_hits = [kw for kw in HARD_RISK_TERMS if kw in all_text]
-    soft_hits = [kw for kw in SOFT_RISK_TERMS if kw in all_text and kw not in hard_hits]
-    if "ST" in nm.upper() or "退" in nm:
-        hard_hits.insert(0, "ST/退市风险股")
-    if fundamentals and fundamentals.get("risk_flag"):
-        soft_hits.append("亏损股(PE为负)")
-    if float_info and float_info.get("risk_flag"):
-        soft_hits.append(f"未来60天有限售解禁({float_info['count']}笔)")
-    for lhb in (longhubang or [])[:2]:
-        if float(lhb.get("net_amt_wan") or 0.0) <= -2000.0:
-            soft_hits.append(f"近10日龙虎榜净卖出 {abs(float(lhb['net_amt_wan'])):.0f} 万元（防游资出货）")
-            break
+    etf_flag = is_etf_code(c)
+    hard_hits: list[str] = []
+    soft_hits: list[str] = []
+    if etf_flag:
+        # ETF 不存在个股退市/立案/ST/财务造假，仅对真正提及本 ETF 的资讯检查基金专属风险词
+        etf_texts = [
+            f"{x.get('title') or ''} {x.get('summary') or ''}"
+            for x in (*base_news, *extra_news)
+            if _is_item_about_symbol(f"{x.get('title') or ''} {x.get('summary') or ''}", c, nm)
+        ]
+        etf_joined = " ".join(etf_texts)
+        soft_hits = [kw for kw in ETF_RISK_TERMS if kw in etf_joined]
+        effective_base_alerts: list[str] = []
+    else:
+        # A 股：官方公告（已按 stock_list={c} 精确筛选）全量扫描；泛新闻仅扫描明确提及本股代码/名称的条目
+        relevant_texts = [str(x.get("title") or "") for x in announcements]
+        for x in (*base_news, *extra_news):
+            txt = f"{x.get('title') or ''} {x.get('summary') or ''}"
+            if _is_item_about_symbol(txt, c, nm):
+                relevant_texts.append(txt)
+        all_text = " ".join(relevant_texts)
+        hard_hits = [kw for kw in HARD_RISK_TERMS if kw in all_text]
+        soft_hits = [kw for kw in SOFT_RISK_TERMS if kw in all_text and kw not in hard_hits]
+        if "ST" in nm.upper() or "退" in nm:
+            hard_hits.insert(0, "ST/退市风险股")
+        if fundamentals and fundamentals.get("risk_flag"):
+            soft_hits.append("亏损股(PE为负)")
+        if float_info and float_info.get("risk_flag"):
+            soft_hits.append(f"未来60天有限售解禁({float_info['count']}笔)")
+        for lhb in (longhubang or [])[:2]:
+            if float(lhb.get("net_amt_wan") or 0.0) <= -2000.0:
+                soft_hits.append(f"近10日龙虎榜净卖出 {abs(float(lhb['net_amt_wan'])):.0f} 万元（防游资出货）")
+                break
+        effective_base_alerts = list(base_risk_alerts)
 
     result = {
         "code": c,
@@ -763,7 +801,7 @@ def fetch_enriched_stock_intel(
         "longhubang": longhubang,
         "base_news": base_news,
         "extra_news": extra_news,
-        "risk_alerts": list(dict.fromkeys([*base_risk_alerts, *soft_hits]))[:6],
+        "risk_alerts": list(dict.fromkeys([*effective_base_alerts, *soft_hits]))[:6],
         "hard_risk_hits": list(dict.fromkeys(hard_hits))[:6],
     }
     db.set_kline_cache(agg_key, result)

@@ -220,6 +220,107 @@ class TestV401ChartPerf(unittest.TestCase):
         self.assertIn("flushSeg", app_js)
         self.assertIn('$("chartHoverFloat")?.classList.add("hidden")', app_js)
 
+    def test_etf_and_unrelated_news_do_not_trigger_false_hard_risk(self) -> None:
+        noisy_news = {
+            "items": [
+                {
+                    "title": "金科股份锁定面值退市，A股收盘点评",
+                    "summary": "沪深300ETF成交活跃，个股方面金科股份退市风险加剧",
+                    "date": "2026-12-25",
+                    "sentiment": "negative",
+                    "risk_hits": ["退市"],
+                }
+            ],
+            "risk_alerts": ["退市"],
+        }
+        with (
+            patch.object(datasources, "fetch_stock_news", return_value=noisy_news),
+            patch.object(datasources, "fetch_eastmoney_announcements", return_value=[]),
+            patch.object(datasources, "fetch_eastmoney_reports", return_value=[]),
+            patch.object(datasources, "fetch_eastmoney_longhubang", return_value=[]),
+            patch.object(datasources, "fetch_tushare_basic", return_value=None),
+            patch.object(datasources, "fetch_tushare_float", return_value=None),
+            patch.object(datasources, "fetch_tushare_fina", return_value=None),
+            patch.object(datasources, "fetch_tushare_moneyflow", return_value=None),
+            patch.object(datasources, "search_bocha_news", return_value=[]),
+            patch.object(datasources, "search_tavily_news", return_value=[]),
+        ):
+            etf_res = datasources.fetch_enriched_stock_intel(self.db, "510300", "沪深300ETF", force_refresh=True)
+            self.assertEqual(etf_res["hard_risk_hits"], [])
+            self.assertEqual(etf_res["risk_alerts"], [])
+
+    def test_stock_risk_scan_ignores_unrelated_news_but_keeps_self_and_announcements(self) -> None:
+        mixed_news = {
+            "items": [
+                {
+                    "title": "某无关公司因财务造假被立案退市",
+                    "summary": "大盘震荡分化",
+                    "date": "2026-12-25",
+                    "sentiment": "negative",
+                }
+            ],
+            "risk_alerts": [],
+        }
+        with (
+            patch.object(datasources, "fetch_stock_news", return_value=mixed_news),
+            patch.object(datasources, "fetch_eastmoney_announcements", return_value=[]),
+            patch.object(datasources, "fetch_eastmoney_reports", return_value=[]),
+            patch.object(datasources, "fetch_eastmoney_longhubang", return_value=[]),
+            patch.object(datasources, "fetch_tushare_basic", return_value=None),
+            patch.object(datasources, "fetch_tushare_float", return_value=None),
+            patch.object(datasources, "fetch_tushare_fina", return_value=None),
+            patch.object(datasources, "fetch_tushare_moneyflow", return_value=None),
+            patch.object(datasources, "search_bocha_news", return_value=[]),
+            patch.object(datasources, "search_tavily_news", return_value=[]),
+        ):
+            r_clean = datasources.fetch_enriched_stock_intel(self.db, "000831", "中国稀土", force_refresh=True)
+            self.assertEqual(r_clean["hard_risk_hits"], [])
+
+        # 官方公告或提及自身名称的新闻仍必须触发硬排雷
+        self_ann = [{"title": "中国稀土：关于收到证监会立案告知书的公告", "date": "2026-12-25", "url": "", "risk_hits": ["立案"]}]
+        with (
+            patch.object(datasources, "fetch_stock_news", return_value={"items": [], "risk_alerts": []}),
+            patch.object(datasources, "fetch_eastmoney_announcements", return_value=self_ann),
+            patch.object(datasources, "fetch_eastmoney_reports", return_value=[]),
+            patch.object(datasources, "fetch_eastmoney_longhubang", return_value=[]),
+            patch.object(datasources, "fetch_tushare_basic", return_value=None),
+            patch.object(datasources, "fetch_tushare_float", return_value=None),
+            patch.object(datasources, "fetch_tushare_fina", return_value=None),
+            patch.object(datasources, "fetch_tushare_moneyflow", return_value=None),
+            patch.object(datasources, "search_bocha_news", return_value=[]),
+            patch.object(datasources, "search_tavily_news", return_value=[]),
+        ):
+            r_hit = datasources.fetch_enriched_stock_intel(self.db, "000831", "中国稀土", force_refresh=True)
+            self.assertIn("立案", r_hit["hard_risk_hits"])
+
+    def test_intel_endpoint_resolves_chinese_name_from_cache_when_query_is_code(self) -> None:
+        self.db.set_kline_cache("510300:1d:240", {"code": "510300", "name": "沪深300ETF", "bars": []})
+        captured = {}
+
+        def fake_intel(db, code, name, limit=6, force_refresh=False):
+            captured["code"] = code
+            captured["name"] = name
+            return {"code": code, "name": name, "hard_risk_hits": [], "risk_alerts": []}
+
+        with (
+            patch.object(server.AutoTradeEngine, "start", return_value=None),
+            patch.object(server.HoldingMonitor, "start", return_value=None),
+        ):
+            srv = server.create_server(host="127.0.0.1", port=0, db=self.db)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.object(server, "fetch_enriched_stock_intel", side_effect=fake_intel):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/intel/510300?name=510300", timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertEqual(captured.get("name"), "沪深300ETF")
+            self.assertEqual(body["data"]["name"], "沪深300ETF")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

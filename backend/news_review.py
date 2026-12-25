@@ -384,7 +384,7 @@ def fetch_stock_news(
 ) -> dict[str, Any]:
     """拉取个股新闻并执行风险关键词排雷扫描。"""
     norm_code = normalize_code(code)
-    cache_key = f"stock_news:{norm_code}"
+    cache_key = f"stock_news:v2:{norm_code}"
     hit = _get_cached(db, cache_key, 300, force_refresh)
     if hit is not None:
         return hit
@@ -435,8 +435,16 @@ def fetch_stock_news(
             )
 
     risk_alerts: list[str] = []
-    for it in items:
-        if it["risk_hits"]:
+    if not is_etf_code(norm_code):
+        nm_clean = str(name or "").replace(" ", "").strip()
+        for it in items:
+            if not it["risk_hits"]:
+                continue
+            hay = f"{it.get('title') or ''} {it.get('summary') or ''}"
+            hay_clean = hay.replace(" ", "")
+            about_self = (norm_code in hay) or (bool(nm_clean) and nm_clean != norm_code and nm_clean in hay_clean)
+            if not about_self:
+                continue
             for kw in it["risk_hits"]:
                 if kw not in risk_alerts:
                     risk_alerts.append(kw)
