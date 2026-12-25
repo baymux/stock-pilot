@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import hashlib
 import json
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from .config import calc_fee
@@ -61,25 +61,65 @@ def valid_window(rows, calendar=None):
     return not any(r.get("trading_day") is False for r in rows)
 
 
-def limits(regime, profile):
+def manual_limits(value):
+    """一次保存一对百分比。None 恢复使用档位，不修改模拟盘。"""
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"single", "total"}
+            or any(type(x) is not int for x in value.values())
+            or not 1 <= value["single"] <= value["total"] <= 100):
+        raise ValueError("实盘仓位须为 1 至 100 的整数，单只不能超过总仓")
+    return value
+
+
+def limits(regime, profile, cfg=None):
     cap = budget_limit(regime.get("max_pos_pct", 40))
     if cap > 100:
         raise ValueError("总仓上限不得超过 100%")
     regime = {**regime, "max_pos_pct": cap}
+    override = manual_limits((cfg or {}).get("real_position_limits"))
+    if override:
+        regime.update(single_cap=override["single"]/100, market_cap=cap, manual=True,
+                      max_pos_pct=min(cap, override["total"]))
     if not profile:
         return regime
     if profile not in PROFILES:
         raise ValueError("未知策略偏好")
     label, single, total, *_ = PROFILES[profile]
-    return {**regime, "profile": profile, "profile_label": label, "single_cap": single,
-            "max_pos_pct": min(total, regime.get("max_pos_pct", 40))}
+    if not override:
+        regime.update(single_cap=single, max_pos_pct=min(total, cap), market_cap=cap)
+    return {**regime, "profile": profile, "profile_label": label}
 
 
-def evaluate(analysis, profile, i=-1):
+def volume_pace(bars, quote):
+    """仅盘中日线使用报价时间。线性估算，不伪造历史分时量。"""
+    if len(bars) < 6 or not quote or quote.get("state") != "live":
+        return None
+    try:
+        stamp = datetime.fromisoformat(quote["quote_time"])
+        if str(bars[-1]["time"])[:10] != stamp.date().isoformat():
+            return None
+        t = stamp.hour * 60 + stamp.minute + stamp.second / 60
+        if not (570 <= t < 690 or 780 <= t < 897):
+            return None
+        minutes = t - 570 if t < 690 else 120 + t - 780
+        vols = [float(b["volume"]) for b in bars[-6:]]
+        if any(not math.isfinite(v) or v <= 0 for v in vols):
+            return None
+        ratio = vols[-1] * 5 / sum(vols[:-1])
+        return {"minutes": round(minutes, 2), "raw": ratio,
+                "ratio": ratio * 240 / minutes if minutes >= 5 else None}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def evaluate(analysis, profile, i=-1, *, quote=None):
     """所有特征只取截至 i 的已知行情。量比基准为前五根日线均量。"""
     bars = analysis.get("bars") or []
-    if i < 0:
+    current = i < 0
+    if current:
         i = len(bars) - 1
+        quote = quote or analysis.get("quote_freshness")
     label, single, total, bias_limit, volume_min, slope_min = PROFILES[profile]
     result = {"profile": profile, "label": label, "version": 1, "passed": False,
               "checks": [], "reason": "缺少 25 个交易日的完整价格或成交量", "sample": i + 1}
@@ -100,10 +140,33 @@ def evaluate(analysis, profile, i=-1):
     slope = (ma / (sum(closes[:20]) / 20) - 1) * 100
     bias = (closes[-1] / ma - 1) * 100
     ratio = volumes[-1] * 5 / sum(volumes[:-1])
+    metric = "成交量是前 5 日均量的"
+    if current and quote and quote.get("state") == "live":
+        pace = volume_pace(window, quote)
+        if not pace:
+            return dict(result, reason="日线与盘中报价不一致，等待更新")
+        if pace["ratio"] is None:
+            return dict(result, reason="开盘未满 5 分钟，等待量能样本")
+        result.update(volume_pace=pace,version=2)
+        clock=analysis.get("same_clock") or {}
+        moment=quote["quote_time"]
+        hm=moment[11:16]
+        if (clock.get("version")!="same-minute-v1" or clock.get("code")!=analysis.get("code")
+                or clock.get("trade_date")!=moment[:10] or clock.get("hm")!=("11:30" if hm=="13:00" else hm)
+                or not clock.get("baseline") or clock["baseline"]<=0 or clock.get("shares",-1)<0
+                or not math.isfinite(clock["shares"]/clock["baseline"])):
+            return dict(result,reason="缺前五交易日同刻量能，估算量速不参与筛选")
+        ratio=clock["shares"]/clock["baseline"]
+        metric=f"{clock['hm']} 同刻成交股数为前五日同刻中位数的"
+        result["same_clock"]=clock
+    bias_text = f"{bias:+.2f}"
+    if not 0 <= bias <= bias_limit and 0 <= float(bias_text) <= bias_limit:
+        bias_text = f"{bias:+.6f}"
+    ratio_text=f"{ratio:.2f}" if ratio>=volume_min or round(ratio,2)<volume_min else f"{ratio:.8g}"
     tests = [
-        (0 <= bias <= bias_limit, f"相对 20 日均线 {bias:+.2f}%（要求 0 至 {bias_limit:g}%）"),
+        (0 <= bias <= bias_limit, f"相对 20 日均线 {bias_text}%（要求 0 至 {bias_limit:g}%）"),
         (slope >= slope_min, f"20 日均线近 5 日变化 {slope:+.2f}%（至少 {slope_min:g}%）"),
-        (ratio >= volume_min, f"成交量是前 5 日均量的 {ratio:.2f} 倍（至少 {volume_min:g} 倍）"),
+        (ratio >= volume_min, f"{metric} {ratio_text} 倍（至少 {volume_min:g} 倍）"),
     ]
     result.update(passed=all(ok for ok, _ in tests), as_of=window[-1]["time"],
                   checks=[{"ok": ok, "text": text} for ok, text in tests],

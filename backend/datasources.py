@@ -751,7 +751,7 @@ def parse_eastmoney_reports(resp: dict[str, Any], limit: int = 4) -> list[dict[s
     return out
 
 
-def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4) -> list[dict[str, Any]]:
+def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4, *, strict=False) -> list[dict[str, Any]]:
     """东方财富免费券商研报摘要（借鉴 jcp/research_report_service.go）。"""
     c = normalize_code(code)
     if is_etf_code(c):
@@ -769,10 +769,14 @@ def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4) -> list[dic
     )
     try:
         resp = _get_json(url, timeout=8)
+        if not isinstance(resp,dict) or not isinstance(resp.get("data"),list):
+            raise ValueError("研报来源响应异常")
         items = parse_eastmoney_reports(resp, limit=limit)
         db.set_kline_cache(ck, items)
         return items
     except Exception:
+        if strict:
+            raise
         return []
 
 
@@ -1078,6 +1082,9 @@ def _parse_eastmoney_smart_tag_rows(rows: list[dict[str, Any]]) -> list[dict[str
                 "source": "东财妙想智能选股",
             }
         )
+        if any(k.startswith("PETTM{") for k in row):
+            from .pool_rules import fundamentals
+            out[-1]["value_info"] = fundamentals(row)
     return out
 
 

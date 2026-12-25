@@ -1,0 +1,198 @@
+/* 时段和现金共用一块底色与行高，不依赖按钮的默认内边距。 */
+.account-line {grid-template-columns:minmax(340px,2.5fr) repeat(4,minmax(0,1fr));align-items:stretch;row-gap:0;padding:0}
+.account-line > :is(button,div),.account-line .cash-band > * {
+  display:grid;grid-template-rows:20px 28px;align-content:center;align-items:center;
+  gap:4px;padding:13px clamp(10px,1.4vw,24px);min-width:0;color:var(--text);background:white;
+  text-align:left;border:0;border-left:1px solid var(--border);font:inherit
+}
+.account-line > .cash-band {
+  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:1fr;padding:0;
+  background:radial-gradient(ellipse at 100% 140%,#b187ff,transparent 65%),linear-gradient(115deg,#5332ed,#7349ff);
+  gap:0;border:0;isolation:isolate
+}
+.account-line .cash-band > *,.account-line > :nth-child(2) {align-self:stretch;align-content:center;padding-block:13px}
+.account-line .cash-band > *,.account-line #cashSettings:hover {border:0;background:transparent;color:white}
+.account-line #cashSettings:hover {background:#ffffff10}
+.account-line #cashSettings {position:relative}
+.account-line #cashSettings:before {content:"";position:absolute;top:20%;bottom:20%;width:1px;background:#ffffff40}
+.account-line .cash-band span,.account-line #cashSettings:hover strong,.account-line .cash-band time {color:white}
+.account-line .cash-band small {font-size:11px;color:#eee9ff}
+.account-line > :nth-child(2) {background:white;border-left:0;color:var(--text)}
+.account-line > :nth-child(2) span {color:var(--muted)}
+.account-line > :nth-child(n+3) span:before {display:none}
+.account-line :is(strong,time,span),#deskAlertCount {font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.3;letter-spacing:0}
+.account-line > * > strong,.account-line #deskCash {font-size:clamp(15px,1.32vw,21px)}
+.account-line strong,.account-line time {align-self:center}
+.account-line #phase {font-size:13px}
+.account-line time {font-size:13px;opacity:.92}
+@media(max-width:990px) {
+  .account-line {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .account-line > .cash-band {grid-column:1/-1}
+  .account-line > :is(button,div):not(.cash-band),.account-line .cash-band > * {padding:10px 14px}
+}
+@media(max-width:600px) {
+  .account-line {grid-template-columns:repeat(2,minmax(0,1fr))}
+  .account-line > :is(button,div):not(.cash-band),.account-line .cash-band > * {padding:8px 12px;gap:1px;grid-template-rows:19px 23px}
+  .account-line > :nth-child(n+4) {border-top:1px solid #eeedf9}
+  .account-line #phase,.account-line time {font-size:12px}
+  .account-line #deskCash {font-size:17px}
+  .account-line #deskAlertCount {font-size:14px}
+}
+@media(max-width:365px){.account-line #cashSettings small {display:none}}
+@media(max-width:700px) {
+  #tab-desk #marketTabs {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px}
+  #tab-desk #marketTabs button {padding:8px 0;text-align:center;font-size:12px}
+  #tab-desk #marketTabs button:before {display:none}
+}
+@media(min-width:991px){#deskSymbols {min-height:330px}}
+
+/* 五个行情子页共享一张表面，报价和排行紧跟工具栏。 */
+#radarContext {padding:12px 16px;margin-bottom:12px}
+#radarContext summary,.radar-area summary {color:#4e3cc0;cursor:pointer;font-weight:600}
+#radarArea {min-width:0;--rule:#eaeaf5;--ink:#202142;--sub:#676b85;--violet:#5d3de8;
+  color:var(--ink);background:#fff;border-radius:16px;border:1px solid var(--border);font-variant-numeric:tabular-nums}
+#radarArea .radar-tools {padding:13px 18px 9px;display:flex;flex-wrap:wrap;align-items:center;
+  gap:6px 18px;box-shadow:none;border:none;border-bottom:1px solid var(--rule);margin:0;border-radius:16px 16px 0 0}
+.radar-head,.rd-between,#radarArea form,.rd-tabs,.rd-count {display:flex;align-items:center;gap:8px}
+.radar-head {gap:14px;flex:1;white-space:nowrap}
+.radar-head h2 {margin:0;font-size:17px;letter-spacing:0}
+.radar-head .quiet {font-size:12px;font-weight:500;color:var(--sub);padding:5px}
+#radarStatus,.rd-note,#radarBody small {font-size:12px;line-height:1.55;color:var(--sub);font-weight:400}
+#radarStatus[data-error] {color:#a54b08}
+#radarBody {padding:0 18px 6px;min-width:0}
+#radarArea :is(input,button):focus-visible,.radar-area summary:focus-visible {outline:2px solid #7256ff;outline-offset:1px}
+#radarArea form {flex-wrap:wrap;gap:6px;font-size:12px}
+#radarArea label {display:inline-flex;align-items:center;gap:5px;white-space:nowrap;color:var(--sub)}
+#radarArea form input,#radarArea form button,#rdTrack summary {height:32px;border-radius:8px;display:inline-flex;
+  align-items:center;padding:0 9px;font-size:13px;line-height:1.2;margin:0;min-width:0}
+#radarArea form input {width:138px;font-family:inherit;border:1px solid #dcdcf1;background:white;color:var(--ink)}
+#radarArea #radarLimit {width:66px}
+#radarArea #radarCode {width:106px}
+#radarArea form button:not(.btn),#rdTrack summary {background:#f1efff;border:0;color:#5742c1;font-weight:600}
+#radarArea form :is(#rdPrev,#rdNext) {font-size:20px;justify-content:center;width:30px;padding:0}
+#radarArea form button:disabled {opacity:.4;cursor:default}
+#rdTrack {margin-left:auto}
+#rdTrack summary::after {content:" ＋"}
+#rdTrack[open] summary::after {content:" −"}
+#radarArea #pulseForm {padding:9px 0 3px}
+.radar-head:has(#rdTrack[open]) {flex-wrap:wrap}
+#rdTrack[open] {width:100%}
+#radarArea:has(#rdTrack[open]) .radar-head {flex-basis:100%}
+.rd-between {justify-content:space-between;flex-wrap:wrap;min-height:46px;gap:5px}
+.rd-count {font-size:13px;gap:16px}
+.rd-count span {color:var(--sub)}
+#radarBody .rd-tabs {flex-wrap:wrap;padding:9px 0;gap:5px}
+#radarBody button {color:inherit;border:none;background:none;font-size:inherit;font-family:inherit;cursor:pointer;padding:0}
+#radarBody .rd-tabs button,#radarBody .rd-link {padding:7px 13px;font-size:13px;border-radius:8px;color:#5c50ae;background:#f6f5ff;line-height:1.3}
+#radarBody button[aria-pressed=true] {background:var(--violet);color:#fff}
+#radarBody .rd-stock {display:inline-flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;
+  justify-content:center;line-height:1.4;min-width:0;max-width:100%;min-height:40px;overflow-wrap:anywhere}
+#radarBody .rd-stock b {font-size:14px;color:#36336c;font-weight:650}
+#radarBody .rd-stock:hover b,#radarBody .rd-link:hover {color:var(--violet);text-decoration:underline}
+#radarBody small {display:block;overflow-wrap:anywhere}
+#radarBody .rd-line,#radarBody .rd-theme,#radarBody .rd-event,.rd-flow td {border-bottom:1px solid var(--rule)}
+.rd-board {display:grid;grid-template-columns:90px minmax(110px,.7fr) minmax(0,2.2fr) 104px;align-items:center;gap:10px;padding:7px 10px}
+.rd-right,.rd-columns :last-child {text-align:right}
+.rd-reason {font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+.rd-level {background:#f1efff;color:#5943bb;width:max-content;padding:4px 9px;border-radius:7px;font-size:13px}
+.rd-level.high {background:#ffebe9;color:#be353c}
+.rd-flow {width:100%;border-spacing:0;table-layout:fixed;font-size:14px;text-align:right;line-height:1.45}
+.rd-flow th,.rd-flow td {padding:7px 10px;text-align:right;vertical-align:middle;white-space:normal}
+.rd-columns,.rd-flow th {font-size:12px;background:#f7f8fc;color:var(--sub);font-weight:500}
+.rd-flow th:first-child,.rd-flow td:first-child {text-align:left}
+.rd-flow th:last-child,.rd-flow td:last-child {width:62px}
+.rd-flow th:nth-child(2) {color:var(--violet);width:35%}
+.rd-flow td:nth-child(2),.rd-flow td:nth-child(3) {font-weight:650}
+.rd-flow td[colspan] {text-align:left;width:auto;background:#f9f9ff}
+.rd-flow .rd-expand {height:34px;width:34px;color:#5640ca!important}
+.rd-expand[aria-expanded=true] {transform:rotate(180deg)}
+.rd-meter {display:inline-block;position:relative;vertical-align:middle;margin-left:12px;height:7px;width:48%;background:#f4f4fa;border-radius:4px}
+.rd-meter i,.rd-meter::before {position:absolute;top:0;bottom:0;border-radius:4px;background:currentColor}
+.rd-meter::before {content:"";width:1px;background:#bdbbd6;left:50%}
+#radarBody .rd-flow .price-up {color:#d53246}
+#radarBody .rd-flow .price-down {color:#008362}
+.rd-theme summary {display:grid;grid-template-columns:32px minmax(0,1fr) minmax(80px,43%) 66px 18px;align-items:center;
+  gap:12px;padding:9px;color:var(--ink);line-height:1.5;overflow-wrap:anywhere}
+.rd-theme summary strong {text-align:right;color:#ce3c40}
+.rd-theme summary::after,.rd-event summary::after {content:"›";color:var(--violet);font-size:19px;text-align:center}
+.rd-theme[open] summary::after,.rd-event details[open] summary::after {transform:rotate(90deg)}
+.rd-rank {font-size:14px;color:var(--sub);text-align:center}
+.rd-theme:nth-of-type(-n+3) .rd-rank {color:#ce3c40;background:#ffefea;border-radius:5px}
+.rd-heat,.rd-heat i {display:block;height:8px;background:#f5f4fa;border-radius:5px}
+.rd-heat i {background:linear-gradient(90deg,#ffae77,#fa5063)}
+.rd-members {display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:6px;background:#f7f7fd;padding:8px 12px;border-radius:9px;margin-bottom:8px}
+.rd-event {display:grid;grid-template-columns:86px minmax(0,1fr);align-items:start;padding:0 6px}
+.rd-event time {padding-top:15px;color:var(--sub);font-size:13px}
+.rd-event-main {position:relative;border-left:1px solid #ddd9f9;padding:9px 0 9px 18px}
+.rd-event-main::before {position:absolute;content:"";left:-5px;top:18px;border-radius:50%;height:9px;width:9px;background:#00ae94;box-shadow:0 0 0 4px #ddfaf3}
+.sector .rd-event-main::before {background:#7451f0;box-shadow:0 0 0 4px #efeaff}
+.rd-event-main summary {display:grid;grid-template-columns:1fr 25px;line-height:1.55}
+.rd-event-main summary::after {grid-area:1/2/3/3;align-self:center}
+#radarBody .rd-event .rd-stock {min-height:24px;flex-direction:row;gap:6px;align-items:center}
+.rd-event-main .rd-members {margin-top:6px}
+.rd-market {display:grid;grid-template-columns:205px minmax(0,1fr);gap:20px}
+.rd-list {display:flex;flex-direction:column;position:relative;overflow:auto;max-height:500px;gap:3px;padding:10px 0}
+#radarBody .rd-list button {display:flex;align-items:center;justify-content:space-between;text-align:left;
+  padding:9px;gap:8px;flex:none;font-size:13px;border-radius:8px}
+.rd-list button[aria-pressed=true] span {color:inherit}
+.rd-instrument {min-width:0;padding:8px 0}
+#radarBody .rd-instrument .rd-stock b {font-size:18px}
+.rd-instrument strong {font-size:20px;letter-spacing:-.4px}
+.rd-signal {color:#3d308e;font-weight:600;font-size:14px;padding:6px 10px;border-left:3px solid #7451f0;background:#f6f4ff;line-height:1.6}
+.rd-legend {min-height:32px;font-size:12px;color:#6040e9}
+.rd-legend em {font-style:normal;color:#ad6708}
+#pulsePlot {height:clamp(240px,33vh,370px);width:100%;min-width:0}
+#radarBody .rd-details {padding:10px 0;border-top:1px solid var(--rule);line-height:1.65;font-size:13px}
+.rd-details[open] {max-height:330px;overflow:auto}
+.rd-note {margin-top:4px;overflow-wrap:anywhere}
+.rd-empty {padding:25px 4px;color:var(--sub);font-size:14px}
+@media(hover:hover) {
+  #radarBody :is(.rd-flow tr,.rd-theme summary,.rd-line,.rd-list button:not([aria-pressed=true])):hover {background:#f8f7ff}
+}
+@media(max-width:850px) {
+  .rd-market {display:flex;flex-direction:column;gap:0}
+  .rd-list {flex-direction:row;max-height:none;padding:6px 0;scrollbar-width:none}
+  #radarBody .rd-list button {flex-direction:column;align-items:start;gap:2px;padding:5px 9px;background:#f7f6ff}
+  #radarBody .rd-list button[aria-pressed=true] {background:var(--violet)}
+  .rd-instrument {padding-top:0}
+  .rd-meter {display:block;width:100%;height:5px;margin:3px 0}
+  .rd-board {grid-template-columns:54px minmax(82px,1fr) minmax(0,1.45fr) 70px;padding:6px 0;gap:6px}
+  .rd-flow th,.rd-flow td {padding:5px}
+}
+@media(max-width:620px) {
+  #radarArea .radar-tools {padding:8px 10px;gap:4px}
+  #radarBody {padding:0 10px 4px}
+  .radar-head {gap:8px;flex-basis:100%}
+  .radar-head h2 {font-size:16px}
+  #radarArea form {gap:4px;max-width:100%}
+  #radarArea form input {width:127px;padding:0 4px;font-size:12px;min-height:0}
+  #radarArea form :is(#rdPrev,#rdNext) {width:26px}
+  #radarArea form button,#rdTrack summary {padding:0 6px;height:30px;font-size:12px;min-height:0}
+  #radarArea #radarLimit {width:50px}
+  #radarArea #radarCode {width:94px}
+  #radarArea #archiveForm {width:100%}
+  #radarArea #radarLimitLabel {margin-right:auto}
+  #radarStatus,.rd-note,#radarBody small {font-size:11px}
+  .rd-board,.rd-flow {font-size:12px}
+  #radarBody .rd-stock b {font-size:13px}
+  .rd-board {grid-template-columns:41px minmax(66px,.9fr) minmax(0,1.55fr) 58px;gap:5px}
+  .rd-level {font-size:12px;padding:3px 5px}
+  .rd-reason {font-size:12px}
+  .rd-between {min-height:40px}
+  #radarBody .rd-link,#radarBody .rd-tabs button {font-size:12px;padding:7px 9px}
+  .rd-count {font-size:12px;gap:6px}
+  .rd-flow td,.rd-flow th {padding:6px 3px}
+  .rd-flow th:last-child,.rd-flow td:last-child {width:32px}
+  .rd-flow th:nth-child(2) {width:31%}
+  .rd-flow .rd-expand {width:27px}
+  .rd-flow td[colspan] {width:auto}
+  .rd-theme summary {grid-template-columns:22px minmax(0,1fr) 24% 45px 14px;gap:6px;padding:8px 0}
+  .rd-event {grid-template-columns:66px minmax(0,1fr);padding:0}
+  .rd-event time {font-size:12px}
+  .rd-event-main {padding-left:12px}
+  .rd-members {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #pulsePlot {height:clamp(160px,24vh,220px)}
+  .rd-instrument strong {font-size:17px}
+  .rd-signal {font-size:13px}
+  .rd-legend {min-height:25px;font-size:11px}
+}

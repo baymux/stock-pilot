@@ -113,7 +113,7 @@ async function apiDelete(url) {
 }
 
 function toChartTime(tStr, period) {
-  if (period === "1d") return tStr;
+  if (["1d","1w","1mo"].includes(period)) return tStr;
   const parts = String(tStr).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
   if (!parts) return tStr;
   const [, y, m, d, hh, mm] = parts;
@@ -260,24 +260,30 @@ function switchTab(tab, subtab = "") {
     tab = "recommend";
     subtab = "tree";
   }
+  if(window.pcRedirect?.(tab,subtab))return;
+  window.pcRemember?.(tab,subtab);
+  if(tab==="chart" && state.activeTab!=="chart") {
+    state.returnTo={tab:state.activeTab,scroll:window.scrollY};
+  }
   state.activeTab = tab;
+  window.dispatchEvent(new CustomEvent("pilot-nav",{detail:{tab,subtab}}));
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
   window.scrollTo({ top: 0, behavior: "instant" });
 
+  if (tab==="studio") return window.studioOpen(subtab || "home");
   if (tab === "desk") {
+    document.querySelector('#marketTabs [data-mtab="' + (subtab || "overview") + '"]').click();
     loadDesk(false, state.currentCode);
   } else if (tab === "recommend") {
-    const key = subtab || "list";
+    const key = subtab || "pool";
     document.querySelector(`#recSubtabs [data-rtab="${key}"]`)?.click();
   } else if (tab === "plan") {
     $("planCode").value = state.currentCode;
     $("planCode").dispatchEvent(new Event("input"));
     $("plansBody").textContent = "正在核验计划…";
     activateSubtab("planSubtabs","ptab","ptab-",subtab || "execute");
-    if (subtab === "recap") return loadRecap();
-    if (subtab === "capital" || subtab === "reference") return loadCapitalPlanHub();
-    return loadOperationPlans();
+    return openPlanSection(subtab || "execute");
   } else if (tab === "holdings") {
     subtab ||= "coach";
     if (subtab) activateSubtab("holdSubtabs", "htab", "htab-", subtab);
@@ -287,6 +293,7 @@ function switchTab(tab, subtab = "") {
   } else if (tab === "review") {
     subtab ||= "overview";
     if (subtab) activateSubtab("revSubtabs", "vtab", "vtab-", subtab);
+    if (subtab==="report") return window.inlineStudio("report");
     if (subtab === "capabilities") loadCapabilitiesMatrix();
     else if (subtab === "ledger") { loadAiPickHistory(); loadTrackedRecommendations(); }
     else if (subtab === "backtest") { if (typeof window.loadStrategyLab === "function") window.loadStrategyLab(); }
@@ -457,7 +464,11 @@ function initSearch() {
     clearTimeout(searchTimer);
     dd.classList.add("hidden");
     state.currentCode = code;
-    switchTab(state.activeTab === "chart" ? "chart" : "desk");
+    if (state.activeTab === "desk" && !$("mtab-watch").classList.contains("active")) {
+      input.blur();
+      return window.openMarketStock(code, [code], "");
+    }
+    switchTab(state.activeTab === "chart" ? "chart" : "desk","watch");
   }
   input.addEventListener("keydown", e => {
     if (e.key === "Escape") { dd.classList.add("hidden"); input.blur(); }
@@ -492,6 +503,7 @@ function initSearch() {
               showToast(addRes.message, "ok");
               input.value = "";
               dd.classList.add("hidden");
+              loadDesk(false,el.dataset.code);
               go(el.dataset.code);
             }
           });
@@ -567,6 +579,7 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
   $("btnChartLogBuy").disabled = true;
   $("decSymbolTitle").textContent = code;
   $("decBadge").textContent = "核验中";
+  $("radarContext").hidden = true;
   $("decHeadline").textContent = "正在读取行情…";
   for (const id of ["decPriceText","decPctText","decSummary","decDataMeta","decTypeBadge","opPlanBox","decFreshnessBadge"]) $(id).textContent = "";
   $("decisionBanner").className = "decision-banner decision-wait";
@@ -587,8 +600,10 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
     $("tab-chart").classList.remove("no-data");
     $("btnChartLogBuy").disabled = false;
     state.currentAnalysis = res.data;
+    window.studioTechnical?.(res.data);
     applyEmergencyUI(res.data.risk_config);
     renderAnalysisHeaderAndSide(res.data);
+    showRadarContext(res.data.radar);
     expireQuotes("chart", [res.data], () => {
       if (revision !== state.chartRev) return;
       $("decFreshnessBadge").textContent = "报价到期，请刷新";
@@ -609,8 +624,11 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
     $("tab-chart").classList.add("no-data");
     $("btnChartLogBuy").disabled = true;
     $("decBadge").textContent = "暂无行情";
-    $("decHeadline").textContent = err.message + " · 请点击刷新重试";
-    showToast("加载分析失败：" + err.message, "error");
+    state.currentAnalysis = state.currentIntraday = null;
+    $("decHeadline").textContent = "当前周期暂时无法加载，换一个周期或点击刷新重试";
+    $("decDataMeta").textContent = "行情未核实，已暂停操作";
+    $("decSummary").textContent = "";
+    $("opPlanBox").replaceChildren();
   }
 }
 
@@ -618,7 +636,14 @@ function renderAnalysisHeaderAndSide(data) {
   const dec = data.decision;
   const etf = Boolean(data.is_etf);
   const clsMap = { BUY: "decision-buy", SELL: "decision-sell", WAIT: "decision-wait", FORBID: "decision-forbid" };
-  $("decisionBanner").className = "decision-banner " + (clsMap[dec.action] || "decision-wait");
+  const verified=["live","closed"].includes(data.quote_freshness?.state);
+  const daily=data.period==="1d";
+  $("tab-chart").classList.toggle("period-study",!daily);
+  if(!daily){
+    const label={"1mo":"月 K","1w":"周 K"}[data.period]||data.period.replace("m"," 分钟 K");
+    $("periodStudy").textContent=label+" · "+data.bars.length+" 根有效 K 线 · 指标按本周期计算，计划和操作请切回日 K 核验。";
+  }
+  $("decisionBanner").className = "decision-banner " + (verified && clsMap[dec.action] || "decision-wait");
   $("decSymbolTitle").textContent = `${data.name} (${data.code})`;
   $("decTypeBadge").textContent = etf ? "ETF · 免印花税" : "A股 · 有印花税";
   $("decTypeBadge").className = "tag " + (etf ? "tag-etf" : "tag-stock");
@@ -627,9 +652,21 @@ function renderAnalysisHeaderAndSide(data) {
   $("decPctText").textContent = barChangeLabel(data.period, dec.last_pct);
   $("decPctText").className = "pct-big " + pctClass(dec.last_pct);
   $("decBadge").textContent = data.quote_freshness?.state === "live" ? "信号 · " + dec.badge : "仅供研究";
-  $("decHeadline").textContent = dec.headline;
-  $("decSummary").textContent = dec.summary;
+  $("decHeadline").textContent = verified ? dec.headline : "报价未核实，暂停判断";
+  $("decSummary").textContent = verified ? dec.summary : (data.quote_freshness?.reason||"等待有效报价")+"。旧图和指标只供回看。";
   $("decDataMeta").textContent = `来源：${sourceLabel(data.source)} · ${data.market_time || data.last_bar_date || "报价时间未知"}`;
+  if(!daily){
+    $("decisionBanner").className="decision-banner decision-wait";
+    $("decBadge").textContent="周期研究";
+    $("decHeadline").textContent=verified?"当前周期走势 · 仅供研究":"时间待核实 · 仅供回看";
+    $("decSummary").textContent="涨跌幅相对上一根收盘价。最新一根可能尚未收线。";
+  }
+  if(data.same_clock){
+    const v=data.same_clock;
+    $("decDataMeta").textContent+=` · ${v.hm} 同刻量比 ${Number(v.ratio.toPrecision(6))} 倍 · 全天量进度 ${v.progress}%`;
+  }else if(data.volume_pace){
+    $("decDataMeta").textContent+=" · 同刻样本不足"+(data.volume_pace.ratio!=null?" · 线性估算 "+data.volume_pace.ratio.toFixed(2)+" 倍，仅供参考":"");
+  }
   const qfBadge = $("decFreshnessBadge");
   if (qfBadge) {
     const qf = data.quote_freshness || {};
@@ -684,6 +721,7 @@ function renderAnalysisHeaderAndSide(data) {
     .join("");
   checksEl.querySelectorAll(".help-dot").forEach((b) => b.addEventListener("click", () => openGlossary(b.dataset.key)));
 
+  if(!daily)return;
   renderOrderCard(data);
   renderOperationPlanBox(data.active_plan || null, data);
 }
@@ -754,6 +792,7 @@ async function loadStockNews(code, name, forceRefresh = false) {
   const fundaBox = $("intelFundamentalsBox");
   try {
     const res = await apiGet(`/api/intel/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
+    if(code!==state.currentCode)return;
     const d = res.data || {};
     const baseItems = d.base_news || [];
     const extraItems = d.extra_news || [];
@@ -866,7 +905,7 @@ async function loadStockNews(code, name, forceRefresh = false) {
 function renderOrderCard(data) {
   const dec = data.decision;
   const etf = Boolean(data.is_etf);
-  const pm = dec.position_metrics;
+  const pm = data.paper_position;
   const plan = dec.plan || {};
 
   apiGet("/api/broker/state").then((r) => {
@@ -896,6 +935,9 @@ function renderOrderCard(data) {
     posBox.classList.add("hidden");
   }
 
+  if(data.quote_freshness?.state!=="live"||data.risk_config.emergency_stop){
+    $("btnSellAll").disabled=$("btnSellHalf").disabled=true;
+  }
   const price = Number(dec.last_price || 0);
   const lotCost = Number(dec.lot_cost || (price * 100));
   const budget = Number(state.usableBudget || 0);
@@ -954,7 +996,7 @@ function drawPlanPriceLines(data) {
     try { state.candleSeries.removePriceLine(ln); } catch (e) { /* ignore */ }
   });
   state.planPriceLines = [];
-  const plan = data && data.active_plan;
+  const plan = data?.period==="1d" && data.active_plan;
   if (!plan) return;
   const addLine = (price, color, title) => {
     if (!price || Number(price) <= 0) return;
@@ -988,7 +1030,7 @@ function renderIntradayChart(intra) {
   $("intraBadge").textContent = sum.badge || "🟡 分时观察";
   $("intraBadge").className = "pill " + actionPillClass(sum.action);
   $("intraHeadline").textContent = sum.headline || "";
-  $("intraDetail").textContent = `${sum.detail || ""}（交易日：${intra.trade_date || "--"}）`;
+  $("intraDetail").textContent = `${sum.detail || ""}（${intra.source} · ${intra.trade_date || "--"}）`;
 
   const chart = LightweightCharts.createChart(mainEl, {
     width: mainEl.clientWidth || 760,
@@ -1061,6 +1103,10 @@ function renderKlineCharts(data) {
   if (!mainEl || !macdEl || typeof LightweightCharts === "undefined") return;
 
   const period = data.period;
+  const unit={"1d":"日","1w":"周","1mo":"月"}[period]||"根";
+  [5,20,60].forEach((n,i)=>{
+    $("klineLegend").children[i].lastChild.textContent=n+unit+"均线";
+  });
   const etf = Boolean(data.is_etf);
   const bars = data.bars || [];
   const ind = data.indicators || {};
@@ -1083,7 +1129,7 @@ function renderKlineCharts(data) {
     grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#f1f5f9" } },
     crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
     rightPriceScale: { borderColor: "#e2e8f0" },
-    timeScale: { borderColor: "#e2e8f0", timeVisible: period !== "1d", secondsVisible: false },
+    timeScale: { borderColor: "#e2e8f0", timeVisible: period.endsWith("m"), secondsVisible: false },
   };
   const mainChart = LightweightCharts.createChart(mainEl, { ...baseOpts, width: mainEl.clientWidth || 760, height: 420 });
   const macdChart = LightweightCharts.createChart(macdEl, { ...baseOpts, width: macdEl.clientWidth || 760, height: 150 });
@@ -1501,6 +1547,10 @@ function renderScreener(d) {
   const bTxt = Number(d.usable_budget || 0) > 0 ? `预算 ¥${Number(d.usable_budget).toLocaleString("zh-CN")}` : "预算为零";
   $("recScreenMeta").textContent = `${d.style_label} · ${d.market_regime?.profile_label || ""} ｜ ${bTxt} ｜ 扫描 ${d.scanned_count} 只 ｜ 更新 ${String(d.generated_at || "").slice(11, 16)}`;
 
+  if (d.capital_plan) {
+    const cp = d.capital_plan;
+    $("recScreenMeta").textContent += " · " + (cp.manual ? "手动" : "生效") + "单只 " + cp.single_pct + "% " + fmtMoney(cp.single_yuan) + " · 总仓 " + cp.regime_max_pos_pct + "%";
+  }
   const regEl = $("regimeMiniBadge");
   const reg = d.market_regime;
   if (regEl && reg) {
@@ -1582,7 +1632,7 @@ function renderScreener(d) {
           </td>
           <td class="num col-nowrap"><strong>¥${fmtPrice(it.last_price, etf)}</strong><div class="small ${pctClass(it.last_pct)}">${fmtPct(it.last_pct)}</div></td>
           <td class="num small col-nowrap"><strong>¥${Number(it.lot_cost || 0).toLocaleString("zh-CN", { maximumFractionDigits: 2 })}</strong><div class="muted">${escapeHtml(lotTxt)}</div></td>
-          <td class="reason-wrap"><strong>${escapeHtml(summary)}</strong><div class="small muted">${escapeHtml(dc?.blocked_reason || "")}</div>${oppHtml}${detail}</td>
+          <td class="reason-wrap"><strong>${escapeHtml(summary)}</strong><div class="small muted">${escapeHtml(dc?.blocked_reason || "")}</div><small>${it.next_at?"可再次检查 "+escapeHtml(it.next_at):"下次交易时段待核"}</small>${oppHtml}${detail}</td>
           <td class="center action-cell">
             <button class="btn btn-secondary btn-sm btn-rec-plan" data-code="${escapeHtml(it.code)}">核对计划</button>
             <button class="btn btn-secondary btn-sm btn-rec-view" data-code="${escapeHtml(it.code)}">看图</button>
@@ -2191,7 +2241,7 @@ async function loadOperationPlans() {
     const items = res.items || [];
     expireQuotes("saved",items,() => { if (revision === state.planListRev) tbody.textContent = "报价到期，请刷新状态"; });
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="center muted pad-lg">还没有保存的交易计划。在「个股分析」点「✨ 生成计划」即可！</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" class="center muted pad-lg">核验买入条件单后可在这里查看计划，也可以手动保存单票计划。</td></tr>';
       return;
     }
     tbody.innerHTML = items.map((p) => {
@@ -2202,7 +2252,7 @@ async function loadOperationPlans() {
       const blocked = mismatch || dc.allow_new_buy !== true || !(dc.allowed_qty > 0);
       const change = p.snapshot_changed ? "批次已更新" : "";
       const progress = p.progress?.qty ? `已登记 ${p.progress.qty} 股` : "";
-      const planState = ({done:"已完成",cancelled:"已取消"})[p.status] || (p.progress?.qty ? "部分登记" : "待核验");
+      const planState = ({done:"已完成",cancelled:p.progress?.qty?"部分成交 · 已撤余":"已取消",partial:"部分成交",submitted:"已委托",unknown:"待查原委托",rejected:"已拒绝",skipped:"未委托",expired:"已核对过期"})[p.status] || (p.progress?.qty ? "部分登记" : "待核验");
       const doneTag = `<span class="tag tag-neutral">${planState}</span>`;
       const blkTag = blocked && p.status === "active" ? `<span class="tag pill-forbid" title="${escapeHtml(dc.blocked_reason || p.buy_blocked_reason || "")}">禁买/仅观察</span>` : '';
       return `
@@ -2593,12 +2643,14 @@ async function openConfigCenter(defaultTab = "budget") {
     state.llmConfig = llmR.data;
     state.dsConfig = dsR.data;
     state.riskConfig = bsR.data.risk_config || {};
+    $("atMaxDailyBuys").value = state.riskConfig.auto_max_daily_buys ?? 0;
     state.realAccount = real.account;
     $("cashInfo").textContent = "实盘可用 " + fmtMoney(real.account.cash) + "　累计净存入 " + fmtMoney(real.account.deposited_capital);
     $("paperInfo").textContent = "模拟可用 " + fmtMoney(bsR.data.account.cash) + "　模拟本金 " + fmtMoney(bsR.data.account.initial_cash);
     state.usableBudget = Number(state.riskConfig.usable_budget || 0);
     updateBudgetUI();
 
+    showPositionLimits(state.riskConfig, real);
     $("ccBudget").value = state.usableBudget;
     $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct || 3.0);
     $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct || 1.2);
@@ -2754,15 +2806,29 @@ function bindEvents() {
       const r = await apiPost("/api/monitor/run-now", { push: false });
       if (r.ok && r.data) {
         const d = r.data;
+        const summary=d.failed_holdings?await apiGet("/api/advice/today").catch(()=>null):null;
+        const failed=d.failed_items.map(x=>{
+          const book=x.source_kind==="实盘"?"real":"paper";
+          const match=summary?.data?.risks?.find(row=>row.code===x.code&&row.book===book);
+          if(match?.price&&summary.data.job==="closed"){
+            return {...x,coach_badge:"仅供收盘复核",net_pnl:match.pnl,
+              coach_headline:"快照 "+match.at+" · ¥"+fmtPrice(match.price,/^(5|159)/.test(match.code))+" · 休市不更新峰值，下一交易时段重新核验。"};
+          }
+          return {...x,coach_headline:/^[\u4e00-\u9fff]/.test(x.error)?x.error.split(" · ")[0]:"行情无法核验，盈亏与止损状态待确认。"};
+        });
         box.innerHTML = `
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-            <strong>🩺 持仓体检简报（共 ${d.total_holdings} 只 · 异常/提醒 ${d.alert_count} 条）</strong>
+            <strong>🩺 持仓体检简报（共 ${d.expected_holdings} 只 · 提醒 ${d.alert_count} 条）</strong>
             <div class="toolbar">
               <button class="btn btn-secondary btn-sm" id="btnPushCheckup">📤 推送到手机</button>
               <button class="btn btn-ghost btn-sm" id="btnCloseCheckup">收起 ✕</button>
             </div>
           </div>
-          <pre>${escapeHtml(d.summary_text || "")}</pre>
+          <div class="pc-check"><p>通过盘中核验 ${d.checked_holdings} 只 · 待核验 ${d.failed_holdings} 只 ${d.checked_holdings?"· 已核验净盈亏 "+fmtMoney(d.total_net_pnl):"· 暂不汇总盈亏"}</p>
+            ${[...failed,...d.items].map(x=>`<article><b>${escapeHtml(x.source_kind)} · ${escapeHtml(x.name)} ${escapeHtml(x.code)}</b>
+            <strong>${escapeHtml(x.coach_badge||"报价待核实")}</strong><span>${x.net_pnl==null?"盈亏未知":fmtMoney(x.net_pnl)}</span>
+            <p>${escapeHtml(x.coach_headline||"行情暂不可用，请核对最新价和持仓风险。")} ${escapeHtml(x.fee_warning||"")}</p></article>`).join("")}
+          </div>
         `;
         const pBtn = $("btnPushCheckup");
         if (pBtn) pBtn.addEventListener("click", async () => {
@@ -2902,7 +2968,14 @@ function bindEvents() {
       if (!r.ok) {
         if (body) body.innerHTML = `<tr><td colspan="8" class="center pad-lg" style="color:#b45309">${escapeHtml(r.message || "查询失败")}</td></tr>`;
         if (meta) meta.textContent = r.message || "查询未返回结果";
-        if (r.need_cookie) openConfigCenter("sources");
+        if(r.retained && meta){
+          meta.textContent="已保留条件「"+r.retained.keyword+"」 · "+(r.retained.only_affordable?"仅看买得起":"不限资金")+"，可手动改用本地条件。";
+          const fallback=document.createElement("button");
+          fallback.className="btn btn-secondary";
+          fallback.textContent="打开已保存的本地预设";
+          fallback.onclick=()=>switchTab("studio","quick");
+          meta.append(fallback);
+        } else if (r.need_cookie) openConfigCenter("sources");
         return;
       }
       const items = r.items || [];
@@ -2999,6 +3072,8 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
+    if (["pool","library","trace","books"].includes(k)) window.selectionOpen(k);
+    if (k==="quick") return window.inlineStudio("quick");
     if (k === "list") loadScreener();
     if (k === "rules") loadSavedRules();
     if (k === "tree") loadDecisionTree(false);
@@ -3547,6 +3622,7 @@ function bindEvents() {
   });
 
   bindSubtabGroup("revSubtabs", "vtab", "vtab-", (k) => {
+    if (k==="report") return window.inlineStudio("report");
     if (k === "overview") loadDailyReview(false);
     if (k === "ledger") { loadAiPickHistory(); loadTrackedRecommendations(); }
     if (k === "backtest") { loadHistorical(); if (typeof window.loadStrategyLab === "function") window.loadStrategyLab(); }
@@ -3665,14 +3741,14 @@ function bindEvents() {
     if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
   });
   $("btnSellAll").addEventListener("click", async () => {
-    const data = state.currentAnalysis, pm = data && data.decision.position_metrics;
+    const data = state.currentAnalysis, pm = data && data.paper_position;
     if (!pm || pm.avail_qty <= 0) return;
     const res = await apiPost("/api/broker/order", { code: data.code, name: data.name, is_etf: data.is_etf, side: "SELL", qty: pm.avail_qty, price: data.decision.last_price, reason: pm.net_pnl > 0 ? "一键落袋为安" : "纪律卖出/止损" });
     showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
     if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
   });
   $("btnSellHalf").addEventListener("click", async () => {
-    const data = state.currentAnalysis, pm = data && data.decision.position_metrics;
+    const data = state.currentAnalysis, pm = data && data.paper_position;
     const half = pm ? Math.floor(pm.avail_qty / 200) * 100 : 0;
     if (half < 100) { showToast("可卖不足 200 股", "error"); return; }
     const res = await apiPost("/api/broker/order", { code: data.code, name: data.name, is_etf: data.is_etf, side: "SELL", qty: half, price: data.decision.last_price, reason: "卖一半落袋锁利" });
@@ -3727,6 +3803,8 @@ function bindEvents() {
 
   $("btnSaveBudgetCenter").addEventListener("click", async () => {
     const res = await apiPost("/api/risk/config", {
+      real_one_lot: $("realOneLot").checked,
+      real_position_limits: $("manualLimits").checked ? {single:+$("realSingle").value,total:+$("realTotal").value} : null,
       usable_budget: Math.max(0, Number($("ccBudget").value || 0)),
       default_stop_loss_pct: Number($("ccStopLoss").value || 3.0),
       breakeven_trigger_pct: Number($("ccBeTrigger").value || 1.2),
@@ -3735,9 +3813,10 @@ function bindEvents() {
     if (res.ok) {
       applyEmergencyUI(res.risk_config);
       showToast("资金与纪律设置已保存", "ok");
+      chooseProfile(state.profile);
       if (state.activeTab === "plan") $("btnRefreshPlanHub").click();
       if (state.activeTab === "recommend") loadScreener();
-    }
+    } else showToast(res.error,"error");
   });
 
   $("llmProvider").addEventListener("change", () => {
@@ -3881,9 +3960,7 @@ function renderAutoTradePanel(d) {
   if ($("atStrategy")) $("atStrategy").value = d.auto_strategy || "etf_rotation";
   if (![...$("atInterval").options].some(o=>Number(o.value)===d.auto_interval_sec)) $("atInterval").add(new Option("每 "+d.auto_interval_sec+" 秒",d.auto_interval_sec));
   $("atInterval").value = String(d.auto_interval_sec || 300);
-  if (![...$("atMaxDailyBuys").options].some(o=>Number(o.value)===d.auto_max_daily_buys))
-    $("atMaxDailyBuys").add(new Option(d.auto_max_daily_buys+" 笔", d.auto_max_daily_buys));
-  $("atMaxDailyBuys").value = String(d.auto_max_daily_buys ?? 2);
+  $("openingHint").textContent = "每日模拟开仓 · " + (d.auto_max_daily_buys ? d.auto_max_daily_buys+" 笔" : "不限");
   if ($("atBrokerMode")) $("atBrokerMode").value = d.broker_mode || "paper";
   if ($("atQmtUrl")) $("atQmtUrl").value = d.qmt_bridge_url || "";
   if ($("atFeeBadge")) $("atFeeBadge").textContent = d.broker_fee_label || "大同证券（ETF免5）";
@@ -3904,6 +3981,7 @@ function renderAutoTradePanel(d) {
       active: "⏳ 监控中",
       claimed: "🔒 正在认领执行",
       partial: "🟡 部分成交·余量在途",
+      partial_cancelled: "模拟部分成交 · 余量已撤",
       submitted: "📤 已报单·待成交回报",
       triggered: "✅ 已成交触发",
       dry_run: "🧪 演练成功·未报单",
@@ -3987,7 +4065,7 @@ function bindAutoTradeEvents() {
       broker_fee_profile: $("atFeeProfile").value,
       auto_strategy: $("atStrategy").value,
       auto_interval_sec: Number($("atInterval").value),
-      auto_max_daily_buys: Number($("atMaxDailyBuys").value),
+
     });
     showToast(r.ok ? "托管设置与券商费率已保存（立即生效）" : (r.error || "保存失败"), r.ok ? "ok" : "err");
     loadAutoTradeStatus();
@@ -4038,7 +4116,7 @@ function bindAutoTradeEvents() {
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("pilot-ready", () => {
   initSearch();
   bindEvents();
   refreshConfigBadge();
@@ -4057,63 +4135,17 @@ function invalidatePreview(event) {
   $("ruleDraftMsg").textContent = "请重新预览";
 }
 
-function renderReferenceCards(d) {
-  // 同花顺云条件单参数卡
-  const thsEl = $("atThsCards");
-  if (thsEl) {
-    const cards = (d.ths_cards || []).filter(c => c.quote_freshness?.state === "live" && c.qty > 0);
-    $("atFeeBadge").textContent = cards[0]?.broker_label || "";
-    thsEl.innerHTML = cards.length ? cards.map((c) => {
-      const isErr = c.kind === "ERROR";
-      const dc = c.decision_contract || {};
-      const blocked = isErr || (c.kind === "BUY_LIMIT" && (dc.allow_new_buy !== true || dc.quote_state !== "live" || Number(c.qty || 0) <= 0));
-      const cls = isErr ? "style=\"border-color:#fca5a5;background:#fef2f2\"" : "";
-      const titleTxt = c.code ? `${c.badge} · ${c.name} (${c.code})` : `${c.badge} · ${c.name}`;
-      const feeMeta = isErr ? escapeHtml(c.ths_path) : `${escapeHtml(c.ths_path)} ｜ 往返估算费 <strong>¥${Number(c.roundtrip_fee || 0).toFixed(2)}</strong>（${Number(c.roundtrip_fee_pct || 0).toFixed(2)}%） ${c.quote_freshness ? qfBadgeHtml(c.quote_freshness) : ""}`;
-      return `
-      <div class="at-ths-card ${c.kind === "BUY_LIMIT" ? "buy" : ""}" ${cls}>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <strong style="font-size:13px">${escapeHtml(titleTxt)}</strong>
-          <span class="tag ${isErr ? "tag-risk" : "tag-neutral"}">${escapeHtml(c.broker_label)}</span>
-        </div>
-        <div class="small muted">${feeMeta}</div>
-        ${blocked ? "" : `<pre>${escapeHtml(c.copy_text)}</pre>`}
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span class="small" style="color:${isErr ? "#991b1b" : "#334155"}">${escapeHtml(c.summary)}</span>
-          ${blocked ? `<span class="tag tag-neutral">已隐藏复制</span>` : `<button class="btn btn-primary btn-xs at-copy-btn" data-copy="${escapeHtml(c.copy_text)}">📋 一键复制</button>`}
-        </div>
-      </div>`;
-    }).join("") : `<div class="muted small">当前没有可用参考卡。请在盘中核对行情、持仓和资金分配。</div>`;
-    thsEl.querySelectorAll(".at-copy-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        const rev = state.screenRev;
-        try {
-          const txt = btn.dataset.copy;
-          const res = await apiGet("/api/capital-plan?" + screenParams());
-          if (rev !== state.screenRev || !btn.isConnected) return;
-          if (!res.ths_cards?.some(c => c.copy_text === txt && c.quote_freshness?.state === "live" &&
-              (c.kind !== "BUY_LIMIT" || c.decision_contract?.allow_new_buy))) {
-            showToast("参数已变化，请重新核对","error");
-            $("btnRefreshPlanHub").click();
-            return;
-          }
-          await navigator.clipboard.writeText(txt);
-          showToast("参考参数已复制，未下单","ok");
-        } catch { showToast("核验或复制失败，请刷新后重试","error"); }
-        finally { btn.disabled = false; }
-      });
-    });
-  }
-
-}
-
-async function loadCapitalPlanHub() {
+async function loadCapitalPlanHub(quiet=false) {
   const rev = ++state.screenRev;
-  $("capitalPlanCard").classList.add("hidden");
-  $("atThsCards").textContent = "核验中…";
-  const metaEl = $("planHubMeta");
-  if (metaEl) metaEl.textContent = "正在按最新真实资金与行情刷新统一决策口径…";
+  clearTimeout(conditionUI.timer);
+  if (!quiet) {
+    $("capitalPlanCard").classList.add("hidden");
+    $("atThsCards").textContent = "正在核验行情与仓位…";
+    $("conditionDrafts").replaceChildren();
+    $("conditionWindows").replaceChildren();
+    $("conditionLimits").textContent = $("conditionStamp").textContent = $("conditionHint").textContent = "";
+  }
+  if (!quiet) $("conditionStamp").textContent = "正在扫描候选和实盘持仓…";
   try {
     const res = await apiGet("/api/capital-plan?" + screenParams());
     if (rev !== state.screenRev) return;
@@ -4122,22 +4154,23 @@ async function loadCapitalPlanHub() {
       $("deskValue").textContent = fmtMoney(res.capital_plan.holdings_mv);
       $("deskRatio").textContent = res.capital_plan.position_ratio == null ? "--" : res.capital_plan.position_ratio + "%";
       expireQuotes("capital", [...(res.capital_plan?.suggested_buys || []), ...(res.ths_cards || [])], () => {
-        if (rev !== state.screenRev) return;
         $("capitalPlanCard").classList.add("hidden");
-        $("atThsCards").textContent = metaEl.textContent = "报价已过期，请全部刷新";
+        $("conditionWindows").replaceChildren();
+        $("conditionDrafts").replaceChildren();
+        $("atThsCards").textContent = "报价已过期，等待重新核验";
       });
       renderReferenceCards(res);
+      scheduleConditions(res.calendar);
       renderCapitalPlan(res.capital_plan);
-      const reg = res.market_regime || {};
-      const cp = res.capital_plan || {};
-      if (metaEl) {
-        metaEl.textContent = `大盘：${reg.label || "震荡"}（总仓位上限 ${reg.max_pos_pct ?? 40}%）｜ 真实可用现金：¥${Number(cp.real_cash || 0).toFixed(2)} ｜ 可新增额度：¥${Number(cp.deployable_cash || 0).toFixed(2)}${cp.valuation_incomplete ? " ｜ ⚠ 部分持仓估值未知，已暂停新仓" : ""}`;
-      }
     }
   } catch (err) {
     if (rev !== state.screenRev) return;
-    $("atThsCards").textContent = "核验失败，未生成参数";
-    if (metaEl) metaEl.textContent = "刷新资金计划失败：" + err.message;
+    $("conditionWindows").replaceChildren();
+    $("conditionDrafts").replaceChildren();
+    $("conditionLimits").textContent = $("conditionStamp").textContent = $("conditionHint").textContent = "";
+    $("capitalPlanCard").classList.add("hidden");
+    $("atThsCards").textContent = "核验失败，未生成参数 · " + err.message;
+    scheduleConditions();
   }
 }
 
@@ -4248,14 +4281,36 @@ async function loadSavedRules() {
   }
 }
 
-async function loadAlertEvents() {
+let eventRequest=0;
+async function loadAlertEvents(cursors=[""]) {
+  // 使用当前页最后一条的编号翻页，避免新事件插入后重复或跳过旧记录。
+  if(!Array.isArray(cursors))cursors=[""];
+  const version=++eventRequest, pageSize=10;
   const tbody = $("alertEventsBody");
   if (!tbody) return;
-  const evType = $("evTypeFilter")?.value || "ALL";
-  const srcKind = $("evSourceFilter")?.value || "all";
+
   try {
-    const res = await apiGet(`/api/alerts/events?event_type=${encodeURIComponent(evType)}&source_kind=${encodeURIComponent(srcKind)}&limit=80&${new URLSearchParams({day:$("evDay").value,code:$("evCode").value,strategy:$("evRule").value,delivery:$("evDelivery").value})}`);
-    const rows = res.items || [];
+    const pager=$("eventPages");
+    const filters=()=>new URLSearchParams({event_type:$("evTypeFilter").value,source_kind:$("evSourceFilter").value,
+      day:$("evDay").value,code:$("evCode").value.trim(),strategy:$("evRule").value.trim(),delivery:$("evDelivery").value}).toString();
+    const query=filters();
+    pager.hidden=true;
+    tbody.innerHTML='<tr><td colspan="8" class="center muted">正在读取记录…</td></tr>';
+    const res=await apiGet(`/api/alerts/events?${query}&limit=${pageSize+1}&before=${encodeURIComponent(cursors.at(-1))}`);
+    if(version!==eventRequest)return;
+    const rows=(res.items||[]).slice(0,pageSize);
+    pager.hidden=false;
+    $("evPageState").textContent="第 "+cursors.length+" 页 · 本页 "+rows.length+" 条 · 每页 "+pageSize+" 条";
+    $("evFirst").disabled=$("evPrev").disabled=cursors.length===1;
+    $("evNext").disabled=res.items.length<=pageSize;
+    const jump=next=>{
+      if(version!==eventRequest)return;
+      loadAlertEvents(filters()===query?next:[""]);
+      pager.scrollIntoView({block:"nearest"});
+    };
+    $("evFirst").onclick=()=>jump([""]);
+    $("evPrev").onclick=()=>jump(cursors.slice(0,-1));
+    $("evNext").onclick=()=>jump([...cursors,rows.at(-1).id]);
     if (!rows.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="center muted pad-lg">当前筛选条件下暂无事件记录。</td></tr>';
       return;
@@ -4281,12 +4336,13 @@ async function loadAlertEvents() {
         <td class="small col-nowrap"><strong>${escapeHtml(e.name || e.code)}</strong><div class="muted">${escapeHtml(e.code)}</div></td>
         <td class="num small col-nowrap">${px} / ${rp} / ${pk}</td>
         <td class="small col-nowrap muted">${escapeHtml(e.quote_time || "--")}</td>
-        <td class="small reason-wrap"><strong>${escapeHtml(e.title)}</strong><div>${escapeHtml(e.detail)}</div></td>
+        <td class="small reason-wrap">${e.detail?`<details><summary>${escapeHtml(e.title||"查看依据")}</summary><div>${escapeHtml(e.detail)}</div></details>`:escapeHtml(e.title||"暂无详情")}</td>
         <td class="small col-nowrap">${e.delivered ? '<span class="tag pill-buy">已送达</span>' : '<span class="tag tag-neutral">仅本地</span>'}${(e.deliveries || []).map(d => `<div>${escapeHtml(d.channel)} · ${d.attempts} 次 ${escapeHtml(d.last_error || "")}</div>`).join("")}</td>
       </tr>`;
     }).join("");
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="8" class="center price-up pad-lg">加载失败：${escapeHtml(err.message)}</td></tr>`;
+    if(version!==eventRequest)return;
+    tbody.innerHTML = '<tr><td colspan="8" class="center price-up pad-lg">提醒记录暂不可用，请点击刷新事件。</td></tr>';
   }
 }
 
@@ -4333,7 +4389,8 @@ function bindV21Events() {
   $("btnRefreshPlanHub")?.addEventListener("click", () => {
     $("planCode").dispatchEvent(new Event("input"));
     $("plansBody").textContent = "核验中…";
-    loadOperationPlans(); checkPlan(false);
+    conditionUI.window = "";
+    loadOperationPlans(); loadCapitalPlanHub();
   });
   $("rulePresetChips")?.querySelectorAll(".chip").forEach((ch) => {
     ch.addEventListener("click", () => {
@@ -4352,6 +4409,6 @@ function bindV21Events() {
   $("btnRefreshCapabilities")?.addEventListener("click", loadCapabilitiesMatrix);
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("pilot-ready", () => {
   bindV21Events();
 });

@@ -207,7 +207,12 @@ class PaperBroker(BrokerAdapter):
 
         if side_u == "BUY":
             total_need = round(amount + fee, 2)
-            with self.db.transaction():
+            with self.db.transaction(immediate=True):
+                from .execution_book import estimate
+                if self.db.read_state("limits:paper"):
+                    limit = estimate(self.db,"paper",code,price,stop_loss or price*(1-risk_cfg.get("default_stop_loss_pct",3)/100))
+                    if qty>limit["qty"]:
+                        return {"ok":False,"error":"超出模拟账户额外限额 · "+limit["reason"]}
                 acc = self.db.get_account()
                 if expected_session_id is not None and int(acc.get("session_id") or 1) != int(expected_session_id):
                     return {"ok": False, "error": "模拟周期已重置，原委托作废。"}

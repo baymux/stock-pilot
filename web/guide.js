@@ -6,9 +6,9 @@
   const KEY_STEP = "sp_guide_step_v1";
 
   const TOUR_STEPS = [
-    {tab:"desk",selector:".desk-watch",title:"先看自选和行情时间",
-      what:"点自选股，右侧会切换到它的走势图。红色表示上涨，绿色表示下跌。",
-      look:"按 / 搜索代码或名称，按上下键切换自选。图下方有报价时间和来源。",
+    {tab:"desk",selector:"#mvHeat",title:"从涨停热点找到个股",
+      what:"点概念或行业查看涨停股票，点名称看分时与资金。红色表示上涨，绿色表示下跌。",
+      look:"点日期查看历史梯队。在详情里用左右键切换同榜股票，按 Esc 回到原处。",
       focus:"收盘、延迟或断线时，只参考历史走势。"},
     {tab:"recommend",selector:"#riskProfiles",title:"选一个观察角度",
       what:"稳健等价格靠近均线，正常兼顾趋势和成交量，激进要求趋势更强、成交更活跃。",
@@ -27,18 +27,22 @@
       look:"在提醒记录中看风险何时发生、是否解除、有没有送达。模拟账本单独管理。",
       focus:"先核对持仓和账户现金。估值未知时，等待行情恢复再判断。"},
     {tab:"review",selector:"#revSubtabs",title:"回看每一次判断",
-      what:"在复盘研究中查看跟踪记录、模型复核和历史回测。",
+      what:"在交易复盘中查看跟踪记录、模型复核和历史回测。",
       look:"同时看样本数、收益和最大回撤。回撤表示从高点向下跌了多少。",
       focus:"没有样本时无法计算胜率。历史表现不能预测下一次结果。"}
   ];
 
   const HANDBOOK_ITEMS = [
+    {cat:"desk",label:"全部行情与预算快筛",what:"全部行情按完整批次翻页，点击表头排序，点证券查看同榜详情。",look:"行情看板里的快筛与市场资讯可以按预算筛选、查 ETF 份额。",focus:"旧批次只供回看，缺价不当作零。"},
+    {cat:"desk",label:"盯盘与板块",what:"打开智能盯盘，核对范围和执行记录。",look:"涨停与板块可回看日期、连板高度及题材。",focus:"异动是观察线索，盘后不放行。"},
+    {cat:"studio",label:"资料和诊断",what:"数据与工具集中查询公告、研报、资金和历史记录。",look:"数据诊断可查看来源状态。设置里管理密钥、账户和定时任务。",focus:"部分样本、未接入和采集中断不能当成零命中。"},
+    {cat:"review",label:"订单流日报",what:"在交易复盘按交易日查看已导入的分笔统计。",look:"先核对样本数、单位和来源，再看净额。",focus:"缺少逐笔数据时不判断资金方向。"},
     ...TOUR_STEPS.map(step => ({...step, cat:step.tab, label:step.title})),
     {cat:"topbar",label:"可用现金和入场预算",what:"现金来自自记账户，预算是本次计划允许使用的上限。",look:"点入场预算可以修改，设为 0 会暂停新增仓位。",focus:"存取资金和登记成交会改变现金，请核对本地记录。"},
     {cat:"topbar",label:"帮助与急停",what:"在帮助中打开术语词典或重看操作指南。",look:"急停可以暂停新增仓位。",focus:"本地急停无法撤销在其他软件提交的委托。"},
     {cat:"recommend",label:"自定义规则",what:"用逗号分开条件，先预览，再确认启用。",look:"核对每一个数值和比较符号。编辑后需重新预览。",focus:"规则只给候选加标签。旧规则迁移后需重新预览。"},
     {cat:"recommend",label:"AI 复核与量化回退",what:"模型对已筛出的候选做解释，可能只观察或明确放弃。",look:"留意模型名称、候选时间和来源。",focus:"量化回退不会计入模型入选结果。"},
-    {cat:"recommend",label:"候选列表与跟踪",what:"展开依据可以看到均线偏离、成交量、风险和历史样本。",look:"点跟踪保存观察记录，在复盘研究查看。",focus:"信号、价格区间和账户条件都满足时才有可分配数量。"},
+    {cat:"recommend",label:"候选列表与跟踪",what:"展开依据可以看到均线偏离、成交量、风险和历史样本。",look:"点跟踪保存观察记录，在交易复盘查看。",focus:"信号、价格区间和账户条件都满足时才有可分配数量。"},
     {cat:"plan",label:"同花顺参考与佣金",what:"展开参考卡，查看触发价、数量、佣金与止损目标。",look:"复制时会再次检查行情和额度。",focus:"请在券商端独立核对可用数量、实际费用和有效期。"}
   ];
 
@@ -50,11 +54,11 @@
     ["plan", "交易计划"],
     ["holdings", "持仓提醒"],
     ["chart", "个股分析"],
-    ["review", "复盘研究"],
+    ["review", "交易复盘"], ["studio","数据与工具"],
   ];
 
   const TAB_TO_CAT = {
-    desk: "desk", plan: "plan", recommend: "recommend",
+    desk: "desk", studio:"studio", plan: "plan", recommend: "recommend",
     tree: "tree",
     holdings: "holdings",
     chart: "chart",
@@ -358,5 +362,5 @@
   }
 
   window.StockPilotGuide = { openGuideModal, startTour, stopTour };
-  document.addEventListener("DOMContentLoaded", bindGuideEvents);
+  document.addEventListener("pilot-ready", bindGuideEvents);
 })();

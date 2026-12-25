@@ -8,7 +8,7 @@ from . import market, observation
 from .calendar_cn import get_trading_phase
 
 
-VERSION = "3.1.0"
+VERSION = "3.3.0"
 STARTED = time.monotonic()
 
 
@@ -51,6 +51,8 @@ def _counts(conn):
     tables = ("operation_plans", "user_holdings", "holding_logs", "custom_rules", "ai_pick_history",
               "alert_events", "review_journal", "alert_deliveries", "manual_receipts")
     counts = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in tables}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type=\'table\' AND name=\'observations\'").fetchone():
+        counts["observations"] = conn.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
     counts["account"] = conn.execute("SELECT cash,deposited_capital,account_version FROM real_account").fetchall()
     counts["batches"] = conn.execute("SELECT cache_key,updated_at FROM kline_cache WHERE cache_key LIKE 'market_snapshot:complete:%' ORDER BY cache_key").fetchall()
     return counts

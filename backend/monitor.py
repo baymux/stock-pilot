@@ -22,6 +22,7 @@ class HoldingMonitor:
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
+        self._radar_thread = None
         self._last_checkup: dict[str, Any] | None = None
 
     def start(self) -> None:
@@ -30,9 +31,40 @@ class HoldingMonitor:
         self._stop_evt.clear()
         self._thread = threading.Thread(target=self._loop, name="HoldingMonitor", daemon=True)
         self._thread.start()
+        if not self._radar_thread or not self._radar_thread.is_alive():
+            self._radar_thread = threading.Thread(target=self._radar_loop, name="RadarMonitor", daemon=True)
+            self._radar_thread.start()
 
     def stop(self) -> None:
         self._stop_evt.set()
+
+    def _radar_loop(self) -> None:
+        # 单独串行调度，不在持仓、资讯或全市场抓取的工作队列里等候。
+        from . import schedules, calendar_cn as cal
+        while not self._stop_evt.is_set():
+            delay = 5
+            try:
+                now = cal.now_cn()
+                schedules.radar_heartbeat(now)
+                job = schedules.policy(self.ctx.db.get_risk_config(), "radar", now)
+                if job["state"] == "waiting":
+                    ticket = self.ctx.db.read_state("timer:radar")
+                    due = ticket.get("started", 0) + job["interval"]
+                    if ticket.get("day") != str(now.date()) or due <= now.timestamp():
+                        if schedules.market_open(now):
+                            schedules.local_tick(self.ctx, "radar")
+                        else:
+                            schedules.radar_auction_tick(self.ctx)
+                        self._stop_evt.wait(.1)
+                        continue
+                    delay = min(5, max(.05, due-now.timestamp()))
+                elif job["state"] == "closed":
+                    if schedules.radar_close_due(self.ctx.db.read_state("timer:radar:close"), now):
+                        schedules.radar_close_tick(self.ctx)
+                    delay = min(5, 60-now.second-now.microsecond/1e6)
+            except Exception as exc:
+                schedules.radar_heartbeat(cal.now_cn(), type(exc).__name__)
+            self._stop_evt.wait(max(.05, delay))
 
     def _loop(self) -> None:
         from .operations import observe
@@ -44,10 +76,10 @@ class HoldingMonitor:
         fault = ""
         if self._stop_evt.wait(20):
             return
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="local") as pool:
+        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="local") as pool:
             while not self._stop_evt.is_set():
                 try:
-                    for key in ("monitor", "watch", "analysis", "recap"):
+                    for key in ("monitor", "watch", "analysis", "recap", "watch_auto", "breadth", "sector", "selection"):
                         if key in pending:
                             if not pending[key].done():
                                 continue

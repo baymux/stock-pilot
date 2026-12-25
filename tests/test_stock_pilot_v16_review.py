@@ -49,6 +49,8 @@ class V16Review(TestCase):
         self.db = Database(":memory:")
         self.addCleanup(self.db.close)
         self.paper = PaperBroker(self.db)
+        # 新账户没有预存现金。本组模拟委托回放显式建立独立测试本金。
+        self.db.adjust_real_account("set", deposited_capital=10000, cash=10000)
         self.qmt = Mock()
         self.ctx = SimpleNamespace(db=self.db, paper=self.paper, qmt=self.qmt)
         self.engine = AutoTradeEngine(self.ctx)

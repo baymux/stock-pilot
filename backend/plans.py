@@ -26,8 +26,8 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         cached = ctx.db.get_kline_cache("manual_screen:" + pool_key)
         if cached and 0 <= time.time() - cached[1] < 300:
             screen = cached[0]
-    regime = profiles.limits(regime or {"max_pos_pct": 20}, profile)
     cfg = ctx.db.get_risk_config()
+    regime = profiles.limits(regime or {"max_pos_pct": 20}, profile, cfg)
     cap = budget_limit(cfg.get("usable_budget", 0))
     if budget is not None:
         cap = min(cap, budget_limit(budget))
@@ -57,6 +57,8 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
     if saved and (not saved.get("creation_snapshot") or saved.get("status") != "active"
                   or saved.get("plan_date") != today):
         reason_code, reason = "ARCHIVE", "历史计划仅供查阅，请重新生成"
+    elif original.get("advice_id") and ctx.db.read_state("advice:latest").get("id")!=original["advice_id"]:
+        reason_code,reason="CHANGED","主动建议已更新，请重新核验"
     elif cfg.get("emergency_stop"):
         reason_code, reason = "STOP", "急停中，暂停新增"
     elif (quote or {}).get("suspended"):
@@ -100,8 +102,8 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         elif (_check_hard_veto(analysis.get("name"), None, None)[0] or dec.get("action") != "BUY"
               or dec.get("hard_veto") or analysis.get("hard_veto")):
             reason_code, reason = "SIGNAL", "当前信号未满足买入条件"
-        elif profile and not profiles.evaluate(analysis, profile)["passed"]:
-            reason_code, reason = "PROFILE", profiles.evaluate(analysis, profile)["reason"]
+        elif profile and not (check := profiles.evaluate(analysis, profile, quote=aq))["passed"]:
+            reason_code, reason = "PROFILE", check["reason"]
         else:
             candidate = {**dec, "code": code, "name": plan["name"], "is_etf": plan["is_etf"],
                          "last_price": price, "market_time": qf["quote_time"],

@@ -109,6 +109,12 @@ class Database:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("""CREATE TABLE IF NOT EXISTS observations(
+                id INTEGER PRIMARY KEY, topic TEXT NOT NULL, subject TEXT NOT NULL, at TEXT NOT NULL,
+                seen TEXT NOT NULL, source TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
+                UNIQUE(topic,subject,at,source,digest))""")
+            cur.execute("CREATE INDEX IF NOT EXISTS observation_time ON observations(topic,at,id)")
+            new_watchlist = not cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchlist'").fetchone()
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS watchlist (
@@ -727,7 +733,8 @@ class Database:
             # 初始化默认自选池；若仍是未改动过的旧版 6 只默认码则平滑迁移为指数核心权重池
             wl_rows = cur.execute("SELECT code FROM watchlist").fetchall()
             existing_codes = {r["code"] for r in wl_rows}
-            if len(existing_codes) == 0 or existing_codes == LEGACY_DEFAULT_CODES:
+            # 已清空的自选必须在重启后仍为空。旧版默认池只迁移一次。
+            if new_watchlist or (existing_codes == LEGACY_DEFAULT_CODES and not self.read_state("watch:auto")):
                 cur.execute("DELETE FROM watchlist")
                 ts = now_str()
                 for item in DEFAULT_WATCHLIST:
@@ -773,8 +780,25 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def add_watchlist(self, code: str, name: str, is_etf: bool | int, note: str = "") -> None:
+    def fill_watch_name(self, code, name):
         with self._lock:
+            self._conn.execute("UPDATE watchlist SET name=? WHERE code=? AND name=code", (name, code))
+            self._commit_if_outer()
+
+    def _manual_watch_edit(self, code, removed):
+        from .calendar_cn import now_cn
+        state = self.read_state("watch:auto")
+        state.setdefault("managed", {}).pop(code, None)
+        state.get("ranked", {}).pop(code,None)
+        excluded = state.setdefault("excluded", {})
+        if removed:
+            excluded[code] = str(now_cn().date())
+        else:
+            excluded.pop(code, None)
+        self.save_state("watch:auto", state)
+
+    def add_watchlist(self, code: str, name: str, is_etf: bool | int, note: str = "", *, automatic=False) -> None:
+        with self.transaction(immediate=True):
             self._conn.execute(
                 """
                 INSERT INTO watchlist(code, name, is_etf, note, added_at)
@@ -786,12 +810,14 @@ class Database:
                 """,
                 (code, name, int(bool(is_etf)), note, now_str()),
             )
-            self._conn.commit()
+            if not automatic:
+                self._manual_watch_edit(code, False)
 
-    def remove_watchlist(self, code: str) -> bool:
-        with self._lock:
+    def remove_watchlist(self, code: str, *, automatic=False) -> bool:
+        with self.transaction(immediate=True):
             cur = self._conn.execute("DELETE FROM watchlist WHERE code = ?", (code,))
-            self._conn.commit()
+            if not automatic and cur.rowcount:
+                self._manual_watch_edit(code, True)
             return cur.rowcount > 0
 
     def get_watchlist_item(self, code: str) -> dict[str, Any] | None:
@@ -803,7 +829,8 @@ class Database:
             return dict(row) if row else None
 
     def reset_watchlist_to_defaults(self) -> list[dict[str, Any]]:
-        with self._lock:
+        with self.transaction(immediate=True):
+            self.save_state("watch:auto", {"managed": {}, "excluded": {}})
             self._conn.execute("DELETE FROM watchlist")
             ts = now_str()
             for item in DEFAULT_WATCHLIST:
@@ -814,7 +841,6 @@ class Database:
                     """,
                     (item["code"], item["name"], int(item["is_etf"]), item["note"], ts),
                 )
-            self._conn.commit()
             return list(DEFAULT_WATCHLIST)
 
     # ---------- 每日复盘日记 ----------
@@ -913,7 +939,7 @@ class Database:
                 """,
                 (json.dumps(cfg, ensure_ascii=False),),
             )
-            self._conn.commit()
+            self._commit_if_outer()
             return cfg
 
     # ---------- 账户 / 持仓 / 委托 ----------
@@ -1561,6 +1587,18 @@ class Database:
                                (now_str(), kind, str(ref), json.dumps(payload, ensure_ascii=False)))
             self._commit_if_outer()
 
+    def review_page(self,kinds,before=0,limit=30):
+        marks=",".join("?" for _ in kinds)
+        with self._lock:
+            rows=self._conn.execute(f"""SELECT * FROM review_journal WHERE kind IN ({marks})
+                AND id<? ORDER BY id DESC LIMIT ?""",(*kinds,before or 2**63-1,limit)).fetchall()
+        return [dict(r,payload=json.loads(r["payload"])) for r in rows]
+
+    def strategy_history(self):
+        with self._lock:
+            rows=self._conn.execute("SELECT payload FROM review_journal WHERE kind='job' AND ref='strategy' ORDER BY id DESC LIMIT 240").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
     def reviews(self, kind, limit=50):
         with self._lock:
             rows = self._conn.execute("SELECT * FROM review_journal WHERE kind=? ORDER BY id DESC LIMIT ?",
@@ -1869,16 +1907,8 @@ class Database:
         row = self._conn.execute("SELECT id, deposited_capital, cash, updated_at, account_version FROM real_account WHERE id = 1").fetchone()
         if row:
             return dict(row)
-        cfg_row = self._conn.execute("SELECT value FROM kv_settings WHERE key = 'risk_config'").fetchone()
-        usable_budget = 10000.0
-        if cfg_row:
-            try:
-                loaded = json.loads(cfg_row["value"])
-                b = float(loaded.get("usable_budget", 0) or 0)
-                if b > 0:
-                    usable_budget = b
-            except Exception:
-                pass
+        # 旧账户直接读取原行。新账户不把预算当作用户实际存入的现金。
+        usable_budget = 0.0
         spent = 0.0
         hrows = self._conn.execute(
             "SELECT qty, avg_cost, is_etf FROM user_holdings WHERE account_type = 'real' AND status = 'open'"
@@ -1887,6 +1917,9 @@ class Database:
         for hr in hrows:
             amt = float(hr["qty"]) * float(hr["avg_cost"])
             spent += amt + calc_fee(amt, "BUY", bool(hr["is_etf"]), risk_cfg=risk_cfg)
+        # 只对已有实盘持仓、缺少账户行的旧库保留历史迁移口径。
+        if hrows:
+            usable_budget = float(risk_cfg.get("usable_budget") or 0)
         deposited = round(max(usable_budget, spent), 2)
         cash = round(max(0.0, deposited - spent), 2)
         ts = now_str()
@@ -2635,7 +2668,7 @@ class Database:
                     """
                     SELECT COUNT(*) AS cnt FROM order_intents
                     WHERE broker_mode = 'qmt' AND side = 'BUY' AND signal_date = ?
-                      AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                      AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                     """,
                     (d_str,),
                 ).fetchone()
@@ -2654,7 +2687,7 @@ class Database:
                 """
                 SELECT COUNT(*) AS cnt FROM order_intents
                 WHERE broker_mode = 'paper' AND session_id = ? AND side = 'BUY' AND signal_date = ?
-                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                 """,
                 (cur_sess, d_str),
             ).fetchone()
@@ -3070,7 +3103,7 @@ class Database:
                 row = self._conn.execute(
                     """
                     SELECT * FROM order_intents
-                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                     ORDER BY id DESC LIMIT 1
                     """,
                     (intent_key,),
@@ -3149,7 +3182,7 @@ class Database:
                 r1 = self._conn.execute(
                     """
                     SELECT * FROM order_intents
-                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                    WHERE intent_key = ? AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                     ORDER BY id DESC LIMIT 1
                     """,
                     (ikey,),
@@ -3167,7 +3200,7 @@ class Database:
                             SELECT * FROM order_intents
                             WHERE broker_mode = 'qmt' AND strategy = ? AND signal_date = ?
                               AND code = ? AND side = ?
-                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                             ORDER BY id DESC LIMIT 1
                             """,
                             (strat, sdate, c, s),
@@ -3178,7 +3211,7 @@ class Database:
                             SELECT * FROM order_intents
                             WHERE broker_mode = ? AND session_id = ? AND strategy = ? AND signal_date = ?
                               AND code = ? AND side = ?
-                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                              AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                             ORDER BY id DESC LIMIT 1
                             """,
                             (m, sess, strat, sdate, c, s),
@@ -3227,7 +3260,7 @@ class Database:
                                 """
                                 SELECT COUNT(*) AS cnt FROM order_intents
                                 WHERE broker_mode = 'qmt' AND side = 'BUY' AND signal_date = ?
-                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                                 """,
                                 (sdate,),
                             ).fetchone()
@@ -3237,7 +3270,7 @@ class Database:
                                 """
                                 SELECT COUNT(*) AS cnt FROM order_intents
                                 WHERE broker_mode = 'paper' AND session_id = ? AND side = 'BUY' AND signal_date = ?
-                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled')
+                                  AND status IN ('pending', 'submitted', 'partial', 'uncertain', 'filled', 'partial_cancelled')
                                 """,
                                 (sess, sdate),
                             ).fetchone()

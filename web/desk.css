@@ -136,7 +136,7 @@ button:active:not(:disabled) {opacity:.76}
   .topbar .search-wrap input {padding-right:4px;font-size:13px}
   .topbar .tab-btn {padding:0 7px;font-size:13px}
   .desk-grid {display:flex;flex-direction:column;gap:0}
-  .desk-watch {order:2}
+  .desk-watch {order:-1}
   #deskSymbols {flex:auto;height:auto;min-height:0;max-height:325px}
   #deskPlot {height:270px;margin:0 4px}
   .account-line > * {padding-inline:8px}

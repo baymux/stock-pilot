@@ -38,7 +38,7 @@ def _approval(ctx, body, code, qty, price, stamp, recheck):
     return saved, current
 
 
-def register(ctx, body, recheck, holding_id=None):
+def register(ctx, body, recheck, holding_id=None, *, reconciled=False):
     db = ctx.db
     pid = int(body.get("plan_id") or 0)
     linked = bool(pid or body.get("from_plan"))
@@ -78,7 +78,7 @@ def register(ctx, body, recheck, holding_id=None):
             if (not original_plan or original_plan["code"] != code or account != "real" or holding_id
                     or original_plan["plan_date"] != stamp[:10]):
                 raise ValueError("偏差补录须与原计划的代码、日期和实盘账户一致")
-            if original_plan["status"] == "active":
+            if not reconciled and original_plan["status"] == "active":
                 db.update_operation_plan_status(deviation_pid, "cancelled")
         before = db.get_real_account()
         cfg = db.get_risk_config()
@@ -120,7 +120,7 @@ def register(ctx, body, recheck, holding_id=None):
             stop = saved["stop_loss"] if linked else float(body.get("stop_loss") or 0)
             if not stop:
                 stop = round(price*(1-cfg.get("default_stop_loss_pct", 3)/100), 3 if etf else 2)
-            source = "plan" if linked else "deviation" if body.get("deviation") else "manual"
+            source = "receipt" if reconciled else "plan" if linked else "deviation" if body.get("deviation") else "manual"
             if source == "deviation" and not str(body.get("note") or "").strip():
                 raise ValueError("请在备注填写偏差原因")
             holding = db.create_or_add_holding(code=code, name=name, is_etf=etf, price=price, qty=qty,

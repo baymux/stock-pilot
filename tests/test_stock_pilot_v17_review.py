@@ -116,6 +116,8 @@ class V17Review(TestCase):
         self.db = Database(self.db_path)
         self.addCleanup(self.db.close)
         self.paper = PaperBroker(self.db)
+        # 新账户没有预存现金。本组模拟委托回放显式建立独立测试本金。
+        self.db.adjust_real_account("set", deposited_capital=10000, cash=10000)
         self.qmt = Mock()
         self.ctx = SimpleNamespace(db=self.db, paper=self.paper, qmt=self.qmt)
         self.engine = AutoTradeEngine(self.ctx)
@@ -290,8 +292,12 @@ class V17Review(TestCase):
         new_d = _today()
         em_stale = {"code": A, "name": f"测试{A}", "is_etf": False, "decimal": 2, "period": "1d", "bars": _make_bars([10.0], start_date=old_d), "source": "eastmoney", "fetched_at": new_d}
         tx_fresh = {"code": A, "name": f"测试{A}", "is_etf": False, "decimal": 2, "period": "1d", "bars": _make_bars([10.5], start_date=new_d), "source": "tencent", "fetched_at": new_d}
+        # 盘中只有日期的日线不能视作实时行情。固定报价和核验时间，保留过期主源。
+        tx_fresh["market_time"] = new_d + " 10:00:00"
         tx_mock = Mock(return_value=tx_fresh)
-        with patch("backend.market._fetch_eastmoney_klines", return_value=em_stale), patch("backend.market._fetch_tencent_daily_klines", tx_mock):
+        with patch("backend.market.now_cn", return_value=datetime.fromisoformat(tx_fresh["market_time"])), \
+                patch("backend.market._fetch_eastmoney_klines", return_value=em_stale), \
+                patch("backend.market._fetch_tencent_daily_klines", tx_mock):
             res = fetch_klines(self.db, A, period="1d", limit=10, force_refresh=True)
         self.assertEqual((res["source"], tx_mock.call_count, res["is_stale"]), ("tencent", 1, False))
 

@@ -193,6 +193,8 @@ def run_portfolio_backtest(
     trades: list[dict[str, Any]] = []
     equity_curve: list[dict[str, Any]] = []
     total_fees = 0.0
+    # 换手按实际成交金额统计，交易列表的价格已按展示精度舍入。
+    turnover = 0.0
     signal_count = 0
     entry_filled_count = 0
     rejections: dict[str, int] = {
@@ -237,6 +239,7 @@ def run_portfolio_backtest(
                 net_ret_pct = round(net_pnl / cost_tot * 100.0, 2) if cost_tot > 0 else 0.0
                 cash = round(cash + amt_sell - sell_fee, 2)
                 total_fees += sell_fee
+                turnover += amt_sell
                 trace("SELL", c, exit_dates.pop(c), d_str, "fill", reason=exit_reason,
                       raw_open=raw_open, price=fill_exit, qty=pos["qty"], fee=sell_fee, cash=cash)
                 trades.append(
@@ -266,7 +269,7 @@ def run_portfolio_backtest(
             pending_entries.sort(key=lambda x: (-float(x["score"]), str(x["code"])))
             opened = 0
             for pe in pending_entries:
-                daily_max = int((risk_cfg or {}).get("auto_max_daily_buys", 2))
+                daily_max = int((risk_cfg or {}).get("auto_max_daily_buys", 0))
                 if daily_scores is not None and daily_max and opened >= daily_max:
                     trace("BUY", pe["code"], pe["signal_date"], d_str, "reject", reason="daily_max")
                     rejections["daily_max"] = rejections.get("daily_max", 0)+1
@@ -338,6 +341,7 @@ def run_portfolio_backtest(
                         continue
                 cash = round(cash - amt - fee, 2)
                 total_fees += fee
+                turnover += amt
                 trace("BUY", c, pe["signal_date"], d_str, "fill", raw_open=raw_open,
                       price=fill_price, qty=qty, fee=fee, cash=cash)
                 opened += 1
@@ -529,8 +533,6 @@ def run_portfolio_backtest(
 
     gains = [t["net_pnl"] for t in trades if t["net_pnl"] > 0]
     losses = [-t["net_pnl"] for t in trades if t["net_pnl"] < 0]
-    turnover = sum(t["qty"]*(t["entry_price"]+t["exit_price"]) for t in trades)
-    turnover += sum(p["qty"]*p["entry_price"] for p in positions.values())
     trough = max(equity_curve, key=lambda x: abs(x["drawdown_pct"]), default={})
     return {
         "profile": profile, "excluded_samples": excluded, "drawdown_date": trough.get("date"),

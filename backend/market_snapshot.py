@@ -92,6 +92,8 @@ def _normalize_row(raw: dict[str, Any], scope: str) -> dict[str, Any] | None:
         "amount": amount if amount is not None else 0.0,
         "turnover": round(turnover, 2) if turnover is not None else None,
         "pe_dyn": round(pe_dyn, 2) if pe_dyn is not None else None,
+        "industry": raw.get("f100") if raw.get("f100") not in ("-","--") else None,
+        "net": _safe_num(raw.get("f62")),
         "pb": round(pb, 2) if pb is not None else None,
     }
 
@@ -109,6 +111,50 @@ def _cache_current(meta, now):
         return False
 
 
+def _confirm_closed(old, new, now):
+    """仅同日收盘后只变更秒戳的腾讯报价可复核。复核读取独立分时，保留两个原戳。"""
+    if (new.get("source") != "tencent_quote" or new.get("suspended") or not new.get("volume")
+            or not new.get("amount") or dict(old, market_time=new["market_time"]) != new):
+        return
+    before, after = (datetime.fromisoformat(item["market_time"]) for item in (old, new))
+    day = new["price_date"]
+    if (day != str(before.date()) or day != str(after.date()) or day != str(now.date())
+            or before > now.replace(tzinfo=None) or after.hour < 16
+            or not 0 < (before-after).total_seconds() <= 60):
+        return
+    symbol = new["exchange"] + new["code"]
+    data = _http_get_json("https://ifzq.gtimg.cn/appstock/app/minute/query?code="+symbol, timeout=4)["data"][symbol]
+    close = [v for v in data["data"]["data"] if v.startswith("1500 ")]
+    if len(close)!=1:
+        return
+    end, price, volume, amount = close[0].split()[:4]
+    # 比较原始量，腾讯科创板分时与报价均为股，其他沪深股票通常为手。
+    if (end == "1500" and data["data"]["date"] == day.replace("-", "")
+            and data["qt"][symbol][2] == new["code"] and float(price) == new["price"]
+            and float(volume) == new["volume"] and abs(float(amount)-new["amount"]) <= 0.01):
+        return dict(previous=old["market_time"], current=new["market_time"],
+                    verified_at=day+" 15:00", source="腾讯收盘分时", price=float(price),
+                    raw_volume=float(volume), amount=float(amount))
+
+
+def _recheck_batch(cached, rows, now):
+    checks = {}
+    previous = {r["code"]:r for r in cached[0]["rows"]}
+    candidates = [(previous[i["code"]], i) for i in rows if i["code"] in previous
+                  and i.get("market_time") and i["market_time"] < (previous[i["code"]].get("market_time") or "")]
+    if len(candidates) > 12:
+        return checks
+    for old, new in candidates:
+        try:
+            proof = _confirm_closed(old, new, now)
+            if proof:
+                checks[new["code"]] = (old, proof)
+        except (OSError, http.client.HTTPException, KeyError, IndexError, TypeError, ValueError) as exc:
+            if getattr(exc,"code",0) in (401,403,429):
+                break
+    return checks
+
+
 def fetch_market_snapshot(
     db: Database,
     *,
@@ -124,10 +170,13 @@ def fetch_market_snapshot(
     ck_attempt = _LAST_ATTEMPT_KEY.format(scope=sc)
     cached = db.get_kline_cache(ck_complete)
     started = now_cn()
+    attempt=db.get_kline_cache(ck_attempt)
     if (cached and not force_refresh and 0 <= time.time()-cached[1] < ttl_sec
             and _cache_current(cached[0].get("meta", {}), started)):
         payload = dict(cached[0])
         payload["from_cache"] = True
+        if attempt and not attempt[0].get("complete"):
+            payload.update(using_last_complete=True,latest_attempt=attempt[0],error="最近批次不完整，保留上次快照仅供回看")
         return payload
 
     fs = _SCOPE_FS[sc]
@@ -135,6 +184,7 @@ def fetch_market_snapshot(
     batch_id = f"snap_{sc}_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     batch_seq = time.time_ns()
     started_at = started.strftime("%Y-%m-%d %H:%M:%S")
+    duplicates = set()
     seen = set()
     dates = set()
     rows_by_code: dict[str, dict[str, Any]] = {}
@@ -158,7 +208,7 @@ def fetch_market_snapshot(
                 "https://push2.eastmoney.com/api/qt/clist/get"
                 f"?pn={page}&pz={ps}&po=0&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281"
                 f"&fltt=2&invt=2&fid=f12&fs={urllib.parse.quote(fs)}"
-                "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23,f124"
+                "&fields=f2,f3,f5,f6,f8,f9,f12,f14,f23,f124,f62,f100"
             )
             try:
                 payload = _http_get_json(url, timeout=8)
@@ -203,6 +253,7 @@ def fetch_market_snapshot(
                     invalid_count += 1
                     continue
                 if raw_code in seen:
+                    duplicates.add(raw_code)
                     duplicate_count += 1
                     continue
                 seen.add(raw_code)
@@ -272,7 +323,7 @@ def fetch_market_snapshot(
         "finished_at": finished_at,
         "declared_total": declared_total,
         "raw_count": raw_count,
-        "duplicate_count": duplicate_count,
+        "duplicate_count": duplicate_count, "duplicate_codes": sorted(duplicates),
         "excluded_scope_count": excluded_scope_count,
         "invalid_count": invalid_count,
         "unique_count": unique_count,
@@ -284,8 +335,10 @@ def fetch_market_snapshot(
         "error": error_msg,
     }
     rows = list(rows_by_code.values())
-    if pages_fetched == 0 and error_msg and max_pages > 0:
-        # 首屏不可用时切换，主源残缺分页不能拼入备用结果。
+    if error_msg and max_pages >= pages_expected and max_pages > 0 and started_at[:10]==finished_at[:10]:
+        # 包括中途掉线、空页和无效报价。整批独立重取，主源片段绝不拼入备用结果。
+        batch_meta["primary_pages"]=pages_fetched
+        batch_meta["primary_invalid"]=invalid_count
         try:
             backup, rows = fetch_backup(sc, started, _http_get_json, now_cn)
         except Exception as exc:
@@ -297,6 +350,7 @@ def fetch_market_snapshot(
             batch_meta.update(complete=False, error="行情批次跨越交易日或开盘，请刷新")
         complete = batch_meta["complete"]
         error_msg = batch_meta["error"]
+    checks = _recheck_batch(cached, rows, now_cn()) if complete and cached else {}
     with db.transaction(immediate=True):
         latest = db.get_kline_cache(ck_attempt)
         cached = db.get_kline_cache(ck_complete)
@@ -304,6 +358,28 @@ def fetch_market_snapshot(
             batch_meta.update(complete=False, error="较新批次已结束，忽略乱序响应")
             db.record_review("snapshot", sc, batch_meta)
             return dict(ok=False, meta=batch_meta, rows=[], error=batch_meta["error"])
+        if complete and cached:
+            previous={r["code"]:r for r in cached[0]["rows"]}
+            conflicts={}
+            for item in rows:
+                old=previous.get(item["code"])
+                if not old or not item.get("market_time") or not old.get("market_time"):
+                    continue
+                if (item["market_time"]<old["market_time"] or
+                        item["market_time"]==old["market_time"] and item["price"]!=old["price"]):
+                    check=checks.get(item["code"])
+                    if check and check[0]==old:
+                        batch_meta.setdefault("confirmed_closes",{})[item["code"]]=check[1]
+                    else:
+                        conflicts[item["code"]]=[old,item]
+            if conflicts:
+                complete=False
+                error_msg="报价时间倒退或同刻冲突，暂停使用"
+                batch_meta.update(complete=False,conflicts=conflicts,error=error_msg)
+        if complete and not _cache_current(batch_meta, now_cn()):
+            error_msg="行情核验期间跨越交易日或开盘，请刷新"
+            complete=False
+            batch_meta.update(complete=False,error=error_msg)
         db.set_kline_cache(ck_attempt, batch_meta)
         db.record_review("snapshot", sc, batch_meta)
         if complete:
@@ -451,7 +527,7 @@ def get_layered_market_screener(
         if susp.get("ok")
         else f"停复牌状态未知：{susp.get('error') or '接口异常'}"
     )
-    if not snap.get("ok"):
+    if not snap.get("ok") or snap.get("using_last_complete"):
         return {
             "ok": False,
             "scope": snap["meta"]["scope"],
@@ -497,12 +573,12 @@ PRESETS = {
 def preset_search(db, keyword):
     scope, price, low, high = PRESETS[keyword]
     snap = fetch_market_snapshot(db, scope=scope)
-    retried = not snap["ok"]
+    retried = not snap["ok"] or bool(snap.get("using_last_complete"))
     if retried:
         # 整批重新取数，不拼接两次响应。并发请求已经完成的有效快照也可复用。
         time.sleep(1)
         snap = fetch_market_snapshot(db, scope=scope)
-        if not snap["ok"]:
+        if not snap["ok"] or snap.get("using_last_complete"):
             label = "场内 ETF" if scope == "etf" else "沪深 A 股"
             reason = snap.get("error") or "行情批次未通过完整性校验"
             message = f"{label} 行情重试后仍不完整，未返回候选。{reason}。请稍后重试。"

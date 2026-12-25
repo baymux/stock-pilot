@@ -6,5 +6,9 @@ __pycache__/
 *.pyc
 .DS_Store
 *.log
+!docs/acceptance/go-stock/round[12]/unittest.log
 output/playwright/
 .playwright-cli/
+!docs/acceptance/go-stock/baseline-da3f6ff5944fc22f/round[12]/unittest.log
+
+data/selection_library.json

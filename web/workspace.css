@@ -20,7 +20,6 @@
 #tab-plan details summary,#tab-holdings details summary,#timerRows summary,.explainer summary {cursor:pointer;color:#5937db;font-weight:550}
 .symbol-line:has(.remove-watch) {display:grid;grid-template-columns:minmax(0,1fr) 50px;align-items:center;border-bottom:1px solid var(--border)}
 .symbol-line:has(.remove-watch) .watch-row {grid-template-columns:minmax(0,1fr) auto auto;gap:10px;padding-inline:10px;font-size:13px;border:0}
-.desk-watch:has(.remove-watch) .watch-cols {padding:0 60px 0 10px}
 .remove-watch {position:static;width:44px;height:32px;border:0;background:#fff0f5;color:#bd194e;font-size:12px;border-radius:8px}
 .remove-watch:hover {background:#ffdeea}
 #cashSettings:hover {background:#f9f7ff}
@@ -115,4 +114,57 @@
   #deskCode,#deskChange {text-align:right}
   #deskChange,#decPctText {font-size:14px;line-height:1.4;white-space:normal}
   #deskChange {text-wrap:balance}
+}
+
+.watch-auto {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;padding:9px 16px;background:#f6f5ff;border-bottom:1px solid var(--border)}
+.watch-auto label {display:flex;gap:7px;align-items:center;font-size:13px;font-weight:600;cursor:pointer}
+.watch-auto input {appearance:none;margin:0;width:30px;height:18px;border:0;border-radius:12px;background:#b1b4c8;cursor:pointer;padding:3px}
+.watch-auto input:checked {background:#5839ee}
+.watch-auto input:before {content:"";display:block;background:white;width:12px;height:12px;border-radius:50%}
+.watch-auto input:checked:before {transform:translateX(12px)}
+.watch-auto small {flex-basis:100%;font-size:12px;color:var(--muted)}
+.watch-auto .quiet {font-size:12px}
+.auto-tag {font:500 11px sans-serif;background:#eeeaff;color:#5031c8;padding:1px 4px;border-radius:4px;margin-left:5px}
+.symbol-line:has(.pin-watch) {grid-template-columns:minmax(0,1fr) 47px 50px}
+.pin-watch {border:0;background:#efedff;color:#5332da;font-size:12px;border-radius:8px;width:42px;height:32px}
+.symbol-line:has(.pin-watch) .watch-row {grid-template-columns:minmax(0,1fr) auto;gap:1px 6px}
+.symbol-line:has(.pin-watch) .watch-row span:first-child {grid-row:span 2}
+.symbol-line:has(.pin-watch) .watch-row span:last-child {font-size:11px;padding:1px 3px}
+.watch-auto input[type=checkbox] {box-sizing:border-box;flex-shrink:0}
+.watch-auto input:checked {background-image:none}
+.desk-watch:has(.remove-watch) .watch-cols {display:none}
+.watch-rules {padding:12px 16px;margin:14px 0;border:1px solid var(--border);border-radius:12px}
+.watch-rules legend {font-size:14px;font-weight:600}
+.watch-rules label {display:inline-flex;gap:5px;align-items:center;font-size:13px;margin:5px 12px 5px 0}
+.watch-rules input {width:68px;padding:6px}
+.watch-rules p {margin:7px 0 0;line-height:1.6}
+
+/* 实盘条件单与小额账户设置 */
+#conditionBoard {margin-bottom:14px;min-width:0}
+.condition-head {display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap}
+.condition-head h3 {margin:0;font-size:16px}
+#conditionStamp {flex:1}
+#conditionLimits,#realPreview {color:#4831bb;font-size:13px;line-height:1.8;font-weight:600;margin:10px 0}
+#conditionWindows {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+#conditionWindows button {padding:8px 2px;border:0;border-radius:10px;background:#f5f5fc;color:#524e70;font-weight:650;cursor:pointer}
+#conditionWindows small {display:block;font-weight:450;margin-top:3px;font-size:11px}
+#conditionWindows [aria-pressed=true] {background:#5b40e9;color:white}
+#conditionHint,#conditionDrafts,#conditionHistory {line-height:1.7;font-size:13px;color:#504b6b}
+#atThsCards {display:flex;flex-wrap:wrap;font-size:13px;color:#504b6b}
+#atThsCards article {flex:1 1 285px;min-width:0}
+#atThsCards pre,#conditionHistory pre {white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+#atThsCards button {margin-top:auto}
+#conditionDrafts details {padding:12px 14px;background:#f8f9fd;border-radius:12px;margin-top:10px}
+.condition-row {display:grid;grid-template-columns:1fr 2fr 2fr;align-items:center;gap:12px;padding:9px 0;border-top:1px solid #eaeaf5}
+.condition-row:first-of-type {margin-top:8px}
+.condition-footer {margin-top:12px;align-items:start;justify-content:space-between}
+#conditionHistory {flex:1;min-width:0}
+#realLimits {border:1px solid #dcd9fa;border-radius:12px;padding:12px 15px;font-size:13px;min-width:0}
+#realLimits legend {font-weight:650}
+#realLimits small {color:#655d83;line-height:1.65}
+#realLimits input:disabled {opacity:.65;background:#f4f4fb}
+@media(max-width:850px) {
+  #conditionWindows {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .condition-row {grid-template-columns:1fr;gap:3px}
+  #conditionStamp {flex:1 0 100%;order:3}
 }

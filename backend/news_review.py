@@ -157,7 +157,13 @@ def fetch_hot_stocks(db: Database, mode: str = "rank", force_refresh: bool = Fal
                     continue
                 secids.append(secid)
                 meta.append({"code": code, "rank": int(row.get("rk") or len(meta) + 1), "rank_delta": int(row.get("hisRc") or 0)})
-            quotes = fetch_batch_quotes(secids, timeout=8)
+            try:
+                quotes = fetch_batch_quotes(secids, timeout=6)
+            except (OSError,ValueError,RuntimeError):
+                quotes={}
+            if not quotes and meta:
+                from .market import fetch_tencent_batch_quotes
+                quotes=fetch_tencent_batch_quotes([x["code"] for x in meta],timeout=6)
             for info in meta:
                 q = quotes.get(info["code"]) or {}
                 if not q:

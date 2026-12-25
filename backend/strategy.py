@@ -731,6 +731,11 @@ def evaluate_stock(
                 else "跌破 20 日生命线且动能转弱"
             )
             summary = "空仓别碰，等它重新企稳走出右侧买点再考虑。"
+        elif ind.get("intraday_volume") and (vol_ratio is None or vol_ratio<1):
+            action="WAIT"
+            badge="等待量能"
+            headline="同刻五日样本不足" if vol_ratio is None else f"同刻量比 {vol_ratio:.6g}，未到 1 倍"
+            summary="盘中不以全天线性估算触发买入，等同刻成交确认。"
         elif recent_chan_buy or ma20_pullback_buy:
             action = "BUY"
             badge = "🟢 建议买入（轻仓）"

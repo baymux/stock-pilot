@@ -49,6 +49,8 @@ class Workspace(unittest.TestCase):
         self.fetch = market.fetch_klines
         self.bench = self.start(patch.object(market, "fetch_klines", return_value=dict(
             self.quote(), code="510300", bars=sample())))
+        self.clock=dict(version="same-minute-v1",ratio=1.2)
+        self.start(patch("backend.tape.verified_clock",return_value=self.clock))
         self.scores = {rotation.STOCK: 80, rotation.ETF: 80}
         self.screen = self.start(patch.object(rotation, "screen_recommendations", side_effect=self.pool))
 
@@ -58,14 +60,14 @@ class Workspace(unittest.TestCase):
 
     def quote(self):
         return dict(last_bar_date=str(self.now.date()), market_time=self.now.strftime("%Y-%m-%d %H:%M:%S"),
-                    last_price=10, last_volume=1000)
+                    last_price=10, last_volume=1000, depth=dict(ask=10,ask_shares=10000,bid=8,bid_shares=10000))
 
     def pool(self, ctx, style, **kw):
         self.assertTrue(kw["paper_only"])
         self.assertGreater(kw["max_budget"], 10)
         etf = style == rotation.ETF
         item = dict(self.quote(), code="510300" if etf else "600036", is_etf=etf, name=style,
-                    score=self.scores[style], action="BUY", stop_loss=9)
+                    score=self.scores[style], action="BUY", stop_loss=9,same_clock=self.clock)
         return dict(items=[item], failed_count=0)
 
     def position(self, code, **kw):
@@ -92,6 +94,12 @@ class Workspace(unittest.TestCase):
         self.assertTrue(reconcile_paper_account(self.db)["ok"])
         self.assertEqual(real, self.db.get_real_account())
         self.assertEqual(self.db.get_kline_cache("manual")[0], dict(test=1))
+
+    def test_same_clock_cannot_use_estimate(self):
+        self.clock["ratio"]=.95
+        result=self.engine.scheduled_tick()
+        self.assertFalse(self.db.list_positions())
+        self.assertIn("同刻量",str(result))
 
     def test_etf_wins(self):
         self.scores[rotation.ETF] = 94

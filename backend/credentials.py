@@ -53,6 +53,9 @@ def record(db, sid, key, state):
         return
     with db.transaction():
         if any(k == sid and v == key for k, _, v in inventory(db)):
+            previous=db.read_state("health:"+sid)
+            if previous.get("mark")!=fingerprint(key) or previous.get("state")!=state:
+                db.record_review("credential_event",sid,dict(state=state,at=now_cn().strftime("%Y-%m-%d %H:%M:%S")))
             db.save_state("health:"+sid, dict(mark=fingerprint(key), state=state,
                           at=now_cn().strftime("%Y-%m-%d %H:%M:%S")))
 

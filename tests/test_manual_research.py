@@ -22,6 +22,7 @@ def sample(code=A, n=50, action="BUY"):
     bars = [dict(time=str((NOW - timedelta(days=n-i-1)).date()), open=2, close=2, low=2, high=2,
                  volume=100, amount=200, pct=0) for i in range(n)]
     return dict(code=code, name="测试" + code, is_etf=True, bars=bars, indicators={},
+                same_clock=dict(code=code,trade_date="2026-12-23",hm="13:33",shares=10000,baseline=8000,version="same-minute-v1"),
                 market_time="2026-12-23 13:33:00", last_bar_date="2026-12-23", source="fixture",
                 decision=dict(last_price=2, action=action, badge=action, headline=action,
                               last_pct=0, vol_ratio=1, bias20=0, pct_5d=0))

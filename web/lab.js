@@ -509,5 +509,5 @@
     if ($("btnCalcPcfOverlap")) $("btnCalcPcfOverlap").addEventListener("click", calcPcfOverlap);
   }
 
-  document.addEventListener("DOMContentLoaded", bindLabEvents);
+  document.addEventListener("pilot-ready", bindLabEvents);
 })();

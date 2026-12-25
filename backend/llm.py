@@ -371,6 +371,7 @@ def call_llm(
     role: str = "deep",
     system_override: str | None = None,
     max_tokens: int = 1600,
+    timeout_limit: float | None = None,
 ) -> dict[str, Any]:
     cfg = db.get_llm_config()
     eff_mid = resolve_model_for_role(cfg, role, model_id)
@@ -381,6 +382,8 @@ def call_llm(
     provider = str(m.get("provider") or "")
     alias = str(m.get("alias") or model)
     timeout = max(30, int(m.get("timeout") or 60))
+    if prompt_key in ("selection_synthesis", "selection_prompt") and timeout_limit is not None:
+        timeout = min(timeout, max(1, timeout_limit))
     temperature = float(m.get("temperature") or 0.3)
 
     if not base_url or not model:
@@ -389,7 +392,7 @@ def call_llm(
         return {"ok": False, "error": "尚未填写 API Key，请先点右上角「⚙ 配置中心 → ② AI 大模型」填入密钥（含免费直达链接）。", "need_config": True}
 
     is_reasoning = any(h in model.lower() for h in _REASONING_MODEL_HINTS)
-    eff_max_tokens = max(max_tokens, 3600) if is_reasoning else max_tokens
+    eff_max_tokens = max(max_tokens, 3600) if is_reasoning and prompt_key not in ("selection_synthesis", "selection_prompt") else max_tokens
 
     prompts = get_effective_prompts(db)
     sys_prompt = system_override if system_override is not None else prompts.get(prompt_key, "")
@@ -428,6 +431,8 @@ def call_llm(
             "provider": provider,
             "content": text,
             "truncated_reasoning": truncated_reasoning,
+            **({"finish_reason": data["choices"][0].get("finish_reason")}
+               if prompt_key in ("selection", "selection_synthesis", "selection_prompt") else {}),
             "prompt_key": prompt_key,
         }
     except urllib.error.HTTPError as exc:
@@ -535,6 +540,11 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
 
 def ai_diagnose_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[str, Any]:
     user_msg, op_plan, hard_veto, veto_reasons, sources_used = _build_stock_context_message(ctx, code)
+    from . import profiles, tape
+    captured=tape.stamp()
+    snap=ctx.db.read_state("advice:latest")
+    reference=snap.get("id") if any(x["code"]==code for x in snap.get("rows",[])) else None
+    template=profiles.fingerprint(get_effective_prompts(ctx.db)["stock_diagnosis"])
     res = call_llm(ctx.db, "stock_diagnosis", user_msg, model_id=model_id, role="deep")
     if res.get("ok"):
         if res.get("truncated_reasoning") or not res["content"]:
@@ -548,6 +558,11 @@ def ai_diagnose_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[
         res.update(meta)
         res["sources_used"] = sources_used
         res["plan"] = op_plan
+        ctx.db.record_review("diagnosis",code,dict(code=code,model=res.get("model") or res.get("model_alias"),prompt=template,
+            at=captured,snapshot=reference,input_digest=profiles.fingerprint(user_msg),
+            levels={k:op_plan.get(k) for k in ("daily_action","buy_low","buy_high","stop_loss","take_profit_1")},
+            sources=sources_used,counter=veto_reasons,invalid="报价、公告或账户变化后重验",content=res["content"],
+            price=op_plan.get("current_price")))
         try:
             ctx.db.add_stock_memory(
                 code=op_plan["code"], name=op_plan["name"], mode="diagnose",

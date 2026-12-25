@@ -320,12 +320,16 @@ def aggregate_news_opportunities(news_items: list[dict[str, Any]]) -> dict[str, 
                         "score": 0,
                         "direction": direction,
                         "news_title": t,
+                        "news_at": str(item.get("time") or ""),
+                        "news_source": str(item.get("source_label") or ""),
                         "news_why": imp["why"],
                     },
                 )
                 cb["score"] += weight
                 if weight > 0 and cb["news_title"] == "":
                     cb["news_title"] = t
+                    cb["news_at"] = str(item.get("time") or "")
+                    cb["news_source"] = str(item.get("source_label") or "")
 
     ranked_sectors = sorted(sector_scores.values(), key=lambda x: x["score"], reverse=True)
     return {

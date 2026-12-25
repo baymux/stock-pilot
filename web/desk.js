@@ -9,7 +9,7 @@ function expireQuotes(scope, rows, invalidate) {
     const q = r.quote_freshness;
     const parse = s => Date.parse(s.replace(" ", "T") + "+08:00");
     if (!q.checked_at || !q.quote_time) return 0;
-    const sessionEnd = q.quote_time.slice(0,11) + (q.quote_time.slice(11,13) < "12" ? "11:30:00" : "15:00:00");
+    const sessionEnd = q.quote_time.slice(0,11) + (q.quote_time.slice(11,13) < "12" ? "11:30:00" : "14:57:00");
     const until = r.decision_contract?.valid_until;
     return Math.min(until ? parse(until) : Infinity, parse(sessionEnd), parse(q.quote_time) + 300000) - parse(q.checked_at);
   });
@@ -17,7 +17,7 @@ function expireQuotes(scope, rows, invalidate) {
 }
 
 function barChangeLabel(period, pct) {
-  const label = {"30m":"最近一根 30 分 K 线", "60m":"最近一根 60 分 K 线"}[period];
+  const label = {"1w":"本周","1mo":"本月","1m":"最近一根 1 分","5m":"最近一根 5 分","15m":"最近一根 15 分","30m":"最近一根 30 分 K 线", "60m":"最近一根 60 分 K 线"}[period];
   return label ? label + " " + fmtPct(pct) : fmtPct(pct);
 }
 
@@ -25,8 +25,34 @@ function sourceLabel(name) {
   return (name || "来源未知").replaceAll(/tencent_minute/gi,"腾讯分钟线").replaceAll(/tencent_raw/gi,"腾讯未复权").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
 }
 
+function drawWatchAuto(auto) {
+  desk.auto = auto;
+  const toggle = $("watchAuto");
+  toggle.checked = auto.enabled;
+  toggle.disabled = false;
+  const last = auto.latest;
+  const text = {closed:"休市等待",stopped:"急停",calendar:"交易日历未知",waiting:"盘中运行"}[auto.state];
+  const interval = auto.interval % 60 ? auto.interval + " 秒" : auto.interval / 60 + " 分钟";
+  $("watchAutoStatus").textContent = !auto.enabled ? "已关闭 · 手动自选始终保留" :
+    (last && auto.state==="waiting" ? last.at.slice(11,16) + (last.state==="ok" ? " 已检查" : " 未调整") : text) +
+    " · 每 " + interval + " · 自动 " + Object.keys(auto.managed).length + " 只";
+  $("watchAutoStatus").title = last ? last.at + " " + last.note : "等待首次检查";
+}
+
+function watchOrder(a,b) {
+  const auto = desk.auto?.managed || {};
+  return (auto[b.code]?.score ?? 100) - (auto[a.code]?.score ?? 100);
+}
+
 function drawWatch() {
-  const list = [...desk.watch];
+  window.dispatchEvent(new Event("desk-watch-update"));
+  const scope=$("watchScope").value, query=$("watchKeyword").value.trim().toLowerCase();
+  const list = desk.watch.filter(w=>{
+    const auto=!!desk.auto?.managed[w.code];
+    if (scope==="auto"&&!auto || scope==="manual"&&auto || scope==="held"&&!desk.holdings.some(h=>h.code===w.code)) return false;
+    return [w.name,w.code,w.note,desk.tags?.[w.code],localStorage.getItem("group-"+w.code)].join(" ").toLowerCase().includes(query);
+  });
+  if (!desk.sort) list.sort(watchOrder);
   if (desk.sort) list.sort((a,b) => {
     const x = desk.quotes[a.code]?.pct, y = desk.quotes[b.code]?.pct;
     return x == null || y == null ? Number(x == null) - Number(y == null) : desk.sort * (x - y);
@@ -35,14 +61,17 @@ function drawWatch() {
   $("deskSymbols").innerHTML = list.map(w => {
     const q = desk.quotes[w.code], cls = pctClass(q?.pct);
     const warning = q && !["live","closed"].includes(q.freshness.state) ? " · " + escapeHtml(q.freshness.label) : "";
-    const info = q ? [q.freshness.label, q.market_time].join(" ") : "暂无报价";
+    const managed = desk.auto?.managed[w.code];
+    const tag = managed && !warning ? '<em class="auto-tag">自动 ' + Number(managed.score) + '</em>' : "";
+    const info = (managed ? "自选分 " + managed.score + " · " + managed.stamp + " · " : "") + (q ? [q.freshness.label, q.market_time].join(" ") : "暂无报价");
     return `<div class="symbol-line"><button class="watch-row" data-symbol="${escapeHtml(w.code)}"
       aria-pressed="${w.code === state.currentCode}" title="${escapeHtml(info)}">
-      <span><b>${escapeHtml(w.name)}</b><small>${escapeHtml(w.code)}${warning}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small></span>
+      <span><b>${escapeHtml(w.name)}</b><small>${w.code.startsWith("6")||w.code.startsWith("5")?"沪":"深"} ${escapeHtml(w.code)} ${escapeHtml(localStorage.getItem("group-"+w.code))}${warning}${tag}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small></span>
       <span class="${cls}">${fmtPrice(q?.price, w.is_etf)}</span>
       <span class="${cls}">${fmtPct(q?.pct)}</span></button>
+      ${desk.edit && managed ? `<button class="pin-watch" data-pin="${w.code}" aria-label="固定${escapeHtml(w.name)}">固定</button>` : ""}
       ${desk.edit ? `<button class="remove-watch" data-remove="${escapeHtml(w.code)}" aria-label="移除${escapeHtml(w.name)}">移除</button>` : ""}</div>`;
-  }).join("") || '<p class="muted pad-lg">搜索证券代码或名称，添加自选。</p>';
+  }).join("") || '<p class="muted pad-lg">' + (desk.auto?.enabled ? "暂无符合条件的自选。交易时段自动检查，也可手动添加。" : "搜索证券代码或名称，添加自选。") + '</p>';
   $("deskStar").textContent = list.some(w => w.code === state.currentCode) ? "★ 已自选" : "＋ 加入自选";
 }
 
@@ -126,6 +155,8 @@ async function loadDesk(refresh=false, focusCode="") {
     const d = await apiGet("/api/desk");
     if (rev !== desk.revision) return;
     desk.watch = d.watch;
+    drawWatchAuto(d.watch_auto);
+    drawWatch();
     state.realAccount = d.account;
     desk.holdings = d.holdings;
     desk.quotes = {};
@@ -139,8 +170,9 @@ async function loadDesk(refresh=false, focusCode="") {
     $("deskTimeline").innerHTML = d.alerts.map(e =>
       `<button data-id="${e.id}"><time>${escapeHtml(e.created_at.slice(5))}</time><b>${escapeHtml(e.name)}</b><span>${escapeHtml(e.title)}</span><small>${e.delivered ? "已送达" : "本地记录"}</small></button>`
     ).join("") || '<div class="empty-events">暂无提醒。持仓风险和候选变化会显示在这里。</div>';
-    if (state.activeTab === "desk") {
-      selectSymbol(focusCode || (desk.started ? state.currentCode : d.watch[0]?.code || state.currentCode),refresh);
+    if (state.activeTab === "desk" && $("mtab-watch").classList.contains("active")) {
+      const first = [...d.watch].sort(watchOrder)[0];
+      selectSymbol(focusCode || (desk.started ? state.currentCode : first?.code || state.currentCode),refresh);
       desk.started = true;
     }
     $("deskSource").textContent = "更新报价中…";
@@ -178,7 +210,11 @@ async function loadDesk(refresh=false, focusCode="") {
 
 function openPlan(code) {
   state.currentCode = code;
-  switchTab("plan").then(() => { if (state.activeTab === "plan" && code === $("planCode").value) checkPlan(false); });
+  switchTab("plan");
+  if (state.activeTab === "plan" && code === $("planCode").value) {
+    $("planCode").scrollIntoView({block:"center"});
+    checkPlan(false);
+  }
 }
 
 async function checkPlan(save) {
@@ -214,7 +250,7 @@ async function checkPlan(save) {
   finally { if (rev === desk.planRev) $("planSave").disabled = false; }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("pilot-ready", () => {
   desk.planRev = 0;
   $("planCode").oninput = () => { ++desk.planRev; desk.preview = null; $("planSave").disabled = false; $("planResult").textContent = "请重新核验"; };
   $("planPreview").onclick = () => checkPlan(false);
@@ -222,6 +258,22 @@ document.addEventListener("DOMContentLoaded", () => {
   $("deskHoldings").onclick = () => switchTab("holdings","coach");
   $("deskAlert").onclick = $("deskAll").onclick = $("deskTimeline").onclick = () => switchTab("holdings","events");
   $("deskRefresh").onclick = () => loadDesk(true);
+  $("watchAuto").onchange = async e => {
+    const toggle = e.target, enabled = toggle.checked;
+    toggle.disabled = true;
+    try {
+      const r = await apiPost("/api/schedules",{watch_auto_enabled:enabled});
+      if (!r.ok) throw new Error(r.error || "保存失败");
+      showToast(enabled ? "已开启自选自动增减，交易时段后台检查" : "已暂停自动增减，现有自选保留","ok");
+      await loadDesk();
+    } catch (err) { toggle.checked = !enabled; showToast(err.message,"error"); }
+    finally { toggle.disabled = false; }
+  };
+  document.querySelector('[data-mtab="watch"]').addEventListener("click", () => {
+    const first = [...desk.watch].sort(watchOrder)[0];
+    selectSymbol(desk.started ? state.currentCode : first?.code || state.currentCode);
+    desk.started = true;
+  });
   $("watchAdd").onclick = () => $("searchInput").focus();
   $("watchEdit").onclick = () => {desk.edit = !desk.edit; $("watchEdit").textContent = desk.edit ? "完成" : "管理"; drawWatch();};
   $("sortWatch").onclick = () => {
@@ -229,11 +281,40 @@ document.addEventListener("DOMContentLoaded", () => {
     $("sortWatch").textContent = "涨跌幅 " + (desk.sort === 0 ? "↕" : desk.sort === 1 ? "↑" : "↓");
     drawWatch();
   };
+  let watchOffset=0, listOffset=0;
+  $("watchReturn").onclick=()=>{
+    $("deskSymbols").scrollTop=listOffset;
+    window.scrollTo(0,watchOffset);
+    $("deskSymbols").querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+  };
   $("deskSymbols").onclick = async e => {
     const target = e.target.closest("button");
-    if (target?.dataset.symbol) selectSymbol(target.dataset.symbol);
-    if (target?.dataset.remove && confirm("从自选移除 " + target.dataset.remove + "？")) {
-      await apiDelete("/api/watchlist/" + target.dataset.remove);
+    if (target?.dataset.symbol) {
+      watchOffset=window.scrollY;
+      listOffset=$("deskSymbols").scrollTop;
+      selectSymbol(target.dataset.symbol);
+      if(matchMedia("(max-width:760px)").matches){
+        $("watchReturn").scrollIntoView({block:"start"});
+        $("watchReturn").focus({preventScroll:true});
+      }
+    }
+    if (target?.dataset.pin) {
+      const w = desk.watch.find(item => item.code === target.dataset.pin);
+      if (!w) return;
+      const result = await apiPost("/api/watchlist", {code:w.code, name:w.name, is_etf:w.is_etf});
+      if (result.ok) { showToast("已固定，自动增减将保留此项","ok"); loadDesk(); }
+      else showToast(result.error,"error");
+    }
+    if (target?.dataset.remove && confirm("从自选移除 " + target.dataset.remove + "？当天不会再自动加入。")) {
+      const saved = desk.watch.find(w=>w.code===target.dataset.remove);
+      const deleted=await apiDelete("/api/watchlist/" + target.dataset.remove);
+      if (saved && deleted.ok) {
+        $("undoWatch").hidden=false;
+        $("undoWatch").onclick=async()=>{
+          const r=await apiPost("/api/watchlist",saved);
+          if(r.ok){$("undoWatch").hidden=true;loadDesk();}
+        };
+      }
       loadDesk();
     }
   };
@@ -252,9 +333,9 @@ document.addEventListener("DOMContentLoaded", () => {
     else showToast(r.error,"error");
   };
   document.addEventListener("keydown", e => {
-    if (e.ctrlKey || e.altKey || e.metaKey || e.target.closest("input,textarea,select,[contenteditable]") || document.querySelector(".modal:not(.hidden)")) return;
+    if ($("mvDetail").open || e.ctrlKey || e.altKey || e.metaKey || e.target.closest("input,textarea,select,[contenteditable]") || document.querySelector(".modal:not(.hidden)")) return;
     if (e.key === "/") { e.preventDefault(); $("searchInput").focus(); }
-    if (state.activeTab === "desk" && ["ArrowUp","ArrowDown"].includes(e.key)) {
+    if (state.activeTab === "desk" && $("mtab-watch").classList.contains("active") && ["ArrowUp","ArrowDown"].includes(e.key)) {
       const rows = [...document.querySelectorAll(".watch-row")];
       const idx = rows.findIndex(r => r.dataset.symbol === state.currentCode);
       if (!rows.length) return;
@@ -276,10 +357,10 @@ function chooseProfile(key) {
   localStorage.setItem("pilotProfile",state.profile);
   $("planProfile").value = state.profile;
   for (const btn of $("riskProfiles").children) btn.setAttribute("aria-pressed",btn.dataset.profile === state.profile);
-  $("profileTip").textContent = profiles[state.profile] + " 仅影响人工筛选和计划，大盘或账户限制更低时按更低值计算。";
+  $("profileTip").textContent = profiles[state.profile] + " 盘中使用前五个交易日同刻累计量对照，缺样本时估算仅供参考。手动仓位只改变额度，仍受大盘限制。";
   $("planCode").dispatchEvent(new Event("input"));
 }
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("pilot-ready", () => {
   chooseProfile(state.profile);
   $("startScreen").onclick = () => switchTab("recommend");
   $("riskProfiles").onclick = e => {
@@ -362,7 +443,7 @@ $("refreshJournal").onclick = loadJournal;
 function resumeReview() {
   if (document.hidden) return;
   if (state.activeTab === "plan") document.querySelector("#planSubtabs .active")?.click();
-  if (state.activeTab === "recommend" && $("rtab-rules")?.classList.contains("active") !== true) loadScreener();
+  if (state.activeTab === "recommend" && $("rtab-list")?.classList.contains("active")) loadScreener();
   if (state.activeTab === "desk") loadDesk(true);
   if (state.activeTab === "holdings") loadHoldingSection(document.querySelector("#holdSubtabs .active")?.dataset.htab);
   if (state.activeTab === "chart" && state.currentCode) switchTab("chart");
