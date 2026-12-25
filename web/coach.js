@@ -1,4 +1,4 @@
-/* 全模块「看什么 / 怎么看」指南条 + 「AI 一键解读」组件 */
+/* 全模块「看什么 / 怎么看」指南条 + 居中弹窗版「AI 一键解读」组件 */
 (() => {
   const esc = (s) => (typeof escapeHtml === "function" ? escapeHtml(s) : String(s ?? ""));
 
@@ -22,41 +22,19 @@
       tips: [
         "点击左侧任意自选，右侧自动切换 K 线并显示 MA5/20/60。",
         "可用「分组」和搜索快速归类，别把杂毛股塞满列表。",
-        "点「核对计划」可直接算清按预算能不能买、止损放哪。",
+        "点「个股分析」可进入红绿灯三关体检。",
       ],
       target: () => $("mtab-watch"),
       mode: "prepend",
     },
     boards: {
-      title: "涨停连板",
-      see: "连板高度梯队、封板时间、开板次数与主线板块",
+      title: "涨停与板块",
+      see: "连板高度梯队、封板质量与今日涨停板块排行",
       how: "早盘秒板+0开板最稳；开板多次说明分歧大，新手只看不追",
       tips: [
         "最高连板代表情绪高度：4 板以上留意接力风险。",
-        "右侧「今日涨停板块排行」可一眼看出资金抱团方向。",
+        "右侧「今日涨停板块排行」可一眼看出资金抱团方向，支持自由调整「涨停数 > N 只」。",
         "点任意股票的「看图 ›」直接进入个股红绿灯体检。",
-      ],
-      target: () => $("radarArea"),
-      mode: "afterTools",
-    },
-    themes: {
-      title: "行业概念",
-      see: "哪些行业/概念涨停最集中、是否有持续性",
-      how: "调整上方「涨停数 > N 只」筛选主线，点开看龙头股",
-      tips: [
-        "单日涨停家数越多说明资金越抱团，但也越容易第二天分化。",
-        "优先盯住连续 2~3 天都在前排的板块，一日游题材谨慎追。",
-      ],
-      target: () => $("radarArea"),
-      mode: "afterTools",
-    },
-    events: {
-      title: "市场异动",
-      see: "盘中最新板块聚集与个股连板封板节奏",
-      how: "把它当成观察线索雷达，先点「看图体检」核验再决定",
-      tips: [
-        "「板块聚集」表示同一行业/概念已有 ≥3 只涨停。",
-        "异动提示不是买入信号！涨得太急切忌追高接盘。",
       ],
       target: () => $("radarArea"),
       mode: "afterTools",
@@ -125,7 +103,7 @@
       const txt = (el.innerText || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
       return txt.length > maxLen ? txt.slice(0, maxLen) : txt;
     };
-    if (modKey === "boards" || modKey === "themes" || modKey === "events") {
+    if (modKey === "boards") {
       return pickText($("radarBody"), 2800);
     }
     if (modKey === "chart") {
@@ -144,11 +122,145 @@
     return pickText(cfg?.target?.(), 2600);
   }
 
-  function formatAiText(raw) {
-    return esc(raw || "")
-      .replace(/【([^】]+)】/g, '<strong class="coach-h">【$1】</strong>')
+  // 干净渲染 Markdown（彻底剥离原始 ## / ### / - 符号，改为清爽标题与列表）
+  function inlineFmt(str) {
+    return esc(str)
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/\n/g, "<br>");
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  }
+
+  function formatAiMarkdown(raw) {
+    const lines = String(raw || "").split(/\r?\n/);
+    const out = [];
+    let inList = false;
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        closeList();
+        continue;
+      }
+      if (/^#{1,4}\s+/.test(line)) {
+        closeList();
+        const heading = line.replace(/^#{1,4}\s+/, "").trim();
+        out.push(`<h4 class="coach-section-h">${inlineFmt(heading)}</h4>`);
+        continue;
+      }
+      if (/^\d+[.、]\s*【[^】]+】/.test(line)) {
+        closeList();
+        out.push(`<h4 class="coach-section-h">${inlineFmt(line)}</h4>`);
+        continue;
+      }
+      if (/^[-*•]\s+/.test(line)) {
+        if (!inList) {
+          out.push('<ul class="coach-list">');
+          inList = true;
+        }
+        out.push(`<li>${inlineFmt(line.replace(/^[-*•]\s+/, ""))}</li>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p class="coach-para">${inlineFmt(line)}</p>`);
+    }
+    closeList();
+    return out.join("");
+  }
+
+  // 单例居中弹窗
+  let activeModuleKey = "";
+  let modalEl = null;
+
+  function ensureModal() {
+    if (modalEl) return modalEl;
+    modalEl = document.createElement("div");
+    modalEl.id = "coachAiModal";
+    modalEl.className = "coach-modal hidden";
+    modalEl.setAttribute("role", "dialog");
+    modalEl.setAttribute("aria-modal", "true");
+    modalEl.setAttribute("aria-labelledby", "coachModalTitle");
+    modalEl.innerHTML = `
+      <div class="coach-modal-backdrop" data-coach-close="1"></div>
+      <div class="coach-modal-dialog">
+        <div class="coach-modal-head">
+          <div class="coach-modal-title-wrap">
+            <h3 id="coachModalTitle">🤖 AI 教练解读</h3>
+            <span id="coachModalModel" class="coach-model-badge hidden"></span>
+          </div>
+          <div class="coach-ai-actions">
+            <button type="button" id="coachModalRerun" class="coach-mini-btn">↻ 重新解读</button>
+            <button type="button" id="coachModalClose" class="coach-mini-btn coach-close-btn" data-coach-close="1">关闭 ✕</button>
+          </div>
+        </div>
+        <div id="coachModalBody" class="coach-modal-body"></div>
+      </div>
+    `;
+    document.body.appendChild(modalEl);
+    modalEl.addEventListener("click", (e) => {
+      if (e.target.closest("[data-coach-close]")) closeModal();
+    });
+    modalEl.querySelector("#coachModalRerun").onclick = () => {
+      if (activeModuleKey) runAiModal(activeModuleKey);
+    };
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && modalEl && !modalEl.classList.contains("hidden")) {
+        closeModal();
+      }
+    });
+    return modalEl;
+  }
+
+  function closeModal() {
+    if (modalEl) modalEl.classList.add("hidden");
+  }
+
+  async function runAiModal(modKey) {
+    const meta = MODULES[modKey];
+    if (!meta) return;
+    activeModuleKey = modKey;
+    const modal = ensureModal();
+    const titleEl = modal.querySelector("#coachModalTitle");
+    const badgeEl = modal.querySelector("#coachModalModel");
+    const bodyEl = modal.querySelector("#coachModalBody");
+    const rerunBtn = modal.querySelector("#coachModalRerun");
+
+    titleEl.textContent = `🤖 AI 教练解读 · ${meta.title}`;
+    badgeEl.classList.add("hidden");
+    rerunBtn.disabled = true;
+    bodyEl.innerHTML = `<div class="coach-ai-loading">正在解读「${esc(meta.title)}」当前实时数据，请稍候…</div>`;
+    modal.classList.remove("hidden");
+
+    try {
+      const modelId = $("quickModelPick")?.value || null;
+      const context = collectContext(modKey);
+      const res = await apiPost("/api/ai/module-analyze", {
+        module: modKey,
+        context,
+        model_id: modelId,
+      });
+      if (!res.ok) {
+        bodyEl.innerHTML = `<div class="coach-ai-err">
+          <span>⚠️ ${esc(res.error || "AI 解读失败")}</span>
+          ${res.need_config ? '<button type="button" class="coach-cfg-btn" id="coachGoLlm">去配置 AI 模型</button>' : ""}
+        </div>`;
+        bodyEl.querySelector("#coachGoLlm")?.addEventListener("click", () => {
+          closeModal();
+          if (typeof openConfigCenter === "function") openConfigCenter("llm");
+        });
+        return;
+      }
+      badgeEl.textContent = res.model_alias || res.model || "已配模型";
+      badgeEl.classList.remove("hidden");
+      bodyEl.innerHTML = formatAiMarkdown(res.content);
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="coach-ai-err">⚠️ 请求失败：${esc(err.message)}</div>`;
+    } finally {
+      rerunBtn.disabled = false;
+    }
   }
 
   function buildBar(modKey) {
@@ -169,87 +281,18 @@
       <div class="coach-tips" hidden>
         ${meta.tips.map((t) => `<div class="coach-tip-item">• ${esc(t)}</div>`).join("")}
       </div>
-      <div class="coach-ai-card" hidden></div>
     `;
-
     const tipsEl = bar.querySelector(".coach-tips");
-    const aiCard = bar.querySelector(".coach-ai-card");
-    const aiBtn = bar.querySelector(".coach-ai-btn");
-
     bar.querySelector(".coach-help-btn").onclick = () => {
       tipsEl.hidden = !tipsEl.hidden;
     };
-
-    const runAi = async () => {
-      aiBtn.disabled = true;
-      aiBtn.textContent = "⏳ 解读中…";
-      aiCard.hidden = false;
-      aiCard.innerHTML = `<div class="coach-ai-loading">正在用 AI 教练解读「${esc(meta.title)}」当前数据，请稍候…</div>`;
-      try {
-        const modelSel = $("quickModelPick");
-        const modelId = modelSel?.value || null;
-        const context = collectContext(bar.dataset.coachModule);
-        const res = await apiPost("/api/ai/module-analyze", {
-          module: bar.dataset.coachModule,
-          context,
-          model_id: modelId,
-        });
-        if (!res.ok) {
-          aiCard.innerHTML = `<div class="coach-ai-err">
-            <span>⚠️ ${esc(res.error || "AI 解读失败")}</span>
-            ${res.need_config ? '<button type="button" class="coach-cfg-btn" data-open-llm="1">去配置 AI 模型</button>' : ""}
-          </div>`;
-          aiCard.querySelector("[data-open-llm]")?.addEventListener("click", () => {
-            if (typeof openConfigCenter === "function") openConfigCenter("llm");
-          });
-          return;
-        }
-        aiCard.innerHTML = `
-          <div class="coach-ai-head">
-            <strong>🤖 AI 教练解读 · ${esc(res.title || meta.title)}</strong>
-            <div class="coach-ai-actions">
-              <span class="coach-model-badge">${esc(res.model_alias || res.model || "已配模型")}</span>
-              <button type="button" class="coach-mini-btn" data-coach-rerun="1">↻ 重新解读</button>
-              <button type="button" class="coach-mini-btn" data-coach-close="1">收起</button>
-            </div>
-          </div>
-          <div class="coach-ai-body">${formatAiText(res.content)}</div>
-        `;
-        aiCard.querySelector("[data-coach-rerun]")?.addEventListener("click", runAi);
-        aiCard.querySelector("[data-coach-close]")?.addEventListener("click", () => { aiCard.hidden = true; });
-      } catch (err) {
-        aiCard.innerHTML = `<div class="coach-ai-err">⚠️ 请求失败：${esc(err.message)}</div>`;
-      } finally {
-        aiBtn.disabled = false;
-        aiBtn.textContent = "🤖 AI 一键解读";
-      }
-    };
-
-    aiBtn.onclick = runAi;
+    bar.querySelector(".coach-ai-btn").onclick = () => runAiModal(modKey);
     return bar;
   }
 
-  function updateRadarBar(viewKey) {
-    const key = MODULES[viewKey] ? viewKey : "boards";
-    const meta = MODULES[key];
-    const bar = $("radarArea")?.querySelector(".coach-bar");
-    if (!bar) return;
-    bar.dataset.coachModule = key;
-    const tags = bar.querySelectorAll(".coach-txt");
-    if (tags[0]) tags[0].textContent = meta.see;
-    if (tags[1]) tags[1].textContent = meta.how;
-    const tipsEl = bar.querySelector(".coach-tips");
-    if (tipsEl) {
-      tipsEl.innerHTML = meta.tips.map((t) => `<div class="coach-tip-item">• ${esc(t)}</div>`).join("");
-      tipsEl.hidden = true;
-    }
-    const aiCard = bar.querySelector(".coach-ai-card");
-    if (aiCard) aiCard.hidden = true;
-  }
-
   function mountAll() {
+    ensureModal();
     for (const [key, meta] of Object.entries(MODULES)) {
-      if (key === "themes" || key === "events") continue; // 共用 #radarArea 内动态切换的 coach-bar
       const host = meta.target();
       if (!host || host.querySelector(":scope > .coach-bar")) continue;
       const bar = buildBar(key);
@@ -261,9 +304,6 @@
         host.prepend(bar);
       }
     }
-    window.addEventListener("radar-view-change", (e) => {
-      updateRadarBar(e.detail?.view || "boards");
-    });
   }
 
   document.addEventListener("pilot-ready", mountAll);

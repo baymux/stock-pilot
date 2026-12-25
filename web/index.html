@@ -63,9 +63,7 @@
       <nav id="marketTabs" class="subtab-bar" aria-label="行情分类">
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
         <button class="subtab-btn" data-mtab="watch">我的自选</button>
-        <button class="subtab-btn" data-mtab="boards">涨停连板</button>
-        <button class="subtab-btn" data-mtab="themes">行业概念</button>
-        <button class="subtab-btn" data-mtab="events">市场异动</button>
+        <button class="subtab-btn" data-mtab="boards">涨停与板块</button>
         <button id="accountToggle" aria-controls="accountStrip" aria-expanded="false">账户预算</button>
       </nav>
       <section class="subtab-panel active" id="mtab-overview" aria-label="行情总览">
@@ -85,7 +83,7 @@
             <header><h3>涨停热点</h3>
               <div class="mv-tabs"><button data-kind="概念" aria-pressed="true">概念</button><button data-kind="行业" aria-pressed="false">行业</button></div>
               <label class="mv-min-filter"><span>涨停 &gt;</span><input id="mvMinCount" type="number" min="0" max="500" value="0" inputmode="numeric" aria-label="单日涨停数大于几只"><span>只</span></label>
-              <button data-dest="themes">筛选 ›</button>
+              <button data-dest="boards">筛选 ›</button>
             </header>
             <div id="mvGroups"></div><div id="mvMembers"></div>
           </section>
@@ -96,10 +94,6 @@
           <section class="mv-panel" id="mvWatchPanel">
             <header><h3>我的自选</h3><span id="mvWatchTime"></span><button data-dest="watch">管理 ›</button></header>
             <div id="mvWatch"></div>
-          </section>
-          <section class="mv-panel" id="mvFeedPanel">
-            <header><h3>最新异动</h3><small id="mvFeedTime"></small><button id="mvMore" data-dest="events">全部 ›</button></header>
-            <div id="mvFeed"></div>
           </section>
         </div>
         <div id="mvInfo"></div>
@@ -132,7 +126,6 @@
             <h2 id="deskName">行情</h2><span id="deskCode"></span>
             <strong id="deskPrice">--</strong><span id="deskChange">--</span>
             <button class="btn btn-secondary btn-sm" id="deskDetail">个股分析</button>
-            <button class="btn btn-primary btn-sm" id="deskPlan">核对计划</button>
           </div>
           <div class="desk-tools">
             <div id="deskPeriods" class="btn-group">
@@ -1520,7 +1513,7 @@
   </main>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 3.5.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot 3.5.1　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">

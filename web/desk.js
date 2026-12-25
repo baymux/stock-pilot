@@ -125,7 +125,6 @@ async function selectSymbol(code, refresh=false) {
   $("deskPrice").textContent = $("deskChange").textContent = "--";
   $("deskAsOf").textContent = $("deskOhlc").textContent = "";
   $("deskPlot").innerHTML = '<div class="plot-empty">加载行情中…</div>';
-  $("deskPlan").disabled = true;
   try {
     const {data} = await apiGet(`/api/analyze/${code}?period=${desk.period}&refresh=${Number(refresh)}`);
     if (request !== desk.sequence || state.activeTab !== "desk") return;
@@ -137,7 +136,6 @@ async function selectSymbol(code, refresh=false) {
     $("deskChange").textContent = barChangeLabel(data.period, data.decision.last_pct);
     $("deskPrice").className = $("deskChange").className = pctClass(data.decision.last_pct);
     $("deskAsOf").textContent = [q.label, q.quote_time || q.price_date, sourceLabel(q.source), q.adjust === "qfq" ? "前复权" : q.adjust === "none" ? "未复权" : "复权未知",q.state === "live" ? "" : "仅供研究"].filter(Boolean).join("  ·  ");
-    $("deskPlan").disabled = false;
     expireQuotes("desk", [data], () => {
       if (request === desk.sequence) $("deskAsOf").textContent = "报价已过期，请刷新行情";
     });
@@ -325,7 +323,6 @@ document.addEventListener("pilot-ready", () => {
     selectSymbol(state.currentCode);
   };
   $("deskDetail").onclick = () => switchTab("chart");
-  $("deskPlan").onclick = () => openPlan(state.currentCode);
   $("deskStar").onclick = async () => {
     if (desk.watch.some(w => w.code === state.currentCode)) { $("watchEdit").click(); return; }
     const r = await apiPost("/api/watchlist",{code:state.currentCode,name:desk.data?.name || state.currentCode});

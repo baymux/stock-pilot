@@ -4,9 +4,9 @@ function showRadarContext(context) {
   el.hidden = !context;
   if (!context) return;
   el.innerHTML =
-    '<summary class="rd-summary-pill">盯盘快照 · ' + escapeHtml(context.at) + ' · ' + escapeHtml(context.analysis) + '</summary>' +
+    '<summary class="rd-summary-pill">快照 · ' + escapeHtml(context.at) + ' · ' + escapeHtml(context.analysis) + '</summary>' +
     '<div class="rd-kv-card">' +
-    [context.summary, ...(context.evidence || []), ...(context.events || []).map((e) => e.at + " " + e.detail), "仅供复核，不产生交易许可。"]
+    [context.summary, ...(context.evidence || []), "仅供复核，不产生交易许可。"]
       .map((s) => `<div class="rd-kv-row"><span>${escapeHtml(s)}</span></div>`)
       .join("") +
     "</div>";
@@ -16,17 +16,14 @@ function showRadarContext(context) {
   const area = $("radarArea"), body = $("radarBody"), status = $("radarStatus");
   const start = $("radarStart"), end = $("radarEnd"), limit = $("radarLimit");
   const esc = escapeHtml;
-  const isLivePage = () => page === "events";
   const empty = (s) => `<div class="rd-empty">${esc(s)}</div>`;
-  const time = (s) => (s || "").slice(11, 19);
   const tabs = (values, current, attr) =>
     `<div class="rd-tabs">${values.map(([id, label]) =>
       `<button type="button" data-${attr}="${esc(id)}" aria-pressed="${current === id}">${esc(label)}</button>`
     ).join("")}</div>`;
 
-  let page = "overview", pulse = null, archive = null, revision = 0, pending = 0;
-  let board = "all", theme = "全部", eventKind = "全部", ladderDay = "";
-  let sourceTipText = "";
+  let archive = null, revision = 0;
+  let board = "all", theme = "全部", ladderDay = "", sourceTipText = "";
   const lists = new Map();
 
   function stock(r, key, codes, day = "") {
@@ -37,12 +34,8 @@ function showRadarContext(context) {
       <b>${esc(r.name || "查看个股")}</b><small>${esc(r.code)}</small></button>`;
   }
 
-  function render(html, keep = false) {
-    const expanded = keep ? [...body.querySelectorAll("details[open]")].map((el) => el.dataset.key) : [];
+  function render(html) {
     body.innerHTML = html;
-    for (const el of body.querySelectorAll("details")) {
-      el.open = expanded.includes(el.dataset.key);
-    }
   }
 
   function setSourceTip(lines) {
@@ -54,8 +47,6 @@ function showRadarContext(context) {
         : '<div class="rd-pop-line">暂无额外口径信息。</div>';
     }
   }
-
-  const joint = () => innerWidth > 900 && ["themes", "boards"].includes(page);
 
   function sealBadge(r) {
     const t = String(r.time || "");
@@ -171,28 +162,24 @@ function showRadarContext(context) {
     const sideTitle = Number(threshold || 0) > 0 ? `板块热度 · 涨停超过 ${threshold} 只` : "今日涨停板块排行";
     const contents = !covered.length
       ? empty("暂无可核验涨停数据，请切换交易日")
-      : joint()
-        ? `<div class="pc-joint">
-            <section class="rd-pane"><h3>连板梯队 · ${esc(ladderDay)}</h3>
-              ${days.length > 1 ? tabs(days.map((d) => [d.day, d.day.slice(5)]), ladderDay, "ladder") : ""}
-              ${boardRows(days.find((d) => d.day === ladderDay) || days[0])}
-            </section>
-            <section class="rd-pane"><h3>${esc(sideTitle)}</h3>${themes()}</section>
-          </div>`
-        : page === "boards"
-          ? boardRows(days[0])
-          : themes();
+      : `<div class="pc-joint">
+          <section class="rd-pane"><h3>连板梯队 · ${esc(ladderDay)}</h3>
+            ${days.length > 1 ? tabs(days.map((d) => [d.day, d.day.slice(5)]), ladderDay, "ladder") : ""}
+            ${boardRows(days.find((d) => d.day === ladderDay) || days[0])}
+          </section>
+          <section class="rd-pane"><h3>${esc(sideTitle)}</h3>${themes()}</section>
+        </div>`;
     render(contents);
   }
 
   async function searchArchive(adjacent = "", height = "all") {
     const id = ++revision;
     const date = adjacent || start.value;
-    const until = (joint() || page === "themes") && !adjacent ? end.value || date : date;
-    const threshold = joint() || page === "themes" ? (limit.value === "" ? "0" : limit.value) : "0";
+    const until = !adjacent ? end.value || date : date;
+    const threshold = limit.value === "" ? "0" : limit.value;
     $("rdPrev").disabled = $("rdNext").disabled = true;
     delete status.dataset.error;
-    status.textContent = "正在加载涨停数据…";
+    status.textContent = "正在加载涨停与板块…";
     body.replaceChildren();
     try {
       const result = await apiGet("/api/radar/history?" + new URLSearchParams({ start: date, end: until, threshold }));
@@ -211,86 +198,6 @@ function showRadarContext(context) {
         status.dataset.error = "1";
         status.textContent = "加载失败 · " + e.message;
       }
-    }
-  }
-
-  function cleanEventDetail(text) {
-    return String(text || "")
-      .replace(/^定位分时\s*/, "")
-      .replace(/^本地雷达\s*/, "")
-      .trim();
-  }
-
-  function events(d) {
-    const rows = (d.events || []).filter((e) => !e.muted && (eventKind === "全部" || e.kind === eventKind));
-    const names = new Map((d.quotes || []).map((q) => [q.code, q.name]));
-    const codes = [...new Set(rows.flatMap((e) => e.codes || []))];
-    return `<div class="rd-between">${tabs(["全部", "板块", "个股"].map((k) => [k, k]), eventKind, "kind")}
-      <small class="rd-meta-pill">${esc(d.day || "")} · 共 ${rows.length} 条</small></div>
-      <div class="rd-ev-list">` +
-      (rows.map((e, i) => {
-        const sector = e.kind === "板块";
-        const isSeal = /封板|连板/.test(String(e.detail || "") + String(e.title || ""));
-        const badgeCls = sector ? "sector" : isSeal ? "seal" : "move";
-        const badgeTxt = sector ? "板块聚集" : isSeal ? "连板封板" : "盘中异动";
-        const members = (e.codes || []).map((code) => ({ code, name: names.get(code) || d.names?.[code] || code }));
-        const titleClean = cleanEventDetail(e.title);
-        const detailClean = cleanEventDetail(e.detail);
-        const firstCode = members[0]?.code || "";
-
-        return `<article class="rd-ev-card ${badgeCls}">
-          <div class="rd-ev-time">${esc(time(e.at) || "--:--")}</div>
-          <div class="rd-ev-body">
-            <div class="rd-ev-head">
-              <span class="rd-ev-badge ${badgeCls}">${badgeTxt}</span>
-              <strong class="rd-ev-title">${esc(titleClean)}</strong>
-              ${!sector && firstCode ? `<span class="rd-ev-code">${esc(firstCode)}</span>` : ""}
-            </div>
-            <div class="rd-ev-desc">${esc(detailClean)}</div>
-            ${sector ? `<details class="rd-basis mt-4" data-key="${esc(e.id)}">
-              <summary class="rd-basis-btn">查看板块成员（${members.length} 只） <span class="rd-chev">▾</span></summary>
-              <div class="rd-members">${members.map((r) => stock(r, "sector" + i, e.codes)).join("")}</div>
-            </details>` : ""}
-          </div>
-          <div class="rd-ev-act">
-            ${!sector && firstCode ? `<button type="button" class="rd-go-btn" data-stock="${esc(firstCode)}" data-list="events_${i}">看图体检 ›</button>` : ""}
-          </div>
-        </article>`;
-      }).join("") || empty("当前快照暂无此类异动，盘中会自动更新。")) +
-      "</div>";
-  }
-
-  function renderPulse(keep = false) {
-    lists.clear();
-    const { data: d, job: j } = pulse;
-    status.textContent = `更新 ${(d.at || "").slice(5, 16) || "--"}`;
-    setSourceTip([
-      `快照时间：${d.at || "--"} · 监控覆盖自选 ${d.covered}/${d.watch_count} 只`,
-      `状态：${j.state === "waiting" ? `盘中每 ${j.interval} 秒自动采集` : "休市回看模式（仅复盘参考）"}`,
-      "板块聚集指同行业/概念 ≥ 3 只涨停；异动仅供观察，不代表买入信号。",
-    ]);
-    render(events(d), keep);
-  }
-
-  async function loadPulse(manual = false, quiet = false) {
-    if (quiet && pending) return;
-    const id = ++revision;
-    pending = id;
-    if (!quiet) status.textContent = "正在读取异动…";
-    try {
-      const res = await apiGet("/api/radar" + (manual ? "?refresh=1" : ""));
-      if (id !== revision) return;
-      if (quiet && pulse?.data.at === res.data.at && pulse.job.state === res.job.state && !status.dataset.error) return;
-      delete status.dataset.error;
-      pulse = res;
-      renderPulse(quiet);
-    } catch (e) {
-      if (id === revision) {
-        status.dataset.error = "1";
-        status.textContent = "数据暂不可用 · " + e.message;
-      }
-    } finally {
-      if (pending === id) pending = 0;
     }
   }
 
@@ -327,7 +234,7 @@ function showRadarContext(context) {
     $("rdNext").onclick = () => searchArchive(archive.following);
     start.onchange = () => {
       if (!start.value) return;
-      if ((!joint() && page === "boards") || end.value < start.value) end.value = "";
+      if (end.value < start.value) end.value = "";
       if (start.validity.valid) searchArchive();
     };
     end.onchange = () => {
@@ -345,35 +252,28 @@ function showRadarContext(context) {
   document.addEventListener("pilot-ready", () => {
     setupTools();
     bindSubtabGroup("marketTabs", "mtab", "mtab-", (key) => {
-      page = key;
       revision++;
-      pending = 0;
       lists.clear();
       body.replaceChildren();
       const pop = $("rdSourcePopover");
       if (pop) pop.hidden = true;
-      area.hidden = !isLivePage() && !["boards", "themes"].includes(key);
+      area.hidden = key !== "boards";
       if (area.hidden) {
         window.dispatchEvent(new Event("resize"));
         return;
       }
-      const button = document.querySelector(`#marketTabs [data-mtab="${key}"]`);
-      if (!button) return;
-      $("radarTitle").textContent = joint() ? "涨停连板与板块" : button.textContent;
-      if (joint() && key === "themes") {
-        button.classList.remove("active");
-        document.querySelector('[data-mtab="boards"]').classList.add("active");
+      const button = document.querySelector('#marketTabs [data-mtab="boards"]');
+      $("radarTitle").textContent = "涨停与板块";
+      area.dataset.view = "boards";
+      $("archiveForm").hidden = false;
+      end.disabled = limit.disabled = false;
+      $("radarLimitLabel").hidden = $("radarEndLabel").hidden = false;
+      if (button?.dataset.theme) {
+        theme = button.dataset.theme;
+        delete button.dataset.theme;
       }
-      area.dataset.view = key;
-      $("archiveForm").hidden = isLivePage();
-      end.disabled = limit.disabled = !joint() && key !== "themes";
-      $("radarLimitLabel").hidden = $("radarEndLabel").hidden = !joint() && key !== "themes";
-      if (key === "themes" && button.dataset.theme) theme = button.dataset.theme;
-      if (isLivePage()) loadPulse();
-      else searchArchive("", button.dataset.height || "all");
-      delete button.dataset.height;
-      delete button.dataset.theme;
-      window.dispatchEvent(new CustomEvent("radar-view-change", { detail: { view: key } }));
+      searchArchive("", button?.dataset.height || "all");
+      if (button) delete button.dataset.height;
     });
 
     area.addEventListener("click", (e) => {
@@ -388,9 +288,6 @@ function showRadarContext(context) {
           state.currentCode = action.stock;
           switchTab("chart");
         }
-      } else if (action.kind) {
-        eventKind = action.kind;
-        renderPulse();
       } else if (action.ladder) {
         ladderDay = action.ladder;
         board = "all";
@@ -406,9 +303,5 @@ function showRadarContext(context) {
         searchArchive();
       }
     });
-
-    setInterval(() => {
-      if (!document.hidden && state.activeTab === "desk" && isLivePage()) loadPulse(false, true);
-    }, 10000);
   });
 })();

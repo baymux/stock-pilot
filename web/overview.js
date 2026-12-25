@@ -7,7 +7,7 @@
   const names = ["上证指数","深证成指","创业板指","沪深300"];
   const amount = v => (v>0?"+":"")+(Math.abs(v)>=1e8?(v/1e8).toFixed(2)+"亿":(v/1e4).toFixed(1)+"万");
   const historyFor = day => apiGet("/api/radar/history?threshold=0&start="+encodeURIComponent(day));
-  let result, latest="", snapshot, indices, requested="", group="", kind="概念", minCount=0, feed="events";
+  let result, latest="", snapshot, indices, requested="", group="", kind="概念", minCount=0;
   const expanded=new Set();
   let version=0, loading=false, lastRead=0;
   const day = () => result?.days[0].day;
@@ -81,46 +81,13 @@
         <b>${fmtPrice(q?.price,w.is_etf)}</b><strong class="${pctClass(q?.pct)}">${fmtPct(q?.pct)}</strong></button>`;
     }).join("")||'<button class="mv-empty" data-dest="watch">添加自选或开启自动增减 ›</button>';
   }
-  function drawFeed() {
-    $("mvMore").dataset.dest = "events";
-    $("mvFeedTime").textContent = snapshot?.at?.slice(11, 16) || "";
-    if (!snapshot || (day() && snapshot.day !== day())) {
-      $("mvFeed").innerHTML = empty("最新异动快照暂不可用");
-      return;
-    }
-    const target = $("mvFeed");
-    const names = new Map(snapshot.quotes.map(q => [q.code, q.name]));
-    const opened = new Set([...target.querySelectorAll("details[open]")].map(d => d.dataset.id));
-    const seen = new Set(), lastSeal = new Map(), events = [];
-    for (const e of snapshot.events.filter(e => !e.muted).sort((a, b) => a.at.localeCompare(b.at))) {
-      const seal = e.kind === "个股" && e.codes.length === 1 && e.detail.startsWith("最近封板");
-      const id = JSON.stringify([e.kind, e.at, [...e.codes].sort(), seal ? "封板" : e.title, seal ? "" : e.detail]);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const entry = { event: e, description: e.detail };
-      if (seal) {
-        const previous = lastSeal.get(e.codes[0]);
-        const level = e.detail.replace(/^最近封板/, "");
-        if (previous) {
-          previous.description = previous.description.replace(/^最近封板/, "较早封板记录");
-          entry.description = "封板时刻更新" + level + " · 上次 " + previous.event.at.slice(11, 19);
-        }
-        lastSeal.set(e.codes[0], entry);
-      }
-      events.push(entry);
-    }
-    target.innerHTML = events.reverse().slice(0, 6).map(({ event: e, description }) => {
-      const label = `<time datetime="${esc(e.at.replace(" ", "T"))}">${esc(e.at.slice(11, 19))}</time><span><b>${esc(e.title)}</b> ${esc(description)}</span>`;
-      if (e.kind === "板块") {
-        const members = e.codes.map(code => stock({ code, name: names.get(code) || snapshot.names?.[code] || code }, e.codes)).join("");
-        return `<details data-id="${esc(e.id)}" ${opened.has(e.id) ? "open" : ""}><summary class="mv-event">${label}<b>▾</b></summary><div class="mv-members-wrap">${members}</div></details>`;
-      }
-      return `<button class="mv-event" data-code="${esc(e.codes[0])}" data-codes="${esc(e.codes.join(","))}">${label}›</button>`;
-    }).join("") || empty(snapshot.pool_error || (snapshot.events.length ? "本轮异动已静音" : "本轮未检测到异动"));
-  }
+  function drawFeed() {}
   function liveVisible(visible) {
-    for(const id of ["mvIndices","mvWatchPanel","mvFeedPanel"]) $(id).hidden=!visible;
-    $("mvRecent").hidden=visible;
+    for (const id of ["mvIndices", "mvWatchPanel"]) {
+      const el = $(id);
+      if (el) el.hidden = !visible;
+    }
+    $("mvRecent").hidden = visible;
   }
   async function refresh(date="",force=false) {
     const id=++version;
@@ -335,12 +302,12 @@
       if(data.group) group=data.group;
       drawGroups();
     }
-    if(data.feed){feed=data.feed;drawFeed();}
     if(data.dest) {
       const target=document.querySelector('#marketTabs [data-mtab="'+data.dest+'"]');
-      if(data.dest==="themes") target.dataset.theme=kind;
+      if (!target) return;
+      if(data.dest==="boards" && b.closest("#mvHeat")) target.dataset.theme=kind;
       if(data.height) target.dataset.height=data.height;
-      if(["themes","boards"].includes(data.dest)) {
+      if(data.dest==="boards") {
         $("radarStart").value=day()||requested;
         $("radarEnd").value="";
         $("radarLimit").value=String(minCount);
@@ -377,7 +344,6 @@
   document.addEventListener("pilot-ready",()=>{
     drawIndices();
     drawWatchlist();
-    $("mvFeed").innerHTML=empty("正在读取盯盘快照…");
     tick();
     document.querySelector('[data-mtab="overview"]').addEventListener("click",tick);
     document.addEventListener("visibilitychange",tick);

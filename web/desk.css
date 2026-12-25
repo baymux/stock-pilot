@@ -706,6 +706,93 @@ details > summary::-webkit-details-marker {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  font-size: 12.5px;
+  font-size: 13px;
   color: #b45309;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+}
+
+/* AI 解读居中弹窗（绝不挤压原页面） */
+.coach-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+.coach-modal.hidden { display: none; }
+.coach-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+}
+.coach-modal-dialog {
+  position: relative;
+  width: min(680px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 18px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24);
+  overflow: hidden;
+}
+.coach-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  background: linear-gradient(120deg, #f8f7ff 0%, #eef6ff 100%);
+  border-bottom: 1px solid #e2e8f0;
+}
+.coach-modal-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.coach-modal-title-wrap h3 {
+  margin: 0;
+  font-size: 16px;
+  color: #1e293b;
+}
+.coach-close-btn {
+  background: #fff !important;
+  color: #475569 !important;
+  border-color: #cbd5e1 !important;
+}
+.coach-modal-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: #1e293b;
+}
+.coach-section-h {
+  margin: 14px 0 6px;
+  padding: 4px 10px;
+  border-left: 3px solid #6346ee;
+  background: #f6f4ff;
+  border-radius: 0 8px 8px 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: #4328c6;
+}
+.coach-section-h:first-child { margin-top: 0; }
+.coach-para { margin: 5px 0 8px; }
+.coach-list {
+  margin: 4px 0 10px;
+  padding-left: 20px;
+}
+.coach-list li {
+  margin: 4px 0;
+  color: #334155;
 }
