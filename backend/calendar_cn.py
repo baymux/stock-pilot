@@ -99,26 +99,22 @@ def get_trading_phase(dt: datetime | None = None) -> dict[str, Any]:
         phase = "non_trading_day"
         label = "休市日（周末或法定节假日）"
         in_session = False
-    elif 925 <= hm <= 1135:
-        phase = "morning"
-        label = "早盘连续竞价时段"
-        in_session = True
-    elif 1255 <= hm <= 1505:
-        phase = "afternoon"
-        label = "午盘连续竞价时段"
-        in_session = True
-    elif 1135 < hm < 1255:
-        phase = "lunch"
-        label = "午间休市"
-        in_session = False
-    elif hm < 925:
-        phase = "pre_open"
-        label = "盘前准备时段"
-        in_session = False
     else:
-        phase = "closed"
-        label = "已收盘"
-        in_session = False
+        # 尾盘 14:30 为本地复核窗口。集合竞价不使用连续竞价的成交信号。
+        for end, phase, label in (
+            (915, "pre_open", "盘前准备"),
+            (925, "opening", "开盘集合竞价"),
+            (930, "pre_trade", "等待连续竞价"),
+            (1130, "morning", "早盘"),
+            (1300, "lunch", "午间休市"),
+            (1430, "afternoon", "午后"),
+            (1457, "late", "尾盘"),
+            (1500, "closing", "收盘集合竞价"),
+            (2400, "closed", "已收盘"),
+        ):
+            if hm < end:
+                break
+        in_session = phase in ("morning", "afternoon", "late")
 
     return {
         "timezone": "Asia/Shanghai",
@@ -134,7 +130,7 @@ def get_trading_phase(dt: datetime | None = None) -> dict[str, Any]:
 
 
 def is_cn_trading_time(dt: datetime | None = None) -> bool:
-    """判断当前是否处于 A 股连续竞价交易时段（含前后 5 分钟缓冲，避开周末与法定节假日）。"""
+    """判断当前是否处于 A 股连续竞价交易时段（不含集合竞价、午休与非交易日）。"""
     return bool(get_trading_phase(dt)["in_trading_session"])
 
 

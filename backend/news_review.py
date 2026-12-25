@@ -159,13 +159,11 @@ def fetch_hot_stocks(db: Database, mode: str = "rank", force_refresh: bool = Fal
                 meta.append({"code": code, "rank": int(row.get("rk") or len(meta) + 1), "rank_delta": int(row.get("hisRc") or 0)})
             try:
                 quotes = fetch_batch_quotes(secids, timeout=6)
-            except (OSError, ValueError, RuntimeError):
-                quotes = {}
+            except (OSError,ValueError,RuntimeError):
+                quotes={}
             if not quotes and meta:
-                try:
-                    quotes = fetch_tencent_batch_quotes([x["code"] for x in meta], timeout=6)
-                except Exception:
-                    quotes = {}
+                from .market import fetch_tencent_batch_quotes
+                quotes=fetch_tencent_batch_quotes([x["code"] for x in meta],timeout=6)
             for info in meta:
                 q = quotes.get(info["code"]) or {}
                 if not q:
@@ -263,7 +261,7 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
     order = ["000001", "399001", "399006", "000300"]
     indices = [quotes[c] for c in order if c in quotes]
 
-    # 上证 + 深证涨跌平家数（粗估全市场赚钱效应）；缺数据时绝不伪装成冰点！
+    # 上证 + 深证涨跌平家数（粗估全市场赚钱效应）；缺数据时绝不误报冰点！
     sh = quotes.get("000001") or {}
     sz = quotes.get("399001") or {}
     up_total = int(sh.get("up_count") or 0) + int(sz.get("up_count") or 0)
@@ -271,7 +269,7 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
     flat_total = int(sh.get("flat_count") or 0) + int(sz.get("flat_count") or 0)
     breadth_available = (up_total + down_total + flat_total) > 0
     if not breadth_available:
-        temp_score: int | None = None
+        temp_score = None
         temp_label = "⚠️ 广度暂不可用"
         temp_tip = "全市场涨跌家数接口暂不可用，请勿据此误判为市场冰点或盲目抄底。"
     else:

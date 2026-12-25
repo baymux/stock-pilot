@@ -241,8 +241,14 @@ class V19Review(TestCase):
 
     def test_E15_bad_benchmark(self):
         with patch.object(backtest, "fetch_klines", return_value={"bars": [dict(time=TODAY, close=10.0)] * 200, "source": "fixture"}):
-            _, b, info = backtest._load_sample_bars(self.ctx, benchmark="000905")
-        self.assertFalse(b and info["code"] == "000905" and "510300" in info["name"])
+            with patch.object(backtest, "fetch_csi_index_klines", return_value={"bars": [{"close": 10}]}) as index:
+                _, b, info = backtest._load_sample_bars(self.ctx, benchmark="000905")
+                self.assertEqual(index.call_args.args[1], "000905")
+                self.assertTrue(b)
+                self.assertIn("中证500", info["name"])
+            self.assertFalse(b and info["code"] == "000905" and "510300" in info["name"])
+            _, b, info = backtest._load_sample_bars(self.ctx, benchmark="999999")
+        self.assertIsNone(b)
         self.assertEqual(info["status"], "unsupported")
 
     def test_E16_cross_day_overlap(self):

@@ -11,7 +11,10 @@ from __future__ import annotations
   5. 同花顺云条件单参数卡：仅生成参考参数供手机 App 核对设置（复制本身不会挂单）。
 """
 
+import math
 import threading
+from . import schedules, rotation, market
+from .broker import PaperBroker
 import time
 import uuid
 from datetime import datetime
@@ -23,7 +26,7 @@ from .datasources import send_webhook_notification
 from .db import today_str
 from .market import evaluate_quote_freshness, is_executable_quote, is_stale_quote
 from .reconcile import reconcile_paper_account
-from .recommender import screen_recommendations
+from .recommender import screen_recommendations, build_daily_capital_plan
 
 
 def _fmt_price(val: float, is_etf: bool) -> str:
@@ -61,6 +64,33 @@ def _classify_order_outcome(res: dict[str, Any], mode: str, requested_qty: int =
     return "submitted"
 
 
+def paper_match(quote,side,qty,price):
+    """有可见对手一档时保守按盘口撮合；缺少盘口 depth 时按限价整数手模拟撮合。"""
+    if any(quote.get(k) for k in ("suspended","limit_up","limit_down")):
+        return 0
+    if quote.get("signal_time") and quote.get("market_time","")<quote["signal_time"]:
+        return 0
+    try:
+        lot_qty = (int(qty) // 100) * 100
+        px = float(price)
+    except (TypeError, ValueError):
+        return 0
+    if lot_qty < 100 or not math.isfinite(px) or px <= 0:
+        return 0
+    depth=quote.get("depth") or {}
+    field="ask" if side=="BUY" else "bid"
+    level=depth.get(field)
+    shares=depth.get(field+"_shares")
+    has_level = level is not None and math.isfinite(level) and level > 0
+    has_shares = type(shares) == int and shares >= 100
+    if has_level and has_shares:
+        if level > px if side == "BUY" else level < px:
+            return 0
+        return min(lot_qty, (shares // 100) * 100)
+    # 主行情源（东财/同花顺）通常不返回五档盘口，缺 depth 时退回整数手限价模拟
+    return lot_qty
+
+
 class AutoTradeEngine:
     """后台自动交易托管守护线程（支持模拟盘演练 + QMT 桥接受控提交）。"""
 
@@ -71,7 +101,8 @@ class AutoTradeEngine:
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_strategy_ts: float = 0.0
+        self._scheduled = False
+        self._evidence = {}
         self._last_run_at: str = ""
         self._last_run_summary: str = ""
         self._last_actions: list[dict[str, Any]] = []
@@ -87,35 +118,81 @@ class AutoTradeEngine:
         self._stop_evt.set()
 
     def _active_broker(self, cfg: dict[str, Any]) -> tuple[str, Any]:
+        if self._scheduled or getattr(self.ctx, "paper_only", False) is True:
+            return "paper", self.ctx.paper
         mode = str(cfg.get("broker_mode") or "paper").lower()
         if mode == "qmt" and str(cfg.get("qmt_bridge_url") or "").strip():
             return "qmt", self.ctx.qmt
         return "paper", self.ctx.paper
 
     def _loop(self) -> None:
-        if self._stop_evt.wait(15):
-            return
-        while not self._stop_evt.is_set():
+        while not self._stop_evt.wait(3):
             try:
-                cfg = self.ctx.db.get_risk_config()
-                if (
-                    bool(cfg.get("auto_pilot_enabled", False))
-                    and not bool(cfg.get("emergency_stop", False))
-                    and is_cn_trading_time()
-                ):
-                    now_ts = time.time()
-                    strat_interval = max(60, int(cfg.get("auto_interval_sec") or 300))
-                    run_strategy = (now_ts - self._last_strategy_ts) >= strat_interval
-                    self.run_tick(include_strategy=run_strategy)
-                    if run_strategy:
-                        self._last_strategy_ts = now_ts
+                self.scheduled_tick()
             except Exception as exc:
-                self.ctx.db.add_autotrade_log(event="ERROR", detail=f"自动托管循环异常：{exc}")
-            if self._stop_evt.wait(self.CONDITION_CHECK_SEC):
-                break
+                self.ctx.db.add_autotrade_log(event="ERROR", mode="paper", detail=type(exc).__name__)
+
+    def scheduled_tick(self, *, manual=False, strategy=True):
+        db = self.ctx.db
+        with self._lock:
+            now = now_cn()
+            if manual:
+                jobs = ["conditions", "strategy"] if strategy else ["conditions"]
+                if any(schedules.policy(db.get_risk_config(), key, now)["state"] != "waiting" for key in jobs):
+                    return dict(ok=False, message="仅在交易时段且模拟托管已开启、未急停时可以执行", actions=[])
+            else:
+                jobs = [k for k in ("conditions", "strategy") if schedules.claim(db, k, now)]
+            if not jobs:
+                return None
+            self._scheduled = True
+            self._evidence = {}
+            try:
+                cfg = db.get_risk_config()
+                if (not isinstance(self.ctx.paper, PaperBroker) or cfg.get("broker_mode") != "paper"
+                        or not cfg.get("auto_pilot_enabled") or cfg.get("emergency_stop")
+                        or db.get_account()["sim_date"] > str(now.date())):
+                    result = dict(ok=False, message="模拟账户日期或托管状态异常，本轮中止")
+                else:
+                    result = self.run_tick(include_strategy="strategy" in jobs,
+                                           include_conditions="conditions" in jobs,
+                                           enforce_trading_hours=True)
+                for key in jobs:
+                    actions = result.get(key, result.get("actions", []))
+                    failed = any(a["event"] in ("ERROR", "STALE", "UNCERTAIN") for a in actions)
+                    status = "blocked" if not result["ok"] else "failed" if failed else "ok"
+                    note = result["message"] if not result["ok"] else (
+                        f'{sum(a["event"] in ("BUY","SELL") for a in actions)} 笔模拟成交 · '
+                        + ("查看判断依据" if actions else "无待触发条件或未出现买卖信号"))
+                    schedules.finish(db, key, status, note, actions)
+                return result
+            except Exception as exc:
+                for key in jobs:
+                    schedules.finish(db, key, "failed", type(exc).__name__)
+                raise
+            finally:
+                self._scheduled = False
+                self._evidence.clear()
+
+    def _quote_check(self, item, code):
+        valid, reason = is_executable_quote(item)
+        if not self._scheduled or not valid:
+            return valid, reason
+        q = evaluate_quote_freshness(item)
+        price = (item.get("decision") or {}).get("last_price", item.get("last_price"))
+        volume = (item.get("bars") or [{}])[-1].get("volume", item.get("last_volume"))
+        if (q["state"] != "live" or not q["tradable_for_signal"] or item.get("code") != code
+                or not price or not math.isfinite(price) or price <= 0 or not volume or volume <= 0
+                or not math.isfinite(volume) or item.get("suspended") or item.get("limit_up") or item.get("limit_down")):
+            return False, "报价、成交量或交易状态不符合模拟成交条件"
+        self._evidence[code] = item
+        return True, ""
 
     def auto_unlock_t1_if_new_day(self) -> bool:
-        """仅当北京时间处于已知交易日历的新交易日时，才自动解锁模拟盘 T+1 锁仓。"""
+        """交易日推进与解锁在同一事务内完成。"""
+        with self.ctx.db.transaction(immediate=True):
+            return self._unlock_day()
+
+    def _unlock_day(self):
         acc = self.ctx.db.get_account()
         cn_today = now_cn().date()
         if not is_calendar_known(cn_today) or not is_trading_day(cn_today):
@@ -262,6 +339,32 @@ class AutoTradeEngine:
 
     def _safe_place_order(self, broker: Any, **kwargs: Any) -> dict[str, Any]:
         try:
+            if self._scheduled:
+                with self.ctx.db.transaction(immediate=True):
+                    cfg = self.ctx.db.get_risk_config()
+                    code = kwargs["code"]
+                    quote = self._evidence.get(code, {})
+                    price = (quote.get("decision") or {}).get("last_price", quote.get("last_price"))
+                    if (broker is not self.ctx.paper or not isinstance(broker, PaperBroker)
+                            or schedules.policy(cfg, "strategy", now_cn())["state"] != "waiting"
+                            or self.ctx.db.get_account()["sim_date"] != str(now_cn().date())
+                            or not self._quote_check(quote, code)[0] or kwargs["price"] != price):
+                        return dict(ok=False, error="模拟托管已暂停、行情失效或不在交易时段")
+                    if kwargs["side"]=="BUY":
+                        from .tape import verified_clock
+                        clock=verified_clock(self.ctx.db,code,quote.get("market_time"))
+                        if clock is not None and (clock != quote.get("same_clock") or clock["ratio"] < 0.5):
+                            return dict(ok=False,error="同刻量已修订或严重缩量（<0.5倍），暂停模拟新增")
+                    requested=kwargs["qty"]
+                    matched=paper_match(quote,kwargs["side"],requested,price)
+                    if not matched:
+                        return dict(ok=False,error="无有效对手盘、数量不足或已跳离模拟限价")
+                    kwargs["qty"]=matched
+                    result=broker.place_order(**kwargs)
+                    if result.get("ok") and matched<requested:
+                        result.update(status="partial_cancelled",requested_qty=requested,filled_qty=matched,
+                                      message=f"对手一档仅成交 {matched}/{requested} 股，余 {requested-matched} 股已撤，不挂单")
+                    return result
             return broker.place_order(**kwargs)
         except Exception as exc:
             return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"下单异常（回执未知）：{exc}"}
@@ -333,7 +436,7 @@ class AutoTradeEngine:
                 actions.append({"code": code, "name": co.get("name") or code, "event": "ERROR", "detail": err_txt})
                 continue
 
-            exec_ok, exec_reason = is_executable_quote(ana)
+            exec_ok, exec_reason = self._quote_check(ana, code)
             if not exec_ok:
                 stale_msg = exec_reason or "行情为旧缓存/过期数据，拒绝触发条件单或刷新峰值"
                 self.ctx.db.update_condition_order(co["id"], {"result_msg": stale_msg})
@@ -569,7 +672,8 @@ class AutoTradeEngine:
                     self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=nm, mode=mode, detail=emsg)
                     actions.append({"code": code, "name": nm, "event": "ERROR", "detail": emsg})
 
-            if outcome == "filled":
+            closed_partial=mode=="paper" and outcome=="partial" and res.get("status")=="partial_cancelled"
+            if outcome == "filled" or closed_partial:
                 filled_qty = int(res.get("filled_qty") or detail_obj.get("filled_qty") or send_qty)
                 cum_filled = prev_filled + filled_qty
                 uncovered_rem = max(0, target_qty - cum_filled) if side == "SELL" else 0
@@ -601,7 +705,7 @@ class AutoTradeEngine:
                         "qty": send_qty,
                         "filled_qty": filled_qty,
                         "remaining_qty": 0,
-                        "status": "filled",
+                        "status": "partial_cancelled" if closed_partial else "filled",
                         "external_order_id": ext_id,
                         "condition_order_id": co["id"],
                         "result_msg": msg,
@@ -806,7 +910,7 @@ class AutoTradeEngine:
                 except Exception as exc:
                     actions.append({"code": code, "name": pos["name"], "event": "ERROR", "detail": f"分析失败：{exc}"})
                     continue
-                exec_ok, exec_reason = is_executable_quote(ana)
+                exec_ok, exec_reason = self._quote_check(ana, code)
                 if not exec_ok:
                     stale_msg = exec_reason or "行情为旧缓存/过期数据，跳过持仓自动卖出/抬保本"
                     self.ctx.db.add_autotrade_log(event="STALE", code=code, name=pos["name"], mode=mode, detail=stale_msg)
@@ -822,6 +926,10 @@ class AutoTradeEngine:
                 # 严格按周期与持仓代次更新峰值，绝不允许用旧快照复活已重置/已换仓持仓（D09 / E21）
                 if price > float(pos.get("peak_price") or 0):
                     self.ctx.db.update_position_peak_if_session(code, price, exec_sess, expected_position_id=pos_pid or None)
+                if self._scheduled:
+                    actions.append(dict(code=code, name=pos["name"], event="CHECK",
+                                        detail="当日锁仓，隔日可卖" if pm["avail_qty"] <= 0 else
+                                        f'现价 {price} · 止损 {pm["stop_loss"]} · {dec.get("headline", dec["action"])}'))
                 if pm["avail_qty"] <= 0:
                     continue
                 if pm["hit_stop"] or (dec["action"] == "SELL" and pm["net_pnl"] > 0) or pm.get("hit_trail"):
@@ -864,39 +972,55 @@ class AutoTradeEngine:
 
         # 2. 检查是否还能新开仓
         if max_daily_buys > 0 and daily_state["today_buys"] >= max_daily_buys:
+            if self._scheduled:
+                actions.append(dict(code="", name=strategy, event="BLOCKED", detail="已达每日模拟新开仓上限"))
             self.ctx.db.add_autotrade_log(
                 event="SKIP",
                 mode=mode,
                 detail=f"今日自动新开仓已达上限（{daily_state['today_buys']}/{max_daily_buys} 笔），仅守护已有持仓与条件单。",
             )
-            return actions
+            if not self._scheduled:
+                return actions
+            # 定时托管仍分析信号，逐笔检查及事务内的上限校验继续生效。
 
         # 3. 确定候选池
         candidates: list[dict[str, Any]] = []
-        if strategy in ("etf_rotation", "ashare_steady"):
+        if strategy in ("etf_rotation", "ashare_steady", rotation.AUTO, *rotation.DUAL):
             budget = float(cfg.get("usable_budget") or 0.0)
             if mode == "paper":
                 acc_now = self.ctx.db.get_account()
                 cash_now = float(acc_now["cash"])
-                budget = min(budget, cash_now) if budget > 0 else cash_now
+                budget = cash_now if self._scheduled else min(budget, cash_now) if budget > 0 else cash_now
             asset_type = "etf" if strategy == "etf_rotation" else "stock"
             try:
-                scr = screen_recommendations(
-                    self.ctx,
-                    style=strategy,
-                    asset_type=asset_type,
-                    limit=6,
-                    max_budget=budget,
-                )
+                if strategy in rotation.DUAL:
+                    if mode != "paper" or not self._scheduled:
+                        return actions + [dict(code="",name=strategy,event="BLOCKED",detail="双池仅用于本地模拟托管")]
+                    scr = rotation.dual_scan(self.ctx, budget, cur_session, strategy)
+                    actions.append(dict(code="",name=rotation.LABELS[strategy],event="CHECK",
+                                        detail=scr["choice"],dual_scan=scr.get("scan_audit")))
+                    actions.extend(scr.get("blocks",[]))
+                elif strategy == rotation.AUTO:
+                    scr = rotation.scan(self.ctx, budget, cur_session)
+                    actions.append(dict(code="", name="自动择策", event="CHECK", detail=scr["choice"]))
+                else:
+                    scr = screen_recommendations(self.ctx, style=strategy, asset_type=asset_type, limit=6,
+                                                 max_budget=budget, **({"paper_only": True} if self._scheduled else {}))
             except Exception as exc:
                 err_msg = f"选股服务执行失败（{strategy}）：{exc}"
                 self.ctx.db.add_autotrade_log(event="ERROR", mode=mode, detail=err_msg)
                 actions.append({"code": "", "name": strategy, "event": "ERROR", "detail": err_msg})
                 return actions
             scr_items = list(scr.get("items") or [])
+            if self._scheduled:
+                from .pool_tracking import record_scan
+                record_scan(self.ctx.db,scr.get("observed",scr_items),now_cn())
+            if self._scheduled and not scr_items:
+                actions.append(dict(code="", name=strategy, event="ERROR" if scr.get("failed_count") else "SKIP",
+                                    detail="行情不完整" if scr.get("failed_count") else "无符合预算和筛选条件的标的"))
             # G25：将选股结果作为参考卡候选缓存的正式生产者（同时透传 capital_plan）
             self.ctx.db.set_kline_cache(
-                _THS_CANDIDATES_CACHE_KEY,
+                "paper:screen" if self._scheduled or strategy == rotation.AUTO else _THS_CANDIDATES_CACHE_KEY,
                 {"strategy": strategy, "items": scr_items, "capital_plan": scr.get("capital_plan")},
             )
             for it in scr_items:
@@ -904,7 +1028,7 @@ class AutoTradeEngine:
                 # G26：无论是否满足 BUY，均计入本轮已扫描 planned_symbols
                 if run_stats is not None and c_it:
                     run_stats.setdefault("planned_symbols", set()).add(c_it)
-                exec_ok, exec_reason = is_executable_quote(it)
+                exec_ok, exec_reason = self._quote_check(it, c_it)
                 if not exec_ok:
                     smsg = f"选股结果不可执行（{exec_reason or '行情过期/非当日'}），拒绝自动买入：{it.get('name', c_it)}"
                     self.ctx.db.add_autotrade_log(event="STALE", code=c_it, name=str(it.get("name") or c_it), mode=mode, detail=smsg)
@@ -915,6 +1039,10 @@ class AutoTradeEngine:
                     self.ctx.db.add_autotrade_log(event="BLOCKED", code=c_it, name=str(it.get("name") or c_it), mode=mode, detail=vmsg)
                     actions.append({"code": c_it, "name": str(it.get("name") or c_it), "event": "BLOCKED", "detail": vmsg})
                     continue
+                if self._scheduled:
+                    actions.append(dict(code=c_it, name=it["name"], event="CHECK",
+                                        detail=f'{it["score"]} 分 · {it.get("badge", it["action"])} · '
+                                        + "，".join(it.get("reasons", [])[:2])))
                 if str(it.get("action") or "").upper() == "BUY":
                     candidates.append(
                         {
@@ -936,7 +1064,7 @@ class AutoTradeEngine:
                 w_name = str(w.get("name") or w_code)
                 try:
                     ana = analyze_fn(w_code)
-                    exec_ok, exec_reason = is_executable_quote(ana)
+                    exec_ok, exec_reason = self._quote_check(ana, w_code)
                     if not exec_ok:
                         smsg = exec_reason or f"自选标的行情已过期/非当日，跳过：{w_name}"
                         self.ctx.db.add_autotrade_log(event="STALE", code=w_code, name=w_name, mode=mode, detail=smsg)
@@ -944,6 +1072,12 @@ class AutoTradeEngine:
                         continue
                     dec = ana["decision"]
                     price_map[w_code] = float(dec["last_price"])
+                    if self._scheduled:
+                        actions.append(dict(code=w_code, name=w_name, event="CHECK",
+                                            detail=dec.get("headline") or dec["action"]))
+                        if ana.get("hard_veto") or dec.get("hard_veto"):
+                            actions.append(dict(code=w_code, name=w_name, event="BLOCKED", detail="风险排除"))
+                            continue
                     if dec["action"] == "BUY":
                         plan = dec.get("plan") or {}
                         candidates.append(
@@ -977,6 +1111,9 @@ class AutoTradeEngine:
         )
         for cand in candidates:
             if max_daily_buys > 0 and daily_state["today_buys"] >= max_daily_buys:
+                if self._scheduled:
+                    actions.append(dict(code=cand["code"],name=cand["name"],event="BLOCKED",detail="每日模拟新开仓已满"))
+                    continue
                 break
             # G07：选股/取价完成后再次复核交易时段，严禁跨收盘新开仓
             if enforce_trading_hours and not is_cn_trading_time() and (mode == "qmt" or not allow_after_hours_demo):
@@ -992,6 +1129,8 @@ class AutoTradeEngine:
                 break
             code = normalize_code(cand["code"])
             if mode == "paper" and code in positions:
+                if self._scheduled:
+                    actions.append(dict(code=code, name=cand["name"], event="SKIP", detail="已有持仓，不重复开仓"))
                 continue
             price = float(cand["price"])
             if price <= 0:
@@ -1009,9 +1148,19 @@ class AutoTradeEngine:
                 equity * float(cfg.get("max_single_pos_pct", 0.20)),
                 cash_avail * (1.0 if mode == "qmt" else 0.98),
             )
+            if strategy in (rotation.AUTO,*rotation.DUAL):
+                cap = float(scr["market_regime"]["max_pos_pct"]) / 100
+                if strategy in rotation.DUAL:
+                    from .pool_tracking import phase
+                    cap *= phase(now_cn().strftime("%H:%M"))
+                    target_yuan = min(target_yuan,equity*.25)
+                invested = max(0, equity - cash_avail)
+                target_yuan = min(target_yuan, max(0, equity * cap - invested))
             lot_fee = calc_fee(price * 100.0, "BUY", is_etf, risk_cfg=cfg)
             qty = int(target_yuan // (price * 100.0 + lot_fee)) * 100
             if qty < 100:
+                if self._scheduled:
+                    actions.append(dict(code=code, name=cand["name"], event="BLOCKED", detail=f"本轮可分配 ¥{target_yuan:.2f}，不足一手含费 ¥{price*100+lot_fee:.2f}"))
                 self.ctx.db.add_autotrade_log(
                     event="SKIP",
                     code=code,
@@ -1027,6 +1176,8 @@ class AutoTradeEngine:
                 qty -= 100
                 est_amt = round(qty * price + calc_fee(qty * price, "BUY", is_etf, risk_cfg=cfg), 2) if qty >= 100 else 0.0
             if qty < 100:
+                if self._scheduled:
+                    actions.append(dict(code=code, name=cand["name"], event="BLOCKED", detail="模拟现金或仓位不足一手"))
                 self.ctx.db.add_autotrade_log(
                     event="SKIP",
                     code=code,
@@ -1117,7 +1268,8 @@ class AutoTradeEngine:
                     self.ctx.db.add_autotrade_log(event="ERROR", code=code, name=cand["name"], mode=mode, detail=emsg)
                     actions.append({"code": code, "name": cand["name"], "event": "ERROR", "detail": emsg})
 
-            if outcome == "filled":
+            closed_partial=mode=="paper" and outcome=="partial" and res.get("status")=="partial_cancelled"
+            if outcome == "filled" or closed_partial:
                 filled_qty = int(res.get("filled_qty") or detail_obj.get("filled_qty") or qty)
                 daily_state["today_buys"] += 1
                 positions[code] = {"code": code}
@@ -1134,7 +1286,7 @@ class AutoTradeEngine:
                         "qty": qty,
                         "filled_qty": filled_qty,
                         "remaining_qty": 0,
-                        "status": "filled",
+                        "status": "partial_cancelled" if closed_partial else "filled",
                         "external_order_id": ext_id,
                         "est_amount": est_amt,
                         "result_msg": msg,
@@ -1282,12 +1434,15 @@ class AutoTradeEngine:
         self,
         *,
         include_strategy: bool = True,
+        include_conditions: bool = True,
         analyze_fn: Callable[[str], dict[str, Any]] | None = None,
         enforce_trading_hours: bool = False,
         allow_after_hours_demo: bool = False,
     ) -> dict[str, Any]:
         """执行一轮自动托管（可选交易时段门禁 + 对账门禁 + 分页条件单检查 + 可选策略扫描 + run_id 持久化）。"""
         with self._lock:
+            if not self._scheduled and getattr(self.ctx, "paper_only", False) is True:
+                return self.scheduled_tick(manual=True, strategy=include_strategy)
             t0 = time.time()
             run_id = f"run_{now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1371,7 +1526,7 @@ class AutoTradeEngine:
             date_key = str(acc["sim_date"]) if mode == "paper" else today_str()
             daily_state = {
                 "today_buys": self.ctx.db.count_today_auto_buys(date_key, mode=mode),
-                "max_daily_buys": max(0, int(cfg.get("auto_max_daily_buys", 2))),
+                "max_daily_buys": max(0, int(cfg.get("auto_max_daily_buys", 0))),
             }
 
             fn = analyze_fn or (lambda c: self.ctx.analyze_symbol(c, period="1d", force_refresh=False))
@@ -1379,8 +1534,7 @@ class AutoTradeEngine:
             actions: list[dict[str, Any]] = []
             run_stats: dict[str, Any] = {"planned_symbols": set()}
 
-            actions.extend(
-                self._check_condition_orders(
+            conditions = self._check_condition_orders(
                     cfg=cfg,
                     mode=mode,
                     broker=broker,
@@ -1391,8 +1545,8 @@ class AutoTradeEngine:
                     run_stats=run_stats,
                     enforce_trading_hours=enforce_trading_hours,
                     allow_after_hours_demo=allow_after_hours_demo,
-                )
-            )
+                ) if include_conditions else []
+            actions.extend(conditions)
             if include_strategy:
                 actions.extend(
                     self._run_strategy_scan(
@@ -1450,6 +1604,7 @@ class AutoTradeEngine:
             return {
                 "ok": True,
                 "run_id": run_id,
+                "conditions": conditions, "strategy": actions[len(conditions):],
                 "status_code": run_status,
                 "ran_at": finished_at,
                 "mode": mode,
@@ -1500,9 +1655,9 @@ class AutoTradeEngine:
             "fee_presets": list(BROKER_FEE_PRESETS.values()),
             "auto_strategy": str(cfg.get("auto_strategy") or "etf_rotation"),
             "auto_interval_sec": int(cfg.get("auto_interval_sec") or 300),
-            "auto_max_daily_buys": int(cfg.get("auto_max_daily_buys", 2)),
+            "auto_max_daily_buys": int(cfg.get("auto_max_daily_buys", 0)),
             "auto_attach_conditions": bool(cfg.get("auto_attach_conditions", True)),
-            "condition_check_sec": self.CONDITION_CHECK_SEC,
+            "condition_check_sec": cfg.get("condition_interval_sec", self.CONDITION_CHECK_SEC),
             "active_condition_count": active_cnt,
             "last_run_at": self._last_run_at or (last_run_db["finished_at"] if last_run_db else ""),
             "last_run_summary": self._last_run_summary or (last_run_db["summary"] if last_run_db else ""),
@@ -1549,7 +1704,7 @@ class AutoTradeEngine:
         }
 
 
-def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> list[dict[str, Any]]:
+def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True, screen=None) -> list[dict[str, Any]]:
     """生成「同花顺 App 云条件单参数参考卡」（参数已生成，需在手机客户端设置并核对生效状态）。
 
     refresh_screener=False 时（如 get_status 轮询）绝不重复触发 screen_recommendations，仅复用已有买入卡缓存（F23）。
@@ -1564,10 +1719,14 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
 
     # 1. 为真实持仓生成「止盈止损 + 回落卖出」参考参数卡
     for h in ctx.db.list_holdings(status="open"):
+        if h.get("account_type", "real") != "real":
+            continue
         code = normalize_code(h["code"])
         is_etf = bool(h.get("is_etf"))
         qty = int(h.get("qty") or 0)
         avg_cost = float(h.get("avg_cost") or 0.0)
+        if screen is not None:
+            qty = min(qty, ctx.db.available_to_sell(h, market.now_cn().date().isoformat()))
         if qty <= 0 or avg_cost <= 0:
             continue
         prec = 3 if is_etf else 2
@@ -1575,12 +1734,14 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         sl = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
         tp = round(avg_cost * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
         be_trigger = round(avg_cost * 1.012, prec)
-        last_price = avg_cost
         try:
             ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
             last_price = float(ana["decision"]["last_price"])
+            qf = evaluate_quote_freshness(ana)
         except Exception:
-            pass
+            continue
+        if last_price <= 0 or (screen is not None and (qf["state"] != "live" or ana.get("suspended"))):
+            continue
         buy_fee = calc_fee(qty * avg_cost, "BUY", is_etf, risk_cfg=cfg)
         sell_fee = calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg)
         rt_fee = round(buy_fee + sell_fee, 2)
@@ -1590,14 +1751,15 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             f"【同花顺·止盈止损参考参数】{preset['label']}\n"
             f"证券：{h['name']} ({code})\n"
             f"卖出数量：{qty} 股/份\n"
-            f"止损价：≤ ¥{_fmt_price(sl, is_etf)}（保护本金）\n"
-            f"止盈价：≥ ¥{_fmt_price(tp, is_etf)}（赚小钱落袋）\n"
+            f"止损价：≤ ¥{_fmt_price(sl, is_etf)}\n"
+            f"止盈价：≥ ¥{_fmt_price(tp, is_etf)}\n"
             f"委托方式：对手价 / 市价（卖出）\n"
-            f"有效期：30 天（需在同花顺 App 设置并确认生效）\n"
+            f"在券商核对可卖数量、委托方式和有效期，避免重复挂单\n"
             f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）"
         )
         cards.append(
             {
+                "quote_freshness": qf,
                 "id": f"hold-tp-sl-{h['id']}",
                 "kind": "STOP_PROFIT",
                 "badge": "🛡 持仓止盈止损",
@@ -1624,11 +1786,12 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             f"触发基准价：≥ ¥{_fmt_price(be_trigger, is_etf)}（浮盈约 +1.2% 后激活）\n"
             f"回落幅度：{trail_pct:.2f}%\n"
             f"委托方式：对手价（卖出）\n"
-            f"有效期：30 天（需在同花顺 App 设置并确认生效）\n"
-            f"备注：防止涨到一半突然回落白忙活"
+            f"在券商核对可卖数量、委托方式和有效期，避免重复挂单\n"
+            f"同一持仓的卖出方案请勿重复挂单"
         )
         cards.append(
             {
+                "quote_freshness": qf,
                 "id": f"hold-trail-{h['id']}",
                 "kind": "TRAIL_PROFIT",
                 "badge": "📈 持仓回落止盈",
@@ -1648,7 +1811,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             }
         )
 
-    # 2. 为当前符合规则候选 Top 1 生成「股价条件买入参考卡」（G10/G25/F23：统一复用候选缓存并始终按实时现金过滤）
+    # 2. 为已分配数量的候选生成「股价条件买入参考卡」（G10/G25/F23：统一复用候选缓存并始终按实时现金过滤）
     real_acc = ctx.db.get_real_account()
     raw_cash = real_acc.get("cash")
     budget = max(0.0, float(raw_cash)) if raw_cash is not None else max(0.0, float(cfg.get("usable_budget") or 0.0))
@@ -1659,7 +1822,10 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
 
     cand_items: list[dict[str, Any]] | None = None
     cap_plan_meta: dict[str, Any] | None = None
-    if not refresh_screener:
+    if screen is not None:
+        cand_items = screen.get("items") or []
+        cap_plan_meta = screen.get("capital_plan") or {}
+    elif not refresh_screener:
         cached_cands = ctx.db.get_kline_cache(_THS_CANDIDATES_CACHE_KEY)
         if (
             cached_cands
@@ -1672,6 +1838,11 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             cp_raw = cached_cands[0].get("capital_plan")
             if isinstance(cp_raw, dict):
                 cap_plan_meta = cp_raw
+                if cp_raw.get("suggested_buys"):
+                    cache = cached_cands[0]
+                    cap_plan_meta = build_daily_capital_plan(
+                        ctx, cand_items, cache.get("regime") or {"max_pos_pct": 20},
+                        budget_cap=min(float(cfg.get("usable_budget") or 0), float(cache.get("budget", budget))))
         else:
             return cards
     else:
@@ -1689,7 +1860,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                 cap_plan_meta = cp_raw
             ctx.db.set_kline_cache(
                 _THS_CANDIDATES_CACHE_KEY,
-                {"strategy": strategy, "items": cand_items, "capital_plan": cap_plan_meta},
+                {"strategy": strategy, "items": cand_items, "capital_plan": cap_plan_meta,
+                 "regime": scr.get("market_regime"), "budget": budget},
             )
         except Exception as exc:
             cards.append(
@@ -1720,7 +1892,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
         if dep_cap > 0 and not open_real_list and ((budget - dep_cap) / dep_cap * 100.0 <= -3.0):
             pause_buy = True
 
-    if budget > 0 and not pause_buy and cand_items:
+    allocations = {b["code"]: b for b in (cap_plan_meta or {}).get("suggested_buys", [])}
+    if budget > 0 and not pause_buy and cand_items and not cfg.get("emergency_stop"):
         for it in cand_items:
             if it.get("action") != "BUY" or bool(it.get("hard_veto")):
                 continue
@@ -1735,31 +1908,28 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
             last_p = float(it.get("last_price") or 0.0)
             if last_p <= 0:
                 continue
-            buy_p = round(last_p * 0.995, prec)
-            sl = float(it.get("stop_loss") or round(buy_p * (1.0 - default_sl_pct), prec))
-            tp = round(buy_p * (1.0 + max(0.02, min_tp_pct / 100.0 + 0.01)), prec)
-            fee_one = calc_fee(buy_p * 100.0, "BUY", is_etf, risk_cfg=cfg)
-            lot_cost = buy_p * 100.0 + fee_one
-            if lot_cost > budget:
+            b = allocations.get(code) or {}
+            dc = b.get("decision_contract") or {}
+            qf_it = evaluate_quote_freshness(it)
+            if not (dc.get("allow_new_buy") and dc.get("quote_state") == qf_it["state"] == "live"
+                    and b.get("price") == last_p and 0 < b.get("est_cost", 0) <= budget):
+                # 旧缓存仅保留候选标识，不能提供数量或可复制参数。
+                if cap_plan_meta is None and calc_fee(last_p*100, "BUY", is_etf, cfg) + last_p*100 <= budget:
+                    cards.append({"id": f"buy-pick-{code}", "kind": "BUY_LIMIT", "code": code,
+                                  "qty": 0, "copy_text": "", "decision_contract": {"allow_new_buy": False}})
                 continue
-            lots = max(1, int(min(budget * 0.4, budget) // lot_cost))
-            qty = lots * 100
-            rt_fee = round(
-                calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg)
-                + calc_fee(qty * tp, "SELL", is_etf, risk_cfg=cfg),
-                2,
-            )
-            rt_pct = round(rt_fee / (qty * buy_p) * 100.0, 3)
+            buy_p = b["price"]
+            qty = b["suggested_qty"]
+            sl, tp = b["stop_loss"], b["target_price"]
+            rt_fee, rt_pct = b["roundtrip_fee"], b["roundtrip_fee_pct"]
             copy_buy = (
-                f"【同花顺·股价条件买入参考参数】{preset['label']}\n"
+                f"【同花顺·股价条件参考】{preset['label']}\n"
                 f"证券：{it['name']} ({code})\n"
-                f"买入数量：{qty} 股/份（约 ¥{qty * buy_p:.2f}）\n"
-                f"触发买入价：≤ ¥{_fmt_price(buy_p, is_etf)}（现价回踩 0.5% 低吸，不追高）\n"
-                f"买后立刻设止损：¥{_fmt_price(sl, is_etf)} | 小目标：¥{_fmt_price(tp, is_etf)}\n"
-                f"估算往返费用：¥{rt_fee:.2f}（约 {rt_pct:.2f}%）\n"
-                f"提醒：需在同花顺 App 手动设置并核对生效状态"
+                f"价格上限：¥{_fmt_price(buy_p, is_etf)}，数量上限：{qty} 股/份\n"
+                f"预计支出：¥{b['est_cost']:.2f}（含买入费用 ¥{b['buy_fee']:.2f}）\n"
+                f"止损参考：¥{_fmt_price(sl, is_etf)}，目标参考：¥{_fmt_price(tp, is_etf)}\n"
+                f"核验有效至 {dc['valid_until']}，价格或账户变化后请重新核对。"
             )
-            qf_it = it.get("quote_freshness") if isinstance(it.get("quote_freshness"), dict) else evaluate_quote_freshness(it)
             cards.append(
                 {
                     "id": f"buy-pick-{code}",
@@ -1777,22 +1947,13 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True) -> lis
                     "roundtrip_fee": rt_fee,
                     "roundtrip_fee_pct": rt_pct,
                     "quote_freshness": qf_it,
-                    "decision_contract": {
-                        "allow_new_buy": True,
-                        "allowed_direction": "BUY",
-                        "allowed_qty": qty,
-                        "max_amount_yuan": round(qty * buy_p + calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
-                        "fee_yuan": round(calc_fee(qty * buy_p, "BUY", is_etf, risk_cfg=cfg), 2),
-                        "blocked_reason": "",
-                        "quote_time": str(qf_it.get("quote_time") or qf_it.get("price_date") or ""),
-                        "quote_state": str(qf_it.get("state") or "unknown"),
-                        "valid_until": f"{now_cn().strftime('%Y-%m-%d')} 15:00",
-                    },
+                    "decision_contract": dc,
                     "ths_path": "同花顺 → 交易 → 条件单 → 股价条件（买入）",
-                    "summary": f"参数已生成（未自动挂单）：回踩 ¥{_fmt_price(buy_p, is_etf)} 低吸 {qty} 股，请核对后在 App 设置。",
+                    "summary": "仅供核对，未挂单。往返费用按同价估算。",
                     "copy_text": copy_buy,
                 }
             )
-            break
+            if screen is None:
+                break
 
     return cards

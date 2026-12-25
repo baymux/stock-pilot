@@ -406,7 +406,29 @@ def evaluate_stock(
             }
         )
 
-    # 6. 成交量健康度
+    # 6. 成交量健康度（盘中未攒齐 5 日完整分时时降级为温和提示，不硬锁死买点）
+    if ind.get("same_clock_missing"):
+        checks.append(
+            {
+                "id": "volume_clock",
+                "name": "量能 · 盘中同刻样本",
+                "status": "warn",
+                "metric": "样本积累中",
+                "plain_text": "本地尚未攒齐 5 日完整分时，当前量比按日线/节奏估算，请注意控制仓位。",
+                "glossary_key": "volume",
+            }
+        )
+    elif ind.get("intraday_volume") and vol_ratio is not None and vol_ratio < 1:
+        checks.append(
+            {
+                "id": "volume_clock",
+                "name": "量能 · 盘中同刻量比",
+                "status": "warn",
+                "metric": f"同刻量比 {vol_ratio:.2f}（偏弱）",
+                "plain_text": "盘中同刻成交量暂时低于近 5 日均值，注意控制试仓比例。",
+                "glossary_key": "volume",
+            }
+        )
     if vol_ratio is not None:
         if pct < 0 and vol_ratio <= 0.9:
             checks.append(
@@ -1213,8 +1235,8 @@ def generate_operation_plan(
         )
     else:
         affordable_lots = 0
-        suggested_qty = 100
-        budget_warning = ""
+        suggested_qty = 0
+        budget_warning = "当前预算为零"
 
     # H30 / H31 / H32：统一生成 allow_new_buy 与 buy_blocked_reason，严禁禁止/卖出/超预算/过期时给出买入数量与文案
     allow_new_buy = True
@@ -1235,7 +1257,11 @@ def generate_operation_plan(
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = "现价异常或缺失，暂不可生成买入数量。"
-    elif budget > 0 and affordable_lots < 1:
+    elif dec["action"] != "BUY" or ana.get("hard_veto"):
+        allow_new_buy = False
+        suggested_qty = 0
+        buy_blocked_reason = "等待买点确认"
+    elif affordable_lots < 1:
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = budget_warning
@@ -1262,7 +1288,7 @@ def generate_operation_plan(
 
     checklist = [
         f"确认 1 手约 ¥{lot_cost:.0f} 在我的预算范围内（{('可买' if not budget_warning else '超预算！')}）",
-        f"买入前先接受最坏亏损：跌破 ¥{_p(stop_loss)}（约 -{(close - stop_loss) / close * 100:.1f}%）无条件离场",
+        f"买入前先接受最坏亏损：跌破 ¥{_p(stop_loss)}（约 -{(close - stop_loss) / max(close, 1e-9) * 100:.1f}%）无条件离场",
         f"浮盈到 ¥{_p(breakeven_trigger)} 以上立刻把止损抬到成本价，到 ¥{_p(take_profit_1)} 可落袋一半",
     ]
 
@@ -1360,7 +1386,9 @@ def evaluate_holding_coach(
     prec = 3 if is_etf else 2
     qty = int(holding.get("qty") or 0)
     avg_cost = float(holding.get("avg_cost") or 0.0)
-    close = float(dec.get("last_price") or avg_cost)
+    close = float(dec.get("last_price") or 0)
+    if not close > 0:
+        raise ValueError("持仓报价无效，无法估算盈亏")
     bias20 = float(dec.get("bias20") or 0.0)
     ma5 = ind["ma5"][-1] if ind.get("ma5") else None
     ma20 = ind["ma20"][-1] if ind.get("ma20") else None
@@ -1373,8 +1401,8 @@ def evaluate_holding_coach(
     stop_loss = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
     peak_price = max(float(holding.get("peak_price") or avg_cost), close, avg_cost)
 
-    buy_amt = qty * avg_cost
-    buy_fee = calc_fee(buy_amt, "BUY", is_etf, risk_cfg=cfg)
+    buy_amt = holding.get("open_principal", qty * avg_cost)
+    buy_fee = holding.get("open_buy_fee", calc_fee(buy_amt, "BUY", is_etf, risk_cfg=cfg))
     mv = qty * close
     sell_fee = calc_fee(mv, "SELL", is_etf, risk_cfg=cfg)
     cost_total = buy_amt + buy_fee

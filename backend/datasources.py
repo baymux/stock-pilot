@@ -11,6 +11,7 @@ from __future__ import annotations
 """
 
 import json
+from . import credentials
 import re
 import time
 import urllib.error
@@ -97,6 +98,19 @@ def _tushare_call(token: str, api_name: str, params: dict[str, Any], fields: str
     )
 
 
+def _checked_tushare(db, token, *args, **kw):
+    try:
+        result = _tushare_call(token, *args, **kw)
+        code = _tushare_code(result)
+        state = "ok" if code == 0 else credentials.classify(result.get("msg"), code)
+        if code != 40203:
+            credentials.record(db, "tushare", token, state)
+        return result
+    except Exception as exc:
+        credentials.record(db, "tushare", token, credentials.classify(exc, getattr(exc, "code", 0)))
+        raise
+
+
 def get_masked_datasource_config(db: Database) -> dict[str, Any]:
     cfg = db.get_datasource_config()
     tushare_raw = str(cfg.get("tushare_token") or "")
@@ -167,7 +181,7 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=14)).strftime("%Y%m%d")
     try:
-        resp = _tushare_call(
+        resp = _checked_tushare(db,
             token,
             "daily_basic",
             {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
@@ -230,7 +244,7 @@ def fetch_tushare_float(db: Database, code: str) -> dict[str, Any] | None:
     start_dt = datetime.now().strftime("%Y%m%d")
     end_dt = (datetime.now() + timedelta(days=60)).strftime("%Y%m%d")
     try:
-        resp = _tushare_call(
+        resp = _checked_tushare(db,
             token,
             "share_float",
             {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
@@ -273,7 +287,7 @@ def fetch_tushare_fina(db: Database, code: str) -> dict[str, Any] | None:
     if cached is not None:
         return None if cached.get("_no_perm") else cached
     try:
-        resp = _tushare_call(
+        resp = _checked_tushare(db,
             token,
             "fina_indicator",
             {"ts_code": _ts_code(c), "limit": 1},
@@ -317,7 +331,7 @@ def fetch_tushare_moneyflow(db: Database, code: str) -> dict[str, Any] | None:
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=12)).strftime("%Y%m%d")
     try:
-        resp = _tushare_call(
+        resp = _checked_tushare(db,
             token,
             "moneyflow",
             {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
@@ -359,7 +373,7 @@ def fetch_tushare_daily_klines(db: Database, code: str, limit: int = 240) -> dic
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=int(limit * 1.8) + 20)).strftime("%Y%m%d")
     try:
-        resp = _tushare_call(
+        resp = _checked_tushare(db,
             token,
             "daily",
             {"ts_code": _ts_code(c), "start_date": start_dt, "end_date": end_dt},
@@ -560,6 +574,10 @@ def search_bocha_news(db: Database, query: str, count: int = 5) -> list[dict[str
             timeout=10,
         )
         pages = ((resp.get("data") or {}).get("webPages") or {}).get("value") or []
+        if not (resp.get("code") == 200 or pages):
+            credentials.record(db, "bocha", key, credentials.classify(resp))
+            return []
+        credentials.record(db, "bocha", key, "ok")
         out: list[dict[str, Any]] = []
         for p in pages[:count]:
             out.append(
@@ -574,7 +592,8 @@ def search_bocha_news(db: Database, query: str, count: int = 5) -> list[dict[str
             )
         db.set_kline_cache(cache_key, out)
         return out
-    except Exception:
+    except Exception as exc:
+        credentials.record(db, "bocha", key, credentials.classify(exc, getattr(exc, "code", 0)))
         return []
 
 
@@ -593,6 +612,10 @@ def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[st
             timeout=10,
         )
         results = resp.get("results") or []
+        if not (isinstance(resp.get("results"), list)):
+            credentials.record(db, "tavily", key, credentials.classify(resp))
+            return []
+        credentials.record(db, "tavily", key, "ok")
         out: list[dict[str, Any]] = []
         for r in results[:count]:
             out.append(
@@ -607,7 +630,8 @@ def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[st
             )
         db.set_kline_cache(cache_key, out)
         return out
-    except Exception:
+    except Exception as exc:
+        credentials.record(db, "tavily", key, credentials.classify(exc, getattr(exc, "code", 0)))
         return []
 
 
@@ -727,7 +751,7 @@ def parse_eastmoney_reports(resp: dict[str, Any], limit: int = 4) -> list[dict[s
     return out
 
 
-def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4) -> list[dict[str, Any]]:
+def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4, *, strict=False) -> list[dict[str, Any]]:
     """东方财富免费券商研报摘要（借鉴 jcp/research_report_service.go）。"""
     c = normalize_code(code)
     if is_etf_code(c):
@@ -745,10 +769,14 @@ def fetch_eastmoney_reports(db: Database, code: str, limit: int = 4) -> list[dic
     )
     try:
         resp = _get_json(url, timeout=8)
+        if not isinstance(resp,dict) or not isinstance(resp.get("data"),list):
+            raise ValueError("研报来源响应异常")
         items = parse_eastmoney_reports(resp, limit=limit)
         db.set_kline_cache(ck, items)
         return items
     except Exception:
+        if strict:
+            raise
         return []
 
 
@@ -831,15 +859,43 @@ def send_webhook_notification(db: Database, title: str, content_text: str) -> di
         else:
             payload = {"msg_type": "text", "content": {"text": full_text}}
         resp = _post_json(webhook, payload, timeout=8)
-        errcode = resp.get("errcode", resp.get("code", 0))
-        if errcode not in (0, None, "0"):
-            return {"ok": False, "error": f"推送接口返回异常：{resp}"}
-        return {"ok": True, "message": f"✅ 已推送到{NOTIFY_GUIDE.get(ntype, {}).get('name', ntype)}"}
+        # 空响应、布尔值或互相冲突的状态码不能证实接收端已确认。
+        if not isinstance(resp, dict):
+            credentials.record(db, "notify", webhook, "error")
+            return {"ok": False, "error": "通知接收端回执格式异常"}
+        codes = [resp[k] for k in ("errcode", "code", "StatusCode") if k in resp]
+        if not codes or any(not (type(v) is int and v == 0 or v == "0") for v in codes):
+            credentials.record(db, "notify", webhook, credentials.classify(resp))
+            return {"ok": False, "error": "未收到明确的通知成功回执，请核对渠道状态"}
+        credentials.record(db, "notify", webhook, "ok")
+        return {"ok": True, "message": f"{NOTIFY_GUIDE.get(ntype, {}).get('name', ntype)}接口已确认接收"}
     except Exception as exc:
-        return {"ok": False, "error": f"推送失败：{exc}"}
+        credentials.record(db, "notify", webhook, credentials.classify(exc, getattr(exc, "code", 0)))
+        # 原始异常可能带有含令牌的完整地址，不能写入投递记录。
+        return {"ok": False, "error": "通知请求失败，请核对地址、网络与渠道状态"}
+
 
 
 def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
+    sid = source_id.strip().lower()
+    field = credentials.SOURCES.get(sid, ("", ""))[0]
+    key = db.get_datasource_config().get(field)
+    try:
+        result = _test_datasource(db, source_id)
+    except Exception as exc:
+        state = credentials.classify(exc, getattr(exc, "code", 0))
+        if key and sid != "notify":
+            credentials.record(db, sid, key, state)
+        return {"ok": False, "error": credentials.LABELS[state]}
+    if key and sid != "notify":
+        state = "ok" if result.get("ok") else credentials.classify(result.get("error"))
+        credentials.record(db, sid, key, state)
+        if state != "ok":
+            return {"ok": False, "error": credentials.LABELS[state]}
+    return result
+
+
+def _test_datasource(db: Database, source_id: str) -> dict[str, Any]:
     """测试单个增强数据源连通性；Tushare 使用 daily_basic + 6 项权限矩阵探测（避开 trade_cal 1次/小时限流）。"""
     sid = str(source_id or "").strip().lower()
     cfg = db.get_datasource_config()
@@ -878,7 +934,7 @@ def test_datasource(db: Database, source_id: str) -> dict[str, Any]:
                     lock_names.append(label)
                 else:
                     msg = str(r.get("msg") or code_i)
-                    caps.append({"api": api_name, "label": label, "ok": False, "status": f"⚠ {msg[:24]}"})
+                    caps.append({"api": api_name, "label": label, "ok": False, "status": credentials.LABELS[credentials.classify(msg, code_i)]})
                     if not first_err:
                         first_err = msg
             except Exception as exc:
@@ -1026,6 +1082,9 @@ def _parse_eastmoney_smart_tag_rows(rows: list[dict[str, Any]]) -> list[dict[str
                 "source": "东财妙想智能选股",
             }
         )
+        if any(k.startswith("PETTM{") for k in row):
+            from .pool_rules import fundamentals
+            out[-1]["value_info"] = fundamentals(row)
     return out
 
 
@@ -1099,12 +1158,15 @@ def search_eastmoney_smart_tag(db: Database, keyword: str, page_size: int = 15, 
             "items": parsed,
             "fetched_at": datetime.now().strftime("%H:%M:%S"),
         }
+        credentials.record(db, "eastmoney_qgqp_bid", qgqp_bid, "ok")
         db.set_kline_cache(cache_key, out)
         return out
     except urllib.error.HTTPError as exc:
+        credentials.record(db, "eastmoney_qgqp_bid", qgqp_bid, credentials.classify(exc, exc.code))
         return {"ok": False, "source": "eastmoney", "message": f"东财智能选股接口异常（HTTP {exc.code}），可尝试在配置中心填入浏览器 QgqpBId。", "items": [], "total": 0}
     except Exception as exc:
-        return {"ok": False, "source": "eastmoney", "message": f"连接东财智能选股失败：{exc}", "items": [], "total": 0}
+        credentials.record(db, "eastmoney_qgqp_bid", qgqp_bid, credentials.classify(exc))
+        return {"ok": False, "source": "eastmoney", "message": "连接东财智能选股失败", "items": [], "total": 0}
 
 
 def search_iwencai_screener(db: Database, keyword: str, page_size: int = 15) -> dict[str, Any]:

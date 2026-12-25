@@ -239,6 +239,8 @@ def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
     vols = [float(b.get("volume") or 0.0) for b in bars]
     vol_ma20 = sum(vols[-20:]) / 20.0 if len(vols) >= 20 else 0.0
     vol_surge = vol_ma20 > 0 and vols[-1] > vol_ma20 * 1.35
+    if (ind or {}).get("intraday_volume"):
+        vol_surge=False  # 依赖全天成交，盘中不确认
 
     # 1. 近 3 个交易日内出现 MA5 金叉 MA20 + 温和放量 + 不追高
     ma_cross = False
