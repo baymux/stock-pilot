@@ -54,52 +54,7 @@
 })();
 
 (() => {
-  const esc=escapeHtml, form=$("universeForm"), list=$("universeList");
-  let sort="pct", direction="desc", batch="", request=0, shown=[];
-  const cols={code:"代码 / 名称",price:"现价（元）",pct:"涨跌幅",amount:"成交额",volume:"成交量（手）",turnover:"换手率"};
-  const number=(v,n)=>Number.isFinite(v)?v.toLocaleString("zh-CN",{minimumFractionDigits:n,maximumFractionDigits:n}):"—";
-  const scaled=v=>!Number.isFinite(v)?"—":v>=1e8?number(v/1e8,2)+" 亿":number(v/1e4,2)+" 万";
-  async function market(page=1,refresh=false){
-    const id=++request,p=new URLSearchParams(new FormData(form));
-    Object.entries({sort,direction,page,size:50,refresh:+refresh}).forEach(([k,v])=>p.set(k,v));
-    if(batch&&!refresh)p.set("batch",batch);
-    list.textContent="读取整批行情，首次更新需要一些时间…";
-    try {
-      const r=await apiGet("/api/market/page?"+p);
-      if(id!==request)return;
-      batch=r.batch;shown=r.rows.map(x=>x.code);
-      const pager=`<div class="pc-pager"><b>${r.count} / ${r.total} 只</b>
-        <button data-page="1" ${r.page===1?"disabled":""}>首页</button>
-        <button data-page="${r.page-1}" ${r.page===1?"disabled":""}>上一页</button>
-        <label>第 <input type="number" aria-label="跳到页码" min="1" max="${r.pages}" value="${r.page}"> / ${r.pages} 页</label>
-        <button data-page="${r.page+1}" ${r.page===r.pages?"disabled":""}>下一页</button>
-        <button data-page="${r.pages}" ${r.page===r.pages?"disabled":""}>末页</button></div>`;
-      list.innerHTML=`<div class="pc-meta">${esc(r.days.join("、"))} · ${r.source.includes("tencent")?"沪深交易所名单 / 腾讯行情":"东方财富"} · 采集 ${esc(r.at)} · 全批排序，未按预算过滤</div>
-      ${r.warning?`<div class="pc-warn">${r.warning.includes("冲突")?"最新报价时间倒退或价格冲突":"最新批次未通过完整性检查"}，保留上次完整批次，仅供回看。${r.conflicts?.length?"待核对 "+esc(r.conflicts.join("、")):""}</div>`:""}${Object.keys(r.confirmed||{}).length?`<details><summary>收盘分时已复核 · ${Object.keys(r.confirmed).length} 只</summary>${Object.entries(r.confirmed).map(([c,p])=>`<div>${esc(c)} · ${esc(p.previous)} → ${esc(p.current)} · 15:00 价量额一致，仅供回看</div>`).join("")}</details>`:""}${r.reset?"批次已更新，已返回第一页。":""}${pager}
-      <div class="pc-table"><table class="data-table"><thead><tr>${Object.entries(cols).map(([k,v])=>`<th><button data-sort="${k}">${v} ${sort===k?direction==="asc"?"↑":"↓":"↕"}</button></th>`).join("")}<th>行情时刻</th></tr></thead>
-      <tbody>${r.rows.map(x=>`<tr><td><button data-view-code="${esc(x.code)}">${esc(x.name)} <small>${esc(x.code)}</small></button></td>
-        <td>${number(x.price,x.is_etf?3:2)}</td><td class="${pctClass(x.pct)}">${x.pct==null?"待核":fmtPct(x.pct)}</td>
-        <td>${scaled(x.amount)}</td><td>${scaled(x.volume)}</td><td>${x.turnover==null?"—":number(x.turnover,2)+"%"}</td><td>${esc(x.market_time?.slice(11)||"待核")}</td></tr>`).join("")}</tbody></table></div>
-        ${r.count?pager:'<div class="pc-empty">没有匹配证券，请调整市场或关键词。</div>'}`;
-    }catch(e){if(id===request)list.textContent="完整行情暂不可用，请稍后点击更新行情。";}
-  }
-  form.onsubmit=e=>{e.preventDefault();market();};
-  form.onchange=e=>{
-    if(e.target.name==="scope"){
-      batch="";form.elements.board.value="";
-      for(const o of form.elements.board.options)o.disabled=form.elements.scope.value==="etf"&&["30","68"].includes(o.value);
-    }
-    if(e.target.tagName==="SELECT")market();
-  };
-  $("universeFresh").onclick=()=>market(1,true);
-  list.onchange=e=>{if(e.target.matches("input")&&e.target.checkValidity())market(+e.target.value);};
-  list.onclick=e=>{
-    const d=e.target.closest("button")?.dataset;
-    if(d?.page){market(d.page);form.scrollIntoView({block:"nearest"});}
-    if(d?.sort){direction=d.sort===sort&&direction==="desc"?"asc":"desc";sort=d.sort;market();}
-    if(d?.viewCode)window.openMarketStock(d.viewCode,shown,"");
-  };
-  document.querySelector('[data-mtab="universe"]').addEventListener("click",()=>market());
+  const esc=escapeHtml;
 
   // 轻量内联渲染「新手预设」与「订单流日报」（原 studio.js 精简替代，零报错、零冗余主标签）
   const moneyFmt = (v) => (v == null || !Number.isFinite(Number(v)) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));

@@ -82,48 +82,41 @@
     }).join("")||'<button class="mv-empty" data-dest="watch">添加自选或开启自动增减 ›</button>';
   }
   function drawFeed() {
-    select("feed",feed);
-    $("mvMore").dataset.dest=feed;
-    $("mvFeedTime").textContent=snapshot?.at?.slice(11,16)||"";
-    if (!snapshot || (day() && snapshot.day!==day())) {
-      $("mvFeed").innerHTML=empty("盯盘快照暂不可用");
+    $("mvMore").dataset.dest = "events";
+    $("mvFeedTime").textContent = snapshot?.at?.slice(11, 16) || "";
+    if (!snapshot || (day() && snapshot.day !== day())) {
+      $("mvFeed").innerHTML = empty("最新异动快照暂不可用");
       return;
     }
-    const target=$("mvFeed");
-    if (feed==="events") {
-      const names=new Map(snapshot.quotes.map(q=>[q.code,q.name]));
-      const opened=new Set([...target.querySelectorAll("details[open]")].map(d=>d.dataset.id));
-      const seen=new Set(),lastSeal=new Map(),events=[];
-      for(const e of snapshot.events.filter(e=>!e.muted).sort((a,b)=>a.at.localeCompare(b.at))){
-        const seal=e.kind==="个股"&&e.codes.length===1&&e.detail.startsWith("最近封板");
-        const id=JSON.stringify([e.kind,e.at,[...e.codes].sort(),seal?"封板":e.title,seal?"":e.detail]);
-        if(seen.has(id))continue;
-        seen.add(id);
-        const entry={event:e,description:e.detail};
-        if(seal){
-          const previous=lastSeal.get(e.codes[0]);
-          const level=e.detail.replace(/^最近封板/,"");
-          if(previous){
-            previous.description=previous.description.replace(/^最近封板/,"较早封板记录");
-            entry.description="封板时刻更新"+level+" · 上次 "+previous.event.at.slice(11,19);
-          }
-          lastSeal.set(e.codes[0],entry);
+    const target = $("mvFeed");
+    const names = new Map(snapshot.quotes.map(q => [q.code, q.name]));
+    const opened = new Set([...target.querySelectorAll("details[open]")].map(d => d.dataset.id));
+    const seen = new Set(), lastSeal = new Map(), events = [];
+    for (const e of snapshot.events.filter(e => !e.muted).sort((a, b) => a.at.localeCompare(b.at))) {
+      const seal = e.kind === "个股" && e.codes.length === 1 && e.detail.startsWith("最近封板");
+      const id = JSON.stringify([e.kind, e.at, [...e.codes].sort(), seal ? "封板" : e.title, seal ? "" : e.detail]);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const entry = { event: e, description: e.detail };
+      if (seal) {
+        const previous = lastSeal.get(e.codes[0]);
+        const level = e.detail.replace(/^最近封板/, "");
+        if (previous) {
+          previous.description = previous.description.replace(/^最近封板/, "较早封板记录");
+          entry.description = "封板时刻更新" + level + " · 上次 " + previous.event.at.slice(11, 19);
         }
-        events.push(entry);
+        lastSeal.set(e.codes[0], entry);
       }
-      target.innerHTML=events.reverse().slice(0,6).map(({event:e,description})=>{
-        const label=`<time datetime="${esc(e.at.replace(" ","T"))}">${esc(e.at.slice(11,19))}</time><span><b>${esc(e.title)}</b> ${esc(description)}</span>`;
-        if(e.kind==="板块") {
-          const members=e.codes.map(code=>stock({code,name:names.get(code)||snapshot.names?.[code]||code},e.codes)).join("");
-          return `<details data-id="${esc(e.id)}" ${opened.has(e.id)?"open":""}><summary class="mv-event">${label}<b>⌄</b></summary>${members}</details>`;
-        }
-        return `<button class="mv-event" data-code="${esc(e.codes[0])}" data-codes="${esc(e.codes.join(","))}">${label}›</button>`;
-      }).join("")||empty(snapshot.pool_error||(snapshot.events.length?"本轮异动已静音":"本轮未检测到异动"));
-    } else {
-      const rows=snapshot.quotes.filter(q=>!q.error && q.flow?.kind==="tiers" && q.flow.source_time && q.flow.parts?.length===4 && Number.isFinite(q.flow.net)).sort((a,b)=>b.flow.net-a.flow.net);
-      target.innerHTML=rows.slice(0,6).map(q=>`<button class="mv-event" data-code="${esc(q.code)}" data-codes="${esc(rows.map(x=>x.code).join(","))}">
-        <time title="新浪四档源时间 · 采集 ${esc(q.flow.fetched)}">${esc(q.flow.source_time.slice(11,19))}</time><b>${esc(q.name)}${q.flow.review_only?" · 仅观察":""}</b><strong class="${pctClass(q.flow.net)}">四档 ${amount(q.flow.net)}</strong></button>`).join("")||empty("盯盘标的暂无可核实的四档资金");
+      events.push(entry);
     }
+    target.innerHTML = events.reverse().slice(0, 6).map(({ event: e, description }) => {
+      const label = `<time datetime="${esc(e.at.replace(" ", "T"))}">${esc(e.at.slice(11, 19))}</time><span><b>${esc(e.title)}</b> ${esc(description)}</span>`;
+      if (e.kind === "板块") {
+        const members = e.codes.map(code => stock({ code, name: names.get(code) || snapshot.names?.[code] || code }, e.codes)).join("");
+        return `<details data-id="${esc(e.id)}" ${opened.has(e.id) ? "open" : ""}><summary class="mv-event">${label}<b>▾</b></summary><div class="mv-members-wrap">${members}</div></details>`;
+      }
+      return `<button class="mv-event" data-code="${esc(e.codes[0])}" data-codes="${esc(e.codes.join(","))}">${label}›</button>`;
+    }).join("") || empty(snapshot.pool_error || (snapshot.events.length ? "本轮异动已静音" : "本轮未检测到异动"));
   }
   function liveVisible(visible) {
     for(const id of ["mvIndices","mvWatchPanel","mvFeedPanel"]) $(id).hidden=!visible;

@@ -523,3 +523,189 @@ summary {cursor:pointer;font-weight:550;color:var(--primary)}
   .sp-picks, .sp-fields { grid-template-columns: minmax(0, 1fr); }
   #watchReturn { display: block; min-height: 40px; }
 }
+
+/* ==================== v3.5 统一折叠摘要样式 + 全模块「看什么/怎么看」AI 教练条 ==================== */
+details > summary {
+  list-style: none;
+}
+details > summary::-webkit-details-marker {
+  display: none;
+}
+.tech-details > summary,
+.sp-tech > summary,
+.journal-row > summary,
+.plan-trace > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: #f6f5fc;
+  border: 1px solid #e2def5;
+  color: #4c35b5;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.tech-details > summary:hover,
+.sp-tech > summary:hover,
+.journal-row > summary:hover,
+.plan-trace > summary:hover {
+  background: #ede9ff;
+  border-color: #c4b5fd;
+}
+.tech-details > summary::after,
+.sp-tech > summary::after {
+  content: "▾";
+  font-size: 11px;
+  transition: transform 0.18s;
+}
+.tech-details[open] > summary::after,
+.sp-tech[open] > summary::after {
+  transform: rotate(180deg);
+}
+.mv-members-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 8px 8px;
+  background: #f8f7ff;
+  border-radius: 8px;
+  margin-bottom: 4px;
+}
+
+.coach-bar {
+  margin: 0 0 12px;
+  padding: 9px 13px;
+  border-radius: 13px;
+  background: linear-gradient(110deg, #f8f7ff 0%, #f1f9ff 100%);
+  border: 1px solid #e0dcf6;
+  font-size: 13px;
+  color: #334155;
+}
+#radarArea > .coach-bar {
+  margin: 10px 16px 4px;
+}
+.coach-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.coach-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: 1 1 320px;
+  min-width: 0;
+  line-height: 1.5;
+}
+.coach-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #ede9fe;
+  color: #5b21b6;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.coach-tag.how { background: #dcfce7; color: #166534; }
+.coach-sep { color: #cbd5e1; }
+.coach-txt { color: #334155; font-size: 12.5px; }
+.coach-help-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid #d4d0f5;
+  background: #fff;
+  color: #5b43c9;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.coach-ai-btn {
+  flex: none;
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 9px;
+  background: linear-gradient(120deg, #5d3de8, #7c3aed);
+  color: #fff;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px #5d3de833;
+  transition: filter 0.15s;
+}
+.coach-ai-btn:hover:enabled { filter: brightness(1.06); }
+.coach-ai-btn:disabled { opacity: 0.65; cursor: wait; }
+.coach-tips {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: #ffffffcc;
+  border: 1px solid #e2e8f0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #475569;
+}
+.coach-ai-card {
+  margin-top: 9px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: #fff;
+  border: 1px solid #c7d2fe;
+  box-shadow: 0 2px 8px #4f46e512;
+}
+.coach-ai-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.coach-ai-actions { display: flex; align-items: center; gap: 6px; }
+.coach-model-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.coach-mini-btn, .coach-cfg-btn {
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid #ddd6fe;
+  background: #f5f3ff;
+  color: #5034c7;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.coach-ai-body {
+  font-size: 13px;
+  line-height: 1.7;
+  color: #1e293b;
+}
+.coach-ai-body .coach-h { color: #4c1d95; }
+.coach-ai-loading { font-size: 12.5px; color: #64748b; }
+.coach-ai-err {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: #b45309;
+}

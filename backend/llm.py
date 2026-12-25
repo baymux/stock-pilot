@@ -1204,3 +1204,72 @@ def ai_summarize_decision_tree(ctx: Any, tree_data: dict[str, Any], model_id: st
         "3. 【必须避开的坑】：1 句提醒最该远离的被拦截标的或高潮热搜。"
     )
     return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="deep", system_override=sys_p, max_tokens=700)
+
+
+# ==================== v3.5 全模块小白教练「AI 一键解读」 ====================
+MODULE_COACH_META: dict[str, tuple[str, str]] = {
+    "overview": ("行情总览", "判断今日市场整体温度、指数强弱与最热涨停题材"),
+    "watch": ("我的自选", "对比自选股强弱分化，提醒哪些该观察、哪些注意防追高/止损"),
+    "boards": ("涨停连板", "拆解今日连板梯队高度、封板质量与主线题材（警惕开板分歧与高位接盘）"),
+    "themes": ("行业概念", "识别资金抱团最集中的行业/概念主线与拥挤度风险"),
+    "events": ("市场异动", "解读盘中最新板块聚集与个股封板异动背后的节奏，提示勿盲目追高"),
+    "recommend": ("策略选股", "结合当前预算与偏好，帮小白挑出更稳妥的观察方向与淘汰原因"),
+    "chart": ("个股分析", "用大白话解读当前 K 线位置、趋势均线、支撑压力与买卖红绿灯纪律"),
+    "plan": ("交易计划", "复核今日资金分配与条件单计划是否合理，强调仓位上限与止损纪律"),
+    "holdings": ("持仓提醒", "根据当前持仓盈亏与可卖数量，提示守止损、保本与不亏钱补仓铁律"),
+    "review": ("交易复盘", "总结今日盘面得失与明日应对计划，避免情绪化操作"),
+}
+
+
+def ai_analyze_module(
+    ctx: Any,
+    module: str,
+    context_text: str = "",
+    *,
+    model_id: str | None = None,
+) -> dict[str, Any]:
+    """针对任意页面模块返回小白一看就懂的 4 段式 AI 解读。"""
+    key = str(module or "").strip().lower()
+    if key not in MODULE_COACH_META:
+        return {"ok": False, "error": f"不支持的模块：{key}"}
+    title, focus = MODULE_COACH_META[key]
+    raw_ctx = str(context_text or "").strip()
+    if len(raw_ctx) > 3600:
+        raw_ctx = raw_ctx[:3600] + "\n…（已截断）"
+
+    budget_hint = ""
+    try:
+        rc = ctx.db.get_risk_config()
+        b = float(rc.get("usable_budget") or 0.0)
+        budget_hint = f"用户入场预算：约 ¥{b:,.0f}" if b > 0 else "用户入场预算：未设上限"
+    except Exception:
+        pass
+
+    sys_prompt = (
+        f"你是 Stock Pilot（稳赚小助手）的【{title}】AI 教练，服务于 A 股与场内 ETF 小白。\n"
+        f"本模块核心关注：{focus}。\n"
+        "请严格用清晰易懂的中文大白话输出以下 4 个部分（每部分简短有力，总字数 ≤ 380 字，严禁输出思考过程或编造任何未提供的数据）：\n"
+        "1. 【一句话结论】：现在强弱如何，今天适不适合动手？\n"
+        "2. 【重点关注】：挑出 2~3 个页面数据里最值得盯的方向/标的（附代码与大白话理由；没有就写「暂宜空仓观察」）。\n"
+        "3. 【小白避坑】：1~2 句最该注意的风险（防追高、防炸板分歧、防弱市抄底、破止损即走）。\n"
+        "4. 【下一步动作】：告诉用户接下来具体去点哪儿/核对什么指标。\n"
+        "严禁承诺收益，缺失数据请如实写「暂无数据」。"
+    )
+    user_msg = (
+        f"{budget_hint}\n"
+        f"当前页面模块：{title}（{key}）\n"
+        f"页面实时可见数据摘要：\n{raw_ctx or '（当前页面暂无可用数据，请给出一般性观察方法与等待提示。）'}"
+    )
+    res = call_llm(
+        ctx.db,
+        "post_close_review",
+        user_msg,
+        model_id=model_id,
+        role="deep",
+        system_override=sys_prompt,
+        max_tokens=900,
+    )
+    if res.get("ok"):
+        res["module"] = key
+        res["title"] = title
+    return res

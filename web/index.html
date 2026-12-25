@@ -66,19 +66,8 @@
         <button class="subtab-btn" data-mtab="boards">涨停连板</button>
         <button class="subtab-btn" data-mtab="themes">行业概念</button>
         <button class="subtab-btn" data-mtab="events">市场异动</button>
-        <button class="subtab-btn" data-mtab="flow">资金流向</button>
-        <button class="subtab-btn" data-mtab="universe">全部行情</button>
         <button id="accountToggle" aria-controls="accountStrip" aria-expanded="false">账户预算</button>
       </nav>
-      <section class="subtab-panel card pad-card" id="mtab-universe">
-        <form class="pc-toolbar" id="universeForm"><h2>全部行情</h2>
-          <select name="scope" aria-label="证券类别"><option value="ashare">沪深 A 股</option><option value="etf">场内 ETF</option></select>
-          <select name="board" aria-label="交易市场"><option value="">全部市场</option><option value="sh">沪市</option><option value="sz">深市</option><option value="30">创业板</option><option value="68">科创板</option></select>
-          <select name="move" aria-label="涨跌筛选"><option value="">全部涨跌</option><option value="up">上涨</option><option value="down">下跌</option><option value="flat">平盘</option><option value="missing">缺报价</option></select>
-          <input name="q" type="search" placeholder="代码、名称或行业" aria-label="查找行情"><button>查询</button>
-          <button type="button" id="universeFresh">更新行情</button></form>
-        <div id="universeList" aria-live="polite"></div>
-      </section>
       <section class="subtab-panel active" id="mtab-overview" aria-label="行情总览">
         <div class="mv-header">
           <h2>行情总览</h2><span id="mvState" role="status">读取市场快照…</span>
@@ -109,7 +98,7 @@
             <div id="mvWatch"></div>
           </section>
           <section class="mv-panel" id="mvFeedPanel">
-            <header><div class="mv-tabs"><button data-feed="events" aria-pressed="true">最新异动</button><button data-feed="flow" aria-pressed="false">盯盘资金</button></div><small id="mvFeedTime"></small><button id="mvMore" data-dest="events">全部 ›</button></header>
+            <header><h3>最新异动</h3><small id="mvFeedTime"></small><button id="mvMore" data-dest="events">全部 ›</button></header>
             <div id="mvFeed"></div>
           </section>
         </div>
@@ -1530,8 +1519,8 @@
     </section>
   </main>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
-    <button data-open="desk/universe">行情</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 3.4.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+    <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
+  <footer class="chart-credit">Stock Pilot 3.5.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">
@@ -1873,6 +1862,7 @@
   <script src="/radar.js"></script>
   <script src="/overview.js"></script>
   <script src="/desktop.js"></script>
+  <script src="/coach.js"></script>
   <script src="/guide.js"></script>
 </body>
 </html>

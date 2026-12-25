@@ -65,6 +65,7 @@ from .llm import (
     ai_pick_recommendations,
     ai_post_close_review,
     ai_summarize_decision_tree,
+    ai_analyze_module,
     evaluate_ai_pick_history, model_performance,
     get_masked_llm_config,
     test_llm_connection,
@@ -1547,6 +1548,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
                     res["kols"] = ctx.db.list_kols(limit=50)
                     self._send_json(res)
+                    return
+
+                if path == "/api/ai/module-analyze":
+                    mod = str(body.get("module") or "").strip()
+                    ctx_txt = str(body.get("context") or "")
+                    mid = body.get("model_id") or None
+                    res = ai_analyze_module(ctx, mod, ctx_txt, model_id=mid)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 
                 if path == "/api/llm/decision-tree":
