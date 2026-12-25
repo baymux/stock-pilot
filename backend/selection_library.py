@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 """本机提示词库。仅离线导入已归类的两列工作簿，服务不访问桌面或执行表格内容。"""
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+from typing import Any
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -34,6 +37,13 @@ STYLE_LABELS = {
     "balanced": "多策略",
 }
 NEAR_DUPLICATES = {2: "text_25"}
+SINGLE_STOCK_IDS = frozenset({16, 32, 33, 34, 41, 42, 45})
+SCOPE_LABELS = {
+    "single_stock": "需指定个股",
+    "market_pick": "全市场选股",
+    "market_analysis": "全市场研判",
+}
+_SINGLE_STOCK_HINTS = ("【股票", "[股票", "对我提供的股票", "指定股票", "目标股票", "目标标的", "输入股票")
 PURPOSES = {
     1: "按 PE(TTM)、3 年扣非盈利、ROE、营收增速与现金流粗筛价值股",
     2: "筛一周内热门政策板块、均线多头、主力流入且无减持雷区的短线股（简版）",
@@ -94,7 +104,68 @@ def _fallback_purpose(text: str) -> str:
 def _type_label(kind: str, style: str) -> str:
     if kind == "pick":
         return f"选股 · {STYLE_LABELS.get(style, '综合')}"
-    return "分析 · 复盘/诊股"
+    return "分析"
+
+
+def category_to_group(category: str) -> str:
+    cat = str(category or "").strip()
+    for k, label, _nums, _desc in GROUPS:
+        if cat == label or cat == k:
+            return k
+    return "multi"
+
+
+def _infer_requires_symbol(guide: str, kind: str) -> bool:
+    if kind == "pick":
+        return False
+    head = str(guide or "")[:800]
+    return any(tok in head for tok in _SINGLE_STOCK_HINTS)
+
+
+def _scope_of(kind: str, requires_symbol: bool) -> str:
+    if requires_symbol:
+        return "single_stock"
+    return "market_pick" if kind == "pick" else "market_analysis"
+
+
+def enrich_custom_prompt(row: dict[str, Any]) -> dict[str, Any]:
+    kind = "analysis" if str(row.get("kind") or "") == "analysis" else "pick"
+    style = str(row.get("style") or "") if kind == "pick" else ""
+    if kind == "pick" and style not in STYLE_LABELS:
+        style = "balanced"
+    category = str(row.get("category") or "多维综合").strip() or "多维综合"
+    grp = str(row.get("group_key") or "").strip() or category_to_group(category)
+    guide = str(row.get("guide") or "")
+    purpose = str(row.get("purpose") or "").strip() or _fallback_purpose(guide)
+    pk = str(row.get("prompt_key") or row.get("key") or "")
+    raw_req = row.get("requires_symbol")
+    req_sym = bool(raw_req) if raw_req is not None else _infer_requires_symbol(guide, kind)
+    if kind == "pick" and not raw_req:
+        req_sym = False
+    scope = _scope_of(kind, req_sym)
+    return dict(
+        key=pk,
+        label=str(row.get("label") or pk).strip(),
+        title=str(row.get("label") or pk).strip(),
+        guide=guide,
+        group=grp,
+        category=category,
+        category_order=0,
+        category_desc="用户自定义提示词",
+        kind=kind,
+        kind_label="选股" if kind == "pick" else "分析",
+        style=style,
+        style_label=STYLE_LABELS.get(style, "") if kind == "pick" else "",
+        type_label=_type_label(kind, style),
+        scope=scope,
+        scope_label=SCOPE_LABELS[scope],
+        requires_symbol=req_sym,
+        purpose=purpose,
+        near_duplicate_of="",
+        is_custom=True,
+        created_at=str(row.get("created_at") or ""),
+        updated_at=str(row.get("updated_at") or ""),
+    )
 
 
 def clean(text):
@@ -144,10 +215,16 @@ def originals():
             category_order=GROUP_ORDER.get(grp, 99),
             category_desc=GROUP_DESCS.get(grp, ""),
             kind=kind,
+            kind_label="选股" if kind == "pick" else "分析",
             style=style,
+            style_label=STYLE_LABELS.get(style, "") if kind == "pick" else "",
             type_label=_type_label(kind, style),
+            scope=_scope_of(kind, n in SINGLE_STOCK_IDS),
+            scope_label=SCOPE_LABELS[_scope_of(kind, n in SINGLE_STOCK_IDS)],
+            requires_symbol=(n in SINGLE_STOCK_IDS),
             purpose=PURPOSES.get(n) or _fallback_purpose(text),
             near_duplicate_of=NEAR_DUPLICATES.get(n, ""),
+            is_custom=False,
         ))
     return result
 

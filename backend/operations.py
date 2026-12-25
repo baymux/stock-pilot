@@ -8,7 +8,7 @@ from . import market, observation
 from .calendar_cn import get_trading_phase
 
 
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 STARTED = time.monotonic()
 
 

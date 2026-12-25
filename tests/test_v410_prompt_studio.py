@@ -19,7 +19,7 @@ import test_selection_prompts as base
 
 class TestV410PromptStudio(unittest.TestCase):
     def test_version_and_library_metadata(self) -> None:
-        self.assertEqual(operations.VERSION, "4.1.0")
+        self.assertEqual(operations.VERSION, "4.2.0")
         items = lib.originals()
         if not items:
             self.skipTest("local selection_library.json not present")
@@ -145,7 +145,8 @@ class TestV410PromptStudio(unittest.TestCase):
         self.assertIn('data-rtab="picks"', html)
         self.assertIn('id="rtab-picks"', html)
         self.assertIn("股票推荐记录", html)
-        self.assertIn("pk-prompt-table", sel_js)
+        self.assertIn("pk-unified-table", sel_js)
+        self.assertIn("pk-card-grid", sel_js)
         self.assertIn("pk-stepper", sel_js)
         self.assertIn("data-exec-prompt", sel_js)
         self.assertIn("/api/selection/prompt-picks", sel_js)

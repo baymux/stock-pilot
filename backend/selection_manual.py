@@ -29,11 +29,74 @@ def originals():
         raise ValueError("本机原文库不可用，请检查导入记录") from None
 
 
-def _definition(key, cfg):
+def custom_prompts(db):
+    from .selection_library import enrich_custom_prompt
+    return [enrich_custom_prompt(r) for r in db.list_custom_prompts()]
+
+
+def save_custom(db, body, prompt_key=""):
+    from .selection_library import STYLE_LABELS, category_to_group, enrich_custom_prompt
+    if not isinstance(body, dict):
+        raise ValueError("请提供有效的 JSON 对象")
+    label = str(body.get("label") or "").strip()
+    if not label or len(label) > 60:
+        raise ValueError("提示词名称不能为空，且不超过 60 个字")
+    guide = str(body.get("guide") or "").strip()
+    if len(guide) < 6:
+        raise ValueError("提示词正文至少填写 6 个字符")
+    if len(guide) > 20000:
+        raise ValueError("提示词正文不能超过 20,000 个字符")
+    kind = str(body.get("kind") or "pick").strip().lower()
+    if kind not in ("pick", "analysis"):
+        raise ValueError("类型仅支持 pick（选股）或 analysis（分析）")
+    category = str(body.get("category") or "多维综合").strip()[:24] or "多维综合"
+    group_key = category_to_group(category)
+    style = str(body.get("style") or ("balanced" if kind == "pick" else "")).strip()
+    if kind == "pick":
+        if style not in STYLE_LABELS:
+            style = "balanced"
+    else:
+        style = ""
+    purpose = str(body.get("purpose") or "").strip()[:140]
+    raw_req = body.get("requires_symbol")
+    if raw_req is None:
+        from .selection_library import _infer_requires_symbol
+        requires_symbol = _infer_requires_symbol(guide, kind)
+    else:
+        requires_symbol = bool(raw_req)
+    row = db.save_custom_prompt(
+        dict(
+            label=label,
+            kind=kind,
+            category=category,
+            group_key=group_key,
+            style=style,
+            purpose=purpose,
+            guide=guide,
+            requires_symbol=requires_symbol,
+        ),
+        prompt_key=prompt_key,
+    )
+    return enrich_custom_prompt(row)
+
+
+def delete_custom(db, prompt_key):
+    return db.delete_custom_prompt(prompt_key)
+
+
+def _definition(key, cfg, db=None):
     if not isinstance(key, str):
         raise ValueError("请选择有效的提示词")
     if key == "synthesis":
         return dict(key=key, label="综合研判", kind="synthesis", style="", guide="")
+    if key.startswith("custom_"):
+        if db is None:
+            raise ValueError("未找到该自定义提示词")
+        row = db.get_custom_prompt(key)
+        if not row:
+            raise ValueError("未找到该自定义提示词")
+        from .selection_library import enrich_custom_prompt
+        return dict(enrich_custom_prompt(row), original=True)
     if key.startswith("text_"):
         for item in originals():
             if item["key"] == key:
@@ -89,13 +152,13 @@ def _single(run, p):
 
 def _prepare(db, key, now):
     cfg = pool.settings(db)
-    p = _definition(key,cfg)
+    p = _definition(key, cfg, db=db)
     run = db.read_state(pool.LATEST)
     at = run.get("at","")
     combined = key == "synthesis"
     system = synth.PROMPT if combined else ORIGINAL_SYSTEM if p.get("original") else prompts.SYSTEM
     view = dict(key=key, label=p["label"], kind=p["kind"], style=p["style"], group=p.get("group",""),
-                guide=p["guide"], system=system, at=at, ready=False, reason="", total=0, candidates=[],
+                category=p.get("category",""), guide=p["guide"], system=system, at=at, ready=False, reason="", total=0, candidates=[],
                 inputs=[], batches=0, max_tokens=synth.MAX_TOKENS if combined else 1600 if p.get("original") else 500,
                 token="", supplemental=False,notice=f"{at} 当时快照，仅用于回看研究，不代表当前实时行情。" if at else "暂无快照")
     work = dict(run=run, cfg=cfg)
@@ -175,7 +238,7 @@ def preview(db, key=None, id=None):
 def _one(db, view, work):
     key, item = view["key"], work["item"]
     item.update(status="failed", source="none", conclusion="", risks=[], reason="模型调用失败")
-    original = key.startswith("text_")
+    original = key.startswith("text_") or key.startswith("custom_")
     try:
         reply = llm.call_llm(db, "selection_prompt", json.dumps(view["inputs"][0],ensure_ascii=False,
                          separators=(",",":"),allow_nan=False),system_override=view["system"],
@@ -420,7 +483,7 @@ def start(db, body):
             raise ValueError("快照或提示词输入已变化，请重新预览")
         group_key = str(view.get("group") or "")
         style_key = str(view.get("style") or "")
-        category = str(pool_rules.LABELS.get(group_key, ""))
+        category = str(view.get("category") or pool_rules.LABELS.get(group_key, ""))
         steps = [
             dict(id="validate", title="校验快照与提示词", status="done", detail=f"已锁定快照 {view['at']}（共 {view['total']} 只样本）"),
             dict(id="prepare", title="组装行情与候选证据", status="done", detail=f"准备送审 {len(view['candidates'])} 只候选，共 {view['batches']} 批"),

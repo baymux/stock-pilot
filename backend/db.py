@@ -622,6 +622,23 @@ class Database:
                 UNIQUE(job_id, code))""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_time ON prompt_stock_picks(recommended_at DESC, id DESC)""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_prompt ON prompt_stock_picks(prompt_key, recommended_at DESC)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS custom_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prompt_key TEXT NOT NULL UNIQUE,
+                label TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'pick',
+                category TEXT NOT NULL DEFAULT '多维综合',
+                group_key TEXT NOT NULL DEFAULT 'multi',
+                style TEXT NOT NULL DEFAULT 'balanced',
+                purpose TEXT NOT NULL DEFAULT '',
+                guide TEXT NOT NULL,
+                requires_symbol INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_custom_prompts_updated ON custom_prompts(updated_at DESC, id DESC)""")
+            cp_cols = {r["name"] for r in cur.execute("PRAGMA table_info(custom_prompts)").fetchall()}
+            if "requires_symbol" not in cp_cols:
+                cur.execute("ALTER TABLE custom_prompts ADD COLUMN requires_symbol INTEGER NOT NULL DEFAULT 0")
             cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
                 request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
             log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
@@ -4076,3 +4093,88 @@ class Database:
             cur = self._conn.execute("DELETE FROM prompt_stock_picks")
             self._commit_if_outer()
             return cur.rowcount
+
+    # ==================== 用户自定义提示词 (v4.2.0) ====================
+    def list_custom_prompts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM custom_prompts ORDER BY updated_at DESC, id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_custom_prompt(self, prompt_key: str) -> dict[str, Any] | None:
+        pk = str(prompt_key or "").strip()
+        if not pk:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM custom_prompts WHERE prompt_key = ?",
+                (pk,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_custom_prompt(self, payload: dict[str, Any], prompt_key: str = "") -> dict[str, Any]:
+        now_s = now_str()
+        pk = str(prompt_key or "").strip()
+        with self._lock:
+            if pk:
+                existing = self._conn.execute(
+                    "SELECT prompt_key FROM custom_prompts WHERE prompt_key = ?",
+                    (pk,),
+                ).fetchone()
+                if not existing:
+                    raise ValueError("未找到要编辑的自定义提示词")
+                self._conn.execute(
+                    """UPDATE custom_prompts
+                       SET label = ?, kind = ?, category = ?, group_key = ?,
+                           style = ?, purpose = ?, guide = ?, requires_symbol = ?, updated_at = ?
+                       WHERE prompt_key = ?""",
+                    (
+                        str(payload["label"]),
+                        str(payload["kind"]),
+                        str(payload["category"]),
+                        str(payload["group_key"]),
+                        str(payload["style"]),
+                        str(payload["purpose"]),
+                        str(payload["guide"]),
+                        int(bool(payload.get("requires_symbol"))),
+                        now_s,
+                        pk,
+                    ),
+                )
+            else:
+                pk = f"custom_{uuid.uuid4().hex[:8]}"
+                self._conn.execute(
+                    """INSERT INTO custom_prompts (
+                        prompt_key, label, kind, category, group_key,
+                        style, purpose, guide, requires_symbol, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        pk,
+                        str(payload["label"]),
+                        str(payload["kind"]),
+                        str(payload["category"]),
+                        str(payload["group_key"]),
+                        str(payload["style"]),
+                        str(payload["purpose"]),
+                        str(payload["guide"]),
+                        int(bool(payload.get("requires_symbol"))),
+                        now_s,
+                        now_s,
+                    ),
+                )
+            self._commit_if_outer()
+            row = self._conn.execute(
+                "SELECT * FROM custom_prompts WHERE prompt_key = ?",
+                (pk,),
+            ).fetchone()
+        return dict(row)
+
+    def delete_custom_prompt(self, prompt_key: str) -> bool:
+        pk = str(prompt_key or "").strip()
+        if not pk:
+            return False
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM custom_prompts WHERE prompt_key = ?", (pk,))
+            self._commit_if_outer()
+            return cur.rowcount > 0

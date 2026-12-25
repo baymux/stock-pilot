@@ -486,11 +486,24 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/selection":
                     self._send_json(dict(ok=True, **selection_pool.view(ctx.db)))
                     return
+                if path in ("/api/selection/studio-jobs",) or re.fullmatch(r"/api/selection/studio-jobs/[0-9a-fA-F]+", path):
+                    from . import prompt_runner
+                    if path == "/api/selection/studio-jobs":
+                        self._send_json(dict(ok=True, **prompt_runner.list_jobs(ctx.db)))
+                    else:
+                        jid = path.rsplit("/", 1)[-1]
+                        job = prompt_runner.get_job(ctx.db, jid)
+                        if not job:
+                            self._send_json(dict(ok=False, error="未找到该任务"), status=404)
+                        else:
+                            self._send_json(dict(ok=True, job=job))
+                    return
                 if path in ("/api/selection/prompt-texts", "/api/selection/prompt-preview", "/api/selection/prompt-jobs", "/api/selection/prompt-picks"):
                     from . import selection_manual, selection_library
                     if path.endswith("/prompt-texts"):
                         result = dict(
                             original_prompts=selection_manual.originals(),
+                            custom_prompts=selection_manual.custom_prompts(ctx.db),
                             dedup_summary=selection_library.dedup_summary(),
                         )
                     elif path.endswith("/prompt-jobs"):
@@ -1266,11 +1279,32 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             path = parsed.path
             try:
                 body = self._read_json_body()
+                if path == "/api/selection/studio-run":
+                    from . import prompt_runner
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("需要 JSON 对象")
+                    self._send_json(dict(ok=True, job=prompt_runner.start(ctx, body)))
+                    return
                 if path == "/api/selection/prompt-run":
                     from . import selection_manual
                     if self.headers.get_content_type() != "application/json":
                         raise ValueError("需要 JSON 对象")
                     self._send_json(dict(ok=True, job=selection_manual.start(ctx.db,body)))
+                    return
+                if path == "/api/selection/custom-prompts":
+                    from . import selection_manual
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("需要 JSON 对象")
+                    item = selection_manual.save_custom(ctx.db, body)
+                    self._send_json(dict(ok=True, item=item, message="已添加自定义提示词"))
+                    return
+                m_cp_upd = re.fullmatch(r"/api/selection/custom-prompts/(custom_[0-9a-zA-Z_]+)", path)
+                if m_cp_upd:
+                    from . import selection_manual
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("需要 JSON 对象")
+                    item = selection_manual.save_custom(ctx.db, body, prompt_key=m_cp_upd.group(1))
+                    self._send_json(dict(ok=True, item=item, message="已保存提示词修改"))
                     return
                 if path in ("/api/selection/run","/api/selection/settings"):
                     if not isinstance(body,dict) or self.headers.get_content_type()!="application/json":
@@ -2295,6 +2329,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
                 self._send_json({"ok": removed, "data": get_masked_llm_config(ctx.db), "message": "已删除模型" if removed else "未找到该模型"})
+                return
+            m_cp_del = re.fullmatch(r"/api/selection/custom-prompts/(custom_[0-9a-zA-Z_]+)", path)
+            if m_cp_del:
+                from . import selection_manual
+                removed = selection_manual.delete_custom(ctx.db, m_cp_del.group(1))
+                self._send_json({"ok": removed, "removed": removed, "message": "已删除自定义提示词" if removed else "未找到该提示词"})
                 return
             m_pick_del = re.fullmatch(r"/api/selection/prompt-picks/(\d+)", path)
             if m_pick_del:

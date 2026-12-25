@@ -70,7 +70,7 @@ class TestV401ChartPerf(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "4.1.0")
+        self.assertEqual(operations.VERSION, "4.2.0")
 
     def test_memory_endpoint_skips_quote_fetch_when_empty_and_uses_price_hint(self) -> None:
         with (
