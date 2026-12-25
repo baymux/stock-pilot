@@ -39,6 +39,18 @@
       target: () => $("radarArea"),
       mode: "afterTools",
     },
+    policy: {
+      title: "政策新闻",
+      see: "各部委官网直采的最新政策动态、关联行业与原文链接",
+      how: "重点盯发改委、央行、证监会、财政部与工信部；区分实质利好与常规会议",
+      tips: [
+        "左侧可点击重点部门筛选，点「×」移除，或点「+ 自定义重点部门」从 80+ 部委中自由增删。",
+        "右上角关键词可离线搜索已入库的历史政策，点「刷新」实时同步各部委官网。",
+        "点「原文 ↗」直达官方全文，点「AI 一键解读」快速拆解对 A 股/ETF 的潜在影响。",
+      ],
+      target: () => $("mtab-policy"),
+      mode: "prepend",
+    },
     recommend: {
       title: "策略选股",
       see: "按预算过滤后的候选池、四维评分与 45 条提示词库",
@@ -105,6 +117,18 @@
     };
     if (modKey === "boards") {
       return pickText($("radarBody"), 2800);
+    }
+    if (modKey === "policy") {
+      const head = document.querySelector("#policyRoot .pol-header-left");
+      const rows = Array.from(document.querySelectorAll("#policyRoot .pol-row")).slice(0, 25);
+      const lines = rows.map((r) => {
+        const dt = r.querySelector(".pol-date")?.textContent?.trim() || "";
+        const src = r.querySelector(".pol-src")?.textContent?.trim() || "";
+        const title = r.querySelector(".pol-title")?.textContent?.trim() || "";
+        const secs = Array.from(r.querySelectorAll(".pol-sector")).map((x) => x.textContent.trim()).join("/");
+        return `[${dt}] [${src}] ${title}${secs ? `（关联：${secs}）` : ""}`;
+      });
+      return `${head ? head.innerText.replace(/\s+/g, " ").trim() : "全部部门"}\n` + lines.join("\n");
     }
     if (modKey === "chart") {
       const a = state.currentAnalysis || {};

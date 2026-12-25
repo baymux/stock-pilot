@@ -581,6 +581,15 @@ class Database:
                 id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
                 ref TEXT NOT NULL, payload TEXT NOT NULL)""")
             cur.execute("CREATE INDEX IF NOT EXISTS review_ref ON review_journal(kind, ref)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS policy_news (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                pub_date TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_policy_news_date ON policy_news(pub_date DESC, id DESC)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_policy_news_source ON policy_news(source, pub_date DESC)")
             cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
                 request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
             log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
@@ -3663,6 +3672,7 @@ class Database:
         obs_deleted = 0
         minutes_deleted = 0
         kline_deleted = 0
+        policy_deleted = 0
 
         with self._lock:
             tables = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -3676,6 +3686,11 @@ class Database:
                     "DELETE FROM observations WHERE id NOT IN (SELECT id FROM observations ORDER BY id DESC LIMIT 500)"
                 )
                 obs_deleted = int(cur.rowcount or 0)
+            if "policy_news" in tables:
+                cur = self._conn.execute(
+                    "DELETE FROM policy_news WHERE id NOT IN (SELECT id FROM policy_news ORDER BY pub_date DESC, id DESC LIMIT 2000)"
+                )
+                policy_deleted = int(cur.rowcount or 0)
             rows = self._conn.execute("SELECT key FROM kv_settings WHERE key LIKE 'minutes:%' ORDER BY key DESC").fetchall()
             by_code: dict[str, list[str]] = {}
             for (k,) in rows:
@@ -3708,7 +3723,105 @@ class Database:
             "observations_deleted": obs_deleted,
             "minutes_deleted": minutes_deleted,
             "kline_deleted": kline_deleted,
+            "policy_news_deleted": policy_deleted,
             "size_before_mb": round(before / (1024 * 1024), 2),
             "size_after_mb": round(after / (1024 * 1024), 2),
             "reclaimed_mb": round(max(0, before - after) / (1024 * 1024), 2),
         }
+
+    # ---- 政策新闻持久层（v3.6.0） ----
+
+    def upsert_policy_news(self, items: list[dict[str, Any]], max_rows: int = 2500) -> int:
+        """批量落库部委政策新闻（按 URL 唯一去重；若旧记录含 showTitle( 脏标题则同步自愈）。"""
+        if not items:
+            return 0
+        now = now_str()
+        inserted = 0
+        with self._lock:
+            for item in items:
+                url = str(item.get("url") or "").strip()
+                title = str(item.get("title") or "").strip()
+                pub_date = str(item.get("date") or item.get("pub_date") or "").strip()[:10]
+                source = str(item.get("source") or "").strip()
+                if not url or not title:
+                    continue
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO policy_news (title, url, pub_date, source, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (title, url, pub_date, source, now),
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    inserted += 1
+                else:
+                    self._conn.execute(
+                        "UPDATE policy_news SET title = ?, pub_date = CASE WHEN ? != '' THEN ? ELSE pub_date END "
+                        "WHERE url = ? AND (title LIKE 'showTitle(%' OR title LIKE '%showTitle(%')",
+                        (title, pub_date, pub_date, url),
+                    )
+            if max_rows > 0:
+                self._conn.execute(
+                    "DELETE FROM policy_news WHERE id NOT IN (SELECT id FROM policy_news ORDER BY pub_date DESC, id DESC LIMIT ?)",
+                    (int(max_rows),),
+                )
+            self._commit_if_outer()
+        return inserted
+
+    def query_policy_news(
+        self,
+        department: str = "",
+        keyword: str = "",
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """按部委与历史关键词查询政策新闻（按日期倒序），返回 (rows, total)。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        dept = str(department or "").strip()
+        if dept and dept != "全部部门":
+            clauses.append("(source = ? OR source LIKE ?)")
+            params.extend([dept, f"%{dept}%"])
+        kw = str(keyword or "").strip()
+        if kw:
+            like = f"%{kw}%"
+            clauses.append("(title LIKE ? OR source LIKE ?)")
+            params.extend([like, like])
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        safe_limit = max(1, min(int(limit or 100), 200))
+        safe_offset = max(0, int(offset or 0))
+        with self._lock:
+            total = int(
+                self._conn.execute(f"SELECT COUNT(*) FROM policy_news{where_sql}", params).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                f"SELECT id, title, url, pub_date, source, created_at FROM policy_news{where_sql} "
+                "ORDER BY pub_date DESC, id DESC LIMIT ? OFFSET ?",
+                params + [safe_limit, safe_offset],
+            ).fetchall()
+        return [dict(r) for r in rows], total
+
+    def get_policy_key_depts(self, default_list: list[str]) -> list[str]:
+        saved = self.read_state("policy_key_depts")
+        if isinstance(saved, list) and saved:
+            out: list[str] = []
+            seen: set[str] = set()
+            for x in saved:
+                s = str(x or "").strip()
+                if s and s not in seen:
+                    seen.add(s)
+                    out.append(s)
+            if out:
+                return out
+        return list(default_list)
+
+    def save_policy_key_depts(self, depts: list[str], default_list: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for x in depts or []:
+            s = str(x or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                cleaned.append(s)
+        if not cleaned:
+            cleaned = list(default_list)
+        self.save_state("policy_key_depts", cleaned)
+        return cleaned

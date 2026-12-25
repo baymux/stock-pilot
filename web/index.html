@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock Pilot · 行情与交易计划 v3.4</title>
+  <title>Stock Pilot · 行情与交易计划 v3.6</title>
   <link rel="icon" href="/pilot.svg">
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/desk.css">
@@ -64,6 +64,7 @@
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
         <button class="subtab-btn" data-mtab="watch">我的自选</button>
         <button class="subtab-btn" data-mtab="boards">涨停与板块</button>
+        <button class="subtab-btn" data-mtab="policy">政策新闻</button>
         <button id="accountToggle" aria-controls="accountStrip" aria-expanded="false">账户预算</button>
       </nav>
       <section class="subtab-panel active" id="mtab-overview" aria-label="行情总览">
@@ -149,6 +150,9 @@
         <div id="deskTimeline"></div>
       </section>
       </div>
+      <section class="subtab-panel" id="mtab-policy" aria-label="政策新闻">
+        <div id="policyRoot" class="pol-shell"></div>
+      </section>
       <section class="radar-area" id="radarArea" hidden>
         <div class="card radar-tools">
           <div class="radar-head"><h2 id="radarTitle"></h2><button class="quiet" data-setting="timers">定时策略与记录 ↗</button></div>
@@ -1853,6 +1857,7 @@
   <script src="/workspace.js"></script>
   <script src="/selection.js"></script>
   <script src="/radar.js"></script>
+  <script src="/policy.js"></script>
   <script src="/overview.js"></script>
   <script src="/desktop.js"></script>
   <script src="/coach.js"></script>

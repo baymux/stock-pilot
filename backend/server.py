@@ -94,6 +94,13 @@ from .news_review import (
     fetch_market_news,
     fetch_stock_news,
 )
+from .policy_news import (
+    DEFAULT_KEY_DEPARTMENTS as POLICY_DEFAULT_KEY_DEPTS,
+    clear_policy_cache,
+    fetch_gov_departments as fetch_policy_departments,
+    get_policy_news_view,
+    short_dept_name as short_policy_dept_name,
+)
 from .recommender import (
     _detect_market_regime,
     build_daily_capital_plan,
@@ -649,6 +656,48 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     max_budget = effective_budget(ctx.db.get_risk_config(), b_raw)
                     data = deep_scan_news_opportunities(ctx, max_budget=max_budget)
                     self._send_json({"ok": True, "data": data})
+                    return
+
+                if path == "/api/policy/departments":
+                    force = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    depts = fetch_policy_departments(ctx.db, force=force)
+                    enriched = [
+                        {
+                            "name": d.get("name", ""),
+                            "short": short_policy_dept_name(d.get("name", "")),
+                            "url": d.get("url", ""),
+                        }
+                        for d in depts
+                        if d.get("name")
+                    ]
+                    key_depts = ctx.db.get_policy_key_depts(POLICY_DEFAULT_KEY_DEPTS)
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "departments": enriched,
+                            "key_departments": key_depts,
+                            "default_key_departments": list(POLICY_DEFAULT_KEY_DEPTS),
+                            "total": len(enriched),
+                        }
+                    )
+                    return
+
+                if path == "/api/policy/news":
+                    dept = qs.get("dept", [""])[0]
+                    keyword = qs.get("q", [""])[0]
+                    try:
+                        limit_n = int(qs.get("limit", ["100"])[0])
+                    except ValueError:
+                        limit_n = 100
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    data = get_policy_news_view(
+                        ctx.db,
+                        dept=dept,
+                        keyword=keyword,
+                        limit=limit_n,
+                        refresh=refresh,
+                    )
+                    self._send_json(data)
                     return
 
                 if path == "/api/watchlist":
@@ -1556,6 +1605,36 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     mid = body.get("model_id") or None
                     res = ai_analyze_module(ctx, mod, ctx_txt, model_id=mid)
                     self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/policy/key-departments":
+                    action = str(body.get("action") or "").strip().lower()
+                    target_dept = str(body.get("department") or "").strip()
+                    if action == "reset":
+                        saved = ctx.db.save_policy_key_depts(list(POLICY_DEFAULT_KEY_DEPTS), POLICY_DEFAULT_KEY_DEPTS)
+                    elif action == "add" and target_dept:
+                        cur_list = ctx.db.get_policy_key_depts(POLICY_DEFAULT_KEY_DEPTS)
+                        if target_dept not in cur_list:
+                            cur_list.append(target_dept)
+                        saved = ctx.db.save_policy_key_depts(cur_list, POLICY_DEFAULT_KEY_DEPTS)
+                    elif action == "remove" and target_dept:
+                        cur_list = ctx.db.get_policy_key_depts(POLICY_DEFAULT_KEY_DEPTS)
+                        nxt = [d for d in cur_list if d != target_dept]
+                        saved = ctx.db.save_policy_key_depts(nxt, POLICY_DEFAULT_KEY_DEPTS)
+                    else:
+                        raw_list = body.get("departments")
+                        if not isinstance(raw_list, list):
+                            self._send_json({"ok": False, "error": "缺少 departments 或有效 action"}, status=400)
+                            return
+                        saved = ctx.db.save_policy_key_depts([str(x) for x in raw_list], POLICY_DEFAULT_KEY_DEPTS)
+                    clear_policy_cache("__all__")
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "key_departments": saved,
+                            "default_key_departments": list(POLICY_DEFAULT_KEY_DEPTS),
+                        }
+                    )
                     return
 
                 if path == "/api/llm/decision-tree":

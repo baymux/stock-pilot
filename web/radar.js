@@ -258,6 +258,9 @@ function showRadarContext(context) {
       const pop = $("rdSourcePopover");
       if (pop) pop.hidden = true;
       area.hidden = key !== "boards";
+      if (key === "policy" && typeof window.openPolicyTab === "function") {
+        window.openPolicyTab();
+      }
       if (area.hidden) {
         window.dispatchEvent(new Event("resize"));
         return;
