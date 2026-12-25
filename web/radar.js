@@ -261,6 +261,9 @@ function showRadarContext(context) {
       if (key === "policy" && typeof window.openPolicyTab === "function") {
         window.openPolicyTab();
       }
+      if (key === "fundflow" && typeof window.openFundFlowTab === "function") {
+        window.openFundFlowTab();
+      }
       if (area.hidden) {
         window.dispatchEvent(new Event("resize"));
         return;

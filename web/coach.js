@@ -39,6 +39,18 @@
       target: () => $("radarArea"),
       mode: "afterTools",
     },
+    fundflow: {
+      title: "资金流向",
+      see: "行业板块与概念题材同屏主力净流入 / 净流出对比与成分股资金",
+      how: "红流入、绿流出独立标尺不挤压；找行业与概念共振流入的方向，别追大涨、别接飞刀",
+      tips: [
+        "概念栏默认过滤掉「融资融券 / MSCI / 深股通」等宽基统计噪音，点按钮可切回原始榜单。",
+        "点击任意行业或概念，弹出日内资金曲线与成分股资金排行，点「看图体检 ›」直达个股分析。",
+        "盘中多次刷新会自动在本地 SQLite 累积日内资金曲线。",
+      ],
+      target: () => $("mtab-fundflow"),
+      mode: "prepend",
+    },
     policy: {
       title: "政策情报台",
       see: "重点部委直采政策、关联 A 股板块、代表 ETF 与 AI 拆解",
@@ -117,6 +129,25 @@
     };
     if (modKey === "boards") {
       return pickText($("radarBody"), 2800);
+    }
+    if (modKey === "fundflow") {
+      const panels = Array.from(document.querySelectorAll("#fundflowRoot .fl-panel"));
+      const lines = panels.map((p) => {
+        const title = p.querySelector("h3")?.textContent?.trim() || "";
+        const blocks = Array.from(p.querySelectorAll(".fl-block")).map((b) => {
+          const head = b.querySelector(".fl-block-head")?.textContent?.replace(/\s+/g, " ").trim() || "";
+          const rows = Array.from(b.querySelectorAll(".fl-row")).slice(0, 8).map((r) => {
+            const nm = r.querySelector(".fl-name")?.textContent?.trim() || "";
+            const chg = r.querySelector(".fl-chg")?.textContent?.trim() || "";
+            const val = r.querySelector(".fl-val")?.textContent?.trim() || "";
+            return `${nm}(${chg},${val})`;
+          });
+          return `${head}: ${rows.join(" / ")}`;
+        });
+        return `【${title}】\n${blocks.join("\n")}`;
+      });
+      const src = document.querySelector("#fundflowRoot .fl-src-pill")?.textContent?.trim() || "";
+      return `${src}\n${lines.join("\n\n")}`;
     }
     if (modKey === "policy") {
       const head = document.querySelector("#policyRoot .pol-head-summary");

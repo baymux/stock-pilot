@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock Pilot · 行情与交易计划 v3.6</title>
+  <title>Stock Pilot · 行情与交易计划 v3.7</title>
   <link rel="icon" href="/pilot.svg">
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/desk.css">
@@ -64,6 +64,7 @@
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
         <button class="subtab-btn" data-mtab="watch">我的自选</button>
         <button class="subtab-btn" data-mtab="boards">涨停与板块</button>
+        <button class="subtab-btn" data-mtab="fundflow">资金流向</button>
         <button class="subtab-btn" data-mtab="policy">政策新闻</button>
         <button id="accountToggle" aria-controls="accountStrip" aria-expanded="false">账户预算</button>
       </nav>
@@ -150,6 +151,9 @@
         <div id="deskTimeline"></div>
       </section>
       </div>
+      <section class="subtab-panel" id="mtab-fundflow" aria-label="资金流向">
+        <div id="fundflowRoot" class="fl-shell"></div>
+      </section>
       <section class="subtab-panel" id="mtab-policy" aria-label="政策新闻">
         <div id="policyRoot" class="pol-shell"></div>
       </section>
@@ -1517,7 +1521,7 @@
   </main>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 3.5.1　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot 3.7.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">
@@ -1858,6 +1862,7 @@
   <script src="/selection.js"></script>
   <script src="/radar.js"></script>
   <script src="/policy.js"></script>
+  <script src="/fundflow.js"></script>
   <script src="/overview.js"></script>
   <script src="/desktop.js"></script>
   <script src="/coach.js"></script>

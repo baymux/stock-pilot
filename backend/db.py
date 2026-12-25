@@ -588,8 +588,20 @@ class Database:
                 pub_date TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL)""")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_policy_news_date ON policy_news(pub_date DESC, id DESC)")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_policy_news_source ON policy_news(source, pub_date DESC)")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_policy_news_date ON policy_news(pub_date DESC, id DESC)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_policy_news_source ON policy_news(source, pub_date DESC)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS fund_flow_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                net_inflow REAL NOT NULL DEFAULT 0,
+                change_pct REAL,
+                snap_date TEXT NOT NULL,
+                snap_time TEXT NOT NULL,
+                UNIQUE(kind, code, snap_date, snap_time))""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_ff_kind_date_time ON fund_flow_snapshots(kind, snap_date, snap_time)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_ff_kind_code_date ON fund_flow_snapshots(kind, code, snap_date, snap_time)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
                 request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
             log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
@@ -3673,6 +3685,7 @@ class Database:
         minutes_deleted = 0
         kline_deleted = 0
         policy_deleted = 0
+        fund_flow_deleted = 0
 
         with self._lock:
             tables = {r[0] for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -3691,6 +3704,17 @@ class Database:
                     "DELETE FROM policy_news WHERE id NOT IN (SELECT id FROM policy_news ORDER BY pub_date DESC, id DESC LIMIT 2000)"
                 )
                 policy_deleted = int(cur.rowcount or 0)
+            if "fund_flow_snapshots" in tables:
+                keep_dates = [
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT DISTINCT snap_date FROM fund_flow_snapshots ORDER BY snap_date DESC LIMIT 5"
+                    ).fetchall()
+                ]
+                if keep_dates:
+                    ph = ",".join("?" for _ in keep_dates)
+                    cur = self._conn.execute(f"DELETE FROM fund_flow_snapshots WHERE snap_date NOT IN ({ph})", keep_dates)
+                    fund_flow_deleted = int(cur.rowcount or 0)
             rows = self._conn.execute("SELECT key FROM kv_settings WHERE key LIKE 'minutes:%' ORDER BY key DESC").fetchall()
             by_code: dict[str, list[str]] = {}
             for (k,) in rows:
@@ -3724,6 +3748,7 @@ class Database:
             "minutes_deleted": minutes_deleted,
             "kline_deleted": kline_deleted,
             "policy_news_deleted": policy_deleted,
+            "fund_flow_deleted": fund_flow_deleted,
             "size_before_mb": round(before / (1024 * 1024), 2),
             "size_after_mb": round(after / (1024 * 1024), 2),
             "reclaimed_mb": round(max(0, before - after) / (1024 * 1024), 2),
@@ -3832,3 +3857,108 @@ class Database:
             cleaned = list(default_list)
         self.save_state("policy_key_depts", cleaned)
         return cleaned
+
+    # ---- 板块/概念资金流向快照（v3.7.0） ----
+
+    def save_fund_flow_snapshot(
+        self,
+        kind: str,
+        items: list[dict[str, Any]],
+        snap_date: str,
+        snap_time: str,
+        *,
+        keep_days: int = 7,
+    ) -> int:
+        if not items:
+            return 0
+        k = "concept" if str(kind or "").strip().lower() == "concept" else "industry"
+        sdate = str(snap_date or "").strip()[:10]
+        stime = str(snap_time or "").strip()[:5]
+        rows = [
+            (
+                k,
+                str(it.get("code") or "").strip(),
+                str(it.get("name") or "").strip(),
+                float(it.get("net_inflow") or 0.0),
+                float(it["change_pct"]) if it.get("change_pct") is not None else None,
+                sdate,
+                stime,
+            )
+            for it in items
+            if str(it.get("code") or "").strip() and str(it.get("name") or "").strip()
+        ]
+        if not rows:
+            return 0
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO fund_flow_snapshots "
+                "(kind, code, name, net_inflow, change_pct, snap_date, snap_time) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            if keep_days > 0:
+                keep_dates = [
+                    r[0]
+                    for r in self._conn.execute(
+                        "SELECT DISTINCT snap_date FROM fund_flow_snapshots ORDER BY snap_date DESC LIMIT ?",
+                        (int(keep_days),),
+                    ).fetchall()
+                ]
+                if keep_dates:
+                    ph = ",".join("?" for _ in keep_dates)
+                    self._conn.execute(f"DELETE FROM fund_flow_snapshots WHERE snap_date NOT IN ({ph})", keep_dates)
+            self._commit_if_outer()
+        return len(rows)
+
+    def get_fund_flow_dates(self, limit: int = 15) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT snap_date FROM fund_flow_snapshots ORDER BY snap_date DESC LIMIT ?",
+                (max(1, int(limit or 15)),),
+            ).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def get_fund_flow_latest_by_date(self, kind: str, snap_date: str = "") -> tuple[list[dict[str, Any]], str, str]:
+        k = "concept" if str(kind or "").strip().lower() == "concept" else "industry"
+        with self._lock:
+            sdate = str(snap_date or "").strip()[:10]
+            if not sdate:
+                row = self._conn.execute(
+                    "SELECT snap_date FROM fund_flow_snapshots WHERE kind = ? ORDER BY snap_date DESC LIMIT 1",
+                    (k,),
+                ).fetchone()
+                sdate = str(row[0]) if row else ""
+            if not sdate:
+                return [], "", ""
+            trow = self._conn.execute(
+                "SELECT snap_time FROM fund_flow_snapshots WHERE kind = ? AND snap_date = ? ORDER BY snap_time DESC LIMIT 1",
+                (k, sdate),
+            ).fetchone()
+            stime = str(trow[0]) if trow else ""
+            if not stime:
+                return [], sdate, ""
+            rows = self._conn.execute(
+                "SELECT code, name, net_inflow, change_pct FROM fund_flow_snapshots "
+                "WHERE kind = ? AND snap_date = ? AND snap_time = ? ORDER BY net_inflow DESC",
+                (k, sdate, stime),
+            ).fetchall()
+        return [dict(r) for r in rows], sdate, stime
+
+    def get_fund_flow_curve(self, kind: str, code: str, snap_date: str = "") -> tuple[list[dict[str, Any]], str]:
+        k = "concept" if str(kind or "").strip().lower() == "concept" else "industry"
+        c = str(code or "").strip()
+        with self._lock:
+            sdate = str(snap_date or "").strip()[:10]
+            if not sdate:
+                row = self._conn.execute(
+                    "SELECT snap_date FROM fund_flow_snapshots WHERE kind = ? AND code = ? ORDER BY snap_date DESC LIMIT 1",
+                    (k, c),
+                ).fetchone()
+                sdate = str(row[0]) if row else ""
+            if not sdate:
+                return [], ""
+            rows = self._conn.execute(
+                "SELECT snap_time AS time, net_inflow, change_pct FROM fund_flow_snapshots "
+                "WHERE kind = ? AND code = ? AND snap_date = ? ORDER BY snap_time ASC",
+                (k, c, sdate),
+            ).fetchall()
+        return [dict(r) for r in rows], sdate

@@ -101,6 +101,11 @@ from .policy_news import (
     get_policy_news_view,
     short_dept_name as short_policy_dept_name,
 )
+from .fund_flow import (
+    fetch_board_constituents,
+    get_fund_flow_overview,
+    get_fund_flow_trend,
+)
 from .recommender import (
     _detect_market_regime,
     build_daily_capital_plan,
@@ -702,6 +707,30 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         refresh=refresh,
                     )
                     self._send_json(data)
+                    return
+
+                if path == "/api/fund-flow/overview":
+                    q_date = qs.get("date", [""])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    self._send_json(get_fund_flow_overview(ctx.db, date=q_date, refresh=refresh))
+                    return
+
+                if path == "/api/fund-flow/constituents":
+                    bk_code = qs.get("code", [""])[0]
+                    try:
+                        lim = int(qs.get("limit", ["30"])[0])
+                    except ValueError:
+                        lim = 30
+                    res = fetch_board_constituents(bk_code, limit=lim)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/fund-flow/trend":
+                    kind = qs.get("kind", ["industry"])[0]
+                    bk_code = qs.get("code", [""])[0]
+                    q_date = qs.get("date", [""])[0]
+                    res = get_fund_flow_trend(ctx.db, kind=kind, code=bk_code, date=q_date)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 
                 if path == "/api/watchlist":
