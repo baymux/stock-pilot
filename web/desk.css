@@ -241,6 +241,7 @@ summary {cursor:pointer;font-weight:550;color:var(--primary)}
   .screener-tools .toolbar {gap:4px}
   .screener-tools .btn-group {display:flex;flex-wrap:nowrap;overflow-x:auto}
   .screener-tools .chip {white-space:nowrap}
+#recStyleGroup .chip, #recAssetGroup .chip, .btn-group .chip {white-space:nowrap}
   .subtab-bar {flex-wrap:wrap}
   .subtab-btn {white-space:nowrap}
   .candidates,.candidates tbody {display:block;min-width:0;width:100%}
@@ -287,4 +288,238 @@ summary {cursor:pointer;font-weight:550;color:var(--primary)}
   .journal-row summary span { width:auto; margin-right:10px; }
   .journal-meta { font-size:13px; padding:10px; }
   #plansBody .btn { margin:2px; }
+}
+
+/* ==================== v3.4.1 恢复并优化共享组件样式（消除原生灰按钮与文本墙） ==================== */
+.sp-stage, .sp-tech, .sp-tools {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.55;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sp-stage {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  margin-bottom: 14px;
+  padding: 18px;
+}
+.sp-lead, .sp-tools, .sp-line, .sp-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sp-lead, .sp-line { justify-content: space-between; }
+.sp-tools { margin-bottom: 12px; }
+.sp-tools span, .sp-note, .sp-lead small, .sp-lead span { color: #64748b; font-size: 13px; }
+.sp-note { margin: 6px 0; }
+.sp-lead h2, .sp-stage h2 { font-size: 19px; line-height: 1.4; margin: 2px 0; letter-spacing: -0.2px; }
+.sp-stage h3 { font-size: 15.5px; margin: 14px 0 6px; }
+.sp-picks, .sp-grid, .sp-fields { display: grid; gap: 10px; margin: 12px 0; }
+.sp-grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+.sp-picks, .sp-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sp-picks article {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fafaff;
+  font-size: 13px;
+}
+.sp-picks .sp-line { margin-bottom: 5px; }
+.sp-picks strong { color: #5336d5; }
+.sp-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.sp-tags span { padding: 2px 7px; background: #eceafa; color: #4c35b5; border-radius: 6px; font-size: 12px; }
+:is(.sp-popup, .sp-stage, .sp-tools) button {
+  padding: 7px 13px;
+  border: 1px solid #e2def8;
+  color: #5034c7;
+  background: #f3f0ff;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+:is(.sp-popup, .sp-stage, .sp-tools) button:hover:enabled {
+  background: #e9e3ff;
+  border-color: #c9bffb;
+}
+.sp-stage .sp-primary { color: #fff; background: var(--primary); border-color: var(--primary); }
+.sp-stage button:disabled { opacity: 0.55; cursor: not-allowed; }
+.sp-stage .sp-grid button { margin: 0; padding: 11px 14px; text-align: left; }
+.sp-stage input:not([type=checkbox]),
+.sp-stage select,
+.sp-stage textarea,
+.sp-tech select {
+  border: 1px solid #d9d8ec;
+  border-radius: 9px;
+  background: #fff;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  min-width: 0;
+  padding: 7px 10px;
+  max-width: 100%;
+}
+.sp-stage label {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 13px;
+  color: #475569;
+}
+.sp-stage label:has([type=checkbox]) { flex-direction: row; align-items: center; margin: 8px 0; }
+.sp-stage textarea { width: 100%; min-height: 96px; }
+.sp-stage details, .sp-tech { padding: 7px 0; }
+.sp-stage summary, .sp-tech summary { cursor: pointer; font-weight: 600; font-size: 13px; color: #5034c7; }
+.sp-stage article, .sp-stage details { border-top: 1px solid var(--border); padding: 12px 0; }
+.sp-stage article details { border: 0; padding: 2px 0; }
+.sp-stage pre {
+  max-height: 360px;
+  overflow: auto;
+  padding: 12px;
+  background: #f8f9fc;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #1e293b;
+}
+.sp-tech { margin: 0 16px; }
+.sp-spark { display: block; width: 100%; height: 90px; color: var(--primary); margin: 10px 0; }
+.sp-popup { margin: auto; width: min(660px, 94vw); max-height: 85vh; overflow: auto; }
+.sp-popup::backdrop { background: #241b5444; }
+.sp-fold > summary { min-height: 36px; line-height: 36px; }
+
+/* 修复「我的自选」搜索与分组条：单行对齐、柔和胶囊按钮、杜绝原生灰按钮 */
+.watch-choices {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.watch-choices select,
+.watch-choices input {
+  height: 34px;
+  border: 1px solid #d9d8ec;
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 8px;
+  min-width: 0;
+}
+.watch-choices select { flex: 0 0 auto; max-width: 104px; }
+.watch-choices input { flex: 1 1 100px; }
+.watch-choices select:focus,
+.watch-choices input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px #6246ef1f;
+}
+.watch-choices button {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid #ddd6fe;
+  border-radius: 9px;
+  background: #f3f0ff;
+  color: #5034c7;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.watch-choices button:hover:enabled {
+  background: #e9e3ff;
+  border-color: #c4b5fd;
+}
+.watch-choices button[hidden] { display: none; }
+
+/* 全部行情 / 涨停归档表单控件统一现代风格 */
+#universeForm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+#universeForm h2 { margin: 0 6px 0 0; font-size: 18px; }
+#universeForm select,
+#universeForm input {
+  height: 34px;
+  border: 1px solid #d9d8ec;
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 9px;
+}
+#universeForm button {
+  height: 34px;
+  padding: 0 13px;
+  border: 1px solid #ddd6fe;
+  border-radius: 9px;
+  background: #f3f0ff;
+  color: #5034c7;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#universeForm button[type=submit],
+#universeForm button:not([type]) {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+#archiveForm button#rdPrev,
+#archiveForm button#rdNext {
+  height: 32px;
+  width: 32px;
+  padding: 0;
+  border: 1px solid #d9d8ec;
+  border-radius: 8px;
+  background: #fff;
+  color: var(--primary);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+#archiveForm input {
+  height: 32px;
+  border: 1px solid #d9d8ec;
+  border-radius: 8px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 8px;
+}
+#archiveForm #radarLimit { width: 64px; text-align: center; font-weight: 600; }
+
+#watchReturn { display: none; }
+@media(max-width: 900px) {
+  .sp-picks, .sp-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .watch-choices { flex-wrap: wrap; }
+}
+@media(max-width: 640px) {
+  .sp-picks, .sp-fields { grid-template-columns: minmax(0, 1fr); }
+  #watchReturn { display: block; min-height: 40px; }
 }

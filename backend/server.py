@@ -446,7 +446,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
                 if path in ("/api/radar/history","/api/market/breadth"):
                     data = radar.history(ctx.db, qs.get("start", [""])[0], qs.get("end", [""])[0],
-                                         int(qs.get("threshold", ["10"])[0]))
+                                         int(qs.get("threshold", ["0"])[0]))
                     self._send_json(dict(ok=True, **data))
                     return
 

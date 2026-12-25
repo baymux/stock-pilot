@@ -10,7 +10,7 @@ function showRadarContext(context) {
   const area = $("radarArea"), body = $("radarBody"), status = $("radarStatus");
   const start = $("radarStart"), end = $("radarEnd"), limit = $("radarLimit");
   const esc = escapeHtml;
-  const isLivePage = () => ["pulse","events","flow"].includes(page);
+  const isLivePage = () => ["events","flow"].includes(page);
   const note = s => `<div class="rd-note">${esc(s)}</div>`;
   const empty = s => `<div class="rd-empty">${esc(s)}</div>`;
   const time = s => (s || "").slice(11,19);
@@ -361,39 +361,28 @@ function showRadarContext(context) {
   }
   async function loadPulse(manual=false, quiet=false) {
     if (quiet && pending) return;
-    const id=++revision, code=$("radarCode").value.trim();
+    const id=++revision;
     pending=id;
     if(!quiet) status.textContent="正在读取行情…";
     try {
-      const res=await apiGet("/api/radar"+(manual?"?refresh=1&code="+encodeURIComponent(code):""));
+      const res=await apiGet("/api/radar"+(manual?"?refresh=1":""));
       if (id!==revision) return;
       if (quiet && pulse?.data.at===res.data.at && pulse.job.state===res.job.state &&
           pulse.job.worker?.at===res.job.worker?.at && pulse.job.interval===res.job.interval && pulse.runs[0]?.at===res.runs[0]?.at &&
           stale(pulse)===stale(res) && !status.dataset.error) return;
       delete status.dataset.error;
       pulse=res;
-      if (manual) {
-        selected=code;
-        $("rdTrack").open=false;
-      }
-      if (page==="pulse" && !$("rdTrack").open) $("radarCode").value=res.data.focus||"";
-      $("clearRadar").hidden=!res.data.focus;
       renderPulse(quiet);
     } catch(e) {
       if(id===revision) {
         status.dataset.error="1";
-        status.textContent=(body.childElementCount?"保留回看快照 · ":"")+"盯盘不可用 · "+e.message;
+        status.textContent=(body.childElementCount?"保留回看快照 · ":"")+"数据暂不可用 · "+e.message;
       }
     } finally { if(pending===id) pending=0; }
   }
   function setupTools() {
     const head=area.querySelector(".radar-head");
     head.querySelector("[data-setting]").textContent="定时设置";
-    head.insertAdjacentHTML("beforeend",'<details id="rdTrack" hidden><summary>关注个股</summary></details>');
-    $("rdTrack").append($("pulseForm"));
-    $("pulseForm").hidden=false;
-    $("pulseForm").querySelector(".btn").textContent="关注并刷新";
-    $("radarCode").placeholder="六位代码";
     $("radarLimitLabel").firstChild.textContent="涨停数 > ";
     start.parentNode.firstChild.textContent="";
     start.setAttribute("aria-label","交易日");
@@ -402,7 +391,6 @@ function showRadarContext(context) {
     start.parentNode.insertAdjacentHTML("beforebegin",'<button type="button" aria-label="上个交易日" id="rdPrev">‹</button>');
     start.parentNode.insertAdjacentHTML("afterend",'<button type="button" aria-label="下个交易日" id="rdNext">›</button>');
     $("radarEndLabel").firstChild.textContent="至";
-    $("archiveForm").insertAdjacentHTML("beforeend",'<button type="button" data-threshold="10" id="rdTen">＞10 只</button>');
     $("rdPrev").onclick=()=>searchArchive(archive.previous);
     $("rdNext").onclick=()=>searchArchive(archive.following);
     start.onchange=()=>{
@@ -411,9 +399,8 @@ function showRadarContext(context) {
       if (start.validity.valid) searchArchive();
     };
     end.onchange=()=>{if (end.validity.valid && start.value) searchArchive();};
+    limit.onchange=()=>{if (limit.validity.valid) searchArchive();};
     $("archiveForm").onsubmit=e=>{e.preventDefault();searchArchive();};
-    $("pulseForm").onsubmit=e=>{e.preventDefault();loadPulse(true);};
-    $("clearRadar").onclick=()=>{$("radarCode").value="";loadPulse(true);};
   }
   document.addEventListener("pilot-ready",()=>{
     setupTools();
@@ -426,6 +413,7 @@ function showRadarContext(context) {
       area.hidden=!isLivePage()&&!["boards","themes"].includes(key);
       if(area.hidden) { window.dispatchEvent(new Event("resize")); return; }
       const button=document.querySelector(`#marketTabs [data-mtab="${key}"]`);
+      if (!button) return;
       $("radarTitle").textContent=joint()?"涨停与板块":button.textContent;
       if(joint()&&key==="themes"){
         button.classList.remove("active");
@@ -434,15 +422,7 @@ function showRadarContext(context) {
       area.dataset.view=key;
       $("archiveForm").hidden=isLivePage();
       end.disabled=limit.disabled=!joint()&&key!=="themes";
-      $("rdTrack").hidden=key!=="pulse";
-      $("rdTrack").open=false;
-      $("radarLimitLabel").hidden=$("radarEndLabel").hidden=$("rdTen").hidden=!joint()&&key!=="themes";
-      if (key==="pulse") {
-        const input=$("radarCode").value.trim();
-        const code=button.dataset.focusCode || (input!==pulse?.data.focus ? input : "");
-        delete button.dataset.focusCode;
-        if (code) selected=code;
-      }
+      $("radarLimitLabel").hidden=$("radarEndLabel").hidden=!joint()&&key!=="themes";
       if (key==="themes" && button.dataset.theme) theme=button.dataset.theme;
       if (isLivePage()) loadPulse(); else searchArchive("",button.dataset.height||"all");
       delete button.dataset.height;
@@ -453,10 +433,8 @@ function showRadarContext(context) {
       if (!b) return;
       const action=b.dataset;
       if(action.plot){
-        const tab=document.querySelector('[data-mtab="pulse"]');
-        tab.dataset.focusCode=action.plot;
-        targetMinute=action.minute;
-        tab.click();
+        state.currentCode=action.plot;
+        switchTab("chart");
       } else if (action.stock) {
         const list=lists.get(action.list);
         if (list && typeof window.openMarketStock==="function") window.openMarketStock(action.stock,list.codes.slice(),list.day);

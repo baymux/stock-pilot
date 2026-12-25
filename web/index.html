@@ -63,7 +63,6 @@
       <nav id="marketTabs" class="subtab-bar" aria-label="行情分类">
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
         <button class="subtab-btn" data-mtab="watch">我的自选</button>
-        <button class="subtab-btn" data-mtab="pulse">智能盯盘</button>
         <button class="subtab-btn" data-mtab="boards">涨停连板</button>
         <button class="subtab-btn" data-mtab="themes">行业概念</button>
         <button class="subtab-btn" data-mtab="events">市场异动</button>
@@ -96,7 +95,7 @@
           <section class="mv-panel" id="mvHeat">
             <header><h3>涨停热点</h3>
               <div class="mv-tabs"><button data-kind="概念" aria-pressed="true">概念</button><button data-kind="行业" aria-pressed="false">行业</button></div>
-              <button id="mvFilter" aria-pressed="false">超过 10 只</button>
+              <label class="mv-min-filter"><span>涨停 &gt;</span><input id="mvMinCount" type="number" min="0" max="500" value="0" inputmode="numeric" aria-label="单日涨停数大于几只"><span>只</span></label>
               <button data-dest="themes">筛选 ›</button>
             </header>
             <div id="mvGroups"></div><div id="mvMembers"></div>
@@ -130,7 +129,7 @@
           </div>
           <div class="watch-choices">
             <select id="watchScope" aria-label="筛选自选"><option value="">全部关注</option><option value="auto">系统观察</option><option value="held">持仓</option><option value="manual">手动固定</option></select>
-            <input id="watchKeyword" type="search" placeholder="搜索 / 分组 / 概念" aria-label="搜索自选、组名或概念">
+            <input id="watchKeyword" type="search" placeholder="搜代码/分组/概念" aria-label="搜索自选、组名或概念">
             <button id="undoWatch" hidden>撤销移除</button>
             <button id="groupWatch">分组</button>
           </div>
@@ -174,12 +173,9 @@
           <form id="archiveForm" hidden>
             <label>交易日<input type="date" id="radarStart" required></label>
             <label id="radarEndLabel">截至<input type="date" id="radarEnd"></label>
-            <label id="radarLimitLabel">单日涨停数严格大于<input id="radarLimit" type="number" min="0" max="5000" value="10" required></label>
+            <label id="radarLimitLabel">涨停数 &gt; <input id="radarLimit" type="number" min="0" max="5000" value="0" required> 只</label>
             <button class="btn btn-primary btn-sm">查询</button>
           </form>
-          <form id="pulseForm"><label>关注个股<input id="radarCode" inputmode="numeric" pattern="[0-9]{6}" placeholder="可选六位代码"></label>
-            <button class="btn btn-primary btn-sm">刷新盯盘</button>
-            <button type="button" id="clearRadar" class="quiet">清除关注</button></form>
           <div id="radarStatus" role="status"></div>
         </div>
         <div id="radarBody"></div>

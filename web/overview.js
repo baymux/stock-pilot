@@ -7,7 +7,7 @@
   const names = ["上证指数","深证成指","创业板指","沪深300"];
   const amount = v => (v>0?"+":"")+(Math.abs(v)>=1e8?(v/1e8).toFixed(2)+"亿":(v/1e4).toFixed(1)+"万");
   const historyFor = day => apiGet("/api/radar/history?threshold=0&start="+encodeURIComponent(day));
-  let result, latest="", snapshot, indices, requested="", group="", kind="概念", minTen=false, feed="events";
+  let result, latest="", snapshot, indices, requested="", group="", kind="概念", minCount=0, feed="events";
   const expanded=new Set();
   let version=0, loading=false, lastRead=0;
   const day = () => result?.days[0].day;
@@ -36,13 +36,12 @@
   }
   function drawGroups() {
     select("kind",kind);
-    $("mvFilter").setAttribute("aria-pressed",minTen);
-    const groups=(result?.hits||[]).filter(g=>g.kind===kind && (!minTen || g.count>10)).slice(0,5);
+    const groups=(result?.hits||[]).filter(g=>g.kind===kind && g.count>minCount).slice(0,5);
     const chosen=groups.find(g=>g.name===group)||groups[0];
     group=chosen?.name||"";
     $("mvGroups").innerHTML=groups.map((g,i)=>`<button class="mv-bar" data-group="${esc(g.name)}" aria-pressed="${g===chosen}">
       <small>${i+1}</small><b>${esc(g.name)}</b><span><i style="width:${100*g.count/groups[0].count}%"></i></span><strong>${g.count} 只</strong></button>`).join("")
-      ||empty(result?.days[0].error || (minTen?"没有涨停超过 10 只的"+kind+"，可取消筛选。":"暂无可核实的"+kind+"数据"));
+      ||empty(result?.days[0].error || (minCount>0?"没有涨停超过 "+minCount+" 只的"+kind+"，可调小筛选数量。":"暂无可核实的"+kind+"数据"));
     const members=chosen?result.days[0].rows.filter(r=>chosen.codes.includes(r.code)):[];
     $("mvMembers").innerHTML=chosen?`<div><b>${esc(chosen.name)}</b> · ${chosen.count} 只涨停</div>${chips(members,5,"members")}`:"";
   }
@@ -337,11 +336,10 @@
       if(expanded.has(key)) expanded.delete(key); else expanded.add(key);
       drawPool();
     }
-    if(data.kind||data.group||b.id==="mvFilter") {
+    if(data.kind||data.group) {
       expanded.delete("members");
       if(data.kind) kind=data.kind;
       if(data.group) group=data.group;
-      if(b.id==="mvFilter") minTen=!minTen;
       drawGroups();
     }
     if(data.feed){feed=data.feed;drawFeed();}
@@ -352,7 +350,7 @@
       if(["themes","boards"].includes(data.dest)) {
         $("radarStart").value=day()||requested;
         $("radarEnd").value="";
-        $("radarLimit").value=minTen?"10":"0";
+        $("radarLimit").value=String(minCount);
       }
       target.click();
       window.scrollTo(0,0);
@@ -367,6 +365,17 @@
   $("mvNext").onclick=()=>refresh(result.following);
   $("mvDay").onchange=()=>refresh($("mvDay").value);
   $("mvRecent").onclick=()=>refresh();
+  const mvMinEl = $("mvMinCount");
+  if (mvMinEl) {
+    const applyMinCount = () => {
+      const v = parseInt(mvMinEl.value, 10);
+      minCount = Number.isFinite(v) && v >= 0 ? v : 0;
+      expanded.delete("members");
+      drawGroups();
+    };
+    mvMinEl.addEventListener("input", applyMinCount);
+    mvMinEl.addEventListener("change", applyMinCount);
+  }
   $("mvRefresh").onclick=()=>{if(!historical()) loadDesk(true);refresh(requested,true);};
   window.addEventListener("desk-watch-update",drawWatchlist);
   function tick() {

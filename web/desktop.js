@@ -28,7 +28,7 @@
            <span>${esc(r.reason)}${!r.sellable?" · 当前无可卖份额，等待解锁":""}</span><button data-preview="${esc(r.code)}">查看走势</button></div></td></tr>`:""}`;
         }).join("")}</tbody></table></div>`:empty(s.book==="real"?"实盘手记暂无持仓。实际成交后再登记回执。":"这个账户暂无持仓待办。");
       }else if(tab==="observe"){
-        body=rows.length?`<div class="sp-picks">${rows.map(opportunity).join("")}</div>`:empty("暂无已核验的观察建议。请在智能盯盘查看采集状态和缺口。");
+        body=rows.length?`<div class="sp-picks">${rows.map(opportunity).join("")}</div>`:empty("暂无已核验的观察建议。可在市场异动或策略选股查看。");
       }else if(tab==="plans"){
         body=d.plans.map(r=>`<div class="pc-toolbar"><b>${esc(r.name)} · ${esc(r.code)}</b><span>${esc(r.plan_date)}　参考区间 ${num(r.buy_low,3)} – ${num(r.buy_high,3)}</span>${more("核对计划","plan/execute")}</div>`).join("")||empty("没有待核验计划。盘后可查看次日条件，开盘后再复核。");
       }else if(tab==="pending"){
@@ -100,4 +100,73 @@
     if(d?.viewCode)window.openMarketStock(d.viewCode,shown,"");
   };
   document.querySelector('[data-mtab="universe"]').addEventListener("click",()=>market());
+
+  // 轻量内联渲染「新手预设」与「订单流日报」（原 studio.js 精简替代，零报错、零冗余主标签）
+  const moneyFmt = (v) => (v == null || !Number.isFinite(Number(v)) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+  window.inlineStudio = async (key) => {
+    const target = $(key === "quick" ? "rtab-quick" : "vtab-report");
+    if (!target) return;
+    const date = target.dataset.date || "";
+    target.innerHTML = '<div class="sp-note">正在读取资料…</div>';
+    try {
+      if (key === "quick") {
+        const res = await apiGet("/api/studio");
+        const info = res.data || res;
+        const presets = info.presets || {};
+        target.innerHTML = `<h2>新手预设选股</h2>
+          <p class="sp-note">基于最近观察样本快速筛选；每个预设均可自由调整阈值，缺失数据不计为命中。</p>` +
+          Object.entries(presets).map(([k, [name, formula, value]]) => `
+            <article>
+              <h3>${esc(name)}</h3>
+              <p class="sp-note">${esc(formula)}</p>
+              <div class="sp-line">
+                <label>阈值 <input id="inline-q-${esc(k)}" type="number" min="0" step="any" value="${esc(value)}" /></label>
+                <button type="button" class="sp-primary" data-inline-quick="${esc(k)}">保存并筛选</button>
+              </div>
+              <div id="inline-qr-${esc(k)}" class="mt-6"></div>
+            </article>`).join("");
+        target.onclick = async (ev) => {
+          const btn = ev.target.closest("[data-inline-quick]");
+          if (!btn) return;
+          const k = btn.dataset.inlineQuick;
+          const val = Number($("inline-q-" + k)?.value || 0);
+          const out = $("inline-qr-" + k);
+          if (out) out.innerHTML = '<p class="sp-note">筛选中…</p>';
+          try {
+            const r = await apiPost("/api/studio/quick", { key: k, value: val });
+            const d = r.data || r;
+            const hits = d.hits || d.items || d.rows || [];
+            if (out) {
+              out.innerHTML = hits.length
+                ? `<div class="sp-tags">${hits.map((x) => `<span>${esc(x.name || x.code)} (${esc(x.code)})</span>`).join("")}</div>`
+                : `<p class="sp-note">${esc(d.message || "当前阈值下暂无命中标的，可适当放宽阈值重试。")}</p>`;
+            }
+          } catch (err) {
+            if (out) out.innerHTML = `<p class="sp-note price-up">筛选失败：${esc(err.message)}</p>`;
+          }
+        };
+      } else {
+        const res = await apiGet("/api/studio/report" + (date ? "?day=" + encodeURIComponent(date) : ""));
+        const r = res.data || res;
+        const ctrl = `<div class="sp-line"><h2>订单流日报</h2><label>交易日 <input id="inlineReportDate" type="date" value="${esc(date || r.day || "")}" /></label></div>`;
+        if (!r.records) {
+          target.innerHTML = ctrl + `<article><p class="sp-note">${esc(r.day || date || "当日")} · ${esc(r.gap || "暂无可用成交分笔数据")}</p>
+            <p class="sp-note">尚不能计算大额净买和行业排名，可切换到「收盘复盘与日记」查看指数与市场概况。</p></article>`;
+        } else {
+          target.innerHTML = ctrl + `<p class="sp-note">${esc(r.day)} · ${esc(r.records)} 笔 · 大额净买 ${esc(moneyFmt(r.net))} · ${esc(r.gap || "")}</p>` +
+            (r.comparison ? `<p class="sp-note">${esc(r.comparison.day)} 同刻净额 ${esc(moneyFmt(r.comparison.net))} · 变化 ${esc(moneyFmt(r.comparison.delta))}</p>` : "") +
+            (r.sections || []).map(([name, codes], i) => `<details><summary>${i + 1}. ${esc(name)} · ${esc((codes || []).length)} 只</summary>
+              <div class="sp-tags mt-4">${(codes || []).map((c) => `<span>${esc(typeof c === "string" ? c : (c.name || c.code))}</span>`).join("")}</div></details>`).join("");
+        }
+        target.onchange = (ev) => {
+          if (ev.target.id === "inlineReportDate") {
+            target.dataset.date = ev.target.value;
+            window.inlineStudio("report");
+          }
+        };
+      }
+    } catch (e) {
+      target.innerHTML = `<div class="sp-note price-up">资料暂不可用：${esc(e.message || "请重试")}</div>`;
+    }
+  };
 })();

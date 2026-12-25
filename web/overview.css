@@ -44,8 +44,36 @@ body:has(#tab-desk.active) #accountStrip:not(.expanded) {display:none}
 #mtab-overview .mv-panel [data-dest] {color:var(--primary);margin-left:auto;padding-right:2px}
 .mv-tabs {background:#f4f3fb;color:var(--muted);border-radius:9px;gap:1px;padding:3px}
 #mtab-overview .mv-tabs button[aria-pressed=true] {color:var(--primary);background:white;font-weight:650;box-shadow:0 1px 4px #48339218}
-#mtab-overview #mvFilter {border:1px solid var(--border);color:var(--muted)}
-#mtab-overview #mvFilter[aria-pressed=true] {background:#edeaff;color:var(--primary);border-color:#cec5ff}
+.mv-min-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: #f4f3fb;
+  border: 1px solid #e2e0f5;
+  border-radius: 9px;
+  padding: 3px 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mv-min-filter input {
+  width: 44px;
+  height: 24px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  text-align: center;
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+.mv-min-filter input:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px #6246ef22;
+}
 #mtab-overview .mv-bar {display:grid;width:100%;grid-template-columns:18px minmax(0,1fr) 38% 55px;align-items:center;gap:8px;text-align:left;min-height:39px}
 #mtab-overview .mv-bar[aria-pressed=true] {background:#f5f3ff;color:#502fcb}
 .mv-bar small {text-align:center}

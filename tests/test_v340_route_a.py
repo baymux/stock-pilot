@@ -66,6 +66,23 @@ class V340RouteATests(unittest.TestCase):
         self.assertNotIn("window.fetch =", startup_js)
         self.assertIn("pilot-ready", startup_js)
 
+    def test_v341_ui_filters_no_pulse_and_styles(self) -> None:
+        index_html = Path("web/index.html").read_text(encoding="utf-8")
+        radar_js = Path("web/radar.js").read_text(encoding="utf-8")
+        desk_css = Path("web/desk.css").read_text(encoding="utf-8")
+        overview_css = Path("web/overview.css").read_text(encoding="utf-8")
+        self.assertIn('id="mvMinCount"', index_html)
+        self.assertNotIn('id="mvFilter"', index_html)
+        self.assertNotIn("超过 10 只", index_html)
+        self.assertNotIn('data-mtab="pulse"', index_html)
+        self.assertNotIn("智能盯盘", index_html)
+        self.assertNotIn("rdTen", radar_js)
+        self.assertNotIn("＞10 只", radar_js)
+        self.assertIn(".watch-choices button", desk_css)
+        self.assertIn(".sp-stage", desk_css)
+        self.assertIn(".sp-tools", desk_css)
+        self.assertIn(".mv-min-filter", overview_css)
+
     def test_intraday_does_not_deadlock_without_five_day_minutes(self) -> None:
         bars = _make_uptrend_bars(80)
         ind = compute_indicators(bars)
