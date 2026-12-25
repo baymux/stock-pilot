@@ -3318,7 +3318,7 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
-    if (["pool","library","trace","books"].includes(k)) window.selectionOpen(k);
+    if (["pool","library","picks","trace","books"].includes(k)) window.selectionOpen(k);
     if (k==="quick") return window.inlineStudio("quick");
     if (k === "list") loadScreener();
     if (k === "rules") loadSavedRules();

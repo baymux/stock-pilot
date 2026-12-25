@@ -486,12 +486,27 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/selection":
                     self._send_json(dict(ok=True, **selection_pool.view(ctx.db)))
                     return
-                if path in ("/api/selection/prompt-texts", "/api/selection/prompt-preview", "/api/selection/prompt-jobs"):
-                    from . import selection_manual
+                if path in ("/api/selection/prompt-texts", "/api/selection/prompt-preview", "/api/selection/prompt-jobs", "/api/selection/prompt-picks"):
+                    from . import selection_manual, selection_library
                     if path.endswith("/prompt-texts"):
-                        result = dict(original_prompts=selection_manual.originals())
+                        result = dict(
+                            original_prompts=selection_manual.originals(),
+                            dedup_summary=selection_library.dedup_summary(),
+                        )
                     elif path.endswith("/prompt-jobs"):
                         result = selection_manual.jobs(ctx.db)
+                    elif path.endswith("/prompt-picks"):
+                        try:
+                            lim = int(qs.get("limit", ["200"])[0])
+                        except ValueError:
+                            lim = 200
+                        result = selection_manual.list_picks(
+                            ctx.db,
+                            prompt_key=qs.get("prompt_key", [""])[0],
+                            category=qs.get("category", [""])[0],
+                            code=qs.get("code", [""])[0],
+                            limit=lim,
+                        )
                     else:
                         if len(qs) != 1 or len(next(iter(qs.values()))) != 1 or not set(qs) <= {"key","id"}:
                             raise ValueError("请指定一个提示词或历史任务")
@@ -2280,6 +2295,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
                 self._send_json({"ok": removed, "data": get_masked_llm_config(ctx.db), "message": "已删除模型" if removed else "未找到该模型"})
+                return
+            m_pick_del = re.fullmatch(r"/api/selection/prompt-picks/(\d+)", path)
+            if m_pick_del:
+                removed = ctx.db.delete_prompt_stock_pick(int(m_pick_del.group(1)))
+                self._send_json({"ok": removed, "removed": removed, "message": "已删除该条推荐记录" if removed else "未找到该条记录"})
                 return
             m_aph = re.fullmatch(r"/api/llm/picks/history/(\d+)", path)
             if m_aph:

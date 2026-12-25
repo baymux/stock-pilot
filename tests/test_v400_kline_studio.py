@@ -32,7 +32,7 @@ def _make_bars(closes: list[float], *, lows_offset: float = 0.2, highs_offset: f
 
 class V400KlineStudioTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "4.0.1")
+        self.assertEqual(operations.VERSION, "4.1.0")
 
     def test_enhanced_indicators_shapes_and_values(self) -> None:
         closes = [10.0 + i * 0.08 + ((i % 3) - 1) * 0.15 for i in range(45)]

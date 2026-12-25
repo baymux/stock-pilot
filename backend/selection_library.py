@@ -22,6 +22,79 @@ STYLES = {
 }
 STYLE = {n: k for k, numbers in STYLES.items() for n in numbers}
 TITLES = {2: "一周短线选股", 36: "短线量价与风险监测", 47: "板块资金与六维选股"}
+GROUP_ORDER = {g[0]: idx + 1 for idx, g in enumerate(GROUPS)}
+GROUP_LABELS = {g[0]: g[1] for g in GROUPS}
+GROUP_DESCS = {g[0]: g[3] for g in GROUPS}
+STYLE_LABELS = {
+    "pullback": "低吸",
+    "short": "短线",
+    "mid": "中线",
+    "long": "长线",
+    "etf": "ETF 轮动",
+    "balanced": "多策略",
+}
+NEAR_DUPLICATES = {2: "text_25"}
+PURPOSES = {
+    1: "按 PE(TTM)、3 年扣非盈利、ROE、营收增速与现金流粗筛价值股",
+    2: "筛一周内热门政策板块、均线多头、主力流入且无减持雷区的短线股（简版）",
+    3: "生成 A 股每日收盘复盘报告，梳理指数、情绪、热点与明日策略",
+    4: "挖掘政策驱动与重大会议催化的短线题材机会及核心受益标的",
+    5: "全能投研总控框架，串联市场环境、板块主线、个股筛选与风控",
+    6: "四模式全能执行器，覆盖选股、个股诊断、大盘研判与涨停打板",
+    8: "在高流动性 A 股中寻找趋势确立后的回踩确认点，规避超短噪声",
+    9: "融合大盘环境闸门，筛选低吸与圆弧底形态的高胜率标的",
+    10: "按盘后八步标准流程完成指数、广度、板块、龙虎榜与次日计划复盘",
+    11: "基于早盘竞价与同刻量价指标，快速锁定开盘强势观察股",
+    12: "综合技术面、基本面、资金面与情绪面的 A 股选股/分析通用框架",
+    13: "结构化拆解当前 A 股指数趋势、板块轮动与主要风险点",
+    14: "从宏观、政策、资金与技术多维度对市场及热点做全局研判",
+    15: "五维共振量化打分体系，覆盖低吸与追涨两种节奏的筛选流程",
+    16: "机构级个股全面智能体分析，涵盖护城河、财报质量与估值锚",
+    17: "机构级动态市场分析框架，跟踪资金偏好切换与宏观流动性",
+    18: "时空平衡交易法，结合周期位置与均线趋势寻找中线波段买点",
+    20: "多维度 A 股全能 AI 市场分析，提炼主线机会与回避方向",
+    21: "拆解机构、游资、北向三大主力资金操盘行为与量价特征",
+    22: "盘前/盘中自适应一键全市场选股，并按风险层级输出买点",
+    24: "专为跨境 ETF T+0 品种设计，评估溢价率、汇率与海外市场联动",
+    25: "筛一周短线股（完整版），附买入/增持/中性/减持/卖出五档评级",
+    27: "沿产业链瓶颈理论挖掘业绩弹性最大的中线细分龙头",
+    28: "低吸与追涨双策略实战筛选，明确入场前提与风控止损条件",
+    29: "检索并交叉验证宏观政策、产业新闻与重大会议的核心情报",
+    30: "全面梳理当日指数、情绪、热点、资金与风险的综合行情简评",
+    31: "超短线视角捕捉强势板块轮动、量价异动与情绪周期拐点",
+    32: "长线价值专用（6 月–3 年），聚焦赛道龙头估值与长期盈利能力",
+    33: "A 股基本面与财务健康度诊断助手，核查盈利持续性与现金流",
+    34: "基于缠论笔、中枢、背驰结构深度剖析走势与买卖点位置",
+    35: "游资视角聚焦强趋势主升浪与逻辑硬核的题材行业龙头",
+    36: "结合多源资讯与经典技术指标，完成短线量价异动与风险监测",
+    38: "多维交叉验证风险收益比，挖掘低风险高赔率稳健盈利标的",
+    39: "以价值与趋势共振为核心，筛选中线持续走强的核心资产",
+    40: "综合估值、技术与风险控制的顶级大师视角深度个股/市场剖析",
+    41: "短线交易专用（1–5 天），评估题材热度、情绪梯队与超短节奏",
+    42: "中线趋势专用（2 周–3 月），聚焦波段景气度与机构持仓逻辑",
+    45: "围绕基本面定性与财务表现底座展开个股全面体检",
+    46: "七维选股策略，综合打分筛选当前上涨驱动力较强的前 5 只标的",
+    47: "板块初筛 → 个股候选 → 六维深度分析，输出明确参考结论",
+    48: "整合宏观指数、电报、会议事件数据，识别热点题材与持续性",
+    49: "筛选回调至 5 日线附近、属热门主线且利好催化占优的低吸股",
+    51: "综合个股、概念与板块涨幅前 30 异动数据，快速锁定今日主线",
+    52: "按步骤研判今日 A 股市场主线题材、龙头梯队与分歧风险",
+    53: "深度拆解重大会议与政策新闻对行业及个股的传导逻辑",
+}
+
+
+def _fallback_purpose(text: str) -> str:
+    for line in str(text or "").splitlines():
+        cleaned = re.sub(r"^[#*\-\s\d.]+", "", line).strip()
+        if cleaned:
+            return cleaned[:48] + ("…" if len(cleaned) > 48 else "")
+    return "按提示词全文对当前行情快照执行专项研究"
+
+
+def _type_label(kind: str, style: str) -> str:
+    if kind == "pick":
+        return f"选股 · {STYLE_LABELS.get(style, '综合')}"
+    return "分析 · 复盘/诊股"
 
 
 def clean(text):
@@ -58,10 +131,50 @@ def originals():
     result = []
     for n in sorted(CATEGORIES):
         title, text = rows[str(n)]
-        result.append(dict(key=f"text_{n}", label=TITLES.get(n, title), title=title,
-                           guide=text, group=CATEGORIES[n], kind="pick" if n in STYLE else "analysis",
-                           style=STYLE.get(n, "")))
+        grp = CATEGORIES[n]
+        kind = "pick" if n in STYLE else "analysis"
+        style = STYLE.get(n, "")
+        result.append(dict(
+            key=f"text_{n}",
+            label=TITLES.get(n, title),
+            title=title,
+            guide=text,
+            group=grp,
+            category=GROUP_LABELS.get(grp, grp),
+            category_order=GROUP_ORDER.get(grp, 99),
+            category_desc=GROUP_DESCS.get(grp, ""),
+            kind=kind,
+            style=style,
+            type_label=_type_label(kind, style),
+            purpose=PURPOSES.get(n) or _fallback_purpose(text),
+            near_duplicate_of=NEAR_DUPLICATES.get(n, ""),
+        ))
     return result
+
+
+def dedup_summary():
+    items = originals()
+    cats = []
+    for idx, (k, label, _nums, desc) in enumerate(GROUPS, start=1):
+        sub = [x for x in items if x["group"] == k]
+        cats.append(dict(
+            key=k,
+            label=label,
+            order=idx,
+            desc=desc,
+            count=len(sub),
+            pick_count=sum(1 for x in sub if x["kind"] == "pick"),
+            analysis_count=sum(1 for x in sub if x["kind"] == "analysis"),
+        ))
+    return dict(
+        raw_total=len(CATEGORIES) + len(DUPLICATES),
+        exact_duplicates_removed=len(DUPLICATES),
+        near_duplicate_count=sum(1 for x in items if x.get("near_duplicate_of")),
+        unique_total=len(items),
+        pick_count=sum(1 for x in items if x["kind"] == "pick"),
+        analysis_count=sum(1 for x in items if x["kind"] == "analysis"),
+        categories=cats,
+    )
 
 
 def install(path):

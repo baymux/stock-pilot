@@ -6,7 +6,7 @@ import threading
 from datetime import datetime
 from uuid import uuid4
 
-from . import calendar_cn as cal, credentials, llm, selection_pool as pool
+from . import calendar_cn as cal, credentials, llm, pool_rules, selection_pool as pool
 from . import selection_prompts as prompts, selection_synthesis as synth
 
 JOBS = "selection:prompt_jobs"
@@ -217,7 +217,8 @@ def _one(db, view, work):
             return item
         if not original:
             evidence = [dict(code=c,basis=by_code[c]) for c in (value["codes"] or item["model_inputs"])]
-        item.update(status="model", source="model", reason="已完成单项研究复核",evidence=evidence,**value)
+        item.update(status="model", source="model", reason="已完成单项研究复核", evidence=evidence,
+                    model_name=str(reply.get("model_alias") or reply.get("model") or ""), **value)
     except Exception:
         # 不记录可能含凭据的异常、上游原文及无效模型输出。
         pass
@@ -234,16 +235,153 @@ def _allowed(db, job):
             and db.read_state(pool.LATEST).get("at") == job["at"])
 
 
+def _record_prompt_picks(db, job, result, finished_at):
+    """选股提示词执行完成且产出模型推荐代码时，自动归档至独立的 prompt_stock_picks 表。"""
+    if job.get("kind") != "pick" or not isinstance(result, dict):
+        return 0
+    if result.get("source") != "model":
+        return 0
+    codes = result.get("codes") or []
+    if not isinstance(codes, list) or not codes:
+        return 0
+    cand_map = {str(c.get("code")): c for c in (result.get("candidates") or []) if isinstance(c, dict)}
+    ev_map = {str(e.get("code")): str(e.get("basis") or "") for e in (result.get("evidence") or []) if isinstance(e, dict)}
+    risks = result.get("risks") if isinstance(result.get("risks"), list) else []
+    conclusion = str(result.get("conclusion") or "")
+    model_name = str(result.get("model_name") or "")
+    records = []
+    for raw_code in codes:
+        code = str(raw_code or "").strip()
+        if not code:
+            continue
+        cand = cand_map.get(code) or {}
+        try:
+            price = float(cand.get("price") or 0.0)
+        except (TypeError, ValueError):
+            price = 0.0
+        records.append(dict(
+            job_id=job["id"],
+            prompt_key=job["key"],
+            prompt_label=job["label"],
+            prompt_category=str(job.get("category") or pool_rules.LABELS.get(job.get("group") or "", "")),
+            prompt_style=str(job.get("style") or prompts.STYLES.get(job.get("style") or "", "")),
+            code=code,
+            name=str(cand.get("name") or code),
+            recommended_at=finished_at,
+            snapshot_at=str(job.get("at") or ""),
+            rec_price=price,
+            basis=ev_map.get(code) or str(cand.get("basis") or ""),
+            conclusion=conclusion,
+            risks=risks,
+            model_name=model_name,
+        ))
+    if not records:
+        return 0
+    return db.save_prompt_stock_picks(records)
+
+
+def _update_steps(steps, *, status, reason, saved_picks=0):
+    updated = [dict(s) for s in (steps or [])]
+    if len(updated) >= 4:
+        ok = status in ("ok", "partial")
+        updated[2]["status"] = "done" if ok else "failed"
+        updated[2]["detail"] = "大模型已返回有效分析结论" if ok else str(reason or "调用失败或校验未通过")
+        updated[3]["status"] = "done" if ok else "failed"
+        if not ok:
+            updated[3]["detail"] = "未归档推荐标的"
+        elif saved_picks > 0:
+            updated[3]["detail"] = f"已自动写入 {saved_picks} 只股票到「股票推荐记录」"
+        else:
+            updated[3]["detail"] = "本次无推荐标的，已归档执行记录"
+    return updated
+
+
 def _finish(db, job, status, reason, result=None):
     with db.transaction(immediate=True):
         rows = _history(db, cal.now_cn())
         if not rows or rows[0]["id"] != job["id"] or rows[0]["status"] != "running":
             return
+        finished_at = pool.stamp(cal.now_cn())
         if not _allowed(db,job):
             status, reason, result = "failed", "已急停、跨日或快照变更，未采用结果", None
-        rows[0].update(status=status, reason=reason, result=result, finished_at=pool.stamp(cal.now_cn()))
+        saved_n = 0
+        try:
+            saved_n = _record_prompt_picks(db, rows[0], result, finished_at)
+        except Exception:
+            saved_n = 0
+        rows[0].update(
+            status=status,
+            reason=reason,
+            result=result,
+            finished_at=finished_at,
+            saved_picks_count=saved_n,
+            steps=_update_steps(rows[0].get("steps"), status=status, reason=reason, saved_picks=saved_n),
+        )
         db.save_state(JOBS,dict(rows=rows))
         db.record_review("selection_prompt",job["id"],rows[0])
+
+
+def list_picks(db, prompt_key="", category="", code="", limit=200):
+    """查询提示词推荐股票记录，并用本地缓存补齐现价与区间涨跌（零外网阻塞）。"""
+    all_rows = db.list_prompt_stock_picks(limit=500)
+    rows = db.list_prompt_stock_picks(prompt_key=prompt_key, category=category, code=code, limit=limit)
+    latest_run = db.read_state(pool.LATEST)
+    latest_prices = {}
+    for lr in (latest_run.get("rows") or []):
+        try:
+            p_val = float(lr.get("price") or 0.0)
+            if p_val > 0:
+                latest_prices[str(lr.get("code"))] = p_val
+        except (TypeError, ValueError):
+            pass
+
+    price_cache = {}
+    for r in rows:
+        c = str(r.get("code") or "")
+        if c not in price_cache:
+            cur_p = 0.0
+            try:
+                ck = db.get_kline_cache(f"{c}:1d:240")
+                bars = (ck[0].get("bars") if ck and isinstance(ck[0], dict) else None) or []
+                if bars:
+                    val = float(bars[-1].get("close") or 0.0)
+                    if val > 0:
+                        cur_p = val
+            except Exception:
+                pass
+            if cur_p <= 0:
+                cur_p = latest_prices.get(c, 0.0)
+            price_cache[c] = cur_p
+        cur_p = price_cache[c]
+        rec_p = float(r.get("rec_price") or 0.0)
+        r["current_price"] = round(cur_p, 3) if cur_p > 0 else None
+        r["return_pct"] = round((cur_p - rec_p) / rec_p * 100.0, 2) if (cur_p > 0 and rec_p > 0) else None
+
+    prompt_opts = []
+    seen_p = set()
+    cat_opts = []
+    seen_c = set()
+    for x in all_rows:
+        pk = x.get("prompt_key") or ""
+        if pk and pk not in seen_p:
+            seen_p.add(pk)
+            prompt_opts.append(dict(key=pk, label=x.get("prompt_label") or pk, category=x.get("prompt_category") or ""))
+        cat = x.get("prompt_category") or ""
+        if cat and cat not in seen_c:
+            seen_c.add(cat)
+            cat_opts.append(cat)
+
+    return dict(
+        items=rows,
+        summary=dict(
+            total_picks=len(all_rows),
+            unique_stocks=len({x.get("code") for x in all_rows if x.get("code")}),
+            unique_prompts=len(seen_p),
+            latest_at=all_rows[0]["recommended_at"] if all_rows else "",
+        ),
+        prompt_options=prompt_opts,
+        category_options=cat_opts,
+    )
 
 
 def _execute(db, job, view, work):
@@ -280,10 +418,21 @@ def start(db, body):
             raise ValueError(view["reason"])
         if body["at"] != view["at"] or body["token"] != view["token"]:
             raise ValueError("快照或提示词输入已变化，请重新预览")
-        job = dict(id=uuid4().hex, key=view["key"],label=view["label"],kind=view["kind"],at=view["at"],
-                   started_at=pool.stamp(now),finished_at="",expires=now.timestamp()+LEASE,
+        group_key = str(view.get("group") or "")
+        style_key = str(view.get("style") or "")
+        category = str(pool_rules.LABELS.get(group_key, ""))
+        steps = [
+            dict(id="validate", title="校验快照与提示词", status="done", detail=f"已锁定快照 {view['at']}（共 {view['total']} 只样本）"),
+            dict(id="prepare", title="组装行情与候选证据", status="done", detail=f"准备送审 {len(view['candidates'])} 只候选，共 {view['batches']} 批"),
+            dict(id="llm", title="调用大模型推理分析", status="running", detail="正在等待模型返回结构化结论…"),
+            dict(id="archive", title="校验结果并归档推荐", status="pending", detail="选股类结果将自动写入「股票推荐记录」" if view["kind"] == "pick" else "完成后归档到执行记录"),
+        ]
+        job = dict(id=uuid4().hex, key=view["key"],label=view["label"],kind=view["kind"],
+                   group=group_key, category=category, style=style_key,
+                   at=view["at"],started_at=pool.stamp(now),finished_at="",expires=now.timestamp()+LEASE,
                    status="running",reason="正在执行单项研究",total=view["total"],batches=0,
-                   planned_batches=view["batches"],result=None,notice=view["notice"])
+                   planned_batches=view["batches"],result=None,notice=view["notice"],
+                   steps=steps, saved_picks_count=0)
         rows = [job]+_history(db,now)[:KEEP-1]
         saved = db.read_state(INPUTS)
         saved[job["id"]] = dict(view,token="")

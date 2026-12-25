@@ -19,7 +19,7 @@ from backend.server import create_server
 
 class V370FundFlowTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "4.0.1")
+        self.assertEqual(operations.VERSION, "4.1.0")
 
     def test_noise_concept_detection(self) -> None:
         for noisy in ("融资融券", "MSCI中国", "深股通", "沪股通", "HS300_", "昨日涨停", "基金减仓", "机构重仓"):

@@ -602,6 +602,26 @@ class Database:
                 UNIQUE(kind, code, snap_date, snap_time))""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_ff_kind_date_time ON fund_flow_snapshots(kind, snap_date, snap_time)""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_ff_kind_code_date ON fund_flow_snapshots(kind, code, snap_date, snap_time)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS prompt_stock_picks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                prompt_key TEXT NOT NULL,
+                prompt_label TEXT NOT NULL,
+                prompt_category TEXT NOT NULL DEFAULT '',
+                prompt_style TEXT NOT NULL DEFAULT '',
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                recommended_at TEXT NOT NULL,
+                snapshot_at TEXT NOT NULL DEFAULT '',
+                rec_price REAL NOT NULL DEFAULT 0,
+                basis TEXT NOT NULL DEFAULT '',
+                conclusion TEXT NOT NULL DEFAULT '',
+                risks_json TEXT NOT NULL DEFAULT '[]',
+                model_name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(job_id, code))""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_time ON prompt_stock_picks(recommended_at DESC, id DESC)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_prompt ON prompt_stock_picks(prompt_key, recommended_at DESC)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
                 request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
             log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
@@ -3962,3 +3982,97 @@ class Database:
                 (k, c, sdate),
             ).fetchall()
         return [dict(r) for r in rows], sdate
+
+    # ==================== 提示词选股推荐记录 (v4.1.0) ====================
+    def save_prompt_stock_picks(self, records: list[dict[str, Any]]) -> int:
+        if not records:
+            return 0
+        now_s = now_str()
+        inserted = 0
+        with self._lock:
+            for rec in records:
+                code = str(rec.get("code") or "").strip()
+                job_id = str(rec.get("job_id") or "").strip()
+                prompt_key = str(rec.get("prompt_key") or "").strip()
+                if not code or not job_id or not prompt_key:
+                    continue
+                risks = rec.get("risks") if isinstance(rec.get("risks"), list) else []
+                self._conn.execute(
+                    """INSERT OR REPLACE INTO prompt_stock_picks (
+                        job_id, prompt_key, prompt_label, prompt_category, prompt_style,
+                        code, name, recommended_at, snapshot_at, rec_price,
+                        basis, conclusion, risks_json, model_name, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        job_id,
+                        prompt_key,
+                        str(rec.get("prompt_label") or prompt_key),
+                        str(rec.get("prompt_category") or ""),
+                        str(rec.get("prompt_style") or ""),
+                        code,
+                        str(rec.get("name") or code),
+                        str(rec.get("recommended_at") or now_s),
+                        str(rec.get("snapshot_at") or ""),
+                        float(rec.get("rec_price") or 0.0),
+                        str(rec.get("basis") or ""),
+                        str(rec.get("conclusion") or ""),
+                        json.dumps(risks, ensure_ascii=False),
+                        str(rec.get("model_name") or ""),
+                        now_s,
+                    ),
+                )
+                inserted += 1
+            self._commit_if_outer()
+        return inserted
+
+    def list_prompt_stock_picks(
+        self,
+        prompt_key: str = "",
+        category: str = "",
+        code: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        pk = str(prompt_key or "").strip()
+        cat = str(category or "").strip()
+        kw = str(code or "").strip()
+        if pk:
+            clauses.append("prompt_key = ?")
+            params.append(pk)
+        if cat:
+            clauses.append("prompt_category = ?")
+            params.append(cat)
+        if kw:
+            clauses.append("(code LIKE ? OR name LIKE ? OR prompt_label LIKE ?)")
+            like = f"%{kw}%"
+            params.extend([like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        lim = max(1, min(500, int(limit or 200)))
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM prompt_stock_picks {where_sql} ORDER BY recommended_at DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["risks"] = json.loads(d.pop("risks_json", "[]") or "[]")
+            except Exception:
+                d["risks"] = []
+            out.append(d)
+        return out
+
+    def delete_prompt_stock_pick(self, pick_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM prompt_stock_picks WHERE id = ?", (int(pick_id),))
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
+    def clear_prompt_stock_picks(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM prompt_stock_picks")
+            self._commit_if_outer()
+            return cur.rowcount

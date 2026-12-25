@@ -17,16 +17,18 @@ function fixture(){
 }
 function app(data){
   const elements={};
+  const listeners={};
   const $=id=>elements[id]??=( {
-    innerHTML:"",classList:{contains:()=>true},addEventListener(){},
+    id,innerHTML:"",classList:{contains:()=>true},
+    addEventListener(ev,fn){listeners[id+":"+ev]=fn},
     replaceChildren(){this.innerHTML=""},querySelector(){return null},
     insertAdjacentHTML(_,html){this.innerHTML=html+this.innerHTML}
   });
-  const context={window:{},$,state:{activeTab:"recommend"},AbortController,clearTimeout,
+  const context={window:{},$,state:{activeTab:"recommend"},AbortController,URLSearchParams,clearTimeout,
     setTimeout(fn,t){if(t<1000)fn()},escapeHtml:String,
     fetch:async()=>({ok:true,json:async()=>data})};
   vm.runInNewContext(src,context);
-  return {context,$,load:()=>context.window.selectionOpen("pool"),
+  return {context,$,listeners,load:()=>context.window.selectionOpen("pool"),
     click:dataset=>$("pickBoard").onclick({target:{closest:()=>({dataset,hasAttribute:k=>k==="data-buy-only"&&dataset.only})}}),
     html:()=>$("pickResult").innerHTML};
 }
@@ -84,40 +86,59 @@ test("提示词展示对应的模型结论，区分推荐和规则样本",async(
   assert.match(part,/000002/);assert.doesNotMatch(part,/000001|000003/);
 });
 
-// Exercise the real click handler without contacting a provider.
+// Exercise the real table + modal execution flow without contacting a provider.
 async function promptPage(changes={}){
   const d=fixture();
   Object.assign(d,{prompt_jobs:[],prompt_running:false});
   const a=app(d),el=a.$("rtab-library"),parts={};
+  const modal={id:"pkPromptModal",hidden:true,isConnected:true,innerHTML:"",
+    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null}};
+  a.context.document={createElement:()=>modal,body:{appendChild(){}}};
+  a.context.clearInterval=()=>{};
+  a.context.setInterval=()=>1;
   const node=sel=>parts[sel]??={innerHTML:"",scrollTop:0,isConnected:true,querySelector:node};
   el.querySelector=node;
-  const p={key:"text_1",kind:"pick",group:"trend",guide:"完整提示词\n保留最后一句",style:"mid",label:"样本选股"};
-  a.context.apiGet=async url=>url.endsWith("prompt-texts")?{original_prompts:[p]}:
-    {preview:{...p,at:d.run.at,token:"sample",total:1,batches:1,ready:true,inputs:[{}],...changes}};
+  const clickHandler=a.listeners["tab-recommend:click"];
+  const p={key:"text_1",kind:"pick",group:"trend",category:"中线趋势",category_order:2,
+    type_label:"选股 · 中线",purpose:"样本作用说明",guide:"完整提示词\n保留最后一句",style:"mid",label:"样本选股"};
+  a.context.apiGet=async url=>{
+    if(url.endsWith("prompt-texts"))return {original_prompts:[p],dedup_summary:{raw_total:53,exact_duplicates_removed:8,unique_total:45,pick_count:28,analysis_count:17,categories:[{key:"trend"}]}};
+    if(url.includes("prompt-picks"))return {items:[],summary:{total_picks:0,unique_stocks:0,unique_prompts:0,latest_at:""},prompt_options:[],category_options:[]};
+    return {preview:{...p,at:d.run.at,token:"sample",total:1,batches:1,ready:true,inputs:[{}],candidates:[{code:"000001",name:"样本0"}],...changes}};
+  };
   const sent=[];
   a.context.apiPost=async(url,payload)=>{
     sent.push([url,payload]);
-    return {ok:true,job:{...p,status:"ok",result:{source:"model",conclusion:"样本结论",
-      codes:["000001"],evidence:[{code:"000001",basis:"样本理由"}]}}};
+    return {ok:true,job:{...p,status:"ok",saved_picks_count:1,
+      steps:[{id:"validate",title:"校验",status:"done",detail:""},{id:"prepare",title:"准备",status:"done",detail:""},{id:"llm",title:"推理",status:"done",detail:""},{id:"archive",title:"归档",status:"done",detail:"已写入"}],
+      result:{source:"model",conclusion:"样本结论",codes:["000001"],evidence:[{code:"000001",basis:"样本理由"}]}}};
   };
   await a.context.window.selectionOpen("library");
-  return {node,sent};
+  const trigger=dataset=>clickHandler({target:{closest:sel=>sel===".picks button"?{dataset,closest:()=>el,disabled:false}:null}});
+  return {node,sent,modal,trigger};
 }
-test("原文可见，单击只执行所选提示词，连击不会重复请求",async()=>{
-  const {node,sent}=await promptPage();
-  assert.match(node(".pk-editor").innerHTML,/完整提示词\n保留最后一句/);
+test("提示词按分类表格展示，点击立即执行弹窗显示步骤与推荐股票",async()=>{
+  const {node,sent,modal,trigger}=await promptPage();
+  const tableHtml=node(".pk-cat-list").innerHTML;
+  assert.match(tableHtml,/中线趋势/);
+  assert.match(tableHtml,/选股 · 中线/);
+  assert.match(tableHtml,/样本作用说明/);
+  assert.match(tableHtml,/完整提示词/);
+  assert.match(tableHtml,/data-exec-prompt="text_1"/);
   assert.equal(sent.length,0);
-  const button=node("[data-run-single]");
-  assert.equal(button.disabled,false);
-  await Promise.all([button.onclick(),button.onclick()]);
+  await Promise.all([trigger({execPrompt:"text_1"}),trigger({execPrompt:"text_1"})]);
   assert.deepEqual(JSON.parse(JSON.stringify(sent)),[["/api/selection/prompt-run",{key:"text_1",at:"2026-12-25 10:45:00",token:"sample"}]]);
-  assert.match(node(".pk-run-result").innerHTML,/样本结论.*模型推荐/s);
-  assert.match(node(".pk-run-result").innerHTML,/样本理由/);
+  assert.equal(modal.hidden,false);
+  assert.match(modal.innerHTML,/pk-stepper/);
+  assert.match(modal.innerHTML,/样本结论/);
+  assert.match(modal.innerHTML,/已自动写入「股票推荐记录」/);
 });
-test("预览变化、跨日、缺少凭证均不执行",async()=>{
+test("预览变化、跨日、缺少凭证均不执行且弹窗提示原因",async()=>{
   for(const change of [{ready:false,reason:"快照已跨日"},{guide:"内容已变"},{token:""}]){
-    const {node,sent}=await promptPage(change);
-    const button=node("[data-run-single]");
-    assert.equal(button.disabled,true);await button.onclick();assert.equal(sent.length,0);
+    const {sent,modal,trigger}=await promptPage(change);
+    await trigger({execPrompt:"text_1"});
+    assert.equal(sent.length,0);
+    assert.equal(modal.hidden,false);
+    assert.match(modal.innerHTML,/is-failed/);
   }
 });

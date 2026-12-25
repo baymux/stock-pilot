@@ -169,11 +169,231 @@
   const statusText={rules:"规则结果",model:"模型已返回",disabled:"未启用",no_data:"缺少数据",no_match:"没有入选",failed:"复核失败",skipped:"未送审",invalid:"输出待核",unavailable:"模型不可用",legacy:"旧快照"};
   const scheduleSummary=d=>`${d.config.enabled?"交易日 "+d.config.times.length+" 次":"定时已暂停"}　·　下次 ${d.next}　·　逐项复核${d.config.ai?"开启":"关闭"}　·　综合研判${d.config.ai&&d.config.synthesis_enabled?"开启":"关闭"}`;
   // 单次研究使用预览时点，独立于已保存的定时配置与模拟账本。
-  let texts=[],textError="",manualSeq=0,jobTimer,submitting=false,requestUncertain=false;
-  const query={kind:"all",style:"",text:"",key:""};
+  let texts=[],dedupInfo=null,textError="",manualSeq=0,jobTimer,submitting=false,requestUncertain=false;
+  let picksData=null,picksFilter={prompt_key:"",category:"",code:""};
+  let modalState=null,modalTimer=null,modalEl=null,modalTickTimer=null;
+  const query={kind:"all",category:"",style:"",text:"",key:"",hideNearDup:false};
   const jobLabel={ok:"已完成",partial:"部分完成",failed:"执行失败",running:"执行中"};
-  const promptTitle=p=>p.kind==="analysis"?"分析":p.kind==="synthesis"?"综合研判":defaults[p.style]||"选股";
+  const promptTitle=p=>p.type_label||(p.kind==="analysis"?"分析 · 复盘/诊股":p.kind==="synthesis"?"综合研判":"选股 · "+(defaults[p.style]||"综合"));
   const raw=(title,value)=>help(title,`<pre class="pk-raw">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</pre>`);
+  function defaultSteps(p){
+    return [
+      {id:"validate",title:"校验快照与提示词",status:"running",detail:"正在核对本机行情快照与提示词版本…"},
+      {id:"prepare",title:"组装行情与候选证据",status:"pending",detail:"等待快照校验完成"},
+      {id:"llm",title:"调用大模型推理分析",status:"pending",detail:"等待提交模型请求"},
+      {id:"archive",title:"校验结果并归档推荐",status:"pending",detail:p?.kind==="pick"?"选股类结果将自动写入「股票推荐记录」":"完成后归档到执行记录"}
+    ];
+  }
+  function renderSteps(steps){
+    const ico={done:"✓",running:"◌",failed:"✕",pending:"•"};
+    return `<ol class="pk-stepper">${(steps||[]).map(s=>`<li class="pk-step is-${esc(s.status||"pending")}"><span class="pk-step-dot" aria-hidden="true">${ico[s.status]||"•"}</span><div class="pk-step-body"><b>${esc(s.title)}</b><small>${esc(s.detail||"")}</small></div></li>`).join("")}</ol>`;
+  }
+  function ensureModal(){
+    if(typeof document==="undefined"||!document.createElement)return null;
+    if(modalEl&&modalEl.isConnected)return modalEl;
+    const host=document.createElement("div");
+    host.id="pkPromptModal";
+    host.className="pk-modal-backdrop";
+    host.hidden=true;
+    host.addEventListener("click",e=>{
+      if(e.target===host){closePromptModal();return}
+      const b=e.target.closest("button");if(!b)return;
+      const z=b.dataset;
+      if("modalClose" in z)closePromptModal();
+      else if("modalCopy" in z&&modalState?.prompt){
+        copyText(modalState.prompt.guide);
+      }else if("modalExec" in z&&modalState?.prompt){
+        openRunModal(modalState.prompt.key);
+      }else if("modalRetry" in z&&modalState?.prompt){
+        openRunModal(modalState.prompt.key);
+      }else if("modalGotoPool" in z){
+        closePromptModal();switchTab("recommend","pool");
+      }else if("modalGotoPicks" in z){
+        closePromptModal();switchTab("recommend","picks");
+      }else if(z.pcode){
+        closePromptModal();state.currentCode=z.pcode;switchTab("chart");
+      }
+    });
+    (document.body||$("rtab-library"))?.appendChild(host);
+    modalEl=host;
+    return host;
+  }
+  async function copyText(text){
+    try{
+      if(navigator?.clipboard?.writeText)await navigator.clipboard.writeText(text);
+      showToast("已复制提示词正文","ok");
+    }catch{
+      showToast("复制失败，请在全文弹窗中手动选择复制","warn");
+    }
+  }
+  function closePromptModal(){
+    clearTimeout(modalTimer);clearInterval(modalTickTimer);
+    modalState=null;
+    if(modalEl)modalEl.hidden=true;
+  }
+  function renderModal(){
+    const host=ensureModal();
+    if(!host||!modalState){if(host)host.hidden=true;return}
+    const {mode,prompt:p,steps,preview,job,error,elapsedSec}=modalState;
+    host.hidden=false;
+    if(mode==="detail"){
+      host.innerHTML=`<div class="pk-modal" role="dialog" aria-modal="true" aria-label="${esc(p.label)}">
+        <header class="pk-modal-head"><div><div class="pk-flex">${badge(p.category||labels(latest||{groups:[]})[p.group]||"提示词","muted")}${badge(promptTitle(p),p.kind==="pick"?"good":"")}${p.near_duplicate_of?badge("与 "+p.near_duplicate_of+" 相近","warn"):""}</div><h3>${esc(p.label)}</h3><small>${esc(p.purpose||"")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
+        <div class="pk-modal-body">
+          <div class="pk-between"><b>完整提示词正文</b><small>${(p.guide||"").length.toLocaleString()} 字符</small></div>
+          <pre class="pk-modal-pre">${esc(p.guide||"")}</pre>
+        </div>
+        <footer class="pk-modal-foot"><button type="button" class="pk-btn" data-modal-copy>复制全文</button><button type="button" class="pk-btn" data-modal-close>关闭</button><button type="button" class="pk-btn pk-primary" data-modal-exec>▶ 立即执行</button></footer>
+      </div>`;
+      return;
+    }
+    const r=job?.result||{};
+    const cands=(preview?.candidates||r.candidates||[]).map(c=>typeof c==="string"?{name:c,code:""}:c);
+    const recCodes=r.source==="model"&&Array.isArray(r.codes)?r.codes:[];
+    const savedN=Number(job?.saved_picks_count||0);
+    const named=code=>cands.find(x=>x.code===code)||latest?.run?.rows?.find(x=>x.code===code)||{name:code,code};
+    const running=job?.status==="running"||steps.some(s=>s.status==="running");
+    let resultHtml="";
+    if(error){
+      resultHtml=`<div class="pk-risk"><b>未能完成执行</b><p>${esc(error)}</p><div class="pk-flex"><button type="button" class="pk-btn" data-modal-goto-pool>去统一选股池刷新快照</button><button type="button" class="pk-btn pk-primary" data-modal-retry>重新检测</button></div></div>`;
+    }else if(job&&job.status!=="running"){
+      if(job.status==="failed"){
+        resultHtml=`<div class="pk-risk"><b>执行失败</b><p>${esc(job.reason||r.reason||"未取得有效结果，请重试")}</p></div>`;
+      }else if(job.key==="synthesis"){
+        resultHtml=`<div class="pk-box"><h4>综合研判结果</h4><p>${esc(job.reason||r.reason||"")}　已评分 ${r.results?.length||0} / ${job.total}</p>${(r.results||[]).map(v=>help(named(v.code).name+" "+v.code+"　"+v.score+" 分　"+verdicts[v.verdict],modelDetail(v))).join("")}</div>`;
+      }else{
+        const recHtml=job.kind==="pick"?(recCodes.length?`<div class="pk-rec-banner"><b>⭐ 已推荐 ${recCodes.length} 只股票${savedN>0?` · 已自动写入「股票推荐记录」`:""}</b><div class="pk-rec-chips">${recCodes.map(k=>{const s=named(k);return `<button type="button" class="pk-rec-chip" data-pcode="${esc(k)}"><b>${esc(s.name)}</b><span>${esc(k)}</span><small>看图体检 ›</small></button>`}).join("")}</div></div>`:`<div class="pk-notice">本次模型未推荐具体标的（可能证据不足或风险偏高）。</div>`):"";
+        resultHtml=`${recHtml}<div class="pk-box"><h4>AI 研究结论</h4><p class="pk-preline">${esc(r.conclusion||job.reason||"")}</p>
+          ${(r.evidence||[]).length?`<h4>依据证据</h4>${r.evidence.map(item=>`<div class="pk-basis">${stock(named(item.code))}<span>${esc(item.basis)}</span></div>`).join("")}`:""}
+          ${(r.risks||[]).length?`<h4>风险提示</h4><div class="pk-risk">${list(r.risks)}</div>`:""}</div>`;
+      }
+    }
+    const inputPreview=preview?.inputs?.length?`<div class="pk-requests">${preview.system&&preview.system!==p.guide?raw("模型约束",preview.system):""}${raw("查看实际输入样本",preview.inputs)}</div>`:"";
+    host.innerHTML=`<div class="pk-modal" role="dialog" aria-modal="true" aria-label="执行提示词：${esc(p.label)}">
+      <header class="pk-modal-head"><div><div class="pk-flex">${badge(p.category||"提示词","muted")}${badge(promptTitle(p),p.kind==="pick"?"good":"")}${running?badge("执行中 "+elapsedSec.toFixed(1)+"s",""):job?.status==="ok"?badge("已完成","good"):job?.status==="failed"?badge("失败","warn"):""}</div><h3>${esc(p.label)}</h3><small>${esc(p.purpose||"")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
+      <div class="pk-modal-body">
+        ${renderSteps(steps)}
+        ${cands.length?`<div class="pk-modal-cands"><small>送审样本（${cands.length} 只${preview?.supplemental?" · 补充样本，仅研究不推荐":""}）</small><div class="pk-sent">${cands.map(c=>badge([c.name,c.code].filter(Boolean).join(" "),"muted")).join("")}</div></div>`:""}
+        ${resultHtml}
+        ${inputPreview}
+      </div>
+      <footer class="pk-modal-foot">${job?.kind==="pick"&&savedN>0?`<button type="button" class="pk-btn pk-primary" data-modal-goto-picks>查看股票推荐记录 →</button>`:""}<button type="button" class="pk-btn" data-modal-close>${running?"后台继续运行并关闭":"关闭"}</button></footer>
+    </div>`;
+  }
+  function findPromptByKey(key){
+    if(key==="synthesis")return {key:"synthesis",kind:"synthesis",label:"AI 综合研判",category:"综合研判",type_label:"综合研判",purpose:"将各策略有效候选与风险汇总送交模型逐只打分",guide:latest?.synthesis_prompt||""};
+    return texts.find(x=>x.key===key)||promptList(latest).find(x=>x.key===key)||null;
+  }
+  function openDetailModal(key){
+    const p=findPromptByKey(key);if(!p)return;
+    clearTimeout(modalTimer);clearInterval(modalTickTimer);
+    modalState={mode:"detail",prompt:p,steps:[],preview:null,job:null,error:"",elapsedSec:0};
+    renderModal();
+  }
+  async function openRunModal(key){
+    const p=findPromptByKey(key);if(!p||submitting)return;
+    clearTimeout(modalTimer);clearInterval(modalTickTimer);
+    const t0=Date.now();
+    modalState={mode:"run",prompt:p,steps:defaultSteps(p),preview:null,job:null,error:"",elapsedSec:0,seq:++manualSeq};
+    const mySeq=modalState.seq;
+    const isCur=()=>modalState&&modalState.seq===mySeq;
+    renderModal();
+    if(offline){
+      modalState.steps[0].status="failed";modalState.steps[0].detail="服务离线，当前只能浏览正文";
+      modalState.error="服务离线，请先恢复本地服务后重试。";
+      renderModal();return;
+    }
+    modalTickTimer=setInterval(()=>{
+      if(!isCur())return clearInterval(modalTickTimer);
+      modalState.elapsedSec=(Date.now()-t0)/1000;
+      const b=modalEl?.querySelector(".pk-modal-head .pk-tag:last-child");
+      if(b&&b.textContent.startsWith("执行中"))b.textContent="执行中 "+modalState.elapsedSec.toFixed(1)+"s";
+    },300);
+    try{
+      const data=await apiGet("/api/selection/prompt-preview?key="+encodeURIComponent(p.key));
+      if(!isCur())return;
+      const v=data.preview;
+      if((!v.token&&v.ready)||v.key!==p.key||(p.key==="synthesis"?v.system:v.guide)!==p.guide)throw Error("提示词内容已变更，请刷新后重试");
+      modalState.preview=v;
+      if(!v.ready){
+        modalState.steps[0].status="failed";modalState.steps[0].detail=v.reason||"当前快照未就绪";
+        modalState.steps[1].status="pending";modalState.steps[2].status="pending";modalState.steps[3].status="pending";
+        modalState.error=v.reason||"本轮没有可用快照或样本";
+        clearInterval(modalTickTimer);renderModal();return;
+      }
+      modalState.steps[0]={id:"validate",title:"校验快照与提示词",status:"done",detail:`已锁定 ${v.at} 快照（${v.total} 只样本）`};
+      modalState.steps[1]={id:"prepare",title:"组装行情与候选证据",status:"done",detail:`准备送审 ${v.candidates?.length||v.total} 只候选，共 ${v.batches} 批`};
+      modalState.steps[2]={id:"llm",title:"调用大模型推理分析",status:"running",detail:"正在提交请求并等待大模型返回…"};
+      renderModal();
+      submitting=true;
+      const payload={key:v.key,at:v.at};
+      if(v.token)payload.token=v.token;
+      const resp=await apiPost("/api/selection/prompt-run",payload);
+      if(!resp.ok)throw Object.assign(Error(resp.error||"未能启动执行"),{rejected:true});
+      const j=resp.job;
+      if(latest){
+        latest.prompt_jobs=[j,...(latest.prompt_jobs||[]).filter(t=>t.id!==j.id)];
+        latest.prompt_running=j.status==="running";
+      }
+      if(!isCur())return;
+      modalState.job=j;
+      if(Array.isArray(j.steps)&&j.steps.length)modalState.steps=j.steps;
+      renderModal();
+      if(j.status==="running"){
+        pollModalJob(j.id,mySeq);
+      }else{
+        clearInterval(modalTickTimer);
+        if(j.saved_picks_count>0)refreshPicksIfOpen();
+        const libEl=$("rtab-library");
+        if(libEl?.classList.contains("active")&&latest)renderOriginals(libEl,latest);
+      }
+    }catch(e){
+      if(!isCur())return;
+      clearInterval(modalTickTimer);
+      requestUncertain=e?.rejected===false&&!e?.message;
+      const msg=readable(e);
+      if(modalState.steps[2]?.status==="running"){
+        modalState.steps[2].status="failed";modalState.steps[2].detail=msg;
+      }else{
+        modalState.steps[0].status="failed";modalState.steps[0].detail=msg;
+      }
+      modalState.error=msg;
+      renderModal();
+    }finally{
+      submitting=false;
+    }
+  }
+  function pollModalJob(jobId,mySeq){
+    clearTimeout(modalTimer);
+    modalTimer=setTimeout(async()=>{
+      if(!modalState||modalState.seq!==mySeq)return;
+      try{
+        const r=await apiGet("/api/selection/prompt-jobs");
+        if(!modalState||modalState.seq!==mySeq)return;
+        if(latest){latest.prompt_jobs=r.prompt_jobs;latest.prompt_running=r.prompt_running}
+        const j=(r.prompt_jobs||[]).find(x=>x.id===jobId);
+        if(j){
+          modalState.job=j;
+          if(Array.isArray(j.steps)&&j.steps.length)modalState.steps=j.steps;
+          renderModal();
+          if(j.status==="running"){pollModalJob(jobId,mySeq);return}
+          clearInterval(modalTickTimer);
+          if(j.saved_picks_count>0)refreshPicksIfOpen();
+          const libEl=$("rtab-library");
+          if(libEl?.classList.contains("active")&&latest)renderOriginals(libEl,latest);
+          return;
+        }
+        if(r.prompt_running){pollModalJob(jobId,mySeq);return}
+        clearInterval(modalTickTimer);
+      }catch{
+        if(modalState&&modalState.seq===mySeq)pollModalJob(jobId,mySeq);
+      }
+    },1200);
+  }
+  function refreshPicksIfOpen(){
+    const el=$("rtab-picks");
+    if(el?.classList.contains("active")&&state.activeTab==="recommend")loadPicks(el);
+  }
   function resultCard(d,j){
     if(!j)return '<div class="pk-none">尚未单独执行。执行后在这里查看模型结论和依据。</div>';
     const r=j.result||{},model=r.source==="model";
@@ -198,7 +418,7 @@
   function manualPane(p){
     return `<section class="pk-run-pane" data-run-key="${esc(p.key)}">
       <div class="pk-between"><b>提示词正文　<small>${p.guide.length.toLocaleString()} 字符</small></b>
-        <div class="pk-flex">${btn("复制正文","data-copy-guide")}${btn("执行这条","data-run-single disabled",true)}</div></div>
+        <div class="pk-flex">${btn("复制正文","data-copy-guide")}${btn("▶ 立即执行","data-run-single disabled",true)}</div></div>
       <div class="pk-preview-fee"></div><div class="pk-bodytext" tabindex="0" aria-label="提示词正文">${esc(p.guide)}</div>
       <div class="pk-run-info" role="status">正在核对本机快照…</div>
       <div class="pk-run-error" role="status"></div>
@@ -207,30 +427,124 @@
   function originalsView(d){
     if(!texts.length)return empty(textError||"本机尚未导入提示词原文。",btn("重新读取","data-reload"));
     const types={all:"全部",pick:"选股",analysis:"分析"};
-    return `<div class="pk-text-filter">
-      <div class="pk-switch">${Object.entries(types).map(([k,t])=>choice("text-kind",k,t+" "+texts.filter(p=>k==="all"||k===p.kind).length,query.kind===k)).join("")}</div>
-      <select aria-label="按选股风格筛选" data-text-style ${query.kind==="analysis"?"disabled":""}>${options({"":"全部风格",...defaults},query.style)}</select>
-      <input type="search" aria-label="搜索提示词" placeholder="搜索标题或正文" value="${esc(query.text)}" data-text-query>
-      ${btn("重置","data-text-clear")}<small>单独执行只做研究，不影响定时筛选和交易。</small></div>
-      <div class="pk-library pk-original"><div class="pk-text-list" aria-label="提示词名单"></div>
-        <section class="pk-prompt-body pk-editor"></section></div>`;
+    const catMap=new Map();
+    texts.forEach(p=>{
+      const k=p.group||"other";
+      if(!catMap.has(k))catMap.set(k,{key:k,label:p.category||labels(d)[k]||k,count:0});
+      catMap.get(k).count++;
+    });
+    const catOpts=Object.fromEntries([["","全部分类 ("+catMap.size+")"],...[...catMap.values()].map(c=>[c.key,c.label+" ("+c.count+")"])]);
+    const nearN=texts.filter(p=>p.near_duplicate_of).length;
+    const sumHtml=dedupInfo
+      ? `原表 <b>${dedupInfo.raw_total}</b> 条 → 已严格去重移除 <b>${dedupInfo.exact_duplicates_removed}</b> 条完全重复 → <b>${dedupInfo.unique_total}</b> 条可用（<b>${dedupInfo.categories.length}</b> 个分类 · 选股 ${dedupInfo.pick_count} / 分析 ${dedupInfo.analysis_count}）`
+      : `共 <b>${texts.length}</b> 条去重提示词（选股 ${texts.filter(x=>x.kind==="pick").length} / 分析 ${texts.filter(x=>x.kind==="analysis").length}）`;
+    return `<div class="pk-dedup-bar"><span>${sumHtml}</span>${nearN?`<label class="pk-near-toggle"><input type="checkbox" data-hide-near ${query.hideNearDup?"checked":""}> 隐藏近似重复（${nearN} 条）</label>`:""}</div>
+      <div class="pk-text-filter">
+        <div class="pk-switch">${Object.entries(types).map(([k,t])=>choice("text-kind",k,t+" "+texts.filter(p=>k==="all"||k===p.kind).length,query.kind===k)).join("")}</div>
+        <select aria-label="按分类筛选" data-text-cat>${options(catOpts,query.category)}</select>
+        <select aria-label="按选股风格筛选" data-text-style ${query.kind==="analysis"?"disabled":""}>${options({"":"全部风格",...defaults},query.style)}</select>
+        <input type="search" aria-label="搜索提示词" placeholder="搜索名称、作用或正文" value="${esc(query.text)}" data-text-query>
+        ${btn("重置","data-text-clear")}<span class="pk-filter-count" data-text-count></span></div>
+      <div class="pk-cat-list" aria-label="分类提示词表格"></div>`;
   }
   function renderOriginals(el,d){
-    const left=el.querySelector(".pk-text-list"),right=el.querySelector(".pk-editor");
-    if(!left)return;
+    const host=el.querySelector(".pk-cat-list");
+    if(!host)return;
     const term=query.text.toLowerCase().trim();
-    const matches=texts.filter(p=>(query.kind==="all"||p.kind===query.kind)&&(!query.style||p.style===query.style)
-      &&[p.title,p.label,p.guide].join(" ").toLowerCase().includes(term));
-    const p=matches.find(t=>t.key===query.key)||matches[0];
-    query.key=p?.key||"";
-    const y=left.scrollTop;
-    left.innerHTML=matches.map(t=>choice("original",t.key,`<b>${esc(t.label)}</b><small>${esc(promptTitle(t))}　·　${esc(labels(d)[t.group])}</small>`,p===t)).join("");
-    left.scrollTop=y;
-    right.innerHTML=p?`<div class="pk-between"><h3>${esc(p.label)}</h3>${badge(promptTitle(p))}</div>${manualPane(p)}`:empty("没有匹配的提示词",btn("清空筛选","data-text-clear"));
-    if(p)bindManual(el,d,p);
+    const matches=texts.filter(p=>{
+      if(query.hideNearDup&&p.near_duplicate_of)return false;
+      if(query.kind!=="all"&&p.kind!==query.kind)return false;
+      if(query.category&&p.group!==query.category)return false;
+      if(query.style&&p.style!==query.style)return false;
+      if(term&&![p.title,p.label,p.purpose,p.category,p.guide].join(" ").toLowerCase().includes(term))return false;
+      return true;
+    });
+    const cntEl=el.querySelector("[data-text-count]");
+    if(cntEl)cntEl.textContent=`显示 ${matches.length} / ${texts.length} 条`;
+    const grouped=new Map();
+    matches.forEach(p=>{
+      const gk=p.group||"other";
+      if(!grouped.has(gk))grouped.set(gk,{key:gk,label:p.category||labels(d)[gk]||gk,order:p.category_order||99,desc:p.category_desc||"",items:[]});
+      grouped.get(gk).items.push(p);
+    });
+    const groups=[...grouped.values()].sort((a,b)=>a.order-b.order);
+    if(!groups.length){
+      host.innerHTML=empty("没有匹配的提示词",btn("清空筛选","data-text-clear"));
+    }else{
+      host.innerHTML=groups.map(g=>`<section class="pk-cat-card">
+        <header class="pk-cat-head"><div><h3>${String(g.order).padStart(2,"0")} · ${esc(g.label)}</h3>${g.desc?`<small>${esc(g.desc)}</small>`:""}</div>${badge(g.items.length+" 条","muted")}</header>
+        <div class="pk-table-wrap"><table class="pk-prompt-table"><thead><tr><th>类型</th><th>提示词名称与作用</th><th>提示词正文</th><th>操作</th></tr></thead><tbody>
+        ${g.items.map(p=>{
+          const lastJob=(d.prompt_jobs||[]).find(j=>j.key===p.key);
+          const jobTag=lastJob?badge("上次"+(jobLabel[lastJob.status]||lastJob.status),lastJob.status==="ok"?"good":lastJob.status==="failed"?"warn":""):"";
+          const typeTone=p.kind==="pick"?"good":"";
+          const nearTag=p.near_duplicate_of?badge("与 "+p.near_duplicate_of+" 相近","warn"):"";
+          const snippet=esc(String(p.guide||"").replace(/\s+/g," ").trim());
+          return `<tr data-prompt-row="${esc(p.key)}">
+            <td class="pk-col-type"><div class="pk-type-stack">${badge(promptTitle(p),typeTone)}${nearTag}</div></td>
+            <td class="pk-col-purpose"><b>${esc(p.label)}</b><p>${esc(p.purpose||"按提示词全文对当前快照执行专项研究")}</p>${jobTag}</td>
+            <td class="pk-col-body"><div class="pk-snippet"><span>${snippet}</span></div><div class="pk-body-actions"><small>${(p.guide||"").length.toLocaleString()} 字</small><button type="button" class="pk-link" data-view-full="${esc(p.key)}">查看全文</button><button type="button" class="pk-link" data-copy-key="${esc(p.key)}">复制</button></div></td>
+            <td class="pk-col-act"><button type="button" class="pk-btn pk-primary pk-exec-btn" data-exec-prompt="${esc(p.key)}">▶ 立即执行</button></td>
+          </tr>`;
+        }).join("")}
+        </tbody></table></div></section>`).join("");
+    }
     const search=el.querySelector("[data-text-query]");
-    search.oninput=()=>{query.text=search.value;left.scrollTop=0;renderOriginals(el,d)};
-    el.querySelector("[data-text-style]").onchange=e=>{query.style=e.target.value;left.scrollTop=0;renderOriginals(el,d)};
+    if(search)search.oninput=()=>{query.text=search.value;renderOriginals(el,d)};
+    const catSel=el.querySelector("[data-text-cat]");
+    if(catSel)catSel.onchange=e=>{query.category=e.target.value;renderOriginals(el,d)};
+    const styleSel=el.querySelector("[data-text-style]");
+    if(styleSel)styleSel.onchange=e=>{query.style=e.target.value;renderOriginals(el,d)};
+    const nearChk=el.querySelector("[data-hide-near]");
+    if(nearChk)nearChk.onchange=e=>{query.hideNearDup=e.target.checked;renderOriginals(el,d)};
+  }
+  async function loadPicks(el){
+    if(!el)return;
+    const qs=new URLSearchParams();
+    if(picksFilter.prompt_key)qs.set("prompt_key",picksFilter.prompt_key);
+    if(picksFilter.category)qs.set("category",picksFilter.category);
+    if(picksFilter.code.trim())qs.set("code",picksFilter.code.trim());
+    const qsStr=qs.toString();
+    try{
+      const r=await apiGet("/api/selection/prompt-picks"+(qsStr?"?"+qsStr:""));
+      picksData=r;
+      renderPicksView(el,r);
+    }catch(e){
+      el.innerHTML=empty("读取股票推荐记录失败："+readable(e),btn("重试","data-picks-reload"));
+    }
+  }
+  function renderPicksView(el,data){
+    const sum=data?.summary||{total_picks:0,unique_stocks:0,unique_prompts:0,latest_at:""};
+    const items=data?.items||[];
+    const pOpts=Object.fromEntries([["","全部来源提示词"],...(data?.prompt_options||[]).map(x=>[x.key,x.label])]);
+    const cOpts=Object.fromEntries([["","全部表格分类"],...(data?.category_options||[]).map(x=>[x,x])]);
+    const head=header("股票推荐记录","所有选股提示词执行后推荐的股票均独立归档于此，记录来源提示词、推荐时间与参考涨跌。",
+      btn("刷新","data-picks-reload")+go("去执行选股提示词","library"));
+    const kpi=`<div class="pk-kpi-grid">${metric("累计推荐条数",sum.total_picks)}${metric("涉及股票数",sum.unique_stocks)}${metric("来源提示词数",sum.unique_prompts)}${metric("最近推荐时间",sum.latest_at?sum.latest_at.slice(5,16):"—")}</div>`;
+    const tools=`<div class="pk-tools"><select aria-label="按来源提示词筛选" data-pick-prompt>${options(pOpts,picksFilter.prompt_key)}</select>
+      <select aria-label="按分类筛选" data-pick-cat>${options(cOpts,picksFilter.category)}</select>
+      <input type="search" aria-label="搜索股票代码或名称" placeholder="搜索代码/名称/提示词" value="${esc(picksFilter.code)}" data-pick-search>
+      ${btn("重置","data-picks-clear")}</div>`;
+    const body=items.length?`<div class="pk-list"><table class="pk-picks-table"><thead><tr><th>推荐股票</th><th>来源提示词</th><th>推荐时间</th><th>推荐价 → 现价</th><th>推荐理由与结论</th><th>操作</th></tr></thead><tbody>
+      ${items.map(x=>{
+        const retCls=x.return_pct==null?"":x.return_pct>0?"pk-up":x.return_pct<0?"pk-down":"";
+        const retTxt=x.return_pct==null?"—":pct(x.return_pct);
+        return `<tr>
+          <td><button type="button" class="pk-link" data-pcode="${esc(x.code)}">${esc(x.name)}</button><small>${esc(x.code)}</small></td>
+          <td class="pk-why"><b>${esc(x.prompt_label)}</b><small>${esc(x.prompt_category||"选股")}${x.prompt_style?" · "+esc(defaults[x.prompt_style]||x.prompt_style):""}</small></td>
+          <td><b>${esc(x.recommended_at||"—")}</b><small>${x.model_name?esc(x.model_name)+" · ":""}快照 ${esc((x.snapshot_at||"").slice(5,16)||"—")}</small></td>
+          <td><b>${yen(x.rec_price||null)}</b> → <b>${yen(x.current_price)}</b><small class="${retCls}">${esc(retTxt)}</small></td>
+          <td class="pk-why">${esc(x.basis||"—")}${x.conclusion?help("查看完整结论",`<p class="pk-preline">${esc(x.conclusion)}</p>${(x.risks||[]).length?`<div class="pk-risk">${list(x.risks)}</div>`:""}`):""}</td>
+          <td><div class="pk-flex"><button type="button" class="pk-btn" data-pcode="${esc(x.code)}">看图体检</button><button type="button" class="pk-btn pk-danger-ghost" data-del-pick="${esc(x.id)}">删除</button></div></td>
+        </tr>`;
+      }).join("")}</tbody></table></div>`:empty("还没有提示词推荐记录。在「提示词与定时」点击任意选股提示词的「▶ 立即执行」，推荐股票将自动归档到这里。",go("去提示词库执行一条选股 →","library"));
+    el.innerHTML=head+kpi+tools+body;
+    const pSel=el.querySelector("[data-pick-prompt]");
+    if(pSel)pSel.onchange=e=>{picksFilter.prompt_key=e.target.value;loadPicks(el)};
+    const cSel=el.querySelector("[data-pick-cat]");
+    if(cSel)cSel.onchange=e=>{picksFilter.category=e.target.value;loadPicks(el)};
+    const sInp=el.querySelector("[data-pick-search]");
+    if(sInp)sInp.oninput=()=>{picksFilter.code=sInp.value;clearTimeout(sInp._t);sInp._t=setTimeout(()=>loadPicks(el),260)};
   }
   function historyJobs(d){
     return (d.prompt_jobs||[]).map(j=>help(j.label+"　"+j.started_at+"　"+(jobLabel[j.status]||j.status),
@@ -331,12 +645,12 @@
     const c=draft||(draft=clone(d.config)),prompts=promptList(d),picks=prompts.filter(p=>p.kind==="pick"),analyses=prompts.filter(p=>p.kind==="analysis");
     const manual=Array.isArray(d.prompt_jobs);
     if(!manual&&["original","synthesis"].includes(printer))printer="pick";
-    const pages=manual?{original:"我的提示词"+(texts.length?" "+texts.length:""),pick:"选股规则",analysis:"分析规则",synthesis:"综合研判",timer:"定时设置",history:"执行记录"}:
+    const pages=manual?{original:"全部提示词"+(texts.length?" "+texts.length:""),pick:"选股规则",analysis:"分析规则",synthesis:"综合研判",timer:"定时设置",history:"执行记录"}:
       {pick:"选股提示词",analysis:"分析提示词",timer:"定时设置",history:"执行记录"};
     const active=printer==="pick"?picks:analyses;
     const selected=active.find(p=>p.key===selectedPrompt)||active[0];
     const dirty=JSON.stringify(c)!==JSON.stringify(d.config);
-    const top=header("提示词与定时",scheduleSummary(d),go("查看选股池","pool")+(dirty||["pick","analysis","timer"].includes(printer)?btn(dirty?"保存修改":"保存设置",offline?"disabled":"data-psave",printer==="timer"||dirty):""));
+    const top=header("提示词与定时",scheduleSummary(d),go("股票推荐记录","picks")+go("查看选股池","pool")+(dirty||["pick","analysis","timer"].includes(printer)?btn(dirty?"保存修改":"保存设置",offline?"disabled":"data-psave",printer==="timer"||dirty):""));
     const tabs=`<div class="pk-tabs">${Object.entries(pages).map(([k,title])=>choice("page",k,title+(k==="pick"?"　"+picks.length:k==="analysis"?"　"+analyses.length:""),printer===k)).join("")}</div>`;
     let body="";
     const current=k=>(d.run.prompts||[]).find(p=>p.key===k);
@@ -450,7 +764,7 @@
     el.innerHTML=header("模拟策略对比",b.at?"最近估值 "+b.at:"等待首次估值",btn("主模拟盘",'data-pmain="automation"')+btn("历史收益对比",'data-pmain="compare"'))+body;
   }
 
-  const show={pool,library,trace,books};
+  const show={pool,library,picks:loadPicks,trace,books};
   function readable(e){
     const msg=String(e?.message||"");
     return msg.length<120&&/[\u4e00-\u9fa5]/.test(msg)&&!/[<>]/.test(msg)?msg:"暂时无法连接本机服务，请稍后重试。";
@@ -469,6 +783,11 @@
     if(!Object.hasOwn(show,k))return;
     const id=++revision,el=$("rtab-"+k);
     clearTimeout(timer);
+    if(k==="picks"){
+      el.innerHTML=empty("正在读取股票推荐记录…");
+      await loadPicks(el);
+      return;
+    }
     const active=()=>id===revision&&el.classList.contains("active")&&state.activeTab==="recommend";
     if(!el.innerHTML)el.innerHTML=empty("正在读取本机选股记录…");
     let result;
@@ -482,10 +801,10 @@
       try{
         const list=await apiGet("/api/selection/prompt-texts");
         if(!active())return;
-        texts=list.original_prompts;textError="";
+        texts=list.original_prompts||[];dedupInfo=list.dedup_summary||null;textError="";
       }catch(e){
         if(!active())return;
-        texts=[];textError="未能读取本机提示词库，请重新读取。";
+        texts=[];dedupInfo=null;textError="未能读取本机提示词库，请重新读取。";
       }
       requestUncertain=false;
     }
@@ -533,9 +852,23 @@
     };
     try{
       if("reload" in z)return window.selectionOpen(k);
-      if(z.textKind){query.kind=z.textKind;query.style="";query.key="";return rerender()}
-      if("textClear" in z){Object.assign(query,{kind:"all",style:"",text:"",key:""});return rerender()}
-      if(z.original){query.key=z.original;return renderOriginals(el,latest)}
+      if("picksReload" in z)return loadPicks(el);
+      if("picksClear" in z){picksFilter={prompt_key:"",category:"",code:""};return loadPicks(el)}
+      if(z.delPick){
+        b.disabled=true;
+        try{
+          const r=await apiDelete("/api/selection/prompt-picks/"+encodeURIComponent(z.delPick));
+          if(r.ok){showToast("已删除该条推荐记录","ok");await loadPicks(el)}
+          else throw Error(r.error||"删除失败");
+        }catch(err){b.disabled=false;showToast(readable(err),"err")}
+        return;
+      }
+      if(z.textKind){query.kind=z.textKind;query.style="";return rerender()}
+      if("textClear" in z){Object.assign(query,{kind:"all",category:"",style:"",text:"",key:"",hideNearDup:false});return rerender()}
+      if(z.viewFull){return openDetailModal(z.viewFull)}
+      if(z.copyKey){const p=findPromptByKey(z.copyKey);if(p)copyText(p.guide);return}
+      if(z.execPrompt){return openRunModal(z.execPrompt)}
+      if(z.original){return openDetailModal(z.original)}
       if(z.jobPreview){
         b.disabled=true;
         try{
