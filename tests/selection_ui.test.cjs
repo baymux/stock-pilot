@@ -122,13 +122,45 @@ async function promptPage(extraPrompts=[]){
   const trigger=dataset=>clickHandler({target:{closest:sel=>sel===".picks button"?{dataset,closest:()=>el,disabled:false}:null}});
   return {el,node,sent,modal,trigger};
 }
-test("AI 选股页精简移除 5 个旧内嵌页签和定时摘要条",async()=>{
+test("AI 选股页精简移除 5 个旧内嵌页签、定时摘要条和冗余说明框",async()=>{
   const {el}=await promptPage();
   const topHtml=el.innerHTML;
   assert.match(topHtml,/AI 选股/);
-  for(const gone of ["选股规则","分析规则","综合研判","定时设置","执行记录","逐项复核"]){
+  assert.match(topHtml,/data-new-prompt/);
+  for(const gone of ["选股规则","分析规则","综合研判","定时设置","执行记录","逐项复核","pk-studio-top","原表 53 去重","「类别」指投资主题方向"]){
     assert.ok(!topHtml.includes(gone),`should not render ${gone}`);
   }
+});
+test("多模型交叉验证弹窗展示汇总卡并支持切换各模型报告页签",async()=>{
+  const d=fixture();
+  Object.assign(d,{prompt_jobs:[],prompt_running:false});
+  const a=app(d),el=a.$("rtab-library"),parts={};
+  const modal={id:"pkPromptModal",hidden:true,isConnected:true,innerHTML:"",
+    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null}};
+  a.context.document={createElement:()=>modal,body:{appendChild(){}}};
+  a.context.clearInterval=()=>{};a.context.setInterval=()=>1;
+  const node=sel=>parts[sel]??={innerHTML:"",scrollTop:0,isConnected:true,querySelector:node};
+  el.querySelector=node;
+  const p={key:"text_4",kind:"pick",group:"policy",category:"政策与事件",category_order:8,
+    type_label:"选股 · 短线",scope:"market_pick",scope_label:"全市场选股",requires_symbol:false,
+    purpose:"政策驱动",guide:"正文",style:"short",label:"政策短线"};
+  a.context.apiGet=async url=>url.endsWith("prompt-texts")?{original_prompts:[p],custom_prompts:[],dedup_summary:{unique_total:1,raw_total:1,exact_duplicates_removed:0}}:{running:false,jobs:[]};
+  a.context.apiPost=async()=>({ok:true,job:{key:"text_4",label:"政策短线",kind:"pick",scope:"market_pick",status:"ok",saved_picks_count:1,
+    model_results:[
+      {model_id:"m1",model_alias:"DeepSeek",status:"ok",char_count:100,elapsed_sec:8.2,report_markdown:"## 模型一报告",picks:[{code:"600519",name:"贵州茅台"}]},
+      {model_id:"m2",model_alias:"Qwen72B",status:"ok",char_count:120,elapsed_sec:11.4,report_markdown:"## 模型二独立报告",picks:[{code:"600519",name:"贵州茅台"}]},
+    ],
+    cross_validation:{scope:"market_pick",total_models:2,ok_models:2,failed_models:0,consensus_label:"全票共识",summary:"2 个模型均看好贵州茅台",consensus_picks:[{code:"600519",name:"贵州茅台",vote_count:2,total_ok_models:2,supporters:["DeepSeek","Qwen72B"],reason:"一致看好"}]},
+    steps:[]}});
+  await a.context.window.selectionOpen("library");
+  await a.listeners["tab-recommend:click"]({target:{closest:sel=>sel===".picks button"?{dataset:{execPrompt:"text_4"},closest:()=>el,disabled:false}:null}});
+  assert.match(modal.innerHTML,/pk-xv-card/);
+  assert.match(modal.innerHTML,/全票共识/);
+  assert.match(modal.innerHTML,/pk-model-tabs/);
+  assert.match(modal.innerHTML,/模型一报告/);
+  // Click second model tab
+  modal.on_click({target:{closest:()=>({dataset:{modelTab:"1"}})}});
+  assert.match(modal.innerHTML,/模型二独立报告/);
 });
 test("卡片网格清晰分离类别与类型，全市场选股点击即跑并展示 Markdown 与推荐股票",async()=>{
   const {node,sent,modal,trigger}=await promptPage();

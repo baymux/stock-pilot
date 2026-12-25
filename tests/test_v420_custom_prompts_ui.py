@@ -219,6 +219,62 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertIn("信创", dossier)
         self.assertNotIn("噪音项", dossier)
 
+    def test_multi_model_cross_validation_market_pick_and_partial_failure(self) -> None:
+        cp = manual.save_custom(
+            self.db,
+            {
+                "label": "三模型交叉选股",
+                "kind": "pick",
+                "category": "短线突破",
+                "style": "short",
+                "guide": "请结合全市场资金流和政策选出短线机会标的",
+            },
+        )
+        fake_models = [
+            {"id": "m1", "alias": "模型A", "provider": "deepseek", "base_url": "https://api.a.com/v1", "api_key": "k1", "model": "a"},
+            {"id": "m2", "alias": "模型B", "provider": "custom", "base_url": "https://api.b.com/v1", "api_key": "k2", "model": "b"},
+            {"id": "m3", "alias": "模型C", "provider": "custom", "base_url": "https://api.c.com/v1", "api_key": "k3", "model": "c"},
+        ]
+
+        def fake_call_llm(db, prompt_key, user_msg, **kw):
+            mid = kw.get("model_id")
+            if mid == "m1":
+                return {"ok": True, "model_alias": "模型A", "model": "a", "finish_reason": "stop", "content": '## A报告\n看好茅台与平安\n```json\n{"picks":[{"code":"600519","name":"贵州茅台","reason":"A看好估值","risk":"需求"},{"code":"601318","name":"中国平安","reason":"A看好保险","risk":"利率"}]}\n```'}
+            if mid == "m2":
+                return {"ok": True, "model_alias": "模型B", "model": "b", "finish_reason": "stop", "content": '## B报告\n看好茅台\n```json\n{"picks":[{"code":"600519","name":"贵州茅台","reason":"B看好现金流","risk":"消费"}]}\n```'}
+            return {"ok": False, "error": "模型C限流超时"}
+
+        with (
+            patch.object(self.db, "get_llm_config", return_value={"active_model_id": "m1", "models": fake_models}),
+            patch.object(prompt_runner, "fetch_market_overview", return_value={"indices": [], "breadth": {}}),
+            patch.object(prompt_runner, "get_fund_flow_overview", return_value={"industry": {"items": []}, "concept": {"items": []}}),
+            patch.object(prompt_runner, "fetch_hot_stocks_cn", return_value={"items": [{"code": "600519", "name": "贵州茅台", "price": 1520.0}]}),
+            patch.object(prompt_runner, "fetch_hot_stocks", return_value={"items": []}),
+            patch.object(prompt_runner, "fetch_lhb_daily", return_value={"items": []}),
+            patch.object(prompt_runner, "fetch_concept_events", return_value={"days": []}),
+            patch.object(prompt_runner, "fetch_market_news", return_value=[]),
+            patch.object(prompt_runner.llm, "call_llm", side_effect=fake_call_llm),
+        ):
+            job = prompt_runner.start(self.ctx, {"key": cp["key"]})
+            done = _wait_job(self.db, job["id"])
+
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual(len(done["model_results"]), 3)
+        xv = done["cross_validation"]
+        self.assertEqual(xv["total_models"], 3)
+        self.assertEqual(xv["ok_models"], 2)
+        self.assertEqual(xv["failed_models"], 1)
+        self.assertEqual(xv["consensus_label"], "全票共识")
+        # 600519 has 2/2 full consensus and ranks first; 601318 has 1/2
+        self.assertEqual([p["code"] for p in xv["consensus_picks"]], ["600519", "601318"])
+        self.assertEqual(xv["consensus_picks"][0]["vote_count"], 2)
+        self.assertEqual(xv["consensus_picks"][0]["consensus_level"], "全票共识")
+        self.assertEqual(xv["consensus_picks"][1]["vote_count"], 1)
+        # Deduplicated archive: 2 picks saved (not 3)
+        picks = manual.list_picks(self.db)["items"]
+        self.assertEqual(len(picks), 2)
+        self.assertIn("全票共识 2/2", next(x for x in picks if x["code"] == "600519")["basis"])
+
     def test_frontend_static_redesign_present(self) -> None:
         sel_js = Path("web/selection.js").read_text(encoding="utf-8")
         sel_css = Path("web/selection.css").read_text(encoding="utf-8")
@@ -228,7 +284,12 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertNotIn("提示词与定时", idx_html)
         self.assertNotIn("提示词与定时", coach_js)
         self.assertNotIn("提示词与定时", sel_js)
+        self.assertNotIn("pk-studio-top", sel_js)
+        self.assertNotIn("「类别」指投资主题方向", sel_js)
+        self.assertNotIn("pk-studio-top", sel_css)
         self.assertIn("pk-cat-pills", sel_js)
+        self.assertIn("pk-model-tabs", sel_js)
+        self.assertIn("pk-xv-card", sel_js)
         self.assertIn("pk-card-grid", sel_js)
         self.assertIn("pk-unified-table", sel_js)
         self.assertIn("data-new-prompt", sel_js)
@@ -236,6 +297,9 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertIn("/api/selection/custom-prompts", sel_js)
         self.assertIn(".pk-card-grid", sel_css)
         self.assertIn(".pk-cat-pills", sel_css)
+        self.assertIn(".picks .pk-cat-pill", sel_css)
+        self.assertIn(".pk-model-tabs", sel_css)
+        self.assertIn(".pk-xv-card", sel_css)
         self.assertIn(".pk-unified-table", sel_css)
 
 

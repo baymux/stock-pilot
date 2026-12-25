@@ -470,18 +470,233 @@ def get_job(db, job_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], raw_symbol: str) -> None:
+def _list_target_models(db) -> list[dict[str, Any]]:
+    """返回所有已配置且可用的大模型列表（active 优先，去重，最多 6 个）；若无密钥则回退 1 个占位项。"""
+    cfg = db.get_llm_config() if hasattr(db, "get_llm_config") else {}
+    raw_models = list(cfg.get("models") or [])
+    active_id = str(cfg.get("active_model_id") or "").strip()
+    usable: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("id") or "").strip()
+        base_url = str(m.get("base_url") or "").strip()
+        model_name = str(m.get("model") or "").strip()
+        provider = str(m.get("provider") or "").strip().lower()
+        api_key = str(m.get("api_key") or "").strip()
+        is_local = provider == "ollama" or "127.0.0.1" in base_url or "localhost" in base_url
+        if not mid or mid in seen or not base_url or not model_name:
+            continue
+        if not is_local and not api_key:
+            continue
+        seen.add(mid)
+        alias = str(m.get("alias") or model_name).strip()
+        usable.append({"id": mid, "alias": alias, "model": model_name, "provider": provider})
+    usable.sort(key=lambda x: (0 if x["id"] == active_id else 1))
+    usable = usable[:6]
+    if usable:
+        return usable
+    fallback_alias = str(cfg.get("model") or "默认模型").strip()
+    return [{"id": "__fallback__", "alias": fallback_alias, "model": fallback_alias, "provider": str(cfg.get("provider") or "")}]
+
+
+def _detect_stance(md: str) -> str:
+    """从分析报告开头/结论段落确定性识别立场标签：偏多 / 观望 / 偏空/回避 / 中性。"""
+    text = str(md or "").strip()
+    if not text:
+        return "中性"
+    head = text[:650]
+    neg_terms = ("禁止买入", "坚决放弃", "偏空", "看空", "回避", "不追高", "空仓", "偏弱", "暂不买入", "不建议买", "跌停回避", "风险较高", "减仓")
+    wait_terms = ("观望", "等待回踩", "等回踩", "震荡", "待核", "暂缓", "轻仓试错", "多看少动", "谨慎")
+    pos_terms = ("看多", "偏多", "偏强", "试仓买入", "低吸", "建议关注", "买入", "积极", "向上")
+    neg_hits = sum(1 for t in neg_terms if t in head)
+    wait_hits = sum(1 for t in wait_terms if t in head)
+    pos_hits = sum(1 for t in pos_terms if t in head)
+    if any(k in head for k in ("禁止买入", "坚决放弃", "看空", "偏空")):
+        return "偏空/回避"
+    if neg_hits > pos_hits and neg_hits >= 2:
+        return "偏空/回避"
+    if pos_hits > neg_hits and pos_hits >= 2 and wait_hits <= pos_hits:
+        return "偏多"
+    if wait_hits >= 1 or neg_hits == pos_hits:
+        return "观望"
+    return "中性"
+
+
+def _extract_excerpt(md: str, max_len: int = 90) -> str:
+    """提取报告首句有效结论作为立场对比摘要（剥离 Markdown 标记）。"""
+    for raw_line in str(md or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("|") or line.startswith("---") or line.startswith("```"):
+            continue
+        if line.startswith(">"):
+            line = line.lstrip("> ").strip()
+            if line.startswith("数据采集时间") or line.startswith("标注规范") or line.startswith("注："):
+                continue
+        clean = re.sub(r"[*_`]+", "", line)
+        clean = re.sub(r"^[-*•\d.)、]+\s*", "", clean).strip()
+        if len(clean) >= 8:
+            return clean[:max_len] + ("…" if len(clean) > max_len else "")
+    return ""
+
+
+def _build_cross_validation(
+    scope: str,
+    model_results: list[dict[str, Any]],
+    pool_map: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    total = len(model_results)
+    oks = [r for r in model_results if r.get("status") == "ok"]
+    ok_n = len(oks)
+    failed_n = sum(1 for r in model_results if r.get("status") == "failed")
+
+    if scope == "market_pick":
+        grouped: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for r in oks:
+            alias = str(r.get("model_alias") or r.get("model") or "模型")
+            for p in r.get("picks") or []:
+                c = str(p.get("code") or "").strip()
+                if not re.fullmatch(r"\d{6}", c):
+                    continue
+                if c not in grouped:
+                    info = pool_map.get(c) or {}
+                    grouped[c] = dict(
+                        code=c,
+                        name=str(p.get("name") or info.get("name") or c).strip(),
+                        price=float(p.get("price") or info.get("price") or 0.0),
+                        supporters=[],
+                        details=[],
+                    )
+                    order.append(c)
+                if alias not in grouped[c]["supporters"]:
+                    grouped[c]["supporters"].append(alias)
+                    grouped[c]["details"].append(
+                        dict(
+                            model_alias=alias,
+                            reason=str(p.get("reason") or "").strip()[:200],
+                            risk=str(p.get("risk") or "").strip()[:140],
+                        )
+                    )
+        consensus_picks: list[dict[str, Any]] = []
+        for c in order:
+            g = grouped[c]
+            vc = len(g["supporters"])
+            if vc == ok_n and ok_n >= 2:
+                level = "全票共识"
+            elif vc >= 2:
+                level = "多模型共识"
+            else:
+                level = "单模型看好"
+            reasons = [d["reason"] for d in g["details"] if d["reason"]]
+            risks = [d["risk"] for d in g["details"] if d["risk"]]
+            consensus_picks.append(
+                dict(
+                    code=g["code"],
+                    name=g["name"],
+                    price=g["price"],
+                    vote_count=vc,
+                    total_ok_models=ok_n,
+                    consensus_level=level,
+                    supporters=g["supporters"],
+                    reason="；".join(reasons[:2])[:220] or "多模型推荐候选",
+                    risk="；".join(risks[:2])[:160] or "请结合 K 线与个人风控复核",
+                    details=g["details"],
+                )
+            )
+        consensus_picks.sort(key=lambda x: (-x["vote_count"], order.index(x["code"])))
+        agreed_n = sum(1 for x in consensus_picks if x["vote_count"] >= 2)
+        full_n = sum(1 for x in consensus_picks if ok_n >= 2 and x["vote_count"] == ok_n)
+        if ok_n <= 1:
+            label = "单模型"
+            summary = f"共 {len(consensus_picks)} 只候选标的" if consensus_picks else "未产出推荐标的"
+        elif not consensus_picks:
+            label = "一致空仓"
+            summary = f"{ok_n} 个模型均未产出明确入选标的"
+        elif full_n > 0:
+            label = "全票共识"
+            summary = f"{ok_n} 个模型交叉验证：{full_n} 只全票共识，{agreed_n} 只获 ≥2 模型看好，共 {len(consensus_picks)} 只候选"
+        elif agreed_n > 0:
+            label = "多模型共识"
+            summary = f"{ok_n} 个模型交叉验证：{agreed_n} 只获 ≥2 模型看好，共 {len(consensus_picks)} 只候选"
+        else:
+            label = "观点分歧"
+            summary = f"{ok_n} 个模型所选标的暂未重叠（共 {len(consensus_picks)} 只单模型候选）"
+        return dict(
+            scope=scope,
+            total_models=total,
+            ok_models=ok_n,
+            failed_models=failed_n,
+            consensus_label=label,
+            summary=summary,
+            agreed_count=agreed_n,
+            consensus_picks=consensus_picks,
+            model_cards=[],
+        )
+
+    # 分析模式：立场对比
+    model_cards = [
+        dict(
+            model_id=str(r.get("model_id") or ""),
+            model_alias=str(r.get("model_alias") or r.get("model") or "模型"),
+            status=str(r.get("status") or ""),
+            stance=str(r.get("stance") or "中性") if r.get("status") == "ok" else "失败",
+            excerpt=str(r.get("excerpt") or r.get("reason") or ""),
+            char_count=int(r.get("char_count") or 0),
+            elapsed_sec=float(r.get("elapsed_sec") or 0.0),
+            reason=str(r.get("reason") or ""),
+        )
+        for r in model_results
+    ]
+    stance_counts: dict[str, int] = {}
+    for r in oks:
+        st = str(r.get("stance") or "中性")
+        stance_counts[st] = stance_counts.get(st, 0) + 1
+    if ok_n <= 1:
+        label = "单模型"
+        summary = f"已完成 {ok_n} / {total} 个模型分析"
+    elif len(stance_counts) == 1:
+        only_st = next(iter(stance_counts.keys()))
+        label = "高度一致"
+        summary = f"{ok_n} 个模型立场一致：{only_st}"
+    else:
+        top_st, top_n = max(stance_counts.items(), key=lambda kv: kv[1])
+        dist = "、".join(f"{k} {v}" for k, v in sorted(stance_counts.items(), key=lambda kv: -kv[1]))
+        if top_n * 2 > ok_n:
+            label = "多数一致"
+            summary = f"{ok_n} 个模型多数倾向「{top_st}」（{dist}）"
+        else:
+            label = "存在分歧"
+            summary = f"{ok_n} 个模型观点分歧（{dist}）"
+    return dict(
+        scope=scope,
+        total_models=total,
+        ok_models=ok_n,
+        failed_models=failed_n,
+        consensus_label=label,
+        summary=summary,
+        agreed_count=0,
+        consensus_picks=[],
+        stance_counts=stance_counts,
+        model_cards=model_cards,
+    )
+
+
+def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], models: list[dict[str, Any]]) -> None:
     db = ctx.db
     scope = prompt["scope"]
     target_code = job.get("target_code") or ""
     target_name = job.get("target_name") or ""
+    lock = threading.Lock()
 
     def _update(step_idx: int, step_status: str, detail: str, **extra):
-        job["steps"][step_idx]["status"] = step_status
-        job["steps"][step_idx]["detail"] = detail
-        for k, v in extra.items():
-            job[k] = v
-        _save_job(db, job)
+        with lock:
+            job["steps"][step_idx]["status"] = step_status
+            job["steps"][step_idx]["detail"] = detail
+            for k, v in extra.items():
+                job[k] = v
+            _save_job(db, job)
 
     try:
         # Step 2: 数据采集
@@ -498,8 +713,8 @@ def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], raw_symbol: st
             candidates=list(pool_map.values())[:20],
         )
 
-        # Step 3: 调用大模型
-        _update(2, "running", "已发送至大模型，正在生成结构化分析报告…")
+        # Step 3: 并发提交给所有已配置大模型做交叉验证
+        total_m = len(models)
         guide_text = _replace_symbol_placeholder(prompt["guide"], target_name, target_code) if scope == "single_stock" else prompt["guide"]
         user_msg = (
             f"### 实时数据上下文（采集时间：{cal.now_cn().strftime('%Y-%m-%d %H:%M:%S')}）\n"
@@ -509,42 +724,115 @@ def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], raw_symbol: st
             f"{guide_text}"
         )
         sys_prompt = _SINGLE_SYS if scope == "single_stock" else (_MARKET_PICK_SYS if scope == "market_pick" else _MARKET_ANALYSIS_SYS)
-        reply = llm.call_llm(
-            db,
-            "selection_prompt",
-            user_msg,
-            system_override=sys_prompt,
-            max_tokens=4096,
-            timeout_limit=120,
-        )
-        if not reply.get("ok"):
-            err_msg = str(reply.get("error") or "大模型调用失败")
-            _update(2, "failed", err_msg, status="failed", reason=err_msg, finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
-            job["steps"][3]["status"] = "failed"
-            job["steps"][3]["detail"] = "未完成推理，未归档推荐标的"
-            _save_job(db, job)
-            return
+        _update(2, "running", f"已并发提交给 {total_m} 个模型（已完成 0 / {total_m}）…")
 
-        content = str(reply.get("content") or "").strip()
-        model_name = str(reply.get("model_alias") or reply.get("model") or "")
-        if not content:
-            msg = "模型返回内容为空，请重试或切换模型"
-            _update(2, "failed", msg, status="failed", reason=msg, finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
-            job["steps"][3]["status"] = "failed"
-            job["steps"][3]["detail"] = "无有效内容可归档"
-            _save_job(db, job)
-            return
+        def _invoke_one(idx: int, m: dict[str, Any]) -> None:
+            t0 = time.time()
+            mid_arg = None if m["id"] == "__fallback__" else m["id"]
+            try:
+                reply = llm.call_llm(
+                    db,
+                    "studio_cross",
+                    user_msg,
+                    model_id=mid_arg,
+                    system_override=sys_prompt,
+                    max_tokens=8192,
+                    timeout_limit=100,
+                )
+            except Exception as exc:
+                reply = {"ok": False, "error": f"调用异常：{str(exc)[:140]}"}
+            elapsed = round(time.time() - t0, 1)
+            if not reply.get("ok"):
+                err_msg = str(reply.get("error") or "大模型调用失败")
+                res_item = dict(
+                    model_id=m["id"],
+                    model_alias=m["alias"],
+                    model=m.get("model") or "",
+                    status="failed",
+                    reason=err_msg,
+                    finish_reason="",
+                    elapsed_sec=elapsed,
+                    char_count=0,
+                    report_markdown="",
+                    picks=[],
+                    stance="失败",
+                    excerpt=err_msg,
+                )
+            else:
+                content = str(reply.get("content") or "").strip()
+                finish_reason = str(reply.get("finish_reason") or "")
+                alias_out = str(reply.get("model_alias") or m["alias"] or reply.get("model") or "模型")
+                if not content:
+                    res_item = dict(
+                        model_id=m["id"],
+                        model_alias=alias_out,
+                        model=str(reply.get("model") or m.get("model") or ""),
+                        status="failed",
+                        reason="模型返回内容为空",
+                        finish_reason=finish_reason,
+                        elapsed_sec=elapsed,
+                        char_count=0,
+                        report_markdown="",
+                        picks=[],
+                        stance="失败",
+                        excerpt="模型返回内容为空",
+                    )
+                else:
+                    if scope == "market_pick":
+                        clean_md, m_picks = _extract_picks(content, pool_map)
+                    else:
+                        clean_md, m_picks = content, []
+                    if finish_reason == "length" and len(content) < 200:
+                        clean_md = f"{clean_md}\n\n> 该模型本次达到思考/输出长度上限，正文可能未完整输出，建议参考其他模型结果。"
+                    res_item = dict(
+                        model_id=m["id"],
+                        model_alias=alias_out,
+                        model=str(reply.get("model") or m.get("model") or ""),
+                        status="ok",
+                        reason="已完成",
+                        finish_reason=finish_reason,
+                        elapsed_sec=elapsed,
+                        char_count=len(clean_md),
+                        report_markdown=clean_md,
+                        picks=m_picks,
+                        stance=_detect_stance(clean_md),
+                        excerpt=_extract_excerpt(clean_md),
+                    )
+            with lock:
+                job["model_results"][idx] = res_item
+                done_n = sum(1 for r in job["model_results"] if r.get("status") != "running")
+                ok_so_far = sum(1 for r in job["model_results"] if r.get("status") == "ok")
+                job["steps"][2]["detail"] = f"已完成 {done_n} / {total_m} 个模型（成功 {ok_so_far}）…"
+                _save_job(db, job)
 
-        _update(2, "done", f"模型 {model_name or '默认模型'} 已返回报告（{len(content)} 字）", model_name=model_name)
+        with ThreadPoolExecutor(max_workers=max(1, min(total_m, 6))) as ex:
+            futs = [ex.submit(_invoke_one, idx, m) for idx, m in enumerate(models)]
+            for f in futs:
+                f.result()
 
-        # Step 4: 解析并归档
+        # Step 4: 交叉验证汇总与归档
         finished_at = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-        picks: list[dict[str, Any]] = []
-        clean_md = content
+        xv = _build_cross_validation(scope, job["model_results"], pool_map)
+        if xv["ok_models"] == 0:
+            msg = "所有已配置模型均调用失败，请检查配置中心的密钥或额度"
+            with lock:
+                job["cross_validation"] = xv
+                job["steps"][2]["status"] = "failed"
+                job["steps"][2]["detail"] = f"0 / {total_m} 个模型成功"
+                job["steps"][3]["status"] = "failed"
+                job["steps"][3]["detail"] = "未完成推理，未归档推荐标的"
+                job.update(status="failed", reason=msg, finished_at=finished_at)
+                _save_job(db, job)
+            return
+
+        first_ok = next(r for r in job["model_results"] if r.get("status") == "ok")
+        primary_md = first_ok["report_markdown"]
+        model_label = f"{xv['ok_models']} 模型交叉验证" if total_m >= 2 else first_ok["model_alias"]
+        picks_out: list[dict[str, Any]] = []
         saved_n = 0
         if scope == "market_pick":
-            clean_md, picks = _extract_picks(content, pool_map)
-            if picks:
+            picks_out = xv["consensus_picks"]
+            if picks_out:
                 records = [
                     dict(
                         job_id=job["id"],
@@ -557,37 +845,43 @@ def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], raw_symbol: st
                         recommended_at=finished_at,
                         snapshot_at=finished_at,
                         rec_price=float(p.get("price") or 0.0),
-                        basis=p.get("reason") or "",
-                        conclusion=clean_md[:1200],
+                        basis=f"[{p['consensus_level']} {p['vote_count']}/{p['total_ok_models']}] {p['reason']}" if total_m >= 2 else (p["reason"] or ""),
+                        conclusion=primary_md[:1200],
                         risks=[p["risk"]] if p.get("risk") else [],
-                        model_name=model_name,
+                        model_name=(f"共识 {p['vote_count']}/{p['total_ok_models']}：" + "、".join(p["supporters"])) if total_m >= 2 else first_ok["model_alias"],
                     )
-                    for p in picks
+                    for p in picks_out
                 ]
                 saved_n = db.save_prompt_stock_picks(records)
-            arch_detail = f"已自动写入 {saved_n} 只股票到「股票推荐记录」" if saved_n > 0 else "本次未产出具体推荐股票，报告已归档"
+            arch_detail = f"已完成交叉验证，归档 {saved_n} 只候选标的" if saved_n > 0 else "交叉验证完成，未产出具体推荐股票"
         else:
-            arch_detail = "分析报告已归档（分析类不写入股票推荐记录）"
+            arch_detail = xv["summary"]
 
-        _update(
-            3,
-            "done",
-            arch_detail,
-            status="ok",
-            reason="执行完成",
-            finished_at=finished_at,
-            saved_picks_count=saved_n,
-            report_markdown=clean_md,
-            picks=picks,
-        )
+        with lock:
+            job["steps"][2]["status"] = "done"
+            job["steps"][2]["detail"] = f"{xv['ok_models']} / {total_m} 个模型已完成"
+            job["steps"][3]["status"] = "done"
+            job["steps"][3]["detail"] = arch_detail
+            job.update(
+                status="ok",
+                reason="执行完成",
+                finished_at=finished_at,
+                model_name=model_label,
+                saved_picks_count=saved_n,
+                report_markdown=primary_md,
+                picks=picks_out,
+                cross_validation=xv,
+            )
+            _save_job(db, job)
     except Exception as exc:
         msg = f"执行异常：{str(exc)[:180]}"
-        for s in job["steps"]:
-            if s["status"] == "running":
-                s["status"] = "failed"
-                s["detail"] = msg
-        job.update(status="failed", reason=msg, finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
-        _save_job(db, job)
+        with lock:
+            for s in job["steps"]:
+                if s["status"] == "running":
+                    s["status"] = "failed"
+                    s["detail"] = msg
+            job.update(status="failed", reason=msg, finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+            _save_job(db, job)
 
 
 def start(ctx, body: dict[str, Any]) -> dict[str, Any]:
@@ -599,15 +893,35 @@ def start(ctx, body: dict[str, Any]) -> dict[str, Any]:
     scope = prompt["scope"]
     target_code = ""
     target_name = ""
+    models = _list_target_models(ctx.db)
+    m_count = len(models)
+    m_suffix = f" · 并发 {m_count} 个模型交叉验证" if m_count >= 2 else ""
     if scope == "single_stock":
         target_code, target_name = _resolve_symbol(ctx.db, raw_symbol)
-        step1_detail = f"已锁定个股分析：{target_name}（{target_code}）"
+        step1_detail = f"已锁定个股分析：{target_name}（{target_code}）{m_suffix}"
     elif scope == "market_pick":
-        step1_detail = "已确认模式：全市场选股（结果自动归档至推荐记录）"
+        step1_detail = f"全市场选股{m_suffix}"
     else:
-        step1_detail = "已确认模式：全市场研判（无需指定个股）"
+        step1_detail = f"全市场研判{m_suffix}"
 
     now_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    model_slots = [
+        dict(
+            model_id=m["id"],
+            model_alias=m["alias"],
+            model=m.get("model") or "",
+            status="running",
+            reason="",
+            finish_reason="",
+            elapsed_sec=0.0,
+            char_count=0,
+            report_markdown="",
+            picks=[],
+            stance="",
+            excerpt="",
+        )
+        for m in models
+    ]
     job = dict(
         id=uuid4().hex,
         key=prompt["key"],
@@ -624,7 +938,9 @@ def start(ctx, body: dict[str, Any]) -> dict[str, Any]:
         expires=time.time() + LEASE_SEC,
         status="running",
         reason="正在执行…",
-        model_name="",
+        model_name=f"{m_count} 模型交叉验证" if m_count >= 2 else models[0]["alias"],
+        model_results=model_slots,
+        cross_validation=None,
         data_summary="",
         candidates=[],
         saved_picks_count=0,
@@ -633,10 +949,10 @@ def start(ctx, body: dict[str, Any]) -> dict[str, Any]:
         steps=[
             dict(id="validate", title="校验提示词与执行模式", status="done", detail=step1_detail),
             dict(id="collect", title="采集实时行情与情报数据", status="pending", detail="准备并发采集数据…"),
-            dict(id="llm", title="调用大模型深度分析", status="pending", detail="等待数据采集完成"),
-            dict(id="archive", title="解析报告并归档结果", status="pending", detail="选股类将自动写入「股票推荐记录」" if scope == "market_pick" else "完成后展示完整分析报告"),
+            dict(id="llm", title=f"并发调用 {m_count} 个大模型" if m_count >= 2 else "调用大模型深度分析", status="pending", detail="等待数据采集完成"),
+            dict(id="archive", title="交叉验证并归档结果" if m_count >= 2 else "解析报告并归档结果", status="pending", detail="待推理完成后生成"),
         ],
     )
     _save_job(ctx.db, job)
-    threading.Thread(target=_run_worker, args=(ctx, job, prompt, raw_symbol), daemon=True, name="StudioPrompt").start()
+    threading.Thread(target=_run_worker, args=(ctx, job, prompt, models), daemon=True, name="StudioPrompt").start()
     return job

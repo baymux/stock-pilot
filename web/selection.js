@@ -276,7 +276,8 @@
         renderModal();
       }else if("editorSave" in z&&modalState?.mode==="editor"){
         submitCustomPrompt(b);
-      }else if(z.pcode){closePromptModal();state.currentCode=z.pcode;switchTab("chart")}
+      }else if(z.modelTab!==undefined&&modalState){modalState.activeModelIdx=Number(z.modelTab)||0;modalState.userPickedTab=true;renderModal()}
+      else if(z.pcode){closePromptModal();state.currentCode=z.pcode;switchTab("chart")}
     });
     (document.body||$("rtab-library"))?.appendChild(host);
     modalEl=host;
@@ -353,17 +354,66 @@
       return;
     }
     const recs=Array.isArray(job?.picks)?job.picks:[];
+    const mResults=Array.isArray(job?.model_results)?job.model_results:[];
+    const xv=job?.cross_validation||null;
     const savedN=Number(job?.saved_picks_count||0);
     const running=job?.status==="running"||steps.some(s=>s.status==="running");
     let resultHtml="";
+    if(mResults.length>0&&(running||mResults.length>=2)){
+      const sIco={done:"✓",ok:"✓",running:"◌",failed:"✕"};
+      resultHtml+=`<div class="pk-model-status-bar">${mResults.map((r,i)=>`<span class="pk-mstat is-${esc(r.status||"running")}"><i aria-hidden="true">${sIco[r.status]||"◌"}</i><b>${esc(r.model_alias||r.model||"模型"+(i+1))}</b>${r.elapsed_sec?`<small>${Number(r.elapsed_sec).toFixed(1)}s</small>`:""}</span>`).join("")}</div>`;
+    }
     if(error){
-      resultHtml=`<div class="pk-risk"><b>未能完成执行</b><p>${esc(error)}</p><div class="pk-flex"><button type="button" class="pk-btn pk-primary" data-modal-retry>重试</button></div></div>`;
+      resultHtml+=`<div class="pk-risk"><b>未能完成执行</b><p>${esc(error)}</p><div class="pk-flex"><button type="button" class="pk-btn pk-primary" data-modal-retry>重试</button></div></div>`;
     }else if(job&&job.status!=="running"){
       if(job.status==="failed"){
-        resultHtml=`<div class="pk-risk"><b>执行失败</b><p>${esc(job.reason||"未取得有效结果，请重试")}</p><div class="pk-flex"><button type="button" class="pk-btn pk-primary" data-modal-retry>重新执行</button></div></div>`;
+        resultHtml+=`<div class="pk-risk"><b>执行失败</b><p>${esc(job.reason||"未取得有效结果，请重试")}</p><div class="pk-flex"><button type="button" class="pk-btn pk-primary" data-modal-retry>重新执行</button></div></div>`;
+      }else if(mResults.length>0){
+        if(xv&&(mResults.length>=2||job.scope==="market_pick")){
+          const badgeCls=xv.consensus_label==="全票共识"||xv.consensus_label==="高度一致"?"is-full":xv.consensus_label==="多模型共识"||xv.consensus_label==="多数一致"?"is-multi":"is-split";
+          let xvBody="";
+          if(job.scope==="market_pick"){
+            if(xv.consensus_picks?.length){
+              xvBody=`<div class="pk-xv-picks">${xv.consensus_picks.map(x=>{
+                const vc=Number(x.vote_count||1),tot=Number(x.total_ok_models||1);
+                const vCls=tot>=2&&vc===tot?"is-full":vc>=2?"is-multi":"is-single";
+                const vTxt=tot>=2?(vc===tot?`🔥 ${vc}/${tot} 全票`:vc>=2?`✓ ${vc}/${tot} 共识`:`${vc}/${tot} 单模型`):"入选";
+                return `<div class="pk-xv-pick-row"><div class="pk-xv-pick-main"><div class="pk-flex"><span class="pk-vote-pill ${vCls}">${vTxt}</span><b>${esc(x.name)}</b><span class="pk-char-cnt">${esc(x.code)}</span>${(x.supporters||[]).map(s=>`<span class="pk-scope-chip">${esc(s)}</span>`).join("")}</div><small>${esc(x.reason||"")}</small></div><button type="button" class="pk-btn" data-pcode="${esc(x.code)}">看图体检 ›</button></div>`;
+              }).join("")}</div>`;
+            }else{
+              xvBody=`<div class="pk-xv-empty">未产出明确推荐标的</div>`;
+            }
+          }else if(xv.model_cards?.length){
+            xvBody=`<div class="pk-xv-stances">${xv.model_cards.map((mc,idx)=>{
+              const stCls=mc.stance==="偏多"?"is-bull":mc.stance==="偏空/回避"?"is-bear":mc.stance==="失败"?"is-fail":"is-wait";
+              return `<button type="button" class="pk-stance-card ${Number(modalState.activeModelIdx)===idx?"is-active":""}" data-model-tab="${idx}"><div class="pk-between"><b>${esc(mc.model_alias)}</b><span class="pk-stance-pill ${stCls}">${esc(mc.stance)}</span></div><small>${esc(mc.excerpt||"")}</small></button>`;
+            }).join("")}</div>`;
+          }
+          resultHtml+=`<section class="pk-xv-card"><div class="pk-xv-head"><div class="pk-flex"><b>🔀 多模型交叉验证</b><span class="pk-xv-badge ${badgeCls}">${esc(xv.consensus_label||"")}</span></div><span class="pk-char-cnt">${xv.ok_models} / ${xv.total_models} 完成</span></div><p class="pk-xv-sum">${esc(xv.summary||"")}</p>${xvBody}</section>`;
+        }
+        let activeIdx=Number(modalState.activeModelIdx||0);
+        if(activeIdx<0||activeIdx>=mResults.length)activeIdx=0;
+        if(mResults[activeIdx].status==="failed"){
+          const firstOk=mResults.findIndex(r=>r.status==="ok");
+          if(firstOk>=0&&!modalState.userPickedTab)activeIdx=firstOk;
+        }
+        modalState.activeModelIdx=activeIdx;
+        const cur=mResults[activeIdx];
+        const tabsHtml=`<div class="pk-model-tabs" role="tablist">${mResults.map((r,i)=>{
+          const ico=r.status==="ok"?"✓":r.status==="failed"?"✕":"◌";
+          return `<button type="button" class="pk-model-tab ${i===activeIdx?"is-active":""} is-${esc(r.status||"ok")}" data-model-tab="${i}" role="tab" aria-selected="${i===activeIdx}"><i>${ico}</i><span>${esc(r.model_alias||r.model||"模型"+(i+1))}</span>${r.status==="ok"?`<small>${r.char_count}字</small>`:""}</button>`;
+        }).join("")}</div>`;
+        let paneHtml="";
+        if(cur.status==="failed"){
+          paneHtml=`<div class="pk-risk"><b>${esc(cur.model_alias||"该模型")} 执行失败</b><p>${esc(cur.reason||"调用失败，可切换上方其他模型查看报告")}</p></div>`;
+        }else{
+          const mPicks=(job.scope==="market_pick"&&Array.isArray(cur.picks)&&cur.picks.length)?`<div class="pk-rec-banner"><b>该模型入选 ${cur.picks.length} 只</b><div class="pk-rec-chips">${cur.picks.map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>看图 ›</small></button>`).join("")}</div></div>`:"";
+          paneHtml=`${mPicks}<div class="pk-box pk-report-box">${renderMd(cur.report_markdown||"")}</div>`;
+        }
+        resultHtml+=`${mResults.length>=2?tabsHtml:""}${paneHtml}`;
       }else{
-        const recHtml=job.scope==="market_pick"?(recs.length?`<div class="pk-rec-banner"><b>⭐ 全市场精选 ${recs.length} 只股票${savedN>0?" · 已自动写入「股票推荐记录」":""}</b><div class="pk-rec-chips">${recs.map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>看图体检 ›</small></button>`).join("")}</div></div>`:`<div class="pk-notice">本轮全市场扫描未产出明确推荐标的（可能当前环境偏弱或条件较严）。</div>`):"";
-        resultHtml=`${recHtml}<div class="pk-box pk-report-box">${renderMd(job.report_markdown||"")}</div>`;
+        const recHtml=job.scope==="market_pick"?(recs.length?`<div class="pk-rec-banner"><b>⭐ 全市场精选 ${recs.length} 只股票${savedN>0?" · 已自动写入「股票推荐记录」":""}</b><div class="pk-rec-chips">${recs.map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>看图体检 ›</small></button>`).join("")}</div></div>`:`<div class="pk-notice">本轮全市场扫描未产出明确推荐标的。</div>`):"";
+        resultHtml+=`${recHtml}<div class="pk-box pk-report-box">${renderMd(job.report_markdown||"")}</div>`;
       }
     }
     const statusBadge=running?badge("执行中 "+elapsedSec.toFixed(1)+"s",""):job?.status==="ok"?badge("已完成","good"):job?.status==="failed"?badge("失败","warn"):"";
@@ -435,7 +485,7 @@
     const p=findPromptByKey(key);if(!p||submitting)return;
     clearTimeout(modalTimer);clearInterval(modalTickTimer);
     const t0=Date.now();
-    modalState={mode:"run",prompt:p,symbol,steps:defaultSteps(p),job:null,error:"",elapsedSec:0,seq:++manualSeq};
+    modalState={mode:"run",prompt:p,symbol,steps:defaultSteps(p),job:null,error:"",elapsedSec:0,activeModelIdx:0,userPickedTab:false,seq:++manualSeq};
     const mySeq=modalState.seq;
     const isCur=()=>modalState&&modalState.seq===mySeq;
     renderModal();
@@ -557,15 +607,8 @@
       ...[...catCounts.entries()].map(([c,n])=>({key:c,label:c,count:n+customTexts.filter(x=>x.category===c).length})),
     ];
     const nearN=texts.filter(p=>p.near_duplicate_of).length;
-    const sumHtml=dedupInfo
-      ? `<b>${dedupInfo.unique_total}</b> 条预装（原表 ${dedupInfo.raw_total} 去重 ${dedupInfo.exact_duplicates_removed}）`+(customTexts.length?` · <b>${customTexts.length}</b> 条自定义`:"")
-      : `共 <b>${items.length}</b> 条提示词`;
-    return `<div class="pk-studio-top">
-        <div><div class="pk-studio-stats">${sumHtml}</div><small>「类别」指投资主题方向（如价值与财务、回踩与低吸），「类型」分选股与分析；全市场选股自动记录推荐标的，个股分析会先让你指定股票。</small></div>
-        <button type="button" class="pk-btn pk-primary pk-new-btn" data-new-prompt>＋ 新建提示词</button>
-      </div>
-      <div class="pk-cat-pills" role="tablist" aria-label="按类别筛选">
-        ${catPills.map(c=>`<button type="button" class="pk-cat-pill" data-cat-pill="${esc(c.key)}" aria-pressed="${query.category===c.key}">${esc(c.label)} <span>${c.count}</span></button>`).join("")}
+    return `<div class="pk-cat-pills" role="tablist" aria-label="按类别筛选">
+        ${catPills.map(c=>`<button type="button" class="pk-cat-pill" data-cat-pill="${esc(c.key)}" aria-pressed="${query.category===c.key}">${esc(c.label)}<span>${c.count}</span></button>`).join("")}
       </div>
       <div class="pk-filter-bar">
         <div class="pk-switch">${Object.entries(types).map(([k,t])=>choice("text-kind",k,t+" "+items.filter(p=>k==="all"||k===p.kind).length,query.kind===k)).join("")}</div>
@@ -799,7 +842,7 @@
     const c=draft||(draft=clone(d.config)),prompts=promptList(d),picks=prompts.filter(p=>p.kind==="pick"),analyses=prompts.filter(p=>p.kind==="analysis");
     const manual=Array.isArray(d.prompt_jobs);
     if(manual){
-      const top=header("AI 选股","45 条预装去重投研提示词 + 支持新建自定义 · 选股覆盖全市场并自动归档推荐记录",go("股票推荐记录","picks")+go("查看选股池","pool"));
+      const top=header("AI 选股","",`<button type="button" class="pk-btn pk-primary pk-new-btn" data-new-prompt>＋ 新建提示词</button>`+go("股票推荐记录","picks")+go("查看选股池","pool"));
       el.innerHTML=top+originalsView(d);
       renderOriginals(el,d);
       return;

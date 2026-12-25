@@ -384,6 +384,8 @@ def call_llm(
     timeout = max(30, int(m.get("timeout") or 60))
     if prompt_key in ("selection_synthesis", "selection_prompt") and timeout_limit is not None:
         timeout = min(timeout, max(1, timeout_limit))
+    elif prompt_key == "studio_cross" and timeout_limit is not None:
+        timeout = max(timeout, min(150, int(timeout_limit)))
     temperature = float(m.get("temperature") or 0.3)
 
     if not base_url or not model:
@@ -432,7 +434,7 @@ def call_llm(
             "content": text,
             "truncated_reasoning": truncated_reasoning,
             **({"finish_reason": data["choices"][0].get("finish_reason")}
-               if prompt_key in ("selection", "selection_synthesis", "selection_prompt") else {}),
+               if prompt_key in ("selection", "selection_synthesis", "selection_prompt", "studio_cross") else {}),
             "prompt_key": prompt_key,
         }
     except urllib.error.HTTPError as exc:
