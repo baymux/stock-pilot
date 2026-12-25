@@ -106,6 +106,10 @@ from .fund_flow import (
     get_fund_flow_overview,
     get_fund_flow_trend,
 )
+from .lhb import (
+    fetch_lhb_daily,
+    fetch_lhb_seats,
+)
 from .recommender import (
     _detect_market_regime,
     build_daily_capital_plan,
@@ -730,6 +734,20 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     bk_code = qs.get("code", [""])[0]
                     q_date = qs.get("date", [""])[0]
                     res = get_fund_flow_trend(ctx.db, kind=kind, code=bk_code, date=q_date)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/lhb/daily":
+                    q_date = qs.get("date", [""])[0]
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    res = fetch_lhb_daily(date=q_date, refresh=refresh)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/lhb/seats":
+                    code = qs.get("code", [""])[0]
+                    q_date = qs.get("date", [""])[0]
+                    res = fetch_lhb_seats(code, date=q_date)
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 

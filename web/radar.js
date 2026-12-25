@@ -264,6 +264,9 @@ function showRadarContext(context) {
       if (key === "fundflow" && typeof window.openFundFlowTab === "function") {
         window.openFundFlowTab();
       }
+      if (key === "lhb" && typeof window.openLhbTab === "function") {
+        window.openLhbTab();
+      }
       if (area.hidden) {
         window.dispatchEvent(new Event("resize"));
         return;

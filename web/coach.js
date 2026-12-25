@@ -51,6 +51,18 @@
       target: () => $("mtab-fundflow"),
       mode: "prepend",
     },
+    lhb: {
+      title: "龙虎榜",
+      see: "每日异常波动上榜股、主力净买/净卖额与买五卖五席位身份",
+      how: "重点看机构与北向净买方向；买榜拉萨席位扎堆或大额净卖出时小白坚决不碰",
+      tips: [
+        "龙虎榜一般在交易日 17:00 后披露，盘中会自动展示上一交易日榜单。",
+        "点击任意股票弹出买五/卖五席位明细，系统会自动标出机构、北向、拉萨散户与 30+ 知名游资。",
+        "弹窗内可点「AI 拆解席位」排雷，也可点「看图体检 ›」核对三关红绿灯。",
+      ],
+      target: () => $("mtab-lhb"),
+      mode: "prepend",
+    },
     policy: {
       title: "政策情报台",
       see: "重点部委直采政策、关联 A 股板块、代表 ETF 与 AI 拆解",
@@ -148,6 +160,20 @@
       });
       const src = document.querySelector("#fundflowRoot .fl-src-pill")?.textContent?.trim() || "";
       return `${src}\n${lines.join("\n\n")}`;
+    }
+    if (modKey === "lhb") {
+      const head = document.querySelector("#lhbRoot .lhb-title-zone")?.textContent?.replace(/\s+/g, " ").trim() || "";
+      const cards = Array.from(document.querySelectorAll("#lhbRoot .lhb-card"));
+      const top = cards.slice(0, 12).map((c) => {
+        const nm = c.querySelector(".lhb-stock-name")?.textContent?.trim() || "";
+        const cd = c.querySelector(".lhb-stock-code")?.textContent?.trim() || "";
+        const chg = c.querySelector(".lhb-chg")?.textContent?.trim() || "";
+        const net = c.querySelector(".lhb-net-val")?.textContent?.trim() || "";
+        const inst = c.querySelector(".lhb-inst-badge")?.textContent?.trim() || "";
+        const rsn = c.querySelector(".lhb-reason")?.textContent?.trim() || "";
+        return `${nm}(${cd}) ${chg} 净${net} ${rsn}${inst ? ` [${inst}]` : ""}`;
+      });
+      return `${head}\n${top.join("\n")}`;
     }
     if (modKey === "policy") {
       const head = document.querySelector("#policyRoot .pol-head-summary");

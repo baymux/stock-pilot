@@ -56,7 +56,7 @@ class V340RouteATests(unittest.TestCase):
         rec.clear_screen_cache()
 
     def test_version_and_non_blocking_startup(self) -> None:
-        self.assertEqual(operations.VERSION, "3.7.0")
+        self.assertEqual(operations.VERSION, "3.8.0")
         startup_js = Path("web/startup.js").read_text(encoding="utf-8")
         index_html = Path("web/index.html").read_text(encoding="utf-8")
         self.assertNotIn("buildGate", index_html)
