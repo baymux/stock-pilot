@@ -4,6 +4,7 @@ from __future__ import annotations
 """Stock Pilot HTTP 服务（纯 Python 标准库，仅监听 127.0.0.1 回环地址）。"""
 
 import json
+import math
 from functools import partial
 from types import SimpleNamespace
 import uuid
@@ -227,6 +228,7 @@ class AppContext:
             "kline_patterns": kline_patterns,
             "decision": decision,
             "active_plan": None if paper else self.db.get_active_plan_for_code(norm),
+            "sim_date": str(self.db.get_account().get("sim_date") or ""),
             "risk_config": risk_cfg,
         }
         res_obj["quote_freshness"] = evaluate_quote_freshness(res_obj)
@@ -940,7 +942,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     code = normalize_code(m_intel.group(1))
                     wl = ctx.db.get_watchlist_item(code)
                     name = qs.get("name", [""])[0] or (wl["name"] if wl else code)
-                    data = fetch_enriched_stock_intel(ctx.db, code, name, limit=6)
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    data = fetch_enriched_stock_intel(ctx.db, code, name, limit=6, force_refresh=refresh)
                     self._send_json({"ok": True, "data": data})
                     return
 
@@ -977,13 +980,35 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if m_mem:
                     code = normalize_code(m_mem.group(1))
                     items = ctx.db.list_stock_memory(code, limit=10)
+                    if not items:
+                        self._send_json({"ok": True, "code": code, "items": []})
+                        return
                     cur_p = 0.0
-                    try:
-                        sid = f"{'1' if code.startswith(('5', '6', '9')) else '0'}.{code}"
-                        qm = fetch_batch_quotes([sid], timeout=5)
-                        cur_p = float((qm.get(code) or {}).get("price") or 0.0)
-                    except Exception:
-                        pass
+                    raw_price = qs.get("price", [""])[0]
+                    if raw_price:
+                        try:
+                            p_val = float(raw_price)
+                            if math.isfinite(p_val) and p_val > 0:
+                                cur_p = p_val
+                        except ValueError:
+                            pass
+                    if cur_p <= 0:
+                        try:
+                            cached_k = ctx.db.get_kline_cache(f"{code}:1d:240")
+                            bars_c = (cached_k[0].get("bars") if cached_k and isinstance(cached_k[0], dict) else None) or []
+                            if bars_c:
+                                p_val = float(bars_c[-1].get("close") or 0.0)
+                                if math.isfinite(p_val) and p_val > 0:
+                                    cur_p = p_val
+                        except Exception:
+                            pass
+                    if cur_p <= 0:
+                        try:
+                            sid = f"{'1' if code.startswith(('5', '6', '9')) else '0'}.{code}"
+                            qm = fetch_batch_quotes([sid], timeout=3)
+                            cur_p = float((qm.get(code) or {}).get("price") or 0.0)
+                        except Exception:
+                            pass
                     for it in items:
                         op = float(it.get("price_at_time") or 0.0)
                         it["current_price"] = cur_p or op

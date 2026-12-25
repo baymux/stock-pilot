@@ -11,6 +11,7 @@ from __future__ import annotations
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from . import credentials
 import re
 import time
@@ -77,6 +78,22 @@ def _cache_get(db: Database, key: str, ttl: int) -> Any | None:
     if time.time() - updated_at < ttl:
         return payload
     return None
+
+
+def _cache_get_entry(db: Database, key: str, ttl: int, empty_ttl: int = 600) -> tuple[bool, Any]:
+    """返回 (hit, value)。负缓存 {"__empty__": True} 仅保留 empty_ttl 秒。"""
+    hit = db.get_kline_cache(key)
+    if not hit:
+        return (False, None)
+    payload, updated_at = hit
+    age = time.time() - updated_at
+    if isinstance(payload, dict) and payload.get("__empty__"):
+        if age < empty_ttl:
+            return (True, None)
+        return (False, None)
+    if age < ttl:
+        return (True, payload)
+    return (False, None)
 
 
 def _tushare_code(resp: dict[str, Any]) -> int:
@@ -175,8 +192,8 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
     if not token:
         return None
     cache_key = f"ts_basic:{c}"
-    cached = _cache_get(db, cache_key, ttl=6 * 3600)
-    if cached is not None:
+    hit, cached = _cache_get_entry(db, cache_key, ttl=6 * 3600)
+    if hit:
         return cached
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=14)).strftime("%Y%m%d")
@@ -193,6 +210,7 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
         fields = data.get("fields") or []
         items = data.get("items") or []
         if not items or not fields:
+            db.set_kline_cache(cache_key, {"__empty__": True})
             return None
         items.sort(key=lambda r: str(r[fields.index("trade_date")]) if "trade_date" in fields else "", reverse=True)
         row = dict(zip(fields, items[0]))
@@ -238,8 +256,8 @@ def fetch_tushare_float(db: Database, code: str) -> dict[str, Any] | None:
     if not token:
         return None
     cache_key = f"ts_float:{c}"
-    cached = _cache_get(db, cache_key, ttl=12 * 3600)
-    if cached is not None:
+    hit, cached = _cache_get_entry(db, cache_key, ttl=12 * 3600)
+    if hit:
         return cached
     start_dt = datetime.now().strftime("%Y%m%d")
     end_dt = (datetime.now() + timedelta(days=60)).strftime("%Y%m%d")
@@ -255,6 +273,10 @@ def fetch_tushare_float(db: Database, code: str) -> dict[str, Any] | None:
         data = resp.get("data") or {}
         fields = data.get("fields") or []
         items = data.get("items") or []
+        if not items:
+            res = {"count": 0, "upcoming_floats": [], "risk_flag": False}
+            db.set_kline_cache(cache_key, res)
+            return res
         floats = [dict(zip(fields, row)) for row in items[:5]]
         res = {
             "count": len(items),
@@ -283,9 +305,9 @@ def fetch_tushare_fina(db: Database, code: str) -> dict[str, Any] | None:
     if not token:
         return None
     cache_key = f"ts_fina:{c}"
-    cached = _cache_get(db, cache_key, ttl=6 * 3600)
-    if cached is not None:
-        return None if cached.get("_no_perm") else cached
+    hit, cached = _cache_get_entry(db, cache_key, ttl=6 * 3600)
+    if hit:
+        return None if (isinstance(cached, dict) and cached.get("_no_perm")) else cached
     try:
         resp = _checked_tushare(db,
             token,
@@ -302,6 +324,7 @@ def fetch_tushare_fina(db: Database, code: str) -> dict[str, Any] | None:
         fields = data.get("fields") or []
         items = data.get("items") or []
         if not items:
+            db.set_kline_cache(cache_key, {"__empty__": True})
             return None
         row = dict(zip(fields, items[0]))
         res = {
@@ -325,9 +348,9 @@ def fetch_tushare_moneyflow(db: Database, code: str) -> dict[str, Any] | None:
     if not token:
         return None
     cache_key = f"ts_mf:{c}"
-    cached = _cache_get(db, cache_key, ttl=4 * 3600)
-    if cached is not None:
-        return None if cached.get("_no_perm") else cached
+    hit, cached = _cache_get_entry(db, cache_key, ttl=4 * 3600)
+    if hit:
+        return None if (isinstance(cached, dict) and cached.get("_no_perm")) else cached
     end_dt = datetime.now().strftime("%Y%m%d")
     start_dt = (datetime.now() - timedelta(days=12)).strftime("%Y%m%d")
     try:
@@ -346,6 +369,7 @@ def fetch_tushare_moneyflow(db: Database, code: str) -> dict[str, Any] | None:
         fields = data.get("fields") or []
         items = data.get("items") or []
         if not items:
+            db.set_kline_cache(cache_key, {"__empty__": True})
             return None
         idx_d = fields.index("trade_date")
         idx_a = fields.index("net_mf_amount")
@@ -635,56 +659,75 @@ def search_tavily_news(db: Database, query: str, count: int = 5) -> list[dict[st
         return []
 
 
-def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 6) -> dict[str, Any]:
-    """统一多源个股情报聚合：东财资讯 + 官方公告 + Tushare 估值/解禁/财务/资金流 + 博查/Tavily。"""
+def fetch_enriched_stock_intel(
+    db: Database,
+    code: str,
+    name: str,
+    limit: int = 6,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """统一多源个股情报聚合：聚合缓存(5m) + 并发拉取东财/Tushare/博查/Tavily。"""
     c = normalize_code(code)
     nm = str(name or c).strip()
+    agg_key = f"intel_agg:{c}"
+    if not force_refresh:
+        cached = _cache_get(db, agg_key, ttl=300)
+        if isinstance(cached, dict) and cached.get("code") == c:
+            return cached
+
+    def _safe(fn, default):
+        try:
+            res = fn()
+            return default if res is None else res
+        except Exception:
+            return default
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_news = pool.submit(_safe, lambda: fetch_stock_news(db, c, nm, limit=limit, force_refresh=force_refresh), {})
+        f_ann = pool.submit(_safe, lambda: fetch_eastmoney_announcements(db, c, limit=5), [])
+        f_basic = pool.submit(_safe, lambda: fetch_tushare_basic(db, c), None)
+        f_float = pool.submit(_safe, lambda: fetch_tushare_float(db, c), None)
+        f_fina = pool.submit(_safe, lambda: fetch_tushare_fina(db, c), None)
+        f_mf = pool.submit(_safe, lambda: fetch_tushare_moneyflow(db, c), None)
+        f_rep = pool.submit(_safe, lambda: fetch_eastmoney_reports(db, c, limit=4), [])
+        f_lhb = pool.submit(_safe, lambda: fetch_eastmoney_longhubang(db, c, limit=5), [])
+        f_bocha = pool.submit(_safe, lambda: search_bocha_news(db, f"{nm} {c} A股 最新消息 公告", count=4), [])
+        f_tavily = pool.submit(_safe, lambda: search_tavily_news(db, f"{nm} {c} stock news", count=3), [])
+
+        sn = f_news.result() or {}
+        announcements = f_ann.result() or []
+        fundamentals = f_basic.result()
+        float_info = f_float.result()
+        fina_info = f_fina.result()
+        moneyflow_info = f_mf.result()
+        reports = f_rep.result() or []
+        longhubang = f_lhb.result() or []
+        bocha_items = f_bocha.result() or []
+        tavily_items = f_tavily.result() or []
+
     sources_used: list[str] = ["东方财富个股资讯"]
-    base_news: list[dict[str, Any]] = []
-    base_risk_alerts: list[str] = []
+    base_news: list[dict[str, Any]] = sn.get("items") or []
+    base_risk_alerts: list[str] = sn.get("risk_alerts") or []
 
-    try:
-        sn = fetch_stock_news(db, c, nm, limit=limit, force_refresh=False)
-        base_news = sn.get("items") or []
-        base_risk_alerts = sn.get("risk_alerts") or []
-    except Exception:
-        pass
-
-    announcements = fetch_eastmoney_announcements(db, c, limit=5)
     if announcements:
         sources_used.append("东财官方公告")
-
-    fundamentals = fetch_tushare_basic(db, c)
     if fundamentals:
         sources_used.append("Tushare 估值")
-
-    float_info = fetch_tushare_float(db, c)
     if float_info and float_info.get("count", 0) > 0:
         sources_used.append("Tushare 限售解禁")
-
-    fina_info = fetch_tushare_fina(db, c)
     if fina_info:
         sources_used.append("Tushare 财务")
-
-    moneyflow_info = fetch_tushare_moneyflow(db, c)
     if moneyflow_info:
         sources_used.append("Tushare 资金流")
-
-    reports = fetch_eastmoney_reports(db, c, limit=4)
     if reports:
         sources_used.append("东财券商研报")
-
-    longhubang = fetch_eastmoney_longhubang(db, c, limit=5)
     if longhubang:
         sources_used.append("东财龙虎榜")
 
     extra_news: list[dict[str, Any]] = []
-    bocha_items = search_bocha_news(db, f"{nm} {c} A股 最新消息 公告", count=4)
     if bocha_items:
         sources_used.append("博查搜索")
         extra_news.extend(bocha_items)
-
-    tavily_items = search_tavily_news(db, f"{nm} {c} stock news", count=3)
     if tavily_items:
         sources_used.append("Tavily")
         extra_news.extend(tavily_items)
@@ -707,7 +750,7 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
             soft_hits.append(f"近10日龙虎榜净卖出 {abs(float(lhb['net_amt_wan'])):.0f} 万元（防游资出货）")
             break
 
-    return {
+    result = {
         "code": c,
         "name": nm,
         "sources_used": sources_used,
@@ -723,6 +766,8 @@ def fetch_enriched_stock_intel(db: Database, code: str, name: str, limit: int = 
         "risk_alerts": list(dict.fromkeys([*base_risk_alerts, *soft_hits]))[:6],
         "hard_risk_hits": list(dict.fromkeys(hard_hits))[:6],
     }
+    db.set_kline_cache(agg_key, result)
+    return result
 
 
 def parse_eastmoney_reports(resp: dict[str, Any], limit: int = 4) -> list[dict[str, Any]]:

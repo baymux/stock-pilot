@@ -111,6 +111,7 @@ button:active:not(:disabled) {opacity:.76}
 #recBody details {min-width:140px}
 #recBody summary {color:var(--primary);cursor:pointer}
 #tab-chart.no-data .chart-layout {display:none}
+#tab-chart.chart-loading .chart-layout {opacity:0.68;transition:opacity 0.12s ease;pointer-events:auto}
 #deskTimeline {overflow:hidden;border-radius:0 0 var(--radius) var(--radius)}
 @media(max-width:1180px) {
   .topbar {gap:10px;padding:0 12px}

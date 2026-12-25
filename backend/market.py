@@ -3,16 +3,19 @@ from __future__ import annotations
 
 """A 股（含场内 ETF）公开行情采集与搜索模块：东财为主源、腾讯为备源，带 SQLite 缓存。"""
 
+import http.client
 import json
 import math
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from . import schedules
 from .calendar_cn import is_trading_day as is_cn_trading_day, now_cn
 from .config import (
     CACHE_TTL_BY_PERIOD,
@@ -31,6 +34,19 @@ HEADERS = {
     ),
     "Referer": "https://quote.eastmoney.com/",
 }
+
+_EM_KLINE_COOLDOWN: dict[str, float] = {}
+_EM_KLINE_COOLDOWN_LOCK = threading.Lock()
+EM_KLINE_COOLDOWN_SEC = 120.0
+
+
+def reset_kline_source_cooldown(db_path: str | None = None) -> None:
+    """重置东财 K 线断连冷却状态（便于测试或手动恢复）。"""
+    with _EM_KLINE_COOLDOWN_LOCK:
+        if db_path is None:
+            _EM_KLINE_COOLDOWN.clear()
+        else:
+            _EM_KLINE_COOLDOWN.pop(str(db_path), None)
 
 
 def _http_get_json(url: str, timeout: int = 8) -> dict[str, Any]:
@@ -1418,9 +1434,12 @@ def fetch_klines(
         return data
 
     cached = db.get_kline_cache(cache_key)
+    effective_ttl = ttl
+    if period == "1d" and not force_refresh and not schedules.market_open(now_cn()):
+        effective_ttl = max(ttl, 1800)
     if cached and not force_refresh:
         payload, updated_at = cached
-        if 0 <= time.time() - updated_at < ttl:
+        if 0 <= time.time() - updated_at < effective_ttl:
             try:
                 hit = _finalize_fresh(dict(payload))
                 if not hit["is_stale"]:
@@ -1436,17 +1455,31 @@ def fetch_klines(
         if stale_candidate is None or str((cand.get("bars") or [{}])[-1].get("time") or "") > str((stale_candidate.get("bars") or [{}])[-1].get("time") or ""):
             stale_candidate = cand
 
-    try:
-        data = _finalize_fresh(_fetch_eastmoney_klines(norm_code, period, limit))
-        if not data["is_stale"]:
-            db.set_kline_cache(cache_key, data)
-            if period == "1d":
-                record_data_capability("daily_kline", status="ready", source=str(data.get("source") or "eastmoney"), adjust="qfq", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="主源东财前复权日线正常")
-            return data
-        _record_stale(data)
-        errors.append(f"eastmoney: stale({data.get('last_bar_date', '')})")
-    except Exception as exc:
-        errors.append(f"eastmoney: {exc}")
+    db_key = str(getattr(db, "db_path", "") or id(db))
+    em_cooling = False
+    if not force_refresh:
+        with _EM_KLINE_COOLDOWN_LOCK:
+            em_cooling = time.monotonic() < _EM_KLINE_COOLDOWN.get(db_key, 0.0)
+    if em_cooling:
+        errors.append("eastmoney: cooldown")
+    else:
+        try:
+            data = _finalize_fresh(_fetch_eastmoney_klines(norm_code, period, limit))
+            with _EM_KLINE_COOLDOWN_LOCK:
+                _EM_KLINE_COOLDOWN.pop(db_key, None)
+            if not data["is_stale"]:
+                db.set_kline_cache(cache_key, data)
+                if period == "1d":
+                    record_data_capability("daily_kline", status="ready", source=str(data.get("source") or "eastmoney"), adjust="qfq", effective_date=str(data.get("last_bar_date") or ""), ok_count=1, fail_count=0, detail="主源东财前复权日线正常")
+                return data
+            _record_stale(data)
+            errors.append(f"eastmoney: stale({data.get('last_bar_date', '')})")
+        except (TimeoutError, ConnectionError, OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+            with _EM_KLINE_COOLDOWN_LOCK:
+                _EM_KLINE_COOLDOWN[db_key] = time.monotonic() + EM_KLINE_COOLDOWN_SEC
+            errors.append(f"eastmoney: {exc}")
+        except Exception as exc:
+            errors.append(f"eastmoney: {exc}")
 
     if period in ("1m","5m","15m","30m","60m","1w","1mo"):
         try:

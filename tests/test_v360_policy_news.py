@@ -20,7 +20,7 @@ from backend.server import AppContext, create_server
 
 class PolicyNewsUnitTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "4.0.0")
+        self.assertEqual(operations.VERSION, "4.0.1")
 
     def test_clean_policy_title_strips_showtitle_and_trailing_dates(self) -> None:
         self.assertEqual(

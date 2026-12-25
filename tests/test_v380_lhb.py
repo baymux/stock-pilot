@@ -19,7 +19,7 @@ from backend.server import create_server
 
 class V380LhbTests(unittest.TestCase):
     def test_version_bumped(self) -> None:
-        self.assertEqual(operations.VERSION, "4.0.0")
+        self.assertEqual(operations.VERSION, "4.0.1")
 
     def test_classify_seat(self) -> None:
         self.assertEqual(lhb.classify_seat("机构专用")["seat_type"], "institution")

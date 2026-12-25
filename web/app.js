@@ -28,6 +28,9 @@ const state = {
   planPriceLines: [],
   boxPrimitive: null,
   syncingRange: false,
+  chartCache: new Map(),
+  intelCache: new Map(),
+  chartLoadedAt: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -286,7 +289,16 @@ function switchTab(tab, subtab = "") {
     if (subtab) activateSubtab("holdSubtabs", "htab", "htab-", subtab);
     loadHoldingSection(subtab);
   } else if (tab === "chart") {
-    loadChartView(state.currentCode, state.currentPeriod, false);
+    const p = state.currentPeriod || "1d";
+    const sameStock = state.currentAnalysis && state.currentAnalysis.code === state.currentCode;
+    const samePeriod = p === "intraday"
+      ? Boolean(state.currentIntraday && state.currentIntraday.code === state.currentCode)
+      : Boolean(sameStock && state.currentAnalysis.period === p);
+    if (sameStock && samePeriod && state.mainChart && Date.now() - (state.chartLoadedAt || 0) < 60000) {
+      requestAnimationFrame(() => resizeActiveCharts());
+    } else {
+      loadChartView(state.currentCode, p, false);
+    }
   } else if (tab === "review") {
     subtab ||= "overview";
     if (subtab) activateSubtab("revSubtabs", "vtab", "vtab-", subtab);
@@ -568,19 +580,56 @@ class CenterBoxPrimitive {
   }
 }
 
+function lruGet(map, key, ttlMs) {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > ttlMs) {
+    map.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+function lruSet(map, key, data, maxSize = 20) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, { data, ts: Date.now() });
+  while (map.size > maxSize) map.delete(map.keys().next().value);
+}
+
+function resizeActiveCharts() {
+  if (state.mainChart && $("mainChart")?.clientWidth > 0) {
+    state.mainChart.applyOptions({ width: $("mainChart").clientWidth });
+  }
+  if (state.macdChart && $("macdChart")?.clientWidth > 0) {
+    state.macdChart.applyOptions({ width: $("macdChart").clientWidth });
+  }
+  if (equityChartInstance && $("equityTrendChart")?.clientWidth > 0) {
+    equityChartInstance.applyOptions({ width: $("equityTrendChart").clientWidth });
+  }
+}
+
 /* ---------- Tab 2: 看盘与分时 ---------- */
 async function loadChartView(code, period = "1d", forceRefresh = false) {
   const revision = ++state.chartRev;
-  state.currentAnalysis = null;
-  $("tab-chart").classList.add("no-data");
-  $("btnChartLogBuy").disabled = true;
-  $("decSymbolTitle").textContent = code;
-  $("decBadge").textContent = "核验中";
-  $("radarContext").hidden = true;
-  $("decHeadline").textContent = "正在读取行情…";
-  for (const id of ["decPriceText","decPctText","decSummary","decDataMeta","decTypeBadge","opPlanBox","decFreshnessBadge"]) $(id).textContent = "";
-  $("decisionBanner").className = "decision-banner decision-wait";
+  const chartTabEl = $("tab-chart");
   const isIntra = period === "intraday";
+  const klinePeriod = isIntra ? "1d" : period;
+  const cacheKey = `${code}:${klinePeriod}`;
+  const hasExisting = Boolean(state.currentAnalysis);
+
+  if (!hasExisting) {
+    chartTabEl.classList.add("no-data");
+    $("btnChartLogBuy").disabled = true;
+    $("decSymbolTitle").textContent = code;
+    $("decBadge").textContent = "核验中";
+    $("radarContext").hidden = true;
+    $("decHeadline").textContent = "正在读取行情…";
+    for (const id of ["decPriceText","decPctText","decSummary","decDataMeta","decTypeBadge","opPlanBox","decFreshnessBadge"]) $(id).textContent = "";
+    $("decisionBanner").className = "decision-banner decision-wait";
+  } else {
+    chartTabEl.classList.add("chart-loading");
+  }
+
   $("klineToggles").classList.toggle("hidden", isIntra);
   if ($("klineStudioBar")) $("klineStudioBar").classList.toggle("hidden", isIntra);
   if ($("klineStatusStrip")) $("klineStatusStrip").classList.toggle("hidden", isIntra);
@@ -592,35 +641,70 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
   $("chartHoverFloat").classList.add("hidden");
   $("aiDiagBox").classList.add("hidden");
 
-  try {
-    const klinePeriod = isIntra ? "1d" : period;
-    const res = await apiGet(`/api/analyze/${code}?period=${klinePeriod}${forceRefresh ? "&refresh=1" : ""}`);
-    if (revision !== state.chartRev) return;
-    $("tab-chart").classList.remove("no-data");
+  const applyAnalysis = (analysisData) => {
+    chartTabEl.classList.remove("no-data", "chart-loading");
     $("btnChartLogBuy").disabled = false;
-    state.currentAnalysis = res.data;
-    window.studioTechnical?.(res.data);
-    applyEmergencyUI(res.data.risk_config);
-    renderAnalysisHeaderAndSide(res.data);
-    showRadarContext(res.data.radar);
-    expireQuotes("chart", [res.data], () => {
+    state.currentAnalysis = analysisData;
+    state.chartLoadedAt = Date.now();
+    window.studioTechnical?.(analysisData);
+    applyEmergencyUI(analysisData.risk_config);
+    renderAnalysisHeaderAndSide(analysisData);
+    showRadarContext(analysisData.radar);
+    expireQuotes("chart", [analysisData], () => {
       if (revision !== state.chartRev) return;
       $("decFreshnessBadge").textContent = "报价到期，请刷新";
       $("btnBuySubmit").disabled = $("btnSellAll").disabled = $("btnSellHalf").disabled = true;
     });
-    loadStockNews(code, res.data.name, forceRefresh);
+    loadStockMemory(code, analysisData.decision?.last_price);
+  };
+
+  const knownName =
+    state.watchlist.find((w) => w.code === code)?.name ||
+    (state.currentAnalysis?.code === code ? state.currentAnalysis.name : code);
+
+  if (!forceRefresh && !isIntra) {
+    const cached = lruGet(state.chartCache, cacheKey, 60000);
+    if (cached) {
+      applyAnalysis(cached);
+      loadStockNews(code, cached.name || knownName, false);
+      requestAnimationFrame(() => {
+        if (revision !== state.chartRev) return;
+        renderKlineCharts(cached);
+      });
+      return;
+    }
+  }
+
+  // 与 /api/analyze 并行启动个股情报加载，打破串行瀑布
+  loadStockNews(code, knownName, forceRefresh);
+
+  try {
+    const intraPromise = isIntra
+      ? apiGet(`/api/intraday/${code}${forceRefresh ? "?refresh=1" : ""}`)
+      : null;
+    const res = await apiGet(`/api/analyze/${code}?period=${klinePeriod}${forceRefresh ? "&refresh=1" : ""}`);
+    if (revision !== state.chartRev) return;
+    lruSet(state.chartCache, cacheKey, res.data);
+    applyAnalysis(res.data);
 
     if (isIntra) {
-      const iRes = await apiGet(`/api/intraday/${code}${forceRefresh ? "?refresh=1" : ""}`);
+      const iRes = await intraPromise;
       if (revision !== state.chartRev) return;
       state.currentIntraday = iRes.data;
-      renderIntradayChart(iRes.data);
+      requestAnimationFrame(() => {
+        if (revision !== state.chartRev) return;
+        renderIntradayChart(iRes.data);
+      });
     } else {
-      renderKlineCharts(res.data);
+      requestAnimationFrame(() => {
+        if (revision !== state.chartRev) return;
+        renderKlineCharts(res.data);
+      });
     }
   } catch (err) {
     if (revision !== state.chartRev) return;
-    $("tab-chart").classList.add("no-data");
+    chartTabEl.classList.remove("chart-loading");
+    chartTabEl.classList.add("no-data");
     $("btnChartLogBuy").disabled = true;
     $("decBadge").textContent = "暂无行情";
     state.currentAnalysis = state.currentIntraday = null;
@@ -783,119 +867,133 @@ async function generateAndShowPlan(code, jumpToChart = false) {
   }
 }
 
-async function loadStockNews(code, name, forceRefresh = false) {
+function renderStockIntel(d) {
   const listEl = $("stockNewsList");
   const riskBadge = $("stockRiskBadge");
   const riskBanner = $("stockRiskBanner");
   const srcLine = $("intelSourcesLine");
   const fundaBox = $("intelFundamentalsBox");
+  const baseItems = d.base_news || [];
+  const extraItems = d.extra_news || [];
+  if (srcLine) srcLine.textContent = `本次来源：${(d.sources_used || ["东方财富个股资讯"]).join(" + ")}`;
+
+  const funda = d.fundamentals;
+  if (fundaBox) {
+    if (funda) {
+      fundaBox.classList.remove("hidden");
+      const finaTxt = d.fina_info ? `<span><strong>ROE:</strong> ${d.fina_info.roe ?? "--"}%</span>` : "";
+      const mfTxt = d.moneyflow_info ? `<span><strong>5日主力:</strong> ${d.moneyflow_info.net_5d_wan ?? "--"}万</span>` : "";
+      fundaBox.innerHTML = `
+        <span><strong>PE:</strong> ${funda.pe_ttm ?? "--"}</span>
+        <span><strong>PB:</strong> ${funda.pb ?? "--"}</span>
+        <span><strong>股息率:</strong> ${funda.dv_ttm != null ? funda.dv_ttm + "%" : "--"}</span>
+        <span><strong>总市值:</strong> ${funda.total_mv_yi != null ? funda.total_mv_yi + "亿" : "--"}</span>
+        ${finaTxt}${mfTxt}
+        ${(funda.tags || []).map((t) => `<span class="tag ${t.includes("亏损") ? "pill-forbid" : "pill-buy"}">${escapeHtml(t)}</span>`).join("")}
+      `;
+    } else {
+      fundaBox.classList.add("hidden");
+    }
+  }
+
+  const floatEl = $("intelFloatWarn");
+  if (floatEl) {
+    const fl = d.float_info;
+    if (fl && fl.count > 0) {
+      floatEl.classList.remove("hidden");
+      const first = (fl.upcoming_floats || [])[0] || {};
+      floatEl.textContent = `⚠ 限售解禁预警：未来 60 天有 ${fl.count} 笔解禁（最近 ${first.date || ""}，占比 ${first.ratio_pct || 0}%）`;
+    } else {
+      floatEl.classList.add("hidden");
+    }
+  }
+
+  const annEl = $("intelAnnBox");
+  if (annEl) {
+    const anns = d.announcements || [];
+    if (anns.length) {
+      annEl.classList.remove("hidden");
+      annEl.innerHTML = `<strong>📢 官方公告（东财直连）</strong>` + anns.slice(0, 4).map((a) => `<a href="${escapeHtml(a.url || "#")}" target="_blank" rel="noopener noreferrer">${a.risk_hits && a.risk_hits.length ? "⚠ " : ""}[${escapeHtml((a.date || "").slice(5))}] ${escapeHtml(a.title)}</a>`).join("");
+    } else {
+      annEl.classList.add("hidden");
+    }
+  }
+
+  const repEl = $("intelReportsBox");
+  if (repEl) {
+    const reps = d.reports || [];
+    if (reps.length) {
+      repEl.classList.remove("hidden");
+      repEl.innerHTML = `<strong>📑 券商最新研报（东财免费）</strong>` + reps.slice(0, 3).map((r) => `<a href="${escapeHtml(r.url || "#")}" target="_blank" rel="noopener noreferrer">[${escapeHtml((r.publish_date || "").slice(5))} · ${escapeHtml(r.org_name)}${r.rating ? "·" + escapeHtml(r.rating) : ""}] ${escapeHtml(r.title)}</a>`).join("");
+    } else {
+      repEl.classList.add("hidden");
+    }
+  }
+
+  const lhbEl = $("intelLhbBox");
+  if (lhbEl) {
+    const lhbs = d.longhubang || [];
+    if (lhbs.length) {
+      lhbEl.classList.remove("hidden");
+      lhbEl.innerHTML = `<strong>🐉 近 10 日龙虎榜（防游资一日游）</strong>` + lhbs.slice(0, 3).map((l) => `<div class="small mt-4">${escapeHtml(l.trade_date)} · 净额 <strong class="${pctClass(l.net_amt_wan)}">${Number(l.net_amt_wan) >= 0 ? "+" : ""}${Number(l.net_amt_wan).toFixed(0)}万</strong> · <span class="muted">${escapeHtml((l.explanation || "").slice(0, 26))}</span></div>`).join("");
+    } else {
+      lhbEl.classList.add("hidden");
+    }
+  }
+
+  const hardHits = d.hard_risk_hits || [];
+  const softHits = d.risk_alerts || [];
+  if (hardHits.length) {
+    riskBadge.textContent = `⛔ 硬排雷命中`;
+    riskBadge.className = "tag pill-forbid";
+    riskBanner.classList.remove("hidden");
+    riskBanner.textContent = `⛔ 重大风险关键词：【${hardHits.join("、")}】，建议回避！`;
+  } else if (softHits.length) {
+    riskBadge.textContent = `⚠ 发现风险词`;
+    riskBadge.className = "tag pill-sell";
+    riskBanner.classList.remove("hidden");
+    riskBanner.textContent = `排雷提示：命中【${softHits.join("、")}】，买入前请核实。`;
+  } else {
+    riskBadge.textContent = "✅ 暂未扫到雷词";
+    riskBadge.className = "tag pill-buy";
+    riskBanner.classList.add("hidden");
+  }
+
+  const combinedHtml = [
+    ...baseItems.map((n) => `
+      <div class="news-mini-item ${n.sentiment || "neutral"}">
+        <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+        <div class="news-meta"><span class="sent-tag sent-${n.sentiment || "neutral"}">${escapeHtml(n.sentiment_label || "中性")}</span><span>${escapeHtml(n.media || "东财")}</span><span>${escapeHtml((n.date || "").slice(5, 16))}</span></div>
+      </div>
+    `),
+    ...extraItems.map((n) => `
+      <div class="news-mini-item neutral">
+        <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+        <div class="news-meta"><span class="sent-tag sent-neutral">${escapeHtml(n.source || "扩展搜索")}</span><span>${escapeHtml(n.site || "")}</span><span>${escapeHtml(n.published_at || "")}</span></div>
+      </div>
+    `),
+  ];
+  listEl.innerHTML = combinedHtml.length ? combinedHtml.join("") : '<div class="muted small">暂无相关新闻。</div>';
+}
+
+async function loadStockNews(code, name, forceRefresh = false) {
+  const listEl = $("stockNewsList");
+  const riskBadge = $("stockRiskBadge");
+  if (!forceRefresh) {
+    const cached = lruGet(state.intelCache, code, 180000);
+    if (cached) {
+      if (code === state.currentCode) renderStockIntel(cached);
+      return;
+    }
+  }
   try {
     const res = await apiGet(`/api/intel/${code}?name=${encodeURIComponent(name || code)}${forceRefresh ? "&refresh=1" : ""}`);
-    if(code!==state.currentCode)return;
     const d = res.data || {};
-    const baseItems = d.base_news || [];
-    const extraItems = d.extra_news || [];
-    if (srcLine) srcLine.textContent = `本次来源：${(d.sources_used || ["东方财富个股资讯"]).join(" + ")}`;
-
-    const funda = d.fundamentals;
-    if (fundaBox) {
-      if (funda) {
-        fundaBox.classList.remove("hidden");
-        const finaTxt = d.fina_info ? `<span><strong>ROE:</strong> ${d.fina_info.roe ?? "--"}%</span>` : "";
-        const mfTxt = d.moneyflow_info ? `<span><strong>5日主力:</strong> ${d.moneyflow_info.net_5d_wan ?? "--"}万</span>` : "";
-        fundaBox.innerHTML = `
-          <span><strong>PE:</strong> ${funda.pe_ttm ?? "--"}</span>
-          <span><strong>PB:</strong> ${funda.pb ?? "--"}</span>
-          <span><strong>股息率:</strong> ${funda.dv_ttm != null ? funda.dv_ttm + "%" : "--"}</span>
-          <span><strong>总市值:</strong> ${funda.total_mv_yi != null ? funda.total_mv_yi + "亿" : "--"}</span>
-          ${finaTxt}${mfTxt}
-          ${(funda.tags || []).map((t) => `<span class="tag ${t.includes("亏损") ? "pill-forbid" : "pill-buy"}">${escapeHtml(t)}</span>`).join("")}
-        `;
-      } else {
-        fundaBox.classList.add("hidden");
-      }
-    }
-
-    const floatEl = $("intelFloatWarn");
-    if (floatEl) {
-      const fl = d.float_info;
-      if (fl && fl.count > 0) {
-        floatEl.classList.remove("hidden");
-        const first = (fl.upcoming_floats || [])[0] || {};
-        floatEl.textContent = `⚠ 限售解禁预警：未来 60 天有 ${fl.count} 笔解禁（最近 ${first.date || ""}，占比 ${first.ratio_pct || 0}%）`;
-      } else {
-        floatEl.classList.add("hidden");
-      }
-    }
-
-    const annEl = $("intelAnnBox");
-    if (annEl) {
-      const anns = d.announcements || [];
-      if (anns.length) {
-        annEl.classList.remove("hidden");
-        annEl.innerHTML = `<strong>📢 官方公告（东财直连）</strong>` + anns.slice(0, 4).map((a) => `<a href="${escapeHtml(a.url || "#")}" target="_blank" rel="noopener noreferrer">${a.risk_hits && a.risk_hits.length ? "⚠ " : ""}[${escapeHtml((a.date || "").slice(5))}] ${escapeHtml(a.title)}</a>`).join("");
-      } else {
-        annEl.classList.add("hidden");
-      }
-    }
-
-    const repEl = $("intelReportsBox");
-    if (repEl) {
-      const reps = d.reports || [];
-      if (reps.length) {
-        repEl.classList.remove("hidden");
-        repEl.innerHTML = `<strong>📑 券商最新研报（东财免费）</strong>` + reps.slice(0, 3).map((r) => `<a href="${escapeHtml(r.url || "#")}" target="_blank" rel="noopener noreferrer">[${escapeHtml((r.publish_date || "").slice(5))} · ${escapeHtml(r.org_name)}${r.rating ? "·" + escapeHtml(r.rating) : ""}] ${escapeHtml(r.title)}</a>`).join("");
-      } else {
-        repEl.classList.add("hidden");
-      }
-    }
-
-    const lhbEl = $("intelLhbBox");
-    if (lhbEl) {
-      const lhbs = d.longhubang || [];
-      if (lhbs.length) {
-        lhbEl.classList.remove("hidden");
-        lhbEl.innerHTML = `<strong>🐉 近 10 日龙虎榜（防游资一日游）</strong>` + lhbs.slice(0, 3).map((l) => `<div class="small mt-4">${escapeHtml(l.trade_date)} · 净额 <strong class="${pctClass(l.net_amt_wan)}">${Number(l.net_amt_wan) >= 0 ? "+" : ""}${Number(l.net_amt_wan).toFixed(0)}万</strong> · <span class="muted">${escapeHtml((l.explanation || "").slice(0, 26))}</span></div>`).join("");
-      } else {
-        lhbEl.classList.add("hidden");
-      }
-    }
-    loadStockMemory(code);
-
-    const hardHits = d.hard_risk_hits || [];
-    const softHits = d.risk_alerts || [];
-    if (hardHits.length) {
-      riskBadge.textContent = `⛔ 硬排雷命中`;
-      riskBadge.className = "tag pill-forbid";
-      riskBanner.classList.remove("hidden");
-      riskBanner.textContent = `⛔ 重大风险关键词：【${hardHits.join("、")}】，建议回避！`;
-    } else if (softHits.length) {
-      riskBadge.textContent = `⚠ 发现风险词`;
-      riskBadge.className = "tag pill-sell";
-      riskBanner.classList.remove("hidden");
-      riskBanner.textContent = `排雷提示：命中【${softHits.join("、")}】，买入前请核实。`;
-    } else {
-      riskBadge.textContent = "✅ 暂未扫到雷词";
-      riskBadge.className = "tag pill-buy";
-      riskBanner.classList.add("hidden");
-    }
-
-    const combinedHtml = [
-      ...baseItems.map((n) => `
-        <div class="news-mini-item ${n.sentiment || "neutral"}">
-          <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
-          <div class="news-meta"><span class="sent-tag sent-${n.sentiment || "neutral"}">${escapeHtml(n.sentiment_label || "中性")}</span><span>${escapeHtml(n.media || "东财")}</span><span>${escapeHtml((n.date || "").slice(5, 16))}</span></div>
-        </div>
-      `),
-      ...extraItems.map((n) => `
-        <div class="news-mini-item neutral">
-          <a class="news-mini-title" href="${escapeHtml(n.url || "#")}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
-          <div class="news-meta"><span class="sent-tag sent-neutral">${escapeHtml(n.source || "扩展搜索")}</span><span>${escapeHtml(n.site || "")}</span><span>${escapeHtml(n.published_at || "")}</span></div>
-        </div>
-      `),
-    ];
-    listEl.innerHTML = combinedHtml.length ? combinedHtml.join("") : '<div class="muted small">暂无相关新闻。</div>';
+    lruSet(state.intelCache, code, d);
+    if (code !== state.currentCode) return;
+    renderStockIntel(d);
   } catch (err) {
+    if (code !== state.currentCode) return;
     riskBadge.textContent = "暂不可用";
     listEl.innerHTML = `<div class="muted small">加载失败：${escapeHtml(err.message)}</div>`;
   }
@@ -907,9 +1005,13 @@ function renderOrderCard(data) {
   const pm = data.paper_position;
   const plan = dec.plan || {};
 
-  apiGet("/api/broker/state").then((r) => {
-    if (r.ok && r.data && r.data.account) $("simDateTag").textContent = `模拟日：${r.data.account.sim_date}`;
-  }).catch(() => {});
+  if (data.sim_date) {
+    $("simDateTag").textContent = `模拟日：${data.sim_date}`;
+  } else {
+    apiGet("/api/broker/state").then((r) => {
+      if (r.ok && r.data && r.data.account) $("simDateTag").textContent = `模拟日：${r.data.account.sim_date}`;
+    }).catch(() => {});
+  }
 
   const posBox = $("posBox");
   if (pm) {
@@ -987,6 +1089,7 @@ function disposeCharts() {
   state.candleSeries = null;
   state.planPriceLines = [];
   state.boxPrimitive = null;
+  $("chartHoverFloat")?.classList.add("hidden");
 }
 
 function drawPlanPriceLines(data) {
@@ -2640,11 +2743,14 @@ function renderDatasourceCards(ds) {
   });
 }
 
-async function loadStockMemory(code) {
+async function loadStockMemory(code, priceHint = null) {
   const el = $("stockMemoryBox");
   if (!el || !code) return;
   try {
-    const r = await apiGet(`/api/memory/${code}`);
+    const pNum = Number(priceHint);
+    const pQs = Number.isFinite(pNum) && pNum > 0 ? `?price=${encodeURIComponent(pNum)}` : "";
+    const r = await apiGet(`/api/memory/${code}${pQs}`);
+    if (code !== state.currentCode) return;
     const items = r.items || [];
     if (!items.length) { el.classList.add("hidden"); return; }
     el.classList.remove("hidden");
@@ -4050,12 +4156,13 @@ function bindEvents() {
   $("aiNewsModal").querySelector(".modal-backdrop").addEventListener("click", () => $("aiNewsModal").classList.add("hidden"));
 
   bindAutoTradeEvents();
+  let resizeRaf = 0;
   window.addEventListener("resize", () => {
-    if (state.mainChart && $("mainChart").clientWidth > 0) state.mainChart.applyOptions({ width: $("mainChart").clientWidth });
-    if (state.macdChart && $("macdChart").clientWidth > 0) state.macdChart.applyOptions({ width: $("macdChart").clientWidth });
-    if (equityChartInstance && $("equityTrendChart") && $("equityTrendChart").clientWidth > 0) {
-      equityChartInstance.applyOptions({ width: $("equityTrendChart").clientWidth });
-    }
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      resizeActiveCharts();
+    });
   });
 }
 

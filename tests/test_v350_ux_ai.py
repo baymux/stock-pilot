@@ -21,7 +21,7 @@ class V350UxAiTests(unittest.TestCase):
         self.ctx = SimpleNamespace(db=self.db)
 
     def test_version_and_removed_tabs(self) -> None:
-        self.assertEqual(operations.VERSION, "4.0.0")
+        self.assertEqual(operations.VERSION, "4.0.1")
         html = Path("web/index.html").read_text(encoding="utf-8")
         radar_js = Path("web/radar.js").read_text(encoding="utf-8")
         overview_js = Path("web/overview.js").read_text(encoding="utf-8")
