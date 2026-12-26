@@ -513,6 +513,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     from . import pipeline, selection_library
                     self._send_json(dict(ok=True, job=pipeline.get_latest(ctx.db), market_slot=selection_library.current_market_slot()))
                     return
+                if path == "/api/pipeline/history":
+                    from . import pipeline, selection_library
+                    self._send_json(dict(ok=True, rows=pipeline.list_history(ctx.db), market_slot=selection_library.current_market_slot()))
+                    return
                 if re.fullmatch(r"/api/pipeline/status/[0-9a-fA-F]+", path):
                     from . import pipeline
                     pid = path.rsplit("/", 1)[-1]
@@ -2524,6 +2528,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            m_pipe_del = re.fullmatch(r"/api/pipeline/history/([0-9a-fA-F]+)", path)
+            if m_pipe_del:
+                from . import pipeline
+                self._send_json({"ok": True, "removed": pipeline.delete_history(ctx.db, m_pipe_del.group(1))})
+                return
             m_chat_del = re.fullmatch(r"/api/chat/sessions/([0-9a-zA-Z_-]+)", path)
             if m_chat_del:
                 from . import ai_chat

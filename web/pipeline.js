@@ -8,8 +8,8 @@
   let barEl = null;
   let modalEl = null;
 
-  function isVisibleTab(tab) {
-    return ["desk", "recommend", "chart"].includes(tab);
+  function isVisibleTab() {
+    return false;
   }
 
   function ensureBar() {
@@ -120,6 +120,7 @@
   function openModal() {
     const host = ensureModal();
     renderModal();
+    window.dispatchEvent(new CustomEvent("pilot-pipeline-updated", { detail: currentJob }));
     host.hidden = false;
   }
 
@@ -249,6 +250,7 @@
       if (currentJob && currentJob.id === pid) currentJob.status = "cancelled";
       renderBar();
       renderModal();
+    window.dispatchEvent(new CustomEvent("pilot-pipeline-updated", { detail: currentJob }));
     } catch {}
   }
 

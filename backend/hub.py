@@ -84,8 +84,8 @@ def _build_todos(
                 "priority": "high",
                 "title": f"昨日涨停亏钱效应（均溢价 {avg_p:+.2f}%）",
                 "detail": f"昨日涨停今日红盘率仅 {pos_r:.0f}%，短线接力风险高，严禁追高。",
-                "target_tab": "desk",
-                "target_subtab": "boards",
+                "target_tab": "boards",
+                "target_subtab": "",
                 "action_label": "短线连板",
             }
         )

@@ -8,13 +8,15 @@
 
   const PAGE_META = {
     hub: ["AI总控台", "今天要处理什么、盯什么、系统替你做了什么"],
-    desk: ["行情总览", "核心指数、涨停连板、两融资金、龙虎榜与政策快讯"],
+    pipeline: ["一键投研", "四步自动投研（行情→选股→个股→计划），每次运行完整留档回看"],
+    chat: ["AI 对话", "附带今日大盘、持仓体检或个股估值锚，与已配置大模型持续研究"],
+    desk: ["行情总览", "核心指数、资金流向、龙虎榜、热门题材、公司公告与政策情报"],
+    boards: ["短线连板", "10日短线情绪时间轴、昨日涨停反馈、连板梯队与涨停板块排行"],
     recommend: ["策略选股", "统一选股池、45条投研提示词、多模型交叉验证与推荐台账"],
-    chart: ["个股分析", "K线结构、买卖点提示、买方排雷与分类型估值锚"],
-    plan: ["交易计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
+    chart: ["个股分析", "K线买卖点提示、6卡量化雷达、买方排雷与分类型估值锚"],
+    plan: ["实盘计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
     holdings: ["持仓巡检", "实盘手记、模拟盘自动交易、组合体检与一键调仓"],
     review: ["交易复盘", "收盘复盘、成交台账、回测可信度与数据能力矩阵"],
-    chat: ["AI 对话", "围绕大盘、持仓或个股与已配置大模型持续投研对话"],
   };
 
   let hubData = null;
@@ -196,7 +198,7 @@
             <div class="v5-todo-list">${todoHtml}</div>
           </section>
           <section class="v5-panel">
-            <div class="v5-panel-head"><h3>近 10 日短线情绪曲线</h3><button type="button" class="bw-refresh" data-hub-tab="desk" data-hub-sub="overview">行情详情 →</button></div>
+            <div class="v5-panel-head"><h3>近 10 日短线情绪曲线</h3><button type="button" class="bw-refresh" data-hub-tab="boards" data-hub-sub="">短线连板 →</button></div>
             ${emoSvg}
           </section>
         </div>
@@ -210,11 +212,7 @@
     });
     document.getElementById("hubRefreshBtn")?.addEventListener("click", () => loadHub(true));
     document.getElementById("hubRunPipeBtn")?.addEventListener("click", () => {
-      if (window.spPipeline && typeof window.spPipeline.start === "function") {
-        window.spPipeline.start();
-      } else if (typeof switchTab === "function") {
-        switchTab("recommend", "pool");
-      }
+      if (typeof switchTab === "function") switchTab("pipeline");
     });
     document.getElementById("hubGenBriefBtn")?.addEventListener("click", async (e) => {
       const btn = e.currentTarget;
@@ -516,8 +514,432 @@
     renderChat();
   }
 
+  /* ==================== 独立「一键投研」历史与工作台 (#tab-pipeline) ==================== */
+  let pipeRows = [];
+  let pipeSlot = { slot: "anytime", label: "全时段" };
+  let activePipeId = "";
+  let activePipeStage = 0;
+  let pipePollTimer = null;
+
+  function _pipeStatusLabel(st) {
+    if (st === "ok" || st === "done") return ["已完成", "is-good"];
+    if (st === "running") return ["运行中", "is-soft"];
+    if (st === "failed") return ["失败", "is-danger"];
+    if (st === "cancelled") return ["已取消", "is-caution"];
+    return ["待执行", "is-caution"];
+  }
+
+  function _renderPipeStageDetail(run, idx) {
+    if (!run) return `<div class="muted small">点击左侧历史记录查看每次四步投研的完整分析与选股结果，或点击上方「开始一键投研」新建一轮。</div>`;
+    const stages = run.stages || [];
+    const st = stages[idx] || {};
+    const d = st.data || {};
+    if (st.status === "pending") return `<div class="muted small">第 ${idx + 1} 步尚未开始。</div>`;
+    if (st.status === "running") return `<div class="muted small">正在执行：${esc(st.summary || "请稍候…")}</div>`;
+
+    if (idx === 0) {
+      const focus = (d.focus_sectors || []).join("、") || "无明显集中";
+      const avoid = (d.avoid_sectors || []).join("、") || "无";
+      const gate = d.macro_gate ? `<div class="v6-stock-card is-drop" style="margin-bottom:10px"><b>宏观硬闸门触发</b><span>${esc(d.macro_gate)}</span></div>` : "";
+      return `
+        <h3>① 行情总览定调 · ${esc(d.regime_label || st.summary || "")}</h3>
+        <div class="v5-pipe-stages" style="margin-bottom:10px">
+          <div class="v5-pipe-st"><small>大盘环境</small><b>${esc(d.regime_label || "—")}</b></div>
+          <div class="v5-pipe-st"><small>建议仓位上限</small><b>≤${esc(d.max_pos_pct ?? "--")}%</b></div>
+          <div class="v5-pipe-st"><small>关注主线</small><b>${esc(focus)}</b></div>
+          <div class="v5-pipe-st"><small>回避方向</small><b>${esc(avoid)}</b></div>
+        </div>
+        ${gate}
+        ${d.report_markdown ? `<div class="v5-brief-out" style="margin-top:0">${md(d.report_markdown)}</div>` : `<div class="muted small">${esc(st.summary || "无正文记录")}</div>`}
+      `;
+    }
+
+    if (idx === 1) {
+      const execs = d.executed_prompts || [];
+      const kept = d.kept_candidates || [];
+      const drops = d.discarded || [];
+      const skips = d.skipped_prompts || [];
+      const execHtml = execs.length
+        ? `<div class="bw-table-wrap" style="margin-bottom:10px"><table class="bw-table"><thead><tr><th>执行策略</th><th>时段</th><th>推荐数</th><th>模型响应</th></tr></thead><tbody>${execs.map((x) => `<tr><td>${esc(x.label)}</td><td>${esc(x.time_slot_label || "全天")}</td><td>${x.picks_count ?? 0}</td><td>${x.ok_models ?? 0}/${x.total_models ?? 0}</td></tr>`).join("")}</tbody></table></div>`
+        : "";
+      const keptHtml = kept.length
+        ? `<div class="v6-stock-chips">${kept.map((c) => `<div class="v6-stock-card is-keep"><div class="v6-stock-card-top"><b>${esc(c.name)} <small style="color:#64748b">${esc(c.code)}</small></b><button type="button" class="bw-refresh" data-jump-chart="${esc(c.code)}">看图 ›</button></div><small class="muted">来源：${esc((c.prompts || []).join(" / "))} · 现价 ¥${esc(c.price ?? "--")}</small></div>`).join("")}</div>`
+        : `<div class="muted small">本轮初筛未输送候选标的</div>`;
+      const dropHtml = drops.length
+        ? `<details class="tech-details" style="margin-top:10px"><summary>初筛淘汰 ${drops.length} 只（查看原因）</summary><div class="v6-stock-chips">${drops.map((c) => `<div class="v6-stock-card is-drop"><b>${esc(c.name)} <small>${esc(c.code)}</small></b><small>${esc(c.reason || "")}</small></div>`).join("")}</div></details>`
+        : "";
+      const skipHtml = skips.length
+        ? `<details class="tech-details" style="margin-top:8px"><summary>按时段自动跳过 ${skips.length} 条策略</summary><div class="small muted" style="padding:6px 0">${skips.map((s) => `${esc(s.label)}（${esc(s.reason || s.time_slot_label || "")}）`).join(" · ")}</div></details>`
+        : "";
+      return `<h3>② 策略选股 · 初筛结果</h3>${execHtml}<b class="small">输送至第 3 步深审（${kept.length} 只）</b>${keptHtml}${dropHtml}${skipHtml}`;
+    }
+
+    if (idx === 2) {
+      const kept = d.kept || [];
+      const drops = d.discarded || [];
+      const keptHtml = kept.length
+        ? `<div class="v6-stock-chips">${kept.map((c) => `<div class="v6-stock-card is-keep"><div class="v6-stock-card-top"><b>${esc(c.name)} <small>${esc(c.code)}</small></b><button type="button" class="bw-refresh" data-jump-chart="${esc(c.code)}">看图体检 ›</button></div><small>立场：${esc(c.stance || "--")} · 现价 ¥${esc(c.price ?? "--")} · ${esc(c.reason || "")}</small>${c.report_markdown ? `<details class="tech-details"><summary>展开 AI 复核全文</summary><div class="small" style="margin-top:6px">${md(c.report_markdown)}</div></details>` : ""}</div>`).join("")}</div>`
+        : `<div class="muted small">本轮没有通过深审的留精标的</div>`;
+      const dropHtml = drops.length
+        ? `<div style="margin-top:12px"><b class="small">已丢弃 / 拦截（${drops.length} 只）</b><div class="v6-stock-chips">${drops.map((c) => `<div class="v6-stock-card is-drop"><b>${esc(c.name)} <small>${esc(c.code)}</small></b><small>${esc(c.reason || "")}</small></div>`).join("")}</div></div>`
+        : "";
+      return `<h3>③ 个股深度复核 · 留精去芜</h3><b class="small">✅ 精华保留（${kept.length} 只）</b>${keptHtml}${dropHtml}`;
+    }
+
+    const plans = d.added_plans || [];
+    const buys = d.added_paper_orders || [];
+    const sells = d.added_paper_sells || [];
+    const pBlocked = d.portfolio_blocked || [];
+    return `
+      <h3>④ 交易计划 & 模拟盘条件单</h3>
+      <div class="v5-pipe-stages" style="margin-bottom:10px">
+        <div class="v5-pipe-st"><small>实盘计划新增</small><b>${plans.length} 条</b></div>
+        <div class="v5-pipe-st"><small>模拟买单新增</small><b>${buys.length} 单</b></div>
+        <div class="v5-pipe-st"><small>模拟卖/止损单</small><b>${sells.length} 单</b></div>
+        <div class="v5-pipe-st"><small>累计淘汰/丢弃</small><b>${run.total_pruned ?? 0} 只</b></div>
+      </div>
+      ${plans.length ? `<div class="bw-table-wrap" style="margin-bottom:10px"><table class="bw-table"><thead><tr><th>实盘计划</th><th>买入区间</th><th>止损</th><th>建议股数</th></tr></thead><tbody>${plans.map((p) => `<tr><td>${esc(p.name)} ${esc(p.code)}</td><td>¥${esc(p.buy_low)}–${esc(p.buy_high)}</td><td>¥${esc(p.stop_loss)}</td><td>${esc(p.qty)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+      ${buys.length ? `<div class="bw-table-wrap" style="margin-bottom:10px"><table class="bw-table"><thead><tr><th>模拟买单</th><th>触发价</th><th>股数</th><th>止损</th></tr></thead><tbody>${buys.map((o) => `<tr><td>${esc(o.name)} ${esc(o.code)}</td><td>¥${esc(o.trigger_price)}</td><td>${esc(o.qty)}</td><td>¥${esc(o.stop_loss)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+      ${pBlocked.length ? `<div class="v6-stock-card" style="margin-bottom:10px;background:#fffbeb;border-color:#fde68a"><b>组合防扎堆拦截（${pBlocked.length} 只，保留在选股池）</b><small>${pBlocked.map((x) => `${esc(x.name)}(${esc(x.reason)})`).join("；")}</small></div>` : ""}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+        <button type="button" class="btn btn-secondary btn-sm" id="pipeGoPlanBtn">去实盘半自动工作台 →</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="pipeGoPaperBtn">去模拟盘条件单 →</button>
+      </div>
+    `;
+  }
+
+  function renderPipelinePage() {
+    const host = document.getElementById("tab-pipeline");
+    if (!host) return;
+    if (!activePipeId && pipeRows.length) activePipeId = pipeRows[0].id;
+    const sel = pipeRows.find((r) => r.id === activePipeId) || null;
+    const isRunning = pipeRows.some((r) => r.status === "running");
+
+    const histHtml = pipeRows.length
+      ? pipeRows.map((r) => {
+          const [lbl, tone] = _pipeStatusLabel(r.status);
+          return `<div class="v6-pipe-run-card ${r.id === activePipeId ? "active" : ""}" data-pipe-id="${esc(r.id)}">
+            <div class="v6-pipe-run-top">
+              <time>${esc(String(r.started_at || "").slice(5, 16) || "未记录")}</time>
+              <span class="bw-pill ${tone}">${esc(lbl)}</span>
+            </div>
+            <div class="v6-pipe-run-sum">${esc(r.summary || "等待执行完成…")}</div>
+            <div class="v6-pipe-run-meta">
+              <span>${r.mode === "all" ? "全量策略" : "按时段智能"}</span>
+              <button type="button" class="v6-pipe-del" data-pipe-del="${esc(r.id)}" title="删除此条记录">×</button>
+            </div>
+          </div>`;
+        }).join("")
+      : `<div class="muted small" style="padding:12px 4px">暂无投研记录，点击右侧「开始一键投研」即可自动留档。</div>`;
+
+    const stages = (sel && sel.stages) || [
+      { title: "行情分析", status: "pending", summary: "待执行" },
+      { title: "策略选股", status: "pending", summary: "待执行" },
+      { title: "个股分析", status: "pending", summary: "待执行" },
+      { title: "交易计划与模拟单", status: "pending", summary: "待执行" },
+    ];
+    const stepLabels = ["① 行情定调", "② 策略选股", "③ 个股复核", "④ 交易计划"];
+    const stepperHtml = stages.map((st, i) => {
+      const [slbl] = _pipeStatusLabel(st.status);
+      const cls = st.status === "done" ? "is-done" : st.status === "running" ? "is-running" : st.status === "failed" ? "is-failed" : "";
+      return `<button type="button" class="v6-st-btn ${cls} ${i === activePipeStage ? "active" : ""}" data-pipe-stage="${i}">
+        <small><span>${stepLabels[i] || `步骤 ${i + 1}`}</span><em>${esc(slbl)}</em></small>
+        <b>${esc(st.title || stepLabels[i])}</b>
+        <span title="${esc(st.summary || "")}">${esc(st.summary || "—")}</span>
+      </button>`;
+    }).join("");
+
+    host.innerHTML = `<div class="v6-pipe-wrap">
+      <aside class="v6-pipe-aside">
+        <div class="v6-pipe-aside-head">
+          <b>投研历史记录（${pipeRows.length}）</b>
+          <button type="button" class="bw-refresh" id="pipeHistRefresh">刷新</button>
+        </div>
+        <div class="v6-pipe-hist">${histHtml}</div>
+      </aside>
+      <div class="v6-pipe-main">
+        <section class="v6-pipe-launch">
+          <div class="v6-pipe-launch-row">
+            <div>
+              <b style="font-size:15px;color:#0f172a">一键全流程自动投研</b>
+              <span class="bw-pill is-soft" style="margin-left:8px">当前：${esc(pipeSlot.label || "全时段")}</span>
+            </div>
+            <div style="display:flex;gap:8px">
+              ${sel && sel.status === "running" ? `<button type="button" class="btn btn-secondary btn-sm" id="pipeCancelBtn">中止本轮</button>` : ""}
+              <button type="button" class="btn btn-primary btn-sm" id="pipeStartBtn" ${isRunning ? "disabled" : ""}>${isRunning ? "正在执行中…" : "🚀 开始一键投研"}</button>
+            </div>
+          </div>
+          <div class="v6-pipe-opts">
+            <label>策略选择
+              <select id="v6PipeMode">
+                <option value="smart_time">按时段智能匹配</option>
+                <option value="all">全量策略执行</option>
+              </select>
+            </label>
+            <label>最多选股策略
+              <select id="v6PipeMaxP">
+                <option value="3" selected>3 条</option>
+                <option value="5">5 条</option>
+                <option value="0">不限</option>
+              </select>
+            </label>
+            <label>深审个股数
+              <select id="v6PipeMaxS">
+                <option value="4" selected>4 只</option>
+                <option value="6">6 只</option>
+                <option value="8">8 只</option>
+              </select>
+            </label>
+            <label><input type="checkbox" id="v6PipeAddReal" checked> 写入实盘计划</label>
+            <label><input type="checkbox" id="v6PipeAddPaper" checked> 挂模拟盘条件单</label>
+          </div>
+        </section>
+        <div class="v6-pipe-stepper">${stepperHtml}</div>
+        <section class="v6-pipe-detail">${_renderPipeStageDetail(sel, activePipeStage)}</section>
+      </div>
+    </div>`;
+
+    host.querySelectorAll("[data-pipe-id]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("[data-pipe-del]")) return;
+        activePipeId = card.dataset.pipeId;
+        renderPipelinePage();
+      });
+    });
+    host.querySelectorAll("[data-pipe-del]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.pipeDel;
+        await apiDelete("/api/pipeline/history/" + encodeURIComponent(pid));
+        pipeRows = pipeRows.filter((x) => x.id !== pid);
+        if (activePipeId === pid) activePipeId = pipeRows[0]?.id || "";
+        renderPipelinePage();
+      });
+    });
+    host.querySelectorAll("[data-pipe-stage]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        activePipeStage = Number(btn.dataset.pipeStage) || 0;
+        renderPipelinePage();
+      });
+    });
+    host.querySelectorAll("[data-jump-chart]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.currentCode = btn.dataset.jumpChart;
+        if (typeof switchTab === "function") switchTab("chart");
+      });
+    });
+    document.getElementById("pipeGoPlanBtn")?.addEventListener("click", () => switchTab("plan", "execute"));
+    document.getElementById("pipeGoPaperBtn")?.addEventListener("click", () => switchTab("holdings", "automation"));
+    document.getElementById("pipeHistRefresh")?.addEventListener("click", () => loadPipelinePage());
+    document.getElementById("pipeCancelBtn")?.addEventListener("click", async () => {
+      if (!sel) return;
+      await apiPost("/api/pipeline/cancel/" + encodeURIComponent(sel.id), {});
+      loadPipelinePage();
+    });
+    document.getElementById("pipeStartBtn")?.addEventListener("click", async () => {
+      const modeVal = document.getElementById("v6PipeMode")?.value || "smart_time";
+      const maxP = Number(document.getElementById("v6PipeMaxP")?.value || 3);
+      const maxS = Number(document.getElementById("v6PipeMaxS")?.value || 4);
+      const addReal = Boolean(document.getElementById("v6PipeAddReal")?.checked);
+      const addPaper = Boolean(document.getElementById("v6PipeAddPaper")?.checked);
+      try {
+        const res = await apiPost("/api/pipeline/run", {
+          mode: modeVal,
+          max_pick_prompts: maxP,
+          max_stock_analyze: maxS,
+          add_real_plan: addReal,
+          add_paper: addPaper,
+        });
+        if (res && res.job) {
+          pipeRows = [res.job, ...pipeRows.filter((r) => r.id !== res.job.id)];
+          activePipeId = res.job.id;
+          activePipeStage = 0;
+          renderPipelinePage();
+          _schedulePipePoll();
+          if (typeof showToast === "function") showToast("已启动一键投研，结果将自动归档至左侧历史", "ok");
+        }
+      } catch (err) {
+        if (typeof showToast === "function") showToast(err.message || "启动失败", "error");
+      }
+    });
+  }
+
+  function _schedulePipePoll() {
+    if (pipePollTimer) clearTimeout(pipePollTimer);
+    pipePollTimer = setTimeout(async () => {
+      if (state.activeTab !== "pipeline") return;
+      await loadPipelinePage();
+    }, 2200);
+  }
+
+  async function loadPipelinePage() {
+    try {
+      const r = await apiGet("/api/pipeline/history");
+      if (r && r.ok) {
+        pipeRows = r.rows || [];
+        if (r.market_slot) pipeSlot = r.market_slot;
+        if (!activePipeId && pipeRows.length) activePipeId = pipeRows[0].id;
+      }
+    } catch {}
+    renderPipelinePage();
+    if (pipeRows.some((r) => r.status === "running")) _schedulePipePoll();
+  }
+
+  /* ==================== 独立「短线连板」工作台 (#tab-boards) ==================== */
+  let boardsMacro = null;
+  let boardsRadar = null;
+  let boardsKind = "概念";
+  let boardsMinCnt = 1;
+
+  function renderBoardsPage() {
+    const host = document.getElementById("tab-boards");
+    if (!host) return;
+    const em = (boardsMacro && boardsMacro.emotion) || {};
+    const eLat = em.latest || {};
+    const yp = em.yesterday_premium || {};
+    const snaps = (boardsRadar && boardsRadar.days) || [];
+    const curSnap = snaps[0] || {};
+    const rows = curSnap.rows || [];
+    const firstBoard = rows.filter((r) => Number(r.height || 1) <= 1).length;
+    const streakCnt = rows.filter((r) => Number(r.height || 1) >= 2).length;
+    const maxH = rows.reduce((mx, r) => Math.max(mx, Number(r.height || 1)), 0);
+    const ypAvg = yp.ok ? Number(yp.avg_premium_pct || 0) : null;
+    const ypCls = ypAvg == null ? "" : ypAvg > 0 ? "v5-up" : ypAvg < 0 ? "v5-down" : "";
+    const svg = typeof window.renderEmotionSvgChart === "function"
+      ? window.renderEmotionSvgChart(em.days || [], { id: "boards", width: 760, height: 152 })
+      : "";
+
+    // 分层梯队
+    const tiersMap = new Map();
+    rows.forEach((r) => {
+      const h = Number(r.height || 1);
+      if (!tiersMap.has(h)) tiersMap.set(h, []);
+      tiersMap.get(h).push(r);
+    });
+    const heights = Array.from(tiersMap.keys()).sort((a, b) => b - a);
+    const ladderHtml = heights.length
+      ? heights.map((h) => {
+          const list = tiersMap.get(h) || [];
+          const label = h === 1 ? "首板" : `${h} 连板`;
+          return `<div class="v6-tier">
+            <div class="v6-tier-head"><span>${label}</span><span class="bw-pill ${h >= 3 ? "is-danger" : h >= 2 ? "is-caution" : "is-soft"}">${list.length} 只</span></div>
+            <div class="v6-chip-grid">${list.slice(0, 30).map((s) => `<button type="button" class="v6-lu-chip" data-b-code="${esc(s.code)}" title="${esc((s.concepts || []).join(" / "))} · 封板 ${esc(s.time || "")}"><b>${esc(s.name)}</b><small>${esc(s.time ? String(s.time).slice(0, 5) : s.code)}</small></button>`).join("")}</div>
+          </div>`;
+        }).join("")
+      : `<div class="muted small">暂未获取到当日涨停明细，可点击右上角刷新重试。</div>`;
+
+    // 行业 / 概念排行
+    const hits = ((boardsRadar && boardsRadar.hits) || [])
+      .filter((x) => x.kind === boardsKind && Number(x.count || 0) > boardsMinCnt)
+      .slice(0, 16);
+    const codeName = {};
+    rows.forEach((r) => { codeName[r.code] = r.name; });
+    const grpHtml = hits.length
+      ? hits.map((g) => `<div class="v6-grp-row">
+          <div class="v6-grp-top"><b>${esc(g.name)}</b><span class="bw-pill is-soft">${g.count} 只涨停</span></div>
+          <div class="v6-chip-grid">${(g.codes || []).slice(0, 8).map((c) => `<button type="button" class="v6-lu-chip" data-b-code="${esc(c)}">${esc(codeName[c] || c)}</button>`).join("")}</div>
+        </div>`).join("")
+      : `<div class="muted small" style="padding:10px 0">当前筛选（涨停 > ${boardsMinCnt} 只）下暂无命中${esc(boardsKind)}，可调低阈值查看。</div>`;
+
+    host.innerHTML = `<div class="v6-boards">
+      <div class="v6-boards-kpis">
+        <div class="v6-bkpi"><small>涨停家数</small><b class="v5-up">${eLat.limit_up ?? rows.length}</b><span>首板 ${firstBoard} 只</span></div>
+        <div class="v6-bkpi"><small>连板家数</small><b class="v5-blue">${eLat.streak ?? streakCnt}</b><span>占比 ${rows.length ? Math.round((streakCnt / rows.length) * 100) : 0}%</span></div>
+        <div class="v6-bkpi"><small>最高连板</small><b>${eLat.max_height ?? maxH}<small style="display:inline;font-size:13px;margin-left:3px">板</small></b><span>交易日 ${esc(curSnap.day || eLat.date || "--")}</span></div>
+        <div class="v6-bkpi"><small>昨日涨停均溢价</small><b class="${ypCls}">${ypAvg != null ? `${ypAvg >= 0 ? "+" : ""}${ypAvg.toFixed(2)}%` : "—"}</b><span>${esc(yp.feedback_label || "待交易日更新")}</span></div>
+        <div class="v6-bkpi"><small>连板晋级率</small><b>${eLat.promotion_rate_pct != null ? `${eLat.promotion_rate_pct}%` : "—"}</b><span>昨红盘率 ${yp.ok ? `${Number(yp.positive_ratio_pct || 0).toFixed(0)}%` : "—"}</span></div>
+      </div>
+
+      <section class="v5-panel">
+        <div class="v5-panel-head">
+          <h3>每日情绪时间轴（近 ${em.days_count || (em.days || []).length} 个交易日）</h3>
+          <button type="button" class="bw-refresh" id="boardsRefreshBtn">↻ 刷新数据</button>
+        </div>
+        ${svg}
+        <div class="v6-emo-grid6">
+          <div class="v6-emo-tile"><small>昨日涨停反馈</small><b class="${ypCls}">${ypAvg != null ? `${ypAvg >= 0 ? "+" : ""}${ypAvg.toFixed(2)}%` : "—"}</b></div>
+          <div class="v6-emo-tile"><small>溢价中位数</small><b>${yp.ok && yp.median_premium_pct != null ? `${Number(yp.median_premium_pct) >= 0 ? "+" : ""}${Number(yp.median_premium_pct).toFixed(2)}%` : "—"}</b></div>
+          <div class="v6-emo-tile"><small>昨涨停红盘率</small><b>${yp.ok ? `${Number(yp.positive_ratio_pct || 0).toFixed(0)}%` : "—"}</b></div>
+          <div class="v6-emo-tile"><small>昨大面 (≤-5%)</small><b class="${(yp.big_loss_count || 0) >= 10 ? "v5-down" : ""}">${yp.ok ? `${yp.big_loss_count ?? 0} 只` : "—"}</b></div>
+          <div class="v6-emo-tile"><small>连板晋级率</small><b>${eLat.promotion_rate_pct != null ? `${eLat.promotion_rate_pct}%` : "—"}</b></div>
+          <div class="v6-emo-tile"><small>情绪阶段</small><b>${esc(em.emotion_label || "—")}</b></div>
+        </div>
+      </section>
+
+      <div class="v6-boards-grid">
+        <section class="v5-panel">
+          <div class="v5-panel-head"><h3>今日连板梯队</h3><span>点击任意标的看图体检</span></div>
+          ${ladderHtml}
+        </section>
+        <section class="v5-panel">
+          <div class="v5-panel-head">
+            <h3>涨停板块排行</h3>
+            <div style="display:flex;align-items:center;gap:6px">
+              <button type="button" class="bw-refresh" data-b-kind="概念" style="${boardsKind === "概念" ? "background:#eff6ff;border-color:#bfdbfe" : ""}">概念</button>
+              <button type="button" class="bw-refresh" data-b-kind="行业" style="${boardsKind === "行业" ? "background:#eff6ff;border-color:#bfdbfe" : ""}">行业</button>
+              <label class="small muted">大于 <input id="boardsMinInput" type="number" min="0" max="50" value="${boardsMinCnt}" style="width:46px;border:1px solid #d5deec;border-radius:6px;padding:2px 4px"> 只</label>
+            </div>
+          </div>
+          ${grpHtml}
+        </section>
+      </div>
+    </div>`;
+
+    document.getElementById("boardsRefreshBtn")?.addEventListener("click", () => loadBoardsPage(true));
+    host.querySelectorAll("[data-b-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        boardsKind = btn.dataset.bKind;
+        renderBoardsPage();
+      });
+    });
+    document.getElementById("boardsMinInput")?.addEventListener("change", (e) => {
+      boardsMinCnt = Math.max(0, Number(e.target.value) || 0);
+      renderBoardsPage();
+    });
+    host.querySelectorAll("[data-b-code]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.currentCode = btn.dataset.bCode;
+        if (typeof switchTab === "function") switchTab("chart");
+      });
+    });
+  }
+
+  async function loadBoardsPage(force = false) {
+    const host = document.getElementById("tab-boards");
+    if (host && !boardsMacro) host.innerHTML = `<div class="v5-panel muted small">正在拉取 10 日短线情绪与涨停连板梯队…</div>`;
+    try {
+      const [mp, rh] = await Promise.all([
+        apiGet("/api/market/macro-pulse" + (force ? "?refresh=1" : "")),
+        apiGet("/api/radar/history?threshold=0"),
+      ]);
+      boardsMacro = mp;
+      boardsRadar = rh;
+    } catch {}
+    renderBoardsPage();
+  }
+
+  function injectHoldingsInlineActions() {
+    const bar = document.getElementById("holdSubtabs");
+    if (!bar || bar.querySelector(".v6-hold-actions")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "v6-hold-actions";
+    wrap.innerHTML = `
+      <button type="button" class="btn btn-secondary btn-sm" id="v6HoldCheckBtn">检查持仓</button>
+      <button type="button" class="btn btn-primary btn-sm" id="v6HoldNewBtn">登记成交</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="v6HoldRefreshBtn">↻</button>
+    `;
+    bar.appendChild(wrap);
+    wrap.querySelector("#v6HoldCheckBtn").onclick = () => document.getElementById("btnRunCheckup")?.click();
+    wrap.querySelector("#v6HoldNewBtn").onclick = () => document.getElementById("btnOpenNewHolding")?.click();
+    wrap.querySelector("#v6HoldRefreshBtn").onclick = () => document.getElementById("btnRefreshHoldings")?.click();
+  }
+
   /* ==================== 全局联动 ==================== */
-  window.workbenchV5 = { loadHub, loadChat, loadChartRailData };
+  window.workbenchV5 = { loadHub, loadChat, loadChartRailData, loadPipelinePage, loadBoardsPage };
+
+  window.addEventListener("pilot-pipeline-updated", () => {
+    if (typeof state !== "undefined" && state.activeTab === "pipeline") loadPipelinePage();
+  });
 
   window.addEventListener("pilot-nav", (e) => {
     const tab = e.detail?.tab || (typeof state !== "undefined" ? state.activeTab : "hub");
@@ -537,9 +959,12 @@
 
   document.addEventListener("pilot-ready", () => {
     bindSidebar();
+    injectHoldingsInlineActions();
     const tab = typeof state !== "undefined" ? state.activeTab : "hub";
     syncPageHeader(tab);
     if (tab === "hub") loadHub(false);
+    else if (tab === "pipeline") loadPipelinePage();
+    else if (tab === "boards") loadBoardsPage(false);
     else if (tab === "chart") loadChartRailData();
     else if (tab === "chat") loadChat();
   });

@@ -258,7 +258,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
+const VALID_TABS = new Set(["hub", "pipeline", "boards", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
   recommend: ["recSubtabs", "rtab"],
@@ -351,6 +351,12 @@ function switchTab(tab, subtab = "") {
   if (tab === "hub") {
     persistRoute("hub", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadHub === "function") window.workbenchV5.loadHub(false);
+  } else if (tab === "pipeline") {
+    persistRoute("pipeline", "");
+    if (window.workbenchV5 && typeof window.workbenchV5.loadPipelinePage === "function") window.workbenchV5.loadPipelinePage();
+  } else if (tab === "boards") {
+    persistRoute("boards", "");
+    if (window.workbenchV5 && typeof window.workbenchV5.loadBoardsPage === "function") window.workbenchV5.loadBoardsPage(false);
   } else if (tab === "chat") {
     persistRoute("chat", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadChat === "function") window.workbenchV5.loadChat();

@@ -28,7 +28,7 @@ from . import (
 from .datasources import fetch_enriched_stock_intel
 
 PIPELINE_JOBS = "selection:pipeline_jobs"
-KEEP_PIPELINES = 15
+KEEP_PIPELINES = 30
 
 
 def _load(db) -> list[dict[str, Any]]:
@@ -46,6 +46,23 @@ def _save(db, job: dict[str, Any]) -> None:
 def get_latest(db) -> dict[str, Any] | None:
     rows = _load(db)
     return rows[0] if rows else None
+
+
+def list_history(db, limit: int = 30) -> list[dict[str, Any]]:
+    return _load(db)[: max(1, min(100, int(limit or 30)))]
+
+
+def delete_history(db, pid: str) -> bool:
+    clean_id = str(pid or "").strip()
+    if not clean_id:
+        return False
+    with db.transaction(immediate=True):
+        rows = _load(db)
+        kept = [r for r in rows if r.get("id") != clean_id]
+        removed = len(kept) != len(rows)
+        if removed:
+            db.save_state(PIPELINE_JOBS, dict(rows=kept))
+        return removed
 
 
 def get_status(db, pid: str) -> dict[str, Any] | None:
