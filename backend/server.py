@@ -434,6 +434,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             self.send_header("Cache-Control", "no-store")
             self._finish_response(content)
 
+        def _send_download(self, raw: bytes, filename: str, content_type: str) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self._finish_response(raw)
+
         def _finish_response(self, content):
             try:
                 self.end_headers()
@@ -1042,6 +1050,46 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "items": review_saved(ctx, plans)})
                     return
 
+                if path == "/api/broker-tickets":
+                    from . import broker_export
+                    broker_q = qs.get("broker", [""])[0]
+                    self._send_json(broker_export.build_broker_tickets(ctx, broker=broker_q))
+                    return
+
+                if path == "/api/broker-tickets/bridge-status":
+                    from . import broker_export
+                    self._send_json(broker_export.check_qmt_bridge_status(ctx.db))
+                    return
+
+                if path.startswith("/api/broker-export/"):
+                    from . import broker_export
+                    day_tag = today_str().replace("-", "")
+                    broker_q = qs.get("broker", [""])[0]
+                    if path == "/api/broker-export/win-helper":
+                        host = self.headers.get("Host") or "127.0.0.1:8765"
+                        script = broker_export.build_windows_helper_script(f"http://{host}")
+                        self._send_download(script.encode("utf-8"), "stock_pilot_win_helper.py", "text/x-python; charset=utf-8")
+                        return
+                    if path == "/api/broker-export/qmt-bridge":
+                        raw = broker_export.get_qmt_bridge_source()
+                        self._send_download(raw, "qmt_bridge_server.py", "text/x-python; charset=utf-8")
+                        return
+                    tickets_data = broker_export.build_broker_tickets(ctx, broker=broker_q)
+                    if path == "/api/broker-export/tdx-ebk":
+                        self._send_download(broker_export.export_tdx_ebk(tickets_data), f"stock_pilot_{day_tag}.ebk", "application/octet-stream")
+                        return
+                    if path == "/api/broker-export/ths-txt":
+                        self._send_download(broker_export.export_ths_txt(tickets_data), f"stock_pilot_ths_{day_tag}.txt", "text/plain; charset=gbk")
+                        return
+                    if path == "/api/broker-export/basket-csv":
+                        self._send_download(broker_export.export_basket_csv(tickets_data), f"stock_pilot_basket_{day_tag}.csv", "text/csv; charset=gbk")
+                        return
+                    if path == "/api/broker-export/qmt-json":
+                        self._send_download(broker_export.export_qmt_json(tickets_data), f"stock_pilot_orders_{day_tag}.json", "application/json; charset=utf-8")
+                        return
+                    self._send_json({"ok": False, "error": "未知导出格式"}, status=404)
+                    return
+
                 if path == "/api/llm/config":
                     self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db)})
                     return
@@ -1416,6 +1464,13 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     desk = condition_desk.build(ctx, screen)
                     record = condition_desk.verify(ctx, screen, desk, body["key"])
                     self._send_json(dict(ok=True, record=record))
+                    return
+
+                if path == "/api/broker-tickets/dispatch-qmt":
+                    from . import broker_export
+                    res = broker_export.dispatch_ticket_to_qmt(ctx, body)
+                    code_st = int(res.pop("http_status", 200))
+                    self._send_json(res, status=code_st)
                     return
 
                 if path == "/api/plans/copy":

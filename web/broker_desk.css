@@ -1,0 +1,74 @@
+/* 券商直用 · 实盘半自动条件单工作台（v4.5.0） */
+.bd-root{background:#fff;border:1px solid #dfdcf5;border-radius:16px;padding:16px 18px;margin:0 0 14px;box-shadow:0 2px 12px rgba(52,32,140,.05);color:#232146;font-size:13.5px;font-variant-numeric:tabular-nums}
+.bd-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.bd-title-wrap h3{margin:0;font-size:17px;color:#211d49;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bd-title-wrap small{display:block;margin-top:4px;font-size:12px;color:#626584;line-height:1.5}
+.bd-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700;white-space:nowrap}
+.bd-badge.is-live{background:#dcf7eb;color:#046c4e;border:1px solid #aee5ca}
+.bd-badge.is-pre{background:#eef1ff;color:#3c3799;border:1px solid #cdd4fa}
+.bd-badge.is-stop{background:#ffe9e6;color:#b42318;border:1px solid #f5c0ba}
+.bd-badge.is-warn{background:#fff5e6;color:#9a4a06;border:1px solid #f3d29b}
+.bd-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bd-switch{display:inline-flex;align-items:center;background:#f2f2fa;padding:3px;border-radius:10px;gap:3px}
+.bd-switch button{border:0;background:transparent;padding:5px 11px;border-radius:7px;font-size:12.5px;font-weight:600;color:#515374;cursor:pointer;white-space:nowrap;transition:all .14s}
+.bd-switch button:hover{color:#4123ba}
+.bd-switch button[aria-pressed="true"]{background:#fff;color:#5334d7;box-shadow:0 1px 4px rgba(48,30,130,.16)}
+.bd-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;border:1px solid #d7d5ec;background:#fff;color:#3a3861;border-radius:8px;padding:5px 11px;min-height:32px;font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap;transition:all .14s}
+.bd-btn:hover:not(:disabled){background:#f5f3ff;border-color:#b8aef0;color:#4426bd}
+.bd-btn.is-primary{background:#5334d7;border-color:#5334d7;color:#fff}
+.bd-btn.is-primary:hover:not(:disabled){background:#4124bc;color:#fff}
+.bd-btn.is-good{background:#0c9b64;border-color:#0c9b64;color:#fff}
+.bd-btn.is-good:hover:not(:disabled){background:#098052;color:#fff}
+.bd-btn:disabled{opacity:.55;cursor:default}
+
+.bd-export-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;background:linear-gradient(135deg,#f8f6ff 0%,#f4f8ff 100%);border:1px solid #e4e1f6;border-radius:11px;margin-bottom:14px}
+.bd-export-label{font-size:12px;font-weight:700;color:#4c4972;white-space:nowrap}
+.bd-export-links{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.bd-pc-hint{font-size:12px;color:#626584;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+
+.bd-section-title{margin:12px 0 8px;font-size:13.5px;font-weight:700;color:#272253;display:flex;align-items:center;gap:7px}
+.bd-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.bd-card{border:1px solid #e2e0f3;border-radius:13px;padding:13px 14px;background:#fcfcff;display:flex;flex-direction:column;gap:9px;min-width:0}
+.bd-card.is-buy{border-left:4px solid #12a16b;background:linear-gradient(180deg,#f6fdf9 0%,#fff 46%)}
+.bd-card.is-sell{border-left:4px solid #d97706;background:linear-gradient(180deg,#fffaf2 0%,#fff 46%)}
+.bd-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.bd-card-head b{font-size:15px;color:#201c46}
+.bd-card-head small{display:block;font-size:11.5px;color:#646787;margin-top:2px}
+.bd-path{font-size:11.5px;color:#4d38a8;background:#f2effd;border:1px solid #e2dcf9;border-radius:8px;padding:5px 9px;line-height:1.45}
+
+.bd-copy-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+.bd-copy-box{border:1px solid #dad8ee;background:#fff;border-radius:9px;padding:7px 8px;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:2px;transition:all .14s;min-width:0}
+.bd-copy-box:hover{border-color:#5334d7;background:#f6f4ff;transform:translateY(-1px)}
+.bd-copy-box.is-copied{border-color:#12a16b;background:#eafaf3}
+.bd-copy-box small{font-size:10.5px;color:#6c6f8e;display:flex;align-items:center;justify-content:space-between;gap:4px}
+.bd-copy-box b{font-size:14px;color:#211d49;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.bd-meta-row{display:flex;align-items:center;gap:8px 14px;flex-wrap:wrap;font-size:12px;color:#525575}
+.bd-meta-row strong{color:#262250}
+.bd-warn{font-size:11.5px;color:#92420d;background:#fff5e6;border:1px solid #f4d6a8;border-radius:8px;padding:5px 9px;line-height:1.45}
+.bd-card-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;padding-top:4px;border-top:1px solid #eeedf8}
+.bd-steps{font-size:12px;color:#545778;margin:0}
+.bd-steps summary{cursor:pointer;color:#5334d7;font-weight:600}
+.bd-steps ol{margin:6px 0 0;padding-left:18px;line-height:1.6}
+.bd-empty{padding:22px;text-align:center;background:#f7f7fd;border:1px dashed #d5d3ec;border-radius:12px;color:#5d6080;display:flex;flex-direction:column;align-items:center;gap:10px}
+
+/* 弹窗：Windows QMT 桥接设置 & 二次确认委托 */
+.bd-backdrop{position:fixed;inset:0;z-index:1380;background:rgba(24,22,48,.52);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;padding:18px}
+.bd-backdrop[hidden]{display:none!important}
+.bd-modal{width:min(680px,100%);max-height:min(88vh,800px);background:#fff;border:1px solid #dbd8f3;border-radius:16px;box-shadow:0 24px 64px rgba(30,18,86,.3);display:flex;flex-direction:column;overflow:hidden;color:#232245}
+.bd-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:15px 18px;border-bottom:1px solid #eceaf7;background:#faf9ff}
+.bd-modal-head h3{margin:0 0 3px;font-size:17px;color:#211d49}
+.bd-modal-head small{color:#626584;font-size:12px}
+.bd-modal-x{width:30px;height:30px;border-radius:8px;border:1px solid #dcdbed;background:#fff;cursor:pointer;font-weight:700;color:#4f4e72}
+.bd-modal-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px}
+.bd-modal-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid #eceaf7;background:#faf9ff;flex-wrap:wrap}
+.bd-field{display:flex;flex-direction:column;gap:5px}
+.bd-field label{font-size:12.5px;font-weight:600;color:#3f4264}
+.bd-field input{border:1px solid #d5d6ea;border-radius:9px;padding:8px 11px;font-size:13.5px;color:#222044;background:#fff}
+.bd-field input:focus{outline:2px solid #8471f4;border-color:#5334d7}
+.bd-pre{background:#1f2136;color:#eef0ff;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.6;overflow-x:auto;margin:0;white-space:pre-wrap;word-break:break-all}
+.bd-status-box{padding:10px 12px;border-radius:10px;font-size:12.5px;background:#f4f3fc;border:1px solid #e1def5;color:#3f3c68}
+.bd-status-box.is-ok{background:#edfbf4;border-color:#b2e5ca;color:#046c4e}
+.bd-status-box.is-err{background:#fff3f2;border-color:#f3c0ba;color:#b42318}
+.bd-confirm-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;background:#f7f7fd;border:1px solid #e4e2f5;border-radius:10px;padding:11px 13px;font-size:13px}
+@media(max-width:980px){.bd-grid{grid-template-columns:1fr}.bd-copy-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}

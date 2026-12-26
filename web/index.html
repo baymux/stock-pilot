@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/overview.css">
   <link rel="stylesheet" href="/selection.css">
   <link rel="stylesheet" href="/pipeline.css">
+  <link rel="stylesheet" href="/broker_desk.css">
   <link rel="stylesheet" href="/desktop.css">
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -434,6 +435,7 @@
         <button class="subtab-btn" data-ptab="recap">复盘与下一交易日</button>
       </nav>
       <div id="ptab-execute" class="subtab-panel active">
+      <div id="spBrokerDesk" class="bd-root"></div>
       <div class="sp-tools"><button type="button" data-open="holdings/coach">持仓与成交登记</button><button type="button" data-setting="budget">预算与限额</button>
         <span>复制不等于委托。急停后仍需核对原有委托。</span></div>
       <div id="conditionHome">
@@ -1750,6 +1752,7 @@
   <script src="/workspace.js"></script>
   <script src="/selection.js"></script>
   <script src="/pipeline.js"></script>
+  <script src="/broker_desk.js"></script>
   <script src="/radar.js"></script>
   <script src="/policy.js"></script>
   <script src="/fundflow.js"></script>
