@@ -279,6 +279,8 @@
     }, 2000);
   }
 
+  window.spPipeline = { start: startPipelineRun, openModal, refresh: loadLatest };
+
   window.addEventListener("pilot-nav", () => renderBar());
   document.addEventListener("pilot-ready", () => {
     renderBar();

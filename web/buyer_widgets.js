@@ -5,6 +5,66 @@
   let lastAuditCode = "";
   let portBook = "real";
 
+  function renderEmotionSvgChart(days, opts = {}) {
+    const list = Array.isArray(days) ? days : [];
+    if (!list.length) return `<div class="bw-sub">暂无多日涨停归档，盘后复盘将自动累积。</div>`;
+    const w = opts.width || 360;
+    const h = opts.height || 108;
+    const padL = 26;
+    const padR = 12;
+    const padT = 12;
+    const padB = 22;
+    const vals = list.map((d) => Number(d.limit_up) || 0);
+    const maxV = Math.max(40, Math.ceil(Math.max(...vals, 10) / 10) * 10);
+    const minV = 0;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const pts = list.map((d, i) => {
+      const x = list.length === 1 ? padL + plotW / 2 : padL + (plotW * i) / (list.length - 1);
+      const y = padT + plotH - ((Number(d.limit_up) || 0) - minV) / (maxV - minV) * plotH;
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), d };
+    });
+    let pathD = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const cx = ((p0.x + p1.x) / 2).toFixed(1);
+      pathD += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
+    }
+    const baseLine = padT + plotH;
+    const areaD = `${pathD} L ${pts[pts.length - 1].x} ${baseLine} L ${pts[0].x} ${baseLine} Z`;
+    const gradId = `bwEmoGrad_${opts.id || "main"}`;
+    const grid = [0, 0.5, 1].map((r) => {
+      const gy = (padT + plotH * (1 - r)).toFixed(1);
+      const gv = Math.round(maxV * r);
+      return `<line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#e8edf5" stroke-width="1"/><text x="${padL - 4}" y="${Number(gy) + 3}" text-anchor="end" font-size="9.5" fill="#94a3b8">${gv}</text>`;
+    }).join("");
+    const dots = pts.map((p, i) => {
+      const lu = Number(p.d.limit_up) || 0;
+      const stroke = lu >= 60 ? "#dc2626" : lu < 30 ? "#16a34a" : "#2563eb";
+      const r = i === pts.length - 1 ? 4 : 2.6;
+      const tip = `${esc(p.d.date)} 涨停 ${lu} · 连板 ${p.d.streak} · 最高 ${p.d.max_height} 板 · 晋级率 ${p.d.promotion_rate_pct ?? "--"}%`;
+      return `<circle cx="${p.x}" cy="${p.y}" r="${r}" fill="#fff" stroke="${stroke}" stroke-width="2"><title>${tip}</title></circle>`;
+    }).join("");
+    const ticks = [];
+    if (list.length >= 1) ticks.push({ x: pts[0].x, t: String(list[0].date || "").slice(5), a: "start" });
+    if (list.length >= 5) {
+      const mid = Math.floor((list.length - 1) / 2);
+      ticks.push({ x: pts[mid].x, t: String(list[mid].date || "").slice(5), a: "middle" });
+    }
+    if (list.length >= 2) ticks.push({ x: pts[pts.length - 1].x, t: String(list[list.length - 1].date || "").slice(5), a: "end" });
+    const tickXml = ticks.map((tk) => `<text x="${tk.x}" y="${h - 4}" text-anchor="${tk.a}" font-size="9.5" fill="#94a3b8">${esc(tk.t)}</text>`).join("");
+    return `<svg class="bw-emo-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="近10日涨停家数情绪曲线">
+      <defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2563eb" stop-opacity="0.18"/><stop offset="100%" stop-color="#2563eb" stop-opacity="0.01"/></linearGradient></defs>
+      ${grid}
+      <path d="${areaD}" fill="url(#${gradId})"/>
+      <path d="${pathD}" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      ${dots}
+      ${tickXml}
+    </svg>`;
+  }
+  window.renderEmotionSvgChart = renderEmotionSvgChart;
+
   function renderMacroPulse(d) {
     const host = document.getElementById("mvMacroPulse");
     if (!host) return;
@@ -21,23 +81,14 @@
     }).join("");
 
     const eDays = em.days || [];
-    const maxLu = Math.max(10, ...eDays.map((x) => Number(x.limit_up) || 0));
-    const eBars = eDays.map((x) => {
-      const lu = Number(x.limit_up) || 0;
-      const h = Math.max(16, Math.round((lu / maxLu) * 100));
-      const cls = lu >= 60 ? "is-up" : lu < 30 ? "is-down" : "";
-      return `<i class="${cls}" style="height:${h}%" title="${esc(x.date)} 涨停 ${lu} · 连板 ${x.streak} · 最高 ${x.max_height} 板 · 晋级率 ${x.promotion_rate_pct ?? "--"}%"></i>`;
-    }).join("");
     const eLat = em.latest;
     const yp = em.yesterday_premium || {};
     const ypTone = yp.feedback_grade === "strong" ? "is-good" : yp.feedback_grade === "cold" ? "is-danger" : "is-caution";
     const ypAvg = Number(yp.avg_premium_pct || 0);
     const ypPill = yp.ok
-      ? `<span class="bw-pill ${ypTone}" title="昨日(${esc(yp.prev_day)})涨停 ${yp.sample_count} 只今日平均涨跌 · ${esc(yp.feedback_label)}">昨涨停溢价 ${ypAvg >= 0 ? "+" : ""}${ypAvg.toFixed(2)}%</span>`
+      ? `<span class="bw-pill ${ypTone}" title="昨日(${esc(yp.prev_day)})涨停 ${yp.sample_count} 只今日平均涨跌 · ${esc(yp.feedback_label)}">昨涨停 ${ypAvg >= 0 ? "+" : ""}${ypAvg.toFixed(2)}%</span>`
       : "";
-    const eSpan = eDays.length >= 2
-      ? `<div class="bw-bar-ticks"><span>${esc(String(eDays[0].date || "").slice(5))}</span><span>${eDays.length} 个交易日</span><span>${esc(String(eDays[eDays.length - 1].date || "").slice(5))}</span></div>`
-      : "";
+    const emoSvg = renderEmotionSvgChart(eDays, { id: "macro", height: 96 });
 
     const etfRows = (ef.items || []).slice(0, 5).map((x) => {
       const dTxt = x.delta_yi == null ? "基准已存" : ((x.delta_yi >= 0 ? "+" : "") + x.delta_yi.toFixed(2) + "亿份");
@@ -59,17 +110,16 @@
       </article>
 
       <article class="bw-card">
-        <div class="bw-card-head"><b>短线情绪 & 晋级率</b><span class="bw-src">${eDays.length ? `近 ${eDays.length} 日 · ` : ""}${esc(em.source || "本地归档")}</span></div>
+        <div class="bw-card-head"><b>短线情绪</b><span class="bw-src">${eDays.length ? `近 ${eDays.length} 日 · 同花顺归档` : esc(em.source || "本地归档")}</span></div>
         ${eLat ? `
-          <div class="bw-big" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(em.emotion_label || "")} <small style="font-size:12.5px;font-weight:600;color:#5334d7">${eLat.limit_up} 家涨停</small>${ypPill}</div>
-          <div class="bw-sub">
-            <span>连板 <b>${eLat.streak}</b> 家</span>
-            <span>最高 <b>${eLat.max_height}</b> 板</span>
-            <span>晋级率 <b>${eLat.promotion_rate_pct != null ? eLat.promotion_rate_pct + "%" : "积累中"}</b></span>
-            ${yp.ok ? `<span>昨涨停红盘率 <b>${Number(yp.positive_ratio_pct || 0).toFixed(0)}%</b></span>` : ""}
+          <div class="bw-big" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(em.emotion_label || "")} <small style="font-size:12.5px;font-weight:600;color:#2563eb">${eLat.limit_up} 家涨停</small>${ypPill}</div>
+          <div class="bw-emo-kpis">
+            <span><small>连板</small><b>${eLat.streak}</b></span>
+            <span><small>最高</small><b>${eLat.max_height}板</b></span>
+            <span><small>晋级率</small><b>${eLat.promotion_rate_pct != null ? eLat.promotion_rate_pct + "%" : "—"}</b></span>
+            <span><small>昨红盘率</small><b>${yp.ok ? Number(yp.positive_ratio_pct || 0).toFixed(0) + "%" : "—"}</b></span>
           </div>
-          <div class="bw-mini-bars" aria-label="近10日涨停家数">${eBars}</div>
-          ${eSpan}
+          ${emoSvg}
         ` : `<div class="bw-sub">暂无多日涨停归档，盘后复盘将自动累积。</div>`}
       </article>
 
@@ -163,6 +213,7 @@
       ` : ""}
     `;
     document.getElementById("bwAuditRefresh")?.addEventListener("click", () => loadBuyerAudit(d.code, true));
+    window.dispatchEvent(new CustomEvent("pilot-buyer-audit", { detail: d }));
   }
 
   async function loadBuyerAudit(code, force = false) {

@@ -1074,6 +1074,17 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(buyer_intel.fetch_market_macro_pulse(ctx.db, force_refresh=ref))
                     return
 
+                if path == "/api/hub/summary":
+                    from . import hub
+                    ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(hub.build_hub_summary(ctx, force_refresh=ref))
+                    return
+
+                if path == "/api/chat/sessions":
+                    from . import ai_chat
+                    self._send_json(ai_chat.list_sessions(ctx.db))
+                    return
+
                 if path == "/api/holdings/portfolio-health":
                     from . import buyer_intel
                     book_q = qs.get("book", ["real"])[0]
@@ -1495,6 +1506,24 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     from . import buyer_intel
                     res = buyer_intel.apply_paper_rebalance(ctx)
                     self._send_json(res, status=200 if res.get("ok") else 403)
+                    return
+
+                if path == "/api/hub/brief":
+                    from . import hub
+                    res = hub.generate_hub_brief(ctx)
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+
+                if path == "/api/chat/send":
+                    from . import ai_chat
+                    res = ai_chat.send_message(
+                        ctx,
+                        session_id=str(body.get("session_id") or ""),
+                        message=str(body.get("message") or ""),
+                        model_id=str(body.get("model_id") or "").strip() or None,
+                        attach_context=str(body.get("attach_context") or "none"),
+                    )
+                    self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
                 if path == "/api/broker-tickets/dispatch-qmt":
@@ -2495,6 +2524,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            m_chat_del = re.fullmatch(r"/api/chat/sessions/([0-9a-zA-Z_-]+)", path)
+            if m_chat_del:
+                from . import ai_chat
+                self._send_json(ai_chat.delete_session(ctx.db, m_chat_del.group(1)))
+                return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))

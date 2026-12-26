@@ -1,0 +1,160 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""Stock Pilot v5.0 AI总控台 + AI 对话助手 + 左侧导航工作台壳子测试（全离线）。"""
+
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from backend import ai_chat, hub
+from backend.db import Database
+
+
+class TestV500WorkbenchHubChat(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "test.db")
+        hub._HUB_CACHE = None
+
+        def _fake_analyze(code: str, period: str = "1d", force_refresh: bool = False) -> dict:
+            return {
+                "code": code,
+                "name": "中信证券" if code == "600030" else code,
+                "is_etf": code.startswith(("5", "159")),
+                "decision": {
+                    "action": "BUY",
+                    "badge": "建议买入",
+                    "trend": "多头",
+                    "last_price": 25.38,
+                    "last_pct": 1.16,
+                    "headline": "回踩支撑",
+                },
+            }
+
+        self.ctx = SimpleNamespace(db=self.db, analyze_symbol=_fake_analyze)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_hub_summary_builds_todos_and_kpis(self) -> None:
+        self.db.get_real_account()
+        self.db.get_account()
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE real_account SET cash = 8800, deposited_capital = 10000 WHERE id = 1")
+            self.db._conn.execute("UPDATE account SET cash = 20000 WHERE id = 1")
+        self.db.save_risk_config({"emergency_stop": False})
+
+        fake_ov = {
+            "indices": [
+                {"code": "000001", "name": "上证指数", "price": 3557.7, "pct": -0.73},
+                {"code": "399006", "name": "创业板指", "price": 2189.3, "pct": -2.18},
+            ],
+            "breadth": {"up": 1200, "flat": 100, "down": 3800, "temp_label": "偏冷"},
+        }
+        fake_macro = {
+            "margin": {"ok": True, "date": "2026-12-24", "balance_yi": 21845.5, "trend_5d_yi": -194.3},
+            "emotion": {
+                "ok": True,
+                "emotion_label": "偏冷防守",
+                "latest": {"limit_up": 24, "streak": 7, "max_height": 4, "promotion_rate_pct": 11.3},
+                "yesterday_premium": {"ok": True, "avg_premium_pct": -1.39, "positive_ratio_pct": 33.3, "feedback_grade": "cold", "feedback_label": "核按钮亏钱效应"},
+                "days": [{"date": "2026-12-25", "limit_up": 24, "streak": 7, "max_height": 4, "promotion_rate_pct": 11.3}],
+            },
+        }
+        fake_real_h = {"ok": True, "score": 68, "metrics": {"holding_count": 1, "stop_coverage_pct": 0.0, "position_pct": 60.0}, "warnings": ["止损未设置"]}
+        fake_paper_h = {"ok": True, "score": 88, "metrics": {"holding_count": 0, "stop_coverage_pct": 100.0, "position_pct": 0.0}, "warnings": []}
+
+        with patch("backend.hub.fetch_market_overview", return_value=fake_ov), \
+             patch("backend.buyer_intel.fetch_market_macro_pulse", return_value=fake_macro), \
+             patch("backend.buyer_intel.build_portfolio_health", side_effect=[fake_real_h, fake_paper_h]):
+            res = hub.build_hub_summary(self.ctx, force_refresh=True)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["kpis"]["limit_up"], 24)
+        self.assertEqual(res["kpis"]["yesterday_premium_pct"], -1.39)
+        self.assertEqual(res["kpis"]["real_cash"], 8800.0)
+        ids = {t["id"] for t in res["todos"]}
+        self.assertIn("cold_relay", ids)
+        self.assertIn("missing_sl_实盘", ids)
+        self.assertIn("low_score_实盘", ids)
+        self.assertIn("margin_outflow", ids)
+        self.assertIn("idx_drop_创业板指", ids)
+        self.assertEqual(res["todos"][0]["priority"], "high")
+
+    def test_hub_brief_calls_llm_and_persists_state(self) -> None:
+        with patch("backend.hub.fetch_market_overview", return_value={"indices": [], "breadth": {}}), \
+             patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"emotion": {}, "margin": {}}), \
+             patch("backend.buyer_intel.build_portfolio_health", return_value={"ok": True, "score": 100, "metrics": {}}), \
+             patch("backend.llm.call_llm", return_value={"ok": True, "content": "**定调**：轻仓防守。", "model_alias": "test-model"}):
+            rep = hub.generate_hub_brief(self.ctx)
+
+        self.assertTrue(rep["ok"])
+        self.assertIn("轻仓防守", rep["content"])
+        saved = self.db.read_state(hub.HUB_BRIEF_KEY) or {}
+        self.assertEqual(saved.get("model_alias"), "test-model")
+        self.assertIn("轻仓防守", saved.get("content", ""))
+
+    def test_ai_chat_lifecycle_and_context_attachment(self) -> None:
+        self.db.upsert_llm_model(
+            {
+                "id": "m1",
+                "alias": "主模型",
+                "provider": "openai",
+                "model": "gpt-test",
+                "api_key": "sk-SECRET-123456",
+                "base_url": "https://example.com",
+                "make_default": True,
+            }
+        )
+
+        listed = ai_chat.list_sessions(self.db)
+        self.assertTrue(listed["ok"])
+        self.assertEqual(len(listed["models"]), 1)
+        self.assertNotIn("api_key", listed["models"][0])
+        self.assertNotIn("sk-SECRET", str(listed))
+
+        fake_ba = {"ok": True, "verdict_label": "排雷通过", "inflection_label": "稳健增长", "red_flags": [], "valuation": {"framework_label": "PB/PE", "valuation_label": "估值合理", "metrics": [{"label": "PE-TTM", "value": "10.5x"}]}}
+        with patch("backend.buyer_intel.fetch_stock_buyer_audit", return_value=fake_ba), \
+             patch("backend.llm.call_llm", return_value={"ok": True, "content": "建议按支撑观察。", "model_alias": "主模型"}) as mock_llm:
+            sent = ai_chat.send_message(self.ctx, message="怎么看600030？", model_id="m1", attach_context="stock:600030")
+
+        self.assertTrue(sent["ok"])
+        sid = sent["session"]["id"]
+        self.assertEqual(len(sent["session"]["messages"]), 2)
+        called_prompt = mock_llm.call_args.args[2]
+        self.assertIn("中信证券(600030)", called_prompt)
+        self.assertIn("PE-TTM=10.5x", called_prompt)
+
+        listed2 = ai_chat.list_sessions(self.db)
+        self.assertEqual(len(listed2["sessions"]), 1)
+        self.assertEqual(listed2["sessions"][0]["id"], sid)
+
+        deleted = ai_chat.delete_session(self.db, sid)
+        self.assertTrue(deleted["removed"])
+        self.assertEqual(len(ai_chat.list_sessions(self.db)["sessions"]), 0)
+
+    def test_v500_shell_html_anchors_preserved(self) -> None:
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        for needle in (
+            "/shell_v5.css",
+            "/workbench_v5.js",
+            'id="spSidebar"',
+            'id="btnToggleSidebar"',
+            'id="tab-hub"',
+            'id="tab-chat"',
+            'id="spChartRail"',
+            'id="spStockKpiGrid"',
+            'id="spBuyerAuditCard"',
+            'id="mvMacroPulse"',
+            'id="btnConfigCenter"',
+            'id="btnEmergency"',
+            'id="searchInput"',
+        ):
+            self.assertIn(needle, html)
+
+
+if __name__ == "__main__":
+    unittest.main()

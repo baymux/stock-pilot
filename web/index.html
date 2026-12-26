@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock Pilot · 行情与交易计划 v4.0</title>
+  <title>Stock Pilot · AI A股投研工作台</title>
   <link rel="icon" href="/pilot.svg">
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/desk.css">
@@ -15,20 +15,37 @@
   <link rel="stylesheet" href="/broker_desk.css">
   <link rel="stylesheet" href="/buyer_widgets.css">
   <link rel="stylesheet" href="/desktop.css">
+  <link rel="stylesheet" href="/shell_v5.css">
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
 <body>
   <script src="/startup.js"></script>
-  <header class="topbar">
-    <div class="brand"><img width="32" height="32" src="/pilot.svg" alt=""><b>Stock Pilot</b></div>
+  <aside id="spSidebar" class="sp-sidebar" aria-label="主侧栏">
+    <div class="sp-sb-brand">
+      <img width="32" height="32" src="/pilot.svg" alt="">
+      <div class="sp-sb-brand-txt"><b>Stock Pilot</b><small>A-SHARE AI LAB</small></div>
+    </div>
     <nav class="tabs" aria-label="主导航">
-      <button class="tab-btn active" data-tab="desk"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>行情看板</span><b>行情</b></button>
-      <button class="tab-btn" data-tab="recommend"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 17l7-7 4 4 8-9m-7 0h7v7"/></svg><span>策略选股</span><b>选股</b></button>
-      <button class="tab-btn" data-tab="chart"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M3 8h4v8H3zM12 2v15M10 5h4v6h-4zM19 9v13M17 12h4v6h-4z"/></svg><span>个股分析</span><b>分析</b></button>
-      <button class="tab-btn" data-tab="plan"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H4v16h16V5h-4M8 3h8v4H8zM8 14l3 3 5-6"/></svg><span>交易计划</span><b>计划</b></button>
-      <button class="tab-btn" data-tab="holdings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v13H2zM3 7l14-4 1 4M22 12h-7v4h7"/></svg><span>持仓提醒</span><b>持仓</b></button>
-      <button class="tab-btn" data-tab="review"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg><span>交易复盘</span><b>复盘</b></button>
+      <button class="tab-btn active" data-tab="hub" title="AI总控台"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg><span>AI总控台</span><b>总控</b></button>
+      <button class="tab-btn" data-tab="desk" title="行情总览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>行情总览</span><b>行情</b></button>
+      <button class="tab-btn" data-tab="recommend" title="策略选股"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 17l7-7 4 4 8-9m-7 0h7v7"/></svg><span>策略选股</span><b>选股</b></button>
+      <button class="tab-btn" data-tab="chart" title="个股分析"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M3 8h4v8H3zM12 2v15M10 5h4v6h-4zM19 9v13M17 12h4v6h-4z"/></svg><span>个股分析</span><b>分析</b></button>
+      <button class="tab-btn" data-tab="plan" title="交易计划"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H4v16h16V5h-4M8 3h8v4H8zM8 14l3 3 5-6"/></svg><span>交易计划</span><b>计划</b></button>
+      <button class="tab-btn" data-tab="holdings" title="持仓巡检"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v13H2zM3 7l14-4 1 4M22 12h-7v4h7"/></svg><span>持仓巡检</span><b>持仓</b></button>
+      <button class="tab-btn" data-tab="review" title="交易复盘"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg><span>交易复盘</span><b>复盘</b></button>
+      <button class="tab-btn" data-tab="chat" title="AI 对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>AI 对话</span><b>对话</b></button>
     </nav>
+    <div class="sp-sb-foot">
+      <button type="button" id="btnSidebarConfig" class="sp-sb-foot-btn" title="系统设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>系统设置</span></button>
+      <button type="button" id="btnSidebarGuide" class="sp-sb-foot-btn" title="操作指南"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01"/></svg><span>帮助指南</span></button>
+      <button type="button" id="btnToggleSidebar" class="sp-sb-foot-btn" title="收起侧栏"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg><span>收起侧栏</span></button>
+    </div>
+  </aside>
+  <header class="topbar">
+    <div class="sp-page-head">
+      <h1 id="spPageTitle">AI总控台</h1>
+      <span id="spPageSub">今天要处理什么、盯什么、系统替你做了什么</span>
+    </div>
     <div class="search-wrap">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
       <input id="searchInput" aria-label="搜索股票或ETF" type="search" placeholder="代码 / 名称" autocomplete="off">
@@ -62,7 +79,8 @@
       <button id="deskAlert"><span>提醒记录 ↗</span><strong id="deskAlertCount">--</strong></button>
     </div>
     <button class="health-warning" id="healthWarning" hidden></button>
-    <section id="tab-desk" class="tab-panel active">
+    <section id="tab-hub" class="tab-panel active" aria-label="AI总控台"></section>
+    <section id="tab-desk" class="tab-panel">
       <nav id="marketTabs" class="subtab-bar" aria-label="行情分类">
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
         <button class="subtab-btn" data-mtab="watch">我的自选</button>
@@ -865,6 +883,9 @@
 
     <!-- ==================== 个股分析（为什么） ==================== -->
     <section id="tab-chart" class="tab-panel">
+      <div class="v5-chart-split">
+      <aside id="spChartRail" class="v5-chart-rail" aria-label="人气与自选股列表"></aside>
+      <div class="v5-chart-main">
       <form id="analysisSearch" class="card lookup">
         <label for="analysisQuery">查个股</label><input id="analysisQuery" type="search" placeholder="输入名称或 6 位代码" autocomplete="off">
         <button class="btn btn-primary">查看分析</button><div id="analysisMatches" role="status"></div>
@@ -893,6 +914,7 @@
           </div>
         </div>
       </div>
+      <section id="spStockKpiGrid" class="v5-kpi6-grid" aria-label="量化多维雷达"></section>
 
               <div class="btn-group" id="periodGroup">
                 <button class="chip" data-period="intraday">分时</button>
@@ -1059,6 +1081,8 @@
             <div id="evidenceDrawerBody" class="small muted mt-8">打开任意标的后自动展示：行情时点、复权口径、规则版本与 AI 原文边界。</div>
           </details>
         </div>
+      </div>
+      </div>
       </div>
     </section>
 
@@ -1417,10 +1441,15 @@
         </div>
       </div>
     </section>
+    <section id="tab-chat" class="tab-panel" aria-label="AI 对话"></section>
   </main>
+  <footer class="sp-statusbar">
+    <span><i class="sp-sb-dot"></i>http://127.0.0.1:8765</span>
+    <span>Stock Pilot v5.0 · 本机投研数据与 AI 辅助分析，不构成投资建议</span>
+  </footer>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot 4.0.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot v5.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">
@@ -1768,5 +1797,6 @@
   <script src="/desktop.js"></script>
   <script src="/coach.js"></script>
   <script src="/guide.js"></script>
+  <script src="/workbench_v5.js"></script>
 </body>
 </html>

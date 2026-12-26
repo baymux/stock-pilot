@@ -1,7 +1,7 @@
 /* Stock Pilot v0.4 前端逻辑 */
 
 const state = {
-  activeTab: "desk",
+  activeTab: "hub",
   profile: localStorage.getItem("pilotProfile") || "steady",
   screenRev: 0, planRev: 0, chartRev: 0, planListRev: 0,
   currentCode: "510300",
@@ -258,7 +258,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["desk", "recommend", "chart", "plan", "holdings", "review"]);
+const VALID_TABS = new Set(["hub", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
   recommend: ["recSubtabs", "rtab"],
@@ -305,7 +305,7 @@ window.restoreSavedRoute = function (fromHashChange = false) {
   }
   if (!parsed) return false;
   const { tab, subtab } = parsed;
-  if (!fromHashChange && tab === "desk" && (!subtab || subtab === "overview")) {
+  if (!fromHashChange && tab === "hub") {
     return false;
   }
   if (tab === "chart") {
@@ -348,7 +348,13 @@ function switchTab(tab, subtab = "") {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
   window.scrollTo({ top: 0, behavior: "instant" });
 
-  if (tab === "desk") {
+  if (tab === "hub") {
+    persistRoute("hub", "");
+    if (window.workbenchV5 && typeof window.workbenchV5.loadHub === "function") window.workbenchV5.loadHub(false);
+  } else if (tab === "chat") {
+    persistRoute("chat", "");
+    if (window.workbenchV5 && typeof window.workbenchV5.loadChat === "function") window.workbenchV5.loadChat();
+  } else if (tab === "desk") {
     const key = subtab || "overview";
     persistRoute("desk", key);
     const btn = document.querySelector('#marketTabs [data-mtab="' + key + '"]') || document.querySelector('#marketTabs [data-mtab="overview"]');
@@ -736,6 +742,7 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
     $("btnChartLogBuy").disabled = false;
     state.currentAnalysis = analysisData;
     state.chartLoadedAt = Date.now();
+    window.dispatchEvent(new CustomEvent("pilot-chart-analysis", { detail: analysisData }));
     window.studioTechnical?.(analysisData);
     applyEmergencyUI(analysisData.risk_config);
     renderAnalysisHeaderAndSide(analysisData);
