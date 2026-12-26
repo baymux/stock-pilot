@@ -20,6 +20,8 @@ THS = ("https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool?"
        "&order_field=330324&order_type=0&date={day}")
 EM = ("https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
       "&dpt=wz.ztzt&Pageindex=0&pagesize=1000&sort=fbt:asc&date={day}")
+CLS_UP_POOL = ("https://x-quote.cls.cn/quote/index/up_down_analysis?"
+               "app=CailianpressWeb&os=web&sv=8.7.9&type=up_pool&way=last_px&rever=1")
 MINUTE = "https://ifzq.gtimg.cn/appstock/app/minute/query?code="
 FLOW = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssi_ssfx_flzjtj?daima="
 FLOW_WEB = FLOW.replace("json_v2.php/", "jsonp.php/var%20moneyFlowData=/")
@@ -196,27 +198,74 @@ def _ths(day):
     raise FeedIssue("缺页或重复代码")
 
 
+def _fetch_cls_limit_up(day):
+    """财联社涨停池备胎（仅提供最近一个交易日，按日期匹配后返回）。"""
+    payload = _read(CLS_UP_POOL)
+    if not isinstance(payload, dict) or payload.get("code") != 200:
+        raise FeedIssue("财联社涨停池返回异常")
+    rows = payload.get("data") or []
+    found = {}
+    for r in rows:
+        secu = str(r.get("secu_code") or "").strip().lower()
+        m_c = re.search(r"(\d{6})", secu)
+        if not m_c:
+            continue
+        code = m_c.group(1)
+        tm_full = str(r.get("time") or "").strip()
+        if day and tm_full[:10] and re.fullmatch(r"\d{4}-\d{2}-\d{2}", tm_full[:10]) and tm_full[:10] != day:
+            continue
+        tm_hms = tm_full[11:19] if len(tm_full) >= 19 else "15:00:00"
+        reason_raw = str(r.get("up_reason") or "").split("|", 1)[0].strip()
+        tags = [t.strip() for t in re.split(r"[+＋、,，/]", reason_raw) if t.strip()][:6]
+        height = int(r.get("limit_up_days") or 1)
+        if height <= 0:
+            height = 1
+        found[code] = dict(
+            code=code,
+            name=str(r.get("secu_name") or code).strip(),
+            time=tm_hms,
+            concepts=tags,
+            industry=None,
+            height=height,
+            pattern="涨停" if height == 1 else f"{height}连板",
+            source="财联社备胎",
+        )
+    if not found:
+        raise FeedIssue("财联社涨停池无匹配交易日数据")
+    return found
+
+
 def _pool(day):
-    found = _ths(day)
+    try:
+        found = _ths(day)
+    except ERRORS:
+        found = {}
+    em_ok = False
     try:
         data = _read(EM.format(day=day.replace("-", "")))["data"]
         em = {r["c"]: r for r in data["pool"]}
         if len(em) != int(data["tc"]):
             raise FeedIssue("东财缺页")
-        # qdate 可能是服务器当天。仅用同交易日、同代码且最后封板秒数一致的交集。
-        for code, row in found.items():
-            other = em.get(code)
-            if not other or int(other["lbt"]) != int(row["time"].replace(":", "")):
-                continue
-            if type(other.get("zbc")) is int and other["zbc"]>=0:
-                row["opens"]=other["zbc"]
-            height = int(other["lbc"])
-            if height > 0 and row["height"] in (None, height):
-                row["height"] = height
-            if other.get("hybk") not in (None, "-", "--", ""):
-                row["industry"] = other["hybk"]
+        em_ok = True
+        if found:
+            # qdate 可能是服务器当天。仅用同交易日、同代码且最后封板秒数一致的交集。
+            for code, row in found.items():
+                other = em.get(code)
+                if not other or int(other["lbt"]) != int(row["time"].replace(":", "")):
+                    continue
+                if type(other.get("zbc")) is int and other["zbc"]>=0:
+                    row["opens"]=other["zbc"]
+                height = int(other["lbc"])
+                if height > 0 and row["height"] in (None, height):
+                    row["height"] = height
+                if other.get("hybk") not in (None, "-", "--", ""):
+                    row["industry"] = other["hybk"]
     except ERRORS:
         pass
+    if not found and not em_ok:
+        found = _fetch_cls_limit_up(day)
+    elif not found:
+        raise FeedIssue("同花顺涨停池不可用")
     return dict(day=day, rows=sorted(found.values(), key=lambda x: (-(x["height"] or 0), x["time"], x["code"])),
                 fetched=cal.now_cn().strftime(FORMAT))
 

@@ -1,0 +1,62 @@
+/* v4.6.0 买方基本面排雷 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
+.bw-macro{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}
+.bw-card{background:#fff;border:1px solid #e3e2f4;border-radius:14px;padding:13px 15px;box-shadow:0 2px 8px rgba(42,26,110,.04);min-width:0;color:#232145;font-size:13px;font-variant-numeric:tabular-nums}
+.bw-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.bw-card-head b{font-size:14px;color:#211d49}
+.bw-src{font-size:11px;color:#787b99;white-space:nowrap}
+.bw-big{font-size:20px;font-weight:700;color:#201b48;line-height:1.25}
+.bw-sub{font-size:12px;color:#5f6282;margin-top:3px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.bw-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+.bw-pill.is-good{background:#dcf7eb;color:#046c4e}
+.bw-pill.is-caution{background:#fff4e0;color:#9a4a06}
+.bw-pill.is-danger{background:#ffe9e6;color:#b42318}
+.bw-pill.is-soft{background:#efedff;color:#4a2fc4}
+.bw-mini-bars{display:flex;align-items:flex-end;gap:4px;height:42px;margin-top:10px;padding-top:4px;border-top:1px solid #f2f1fa}
+.bw-mini-bars i{flex:1;min-width:6px;max-width:36px;border-radius:3px 3px 0 0;background:#8c7cf0;display:block;transition:height .2s}
+.bw-mini-bars i.is-up{background:#e04f5f}
+.bw-mini-bars i.is-down{background:#12a16b}
+.bw-etf-list{display:flex;flex-direction:column;gap:5px;margin-top:6px}
+.bw-etf-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;padding:3px 0;border-bottom:1px dashed #f0eff8}
+.bw-etf-row:last-child{border-bottom:0}
+.bw-etf-row b{color:#262250;font-weight:600;white-space:nowrap}
+.bw-etf-row span{color:#5e6180;white-space:nowrap}
+.bw-refresh{border:1px solid #dad8ee;background:#fff;color:#4f35c4;border-radius:7px;padding:2px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
+.bw-refresh:hover{background:#f4f1ff}
+
+/* 个股买方排雷与单季拐点卡 */
+.bw-audit-card{margin-top:12px;padding:15px 17px;border:1px solid #e1def4;border-radius:14px;background:#fff;color:#232145}
+.bw-audit-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+.bw-audit-head h3{margin:0;font-size:15.5px;color:#201b48;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bw-summary{font-size:13px;color:#424466;margin:0 0 10px;line-height:1.55}
+.bw-flags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+.bw-audit-grid{display:grid;grid-template-columns:1.35fr 1fr;gap:12px}
+.bw-table-wrap{overflow-x:auto;border:1px solid #eae8f6;border-radius:10px}
+.bw-table{width:100%;border-collapse:collapse;font-size:12px}
+.bw-table th{background:#f6f5fd;color:#525575;font-weight:600;padding:7px 8px;text-align:right;white-space:nowrap}
+.bw-table th:first-child,.bw-table td:first-child{text-align:left}
+.bw-table td{padding:7px 8px;border-top:1px solid #f0eef9;text-align:right;white-space:nowrap}
+.bw-pos{color:#cf222e;font-weight:600}
+.bw-neg{color:#15803d;font-weight:600}
+.bw-biz-list{display:flex;flex-direction:column;gap:7px}
+.bw-biz-item{font-size:12px}
+.bw-biz-top{display:flex;justify-content:space-between;gap:8px;margin-bottom:3px;color:#333558}
+.bw-bar-bg{height:6px;background:#efedf8;border-radius:999px;overflow:hidden}
+.bw-bar-bg i{display:block;height:100%;background:linear-gradient(90deg,#5d3ee2,#8f74f5);border-radius:999px}
+
+/* 持仓组合体检卡 */
+.bw-port-card{margin:0 0 12px;padding:15px 17px;border:1px solid #dfdcf4;border-radius:14px;background:linear-gradient(135deg,#f8f6ff 0%,#fff 55%);color:#232145}
+.bw-port-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.bw-score-box{display:inline-flex;align-items:center;gap:10px}
+.bw-score-num{width:46px;height:46px;border-radius:12px;display:grid;place-items:center;font-size:18px;font-weight:800;color:#fff;background:#5334d7;flex-shrink:0}
+.bw-score-num.is-good{background:#0c9b64}
+.bw-score-num.is-caution{background:#d97706}
+.bw-score-num.is-danger{background:#cf222e}
+.bw-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:10px}
+.bw-kpi{background:#fff;border:1px solid #e6e4f5;border-radius:10px;padding:9px 11px}
+.bw-kpi small{display:block;font-size:11.5px;color:#686b8a}
+.bw-kpi b{display:block;font-size:15.5px;color:#211d49;margin-top:2px}
+.bw-switch{display:inline-flex;background:#f0effa;padding:3px;border-radius:9px;gap:3px}
+.bw-switch button{border:0;background:transparent;padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;color:#515475;cursor:pointer}
+.bw-switch button[aria-pressed="true"]{background:#fff;color:#5334d7;box-shadow:0 1px 3px rgba(40,20,120,.15)}
+.bw-list{margin:0;padding-left:18px;font-size:12.5px;color:#4a4d6d;line-height:1.6}
+@media(max-width:1020px){.bw-macro{grid-template-columns:1fr}.bw-audit-grid{grid-template-columns:1fr}.bw-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}

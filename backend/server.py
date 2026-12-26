@@ -1061,6 +1061,25 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(broker_export.check_qmt_bridge_status(ctx.db))
                     return
 
+                if path == "/api/stock/buyer-audit":
+                    from . import buyer_intel
+                    code_q = qs.get("code", [""])[0]
+                    ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(buyer_intel.fetch_stock_buyer_audit(ctx.db, code_q, force_refresh=ref))
+                    return
+
+                if path == "/api/market/macro-pulse":
+                    from . import buyer_intel
+                    ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(buyer_intel.fetch_market_macro_pulse(ctx.db, force_refresh=ref))
+                    return
+
+                if path == "/api/holdings/portfolio-health":
+                    from . import buyer_intel
+                    book_q = qs.get("book", ["real"])[0]
+                    self._send_json(buyer_intel.build_portfolio_health(ctx, book=book_q))
+                    return
+
                 if path.startswith("/api/broker-export/"):
                     from . import broker_export
                     day_tag = today_str().replace("-", "")

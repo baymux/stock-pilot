@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/selection.css">
   <link rel="stylesheet" href="/pipeline.css">
   <link rel="stylesheet" href="/broker_desk.css">
+  <link rel="stylesheet" href="/buyer_widgets.css">
   <link rel="stylesheet" href="/desktop.css">
   <script src="/vendor/lightweight-charts.standalone.production.js"></script>
 </head>
@@ -85,6 +86,7 @@
         </div>
         <section id="mvIndices" aria-label="指数分时"></section>
         <div id="mvStats"></div>
+        <section id="mvMacroPulse" class="bw-macro" aria-label="两融情绪与ETF份额"></section>
         <div class="mv-columns">
           <section class="mv-panel" id="mvHeat">
             <header><h3>涨停热点</h3>
@@ -563,6 +565,7 @@
 
 
         <div class="toolbar mb-12" id="accountFilter"><b>持仓提醒</b><button class="chip active" data-kind="all">全部</button><button class="chip" data-kind="real">实盘手工记账</button><button class="chip" data-kind="paper">模拟盘</button></div>
+        <section id="spPortfolioHealth" class="card bw-port-card" aria-label="持仓组合体检"></section>
         <div id="holdingCoachCards" class="holding-cards-grid">
           <div class="card pad-card muted center">正在加载持仓与教练建议…</div>
         </div>
@@ -980,6 +983,7 @@
                 <div id="klinePatternDetail" class="kline-pat-detail hidden"></div>
               </div>
             </div>
+            <section id="spBuyerAuditCard" class="card bw-audit-card" aria-label="买方基本面排雷与单季拐点"></section>
           </div>
         </div>
 
@@ -1753,6 +1757,7 @@
   <script src="/selection.js"></script>
   <script src="/pipeline.js"></script>
   <script src="/broker_desk.js"></script>
+  <script src="/buyer_widgets.js"></script>
   <script src="/radar.js"></script>
   <script src="/policy.js"></script>
   <script src="/fundflow.js"></script>

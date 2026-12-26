@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.request
 
 EM_BKZJ_URL = "https://data.eastmoney.com/dataapi/bkzj/getbkzj"
+TENCENT_RANK_URL = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank"
 SINA_BKZJ_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
 
 USER_AGENT = (
@@ -189,12 +190,50 @@ def _fetch_sina_board_flow(kind: str, *, timeout: float = 8.0) -> list[dict[str,
     return out
 
 
+def _fetch_tencent_board_flow(kind: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
+    """腾讯板块涨跌与主力资金备胎（申万口径，zljlr 单位为万元 → 元）。"""
+    btype = "hy" if kind == "industry" else "gn"
+    qs = urllib.parse.urlencode(
+        {"board_type": btype, "sort_type": "priceRatio", "direct": "down", "offset": "0", "count": "100"}
+    )
+    data = _http_get_json(f"{TENCENT_RANK_URL}?{qs}", referer="https://gu.qq.com/", timeout=timeout)
+    if not isinstance(data, dict) or data.get("code") != 0:
+        return []
+    rows = (data.get("data") or {}).get("rank_list") or []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        code = str(r.get("code") or "").strip()
+        name = str(r.get("name") or "").strip()
+        if not code or not name:
+            continue
+        chg_raw = r.get("zdf")
+        chg_pct = round(_to_float(chg_raw), 2) if chg_raw not in (None, "", "-") else None
+        net_wan = _to_float(r.get("zljlr") if r.get("zljlr") is not None else r.get("net_inflow"))
+        out.append(
+            {
+                "code": code,
+                "name": name,
+                "net_inflow": round(net_wan * 10000.0, 2),
+                "change_pct": chg_pct,
+                "is_noise": is_noise_concept(name) if kind == "concept" else False,
+            }
+        )
+    out.sort(key=lambda x: x["net_inflow"], reverse=True)
+    return out
+
+
 def fetch_live_board_flow(kind: str, *, timeout: float = 8.0) -> tuple[list[dict[str, Any]], str]:
-    """抓取实时行业板块或概念题材主力资金流向（东财优先，新浪自动兜底）。"""
+    """抓取实时行业板块或概念题材主力资金流向（东财优先，腾讯次之，新浪兜底）。"""
     try:
         items = _fetch_em_board_flow(kind, timeout=timeout)
         if items:
             return items, "东方财富"
+    except Exception:
+        pass
+    try:
+        items = _fetch_tencent_board_flow(kind, timeout=timeout)
+        if items:
+            return items, "腾讯财经"
     except Exception:
         pass
     try:

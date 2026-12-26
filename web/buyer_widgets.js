@@ -1,0 +1,220 @@
+/* v4.6.0 买方基本面排雷 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
+(() => {
+  const esc = (v) => (typeof escapeHtml === "function" ? escapeHtml(String(v ?? "")) : String(v ?? ""));
+  const pct = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : (Number(v) > 0 ? "+" : "") + Number(v).toFixed(1) + "%");
+  let lastAuditCode = "";
+  let portBook = "real";
+
+  function renderMacroPulse(d) {
+    const host = document.getElementById("mvMacroPulse");
+    if (!host) return;
+    const m = d?.margin || {};
+    const em = d?.emotion || {};
+    const ef = d?.etf_shares || {};
+
+    const mSeries = m.series || [];
+    const maxAbsNb = Math.max(1, ...mSeries.map((x) => Math.abs(Number(x.net_buy_yi) || 0)));
+    const mBars = mSeries.map((x) => {
+      const h = Math.max(14, Math.round((Math.abs(Number(x.net_buy_yi) || 0) / maxAbsNb) * 100));
+      const cls = Number(x.net_buy_yi) >= 0 ? "is-up" : "is-down";
+      return `<i class="${cls}" style="height:${h}%" title="${esc(x.date)} 两融净买入 ${esc(x.net_buy_yi)} 亿"></i>`;
+    }).join("");
+
+    const eDays = em.days || [];
+    const maxLu = Math.max(10, ...eDays.map((x) => Number(x.limit_up) || 0));
+    const eBars = eDays.map((x) => {
+      const h = Math.max(16, Math.round(((Number(x.limit_up) || 0) / maxLu) * 100));
+      return `<i style="height:${h}%" title="${esc(x.date)} 涨停 ${x.limit_up} · 连板 ${x.streak} · 晋级率 ${x.promotion_rate_pct ?? "--"}%"></i>`;
+    }).join("");
+    const eLat = em.latest;
+
+    const etfRows = (ef.items || []).slice(0, 5).map((x) => {
+      const dTxt = x.delta_yi == null ? "基准已存" : ((x.delta_yi >= 0 ? "+" : "") + x.delta_yi.toFixed(2) + "亿份");
+      const dCls = x.delta_yi == null ? "" : (x.delta_yi > 0 ? "bw-pos" : x.delta_yi < 0 ? "bw-neg" : "");
+      return `<div class="bw-etf-row"><b>${esc(x.name)} <small style="font-weight:400;color:#787b99">${esc(x.code)}</small></b><span>${x.shares_yi.toFixed(1)}亿份 <em class="${dCls}" style="font-style:normal">${esc(dTxt)}</em></span></div>`;
+    }).join("");
+
+    host.innerHTML = `
+      <article class="bw-card">
+        <div class="bw-card-head"><b>两融杠杆资金</b><span class="bw-src">${esc(m.source || "东财两融")} · ${esc(m.date || "")}</span></div>
+        ${m.ok ? `
+          <div class="bw-big">${Number(m.balance_yi || 0).toLocaleString("zh-CN", { maximumFractionDigits: 1 })} <small style="font-size:12px;font-weight:500;color:#6c6f8e">亿元</small></div>
+          <div class="bw-sub">
+            <span class="bw-pill ${Number(m.trend_5d_yi) >= 0 ? "is-good" : "is-caution"}">${esc(m.trend_label || "")}</span>
+            <span>当日净买入 <b class="${Number(m.net_buy_yi) >= 0 ? "bw-pos" : "bw-neg"}">${m.net_buy_yi >= 0 ? "+" : ""}${m.net_buy_yi}亿</b></span>
+          </div>
+          <div class="bw-mini-bars" aria-label="近10日两融净买入">${mBars}</div>
+        ` : `<div class="bw-sub">暂未拉取到最新两融数据</div>`}
+      </article>
+
+      <article class="bw-card">
+        <div class="bw-card-head"><b>短线情绪 & 晋级率</b><span class="bw-src">${esc(em.source || "本地归档")}</span></div>
+        ${eLat ? `
+          <div class="bw-big">${esc(em.emotion_label || "")} <small style="font-size:12.5px;font-weight:600;color:#5334d7">${eLat.limit_up} 家涨停</small></div>
+          <div class="bw-sub">
+            <span>连板 <b>${eLat.streak}</b> 家</span>
+            <span>最高 <b>${eLat.max_height}</b> 板</span>
+            <span>晋级率 <b>${eLat.promotion_rate_pct != null ? eLat.promotion_rate_pct + "%" : "积累中"}</b></span>
+          </div>
+          <div class="bw-mini-bars" aria-label="近10日涨停家数">${eBars}</div>
+        ` : `<div class="bw-sub">暂无多日涨停归档，盘后复盘将自动累积。</div>`}
+      </article>
+
+      <article class="bw-card">
+        <div class="bw-card-head"><b>交易所官方 ETF 份额</b><button type="button" class="bw-refresh" id="bwMacroRefresh">刷新</button></div>
+        ${etfRows ? `<div class="bw-etf-list">${etfRows}</div><div class="bw-sub" style="margin-top:6px"><span class="bw-src">来源：${esc(ef.source || "上交所/深交所")} · ${esc(ef.date || "")}</span></div>` : `<div class="bw-sub">暂未获取到最新 ETF 份额</div>`}
+      </article>
+    `;
+    document.getElementById("bwMacroRefresh")?.addEventListener("click", () => loadMacroPulse(true));
+  }
+
+  async function loadMacroPulse(force = false) {
+    const host = document.getElementById("mvMacroPulse");
+    if (!host) return;
+    try {
+      const r = await apiGet("/api/market/macro-pulse" + (force ? "?refresh=1" : ""));
+      if (r && r.ok) renderMacroPulse(r);
+    } catch {
+      host.innerHTML = "";
+    }
+  }
+
+  function renderBuyerAudit(d) {
+    const host = document.getElementById("spBuyerAuditCard");
+    if (!host || !d || !d.ok) return;
+    const tone = d.grade === "danger" ? "is-danger" : d.grade === "caution" ? "is-caution" : "is-good";
+    const flags = [
+      ...(d.red_flags || []).map((x) => `<span class="bw-pill is-danger">🔴 ${esc(x)}</span>`),
+      ...(d.yellow_flags || []).map((x) => `<span class="bw-pill is-caution">🟡 ${esc(x)}</span>`),
+      ...(d.green_highlights || []).slice(0, 4).map((x) => `<span class="bw-pill is-good">🟢 ${esc(x)}</span>`),
+    ].join("");
+
+    const qRows = (d.quarters || []).map((q) => {
+      const rCls = q.rev_yoy == null ? "" : q.rev_yoy >= 0 ? "bw-pos" : "bw-neg";
+      const pCls = q.profit_yoy == null ? "" : q.profit_yoy >= 0 ? "bw-pos" : "bw-neg";
+      return `<tr>
+        <td>${esc(q.period)}</td>
+        <td class="${rCls}">${pct(q.rev_yoy)}</td>
+        <td class="${pCls}">${pct(q.profit_yoy)}</td>
+        <td>${q.roe != null ? q.roe.toFixed(1) + "%" : "—"}</td>
+        <td>${q.ocf_ps != null ? "¥" + q.ocf_ps.toFixed(2) : "—"}</td>
+      </tr>`;
+    }).join("");
+
+    const bizRows = (d.business_mix || []).map((b) => `
+      <div class="bw-biz-item">
+        <div class="bw-biz-top"><span>${esc(b.item_name)}</span><span><b>${b.revenue_pct != null ? b.revenue_pct + "%" : "—"}</b>${b.gross_margin_pct != null ? ` · 毛利 ${b.gross_margin_pct}%` : ""}</span></div>
+        <div class="bw-bar-bg"><i style="width:${Math.min(100, Math.max(4, Number(b.revenue_pct) || 0))}%"></i></div>
+      </div>
+    `).join("");
+
+    host.innerHTML = `
+      <div class="bw-audit-head">
+        <h3>买方基本面排雷 & 财报拐点 <span class="bw-pill ${tone}">${esc(d.verdict_label)}</span><span class="bw-pill is-soft">${esc(d.inflection_label || "")}</span></h3>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="bw-src">${esc((d.sources_used || []).join(" · "))}</span>
+          <button type="button" class="bw-refresh" id="bwAuditRefresh">刷新</button>
+        </div>
+      </div>
+      <p class="bw-summary">${esc(d.plain_summary || "")}</p>
+      ${flags ? `<div class="bw-flags">${flags}</div>` : ""}
+      ${(!d.is_etf && (qRows || bizRows)) ? `
+        <div class="bw-audit-grid">
+          ${qRows ? `<div class="bw-table-wrap"><table class="bw-table"><thead><tr><th>报告期</th><th>营收同比</th><th>利润同比</th><th>ROE</th><th>每股现金流</th></tr></thead><tbody>${qRows}</tbody></table></div>` : ""}
+          ${bizRows ? `<div class="bw-biz-list"><div style="font-size:12px;font-weight:700;color:#4f5273">主营产品构成</div>${bizRows}</div>` : ""}
+        </div>
+      ` : ""}
+    `;
+    document.getElementById("bwAuditRefresh")?.addEventListener("click", () => loadBuyerAudit(d.code, true));
+  }
+
+  async function loadBuyerAudit(code, force = false) {
+    const host = document.getElementById("spBuyerAuditCard");
+    if (!host || !code) return;
+    if (!force && code === lastAuditCode && host.dataset.loaded === "1") return;
+    lastAuditCode = code;
+    host.dataset.loaded = "0";
+    host.innerHTML = `<div class="bw-sub">正在并发拉取 F10 财报、主营构成、质押与解禁排雷数据…</div>`;
+    try {
+      const r = await apiGet("/api/stock/buyer-audit?code=" + encodeURIComponent(code) + (force ? "&refresh=1" : ""));
+      if (r && r.ok) {
+        host.dataset.loaded = "1";
+        renderBuyerAudit(r);
+      }
+    } catch {
+      host.innerHTML = `<div class="bw-sub">买方排雷数据暂时不可用，请稍后点击刷新。</div>`;
+    }
+  }
+
+  function renderPortfolioHealth(d) {
+    const host = document.getElementById("spPortfolioHealth");
+    if (!host || !d || !d.ok) return;
+    const m = d.metrics || {};
+    const numCls = d.grade === "danger" ? "is-danger" : d.grade === "caution" ? "is-caution" : "is-good";
+    host.innerHTML = `
+      <div class="bw-port-top">
+        <div class="bw-score-box">
+          <div class="bw-score-num ${numCls}">${d.score}</div>
+          <div>
+            <b style="font-size:14.5px;color:#211d49">持仓组合健康体检</b>
+            <div class="bw-sub" style="margin-top:2px">${esc(d.summary || "")}</div>
+          </div>
+        </div>
+        <div class="bw-switch" role="tablist" aria-label="体检账本">
+          <button type="button" role="tab" aria-pressed="${portBook === "real"}" data-bw-book="real">实盘手记</button>
+          <button type="button" role="tab" aria-pressed="${portBook === "paper"}" data-bw-book="paper">模拟盘</button>
+        </div>
+      </div>
+      <div class="bw-kpis">
+        <div class="bw-kpi"><small>总仓位占比</small><b>${m.position_pct ?? 0}%</b></div>
+        <div class="bw-kpi"><small>最大单票权重</small><b>${m.max_single_pct ?? 0}%</b></div>
+        <div class="bw-kpi"><small>止损覆盖率</small><b>${m.stop_coverage_pct ?? 0}%</b></div>
+        <div class="bw-kpi"><small>同时止损最大亏</small><b>¥${Number(m.worst_loss_yuan || 0).toFixed(0)}（${m.worst_loss_pct ?? 0}%）</b></div>
+      </div>
+      ${(d.warnings || []).length ? `<div class="bw-flags">${d.warnings.map((w) => `<span class="bw-pill is-caution">⚠️ ${esc(w)}</span>`).join("")}</div>` : ""}
+      ${(d.suggestions || []).length ? `<ul class="bw-list">${d.suggestions.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>` : ""}
+    `;
+    host.querySelectorAll("[data-bw-book]").forEach((btn) => {
+      btn.onclick = () => {
+        portBook = btn.dataset.bwBook;
+        loadPortfolioHealth();
+      };
+    });
+  }
+
+  async function loadPortfolioHealth() {
+    const host = document.getElementById("spPortfolioHealth");
+    if (!host) return;
+    try {
+      const r = await apiGet("/api/holdings/portfolio-health?book=" + encodeURIComponent(portBook));
+      if (r && r.ok) renderPortfolioHealth(r);
+    } catch {
+      host.innerHTML = "";
+    }
+  }
+
+  window.buyerWidgets = { loadMacroPulse, loadBuyerAudit, loadPortfolioHealth };
+
+  window.addEventListener("pilot-nav", (e) => {
+    const tab = e.detail?.tab || (typeof state !== "undefined" ? state.activeTab : "");
+    if (tab === "desk") loadMacroPulse(false);
+    else if (tab === "chart" && typeof state !== "undefined" && state.currentCode) loadBuyerAudit(state.currentCode, false);
+    else if (tab === "holdings") loadPortfolioHealth();
+  });
+
+  document.addEventListener("pilot-ready", () => {
+    if (typeof loadChartView === "function" && !loadChartView._bwWrapped) {
+      const orig = loadChartView;
+      window.loadChartView = function (code, ...rest) {
+        const res = orig.call(this, code, ...rest);
+        if (code) loadBuyerAudit(code, false);
+        return res;
+      };
+      window.loadChartView._bwWrapped = true;
+    }
+    const tab = typeof state !== "undefined" ? state.activeTab : "desk";
+    if (tab === "desk") loadMacroPulse(false);
+    else if (tab === "chart" && state.currentCode) loadBuyerAudit(state.currentCode, false);
+    else if (tab === "holdings") loadPortfolioHealth();
+  });
+})();

@@ -1,0 +1,893 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""买方基本面排雷、两融情绪与交易所 ETF 份额、持仓组合体检引擎（v4.6.0，纯 Python 3.9 标准库）。
+
+全部数据来源均已实测直连 HTTP 200（零 API Key、不绕反爬）：
+  - 东财 F10 财报主指标（RPT_F10_FINANCE_MAINFINADATA）
+  - 东财 F10 主营构成（PC_HSF10/BusinessAnalysis/PageAjax）
+  - 东财数据中心：股权质押（RPT_CSDC_LIST）、限售解禁（RPT_LIFT_STAGE）、股东增减持（RPT_SHARE_HOLDER_INCREASE）、业绩预告（RPT_PUBLIC_OP_NEWPREDICT）、沪深北两融（RPTA_RZRQ_LSHJ）
+  - 上交所官方 ETF 份额（query.sse.com.cn） & 深交所官方 ETF 份额（fund.szse.cn）
+  - 本地涨停归档（radar:pool:YYYY-MM-DD）计算的短线情绪与连板晋级率曲线
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+import json
+import re
+import threading
+import time
+from typing import Any
+import urllib.parse
+import urllib.request
+
+from . import calendar_cn as cal
+from .config import is_etf_code, normalize_code
+
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+F10_FIN_URL = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+F10_BIZ_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/BusinessAnalysis/PageAjax"
+SSE_ETF_URL = "https://query.sse.com.cn/commonQuery.do"
+SZSE_ETF_URL = "https://fund.szse.cn/api/report/ShowReport/data"
+
+WATCH_ETFS: tuple[tuple[str, str, str], ...] = (
+    ("510300", "沪深300ETF", "sh"),
+    ("510500", "中证500ETF", "sh"),
+    ("510050", "上证50ETF", "sh"),
+    ("588000", "科创50ETF", "sh"),
+    ("512890", "红利低波ETF", "sh"),
+    ("512880", "证券ETF", "sh"),
+    ("159915", "创业板ETF", "sz"),
+    ("159919", "沪深300ETF嘉实", "sz"),
+    ("159949", "创业板50ETF", "sz"),
+    ("159928", "消费ETF", "sz"),
+)
+ETF_SHARES_HIST_KEY = "macro:etf_shares_hist"
+
+_LOCK = threading.RLock()
+_AUDIT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MACRO_CACHE: tuple[float, dict[str, Any]] | None = None
+
+AUDIT_TTL = 900.0
+MACRO_TTL = 300.0
+
+
+def _to_float(val: Any, default: float | None = None) -> float | None:
+    if val is None or val == "" or val == "-":
+        return default
+    try:
+        s = str(val).replace(",", "").strip()
+        return float(s)
+    except (TypeError, ValueError):
+        return default
+
+
+def _get_json(url: str, *, referer: str, timeout: float = 6.0) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Referer": referer,
+            "Accept": "application/json,text/plain,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    for enc in ("utf-8", "gb18030", "gbk"):
+        try:
+            return json.loads(raw.decode(enc))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    return json.loads(raw.decode("utf-8", errors="ignore"))
+
+
+def _secucode(code: str) -> str:
+    return f"{code}.SH" if code.startswith(("5", "6", "9")) else f"{code}.SZ"
+
+
+def _em_sym(code: str) -> str:
+    return f"SH{code}" if code.startswith(("5", "6", "9")) else f"SZ{code}"
+
+
+def _fetch_f10_quarters(code: str) -> tuple[list[dict[str, Any]], str]:
+    qs = urllib.parse.urlencode(
+        {
+            "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+            "columns": "REPORT_DATE_NAME,TOTALOPERATEREVETZ,KCFJCXSYJLRTZ,PARENTNETPROFITTZ,XSMLL,ROEJQ,MGJYXJJE,EPSJB",
+            "filter": f'(SECUCODE="{_secucode(code)}")',
+            "pageSize": "4",
+            "sortColumns": "REPORT_DATE",
+            "sortTypes": "-1",
+            "source": "HSF10",
+            "client": "PC",
+        }
+    )
+    data = _get_json(f"{F10_FIN_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    out: list[dict[str, Any]] = []
+    for r in rows[:4]:
+        rev = _to_float(r.get("TOTALOPERATEREVETZ"))
+        kf = _to_float(r.get("KCFJCXSYJLRTZ"))
+        np_yoy = _to_float(r.get("PARENTNETPROFITTZ"))
+        gm = _to_float(r.get("XSMLL"))
+        roe = _to_float(r.get("ROEJQ"))
+        ocf_ps = _to_float(r.get("MGJYXJJE"))
+        eps = _to_float(r.get("EPSJB"))
+        out.append(
+            {
+                "period": str(r.get("REPORT_DATE_NAME") or ""),
+                "rev_yoy": round(rev, 2) if rev is not None else None,
+                "profit_yoy": round(kf if kf is not None else np_yoy, 2) if (kf is not None or np_yoy is not None) else None,
+                "gross_margin": round(gm, 2) if gm is not None else None,
+                "roe": round(roe, 2) if roe is not None else None,
+                "ocf_ps": round(ocf_ps, 2) if ocf_ps is not None else None,
+                "eps": round(eps, 2) if eps is not None else None,
+            }
+        )
+    return out, "东财 F10 财报" if out else ""
+
+
+def _fetch_f10_business(code: str) -> tuple[list[dict[str, Any]], str]:
+    qs = urllib.parse.urlencode({"code": _em_sym(code)})
+    data = _get_json(f"{F10_BIZ_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
+    rows = (data or {}).get("zygcfx") or []
+    if not rows:
+        return [], ""
+    latest_date = str(rows[0].get("REPORT_DATE") or "")[:10]
+    same_period = [r for r in rows if str(r.get("REPORT_DATE") or "")[:10] == latest_date]
+    by_prod = [r for r in same_period if str(r.get("MAINOP_TYPE") or "") == "2"]
+    chosen = by_prod if by_prod else same_period
+    out: list[dict[str, Any]] = []
+    for r in chosen[:4]:
+        nm = str(r.get("ITEM_NAME") or "").strip()
+        if not nm:
+            continue
+        mbi = _to_float(r.get("MBI_RATIO"))
+        gpr = _to_float(r.get("GROSS_RPOFIT_RATIO"))
+        if gpr is None:
+            gpr = _to_float(r.get("GROSS_PROFIT_RATIO"))
+        rev_pct = round(mbi * 100.0, 1) if (mbi is not None and abs(mbi) <= 1.5) else (round(mbi, 1) if mbi is not None else None)
+        gm_pct = round(gpr * 100.0, 1) if (gpr is not None and abs(gpr) <= 1.5) else (round(gpr, 1) if gpr is not None else None)
+        out.append({"item_name": nm, "revenue_pct": rev_pct, "gross_margin_pct": gm_pct, "report_date": latest_date})
+    out.sort(key=lambda x: -(x["revenue_pct"] or 0.0))
+    return out[:4], "东财 F10 主营" if out else ""
+
+
+def _fetch_pledge(code: str) -> tuple[dict[str, Any] | None, str]:
+    qs = urllib.parse.urlencode(
+        {
+            "reportName": "RPT_CSDC_LIST",
+            "columns": "TRADE_DATE,PLEDGE_RATIO",
+            "filter": f'(SECURITY_CODE="{code}")',
+            "pageSize": "1",
+            "sortColumns": "TRADE_DATE",
+            "sortTypes": "-1",
+        }
+    )
+    data = _get_json(f"{DATACENTER_URL}?{qs}", referer="https://data.eastmoney.com/", timeout=6.0)
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    if not rows:
+        return None, ""
+    ratio = _to_float(rows[0].get("PLEDGE_RATIO"), 0.0) or 0.0
+    tdate = str(rows[0].get("TRADE_DATE") or "")[:10]
+    return {"date": tdate, "ratio_pct": round(ratio, 2)}, "中证登质押"
+
+
+def _fetch_upcoming_lift(code: str) -> tuple[list[dict[str, Any]], str]:
+    qs = urllib.parse.urlencode(
+        {
+            "reportName": "RPT_LIFT_STAGE",
+            "columns": "FREE_DATE,FREE_RATIO,TOTAL_RATIO,LIFT_MARKET_CAP,FREE_SHARES_TYPE",
+            "filter": f'(SECURITY_CODE="{code}")',
+            "pageSize": "8",
+            "sortColumns": "FREE_DATE",
+            "sortTypes": "-1",
+        }
+    )
+    data = _get_json(f"{DATACENTER_URL}?{qs}", referer="https://data.eastmoney.com/", timeout=6.0)
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    today_d = cal.now_cn().date()
+    limit_d = today_d + timedelta(days=90)
+    upcoming: list[dict[str, Any]] = []
+    for r in rows:
+        fd_s = str(r.get("FREE_DATE") or "")[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", fd_s):
+            continue
+        fd = date.fromisoformat(fd_s)
+        if today_d <= fd <= limit_d:
+            tr = _to_float(r.get("TOTAL_RATIO"))
+            if tr is None:
+                tr = _to_float(r.get("FREE_RATIO"), 0.0)
+            pct_val = round(tr * 100.0, 2) if (tr is not None and tr <= 1.0) else round(tr or 0.0, 2)
+            cap = _to_float(r.get("LIFT_MARKET_CAP"))
+            upcoming.append(
+                {
+                    "date": fd_s,
+                    "ratio_pct": pct_val,
+                    "market_cap_yi": round(cap / 1e8, 2) if cap else None,
+                    "type": str(r.get("FREE_SHARES_TYPE") or ""),
+                }
+            )
+    upcoming.sort(key=lambda x: x["date"])
+    return upcoming, "东财限售解禁" if rows else ""
+
+
+def _fetch_holder_and_forecast(code: str) -> tuple[dict[str, Any], str]:
+    sources: list[str] = []
+    cutoff = (cal.now_cn().date() - timedelta(days=180)).isoformat()
+    reduce_cnt = 0
+    increase_cnt = 0
+    latest_change: dict[str, Any] | None = None
+    try:
+        qs = urllib.parse.urlencode(
+            {
+                "reportName": "RPT_SHARE_HOLDER_INCREASE",
+                "columns": "END_DATE,HOLDER_NAME,CHANGE_NUM_SYMBOL,CHANGE_NUM,CHANGE_RATE",
+                "filter": f'(SECURITY_CODE="{code}")',
+                "pageSize": "6",
+                "sortColumns": "END_DATE",
+                "sortTypes": "-1",
+            }
+        )
+        d1 = _get_json(f"{DATACENTER_URL}?{qs}", referer="https://data.eastmoney.com/", timeout=6.0)
+        rows = ((d1 or {}).get("result") or {}).get("data") or []
+        if rows:
+            sources.append("东财股东增减持")
+        for r in rows:
+            ed = str(r.get("END_DATE") or "")[:10]
+            if ed and ed < cutoff:
+                continue
+            sym_val = _to_float(r.get("CHANGE_NUM_SYMBOL"))
+            chg_val = _to_float(r.get("CHANGE_NUM"))
+            signed = sym_val if sym_val is not None else chg_val
+            if signed is None:
+                continue
+            if signed < 0:
+                reduce_cnt += 1
+            elif signed > 0:
+                increase_cnt += 1
+            if latest_change is None:
+                latest_change = {
+                    "date": ed,
+                    "holder": str(r.get("HOLDER_NAME") or ""),
+                    "direction": "减持" if signed < 0 else "增持",
+                    "change_rate": round(_to_float(r.get("CHANGE_RATE"), 0.0) or 0.0, 2),
+                }
+    except Exception:
+        pass
+
+    forecast: dict[str, Any] | None = None
+    try:
+        qs2 = urllib.parse.urlencode(
+            {
+                "reportName": "RPT_PUBLIC_OP_NEWPREDICT",
+                "columns": "NOTICE_DATE,REPORT_DATE,PREDICT_TYPE,PREDICT_AMT_LOWER,PREDICT_AMT_UPPER,ADD_AMP_LOWER,ADD_AMP_UPPER",
+                "filter": f'(SECURITY_CODE="{code}")',
+                "pageSize": "2",
+                "sortColumns": "NOTICE_DATE",
+                "sortTypes": "-1",
+            }
+        )
+        d2 = _get_json(f"{DATACENTER_URL}?{qs2}", referer="https://data.eastmoney.com/", timeout=6.0)
+        frows = ((d2 or {}).get("result") or {}).get("data") or []
+        if frows:
+            sources.append("东财业绩预告")
+            fr = frows[0]
+            forecast = {
+                "notice_date": str(fr.get("NOTICE_DATE") or "")[:10],
+                "report_date": str(fr.get("REPORT_DATE") or "")[:10],
+                "type": str(fr.get("PREDICT_TYPE") or ""),
+                "amp_low": round(_to_float(fr.get("ADD_AMP_LOWER")), 1) if _to_float(fr.get("ADD_AMP_LOWER")) is not None else None,
+                "amp_high": round(_to_float(fr.get("ADD_AMP_UPPER")), 1) if _to_float(fr.get("ADD_AMP_UPPER")) is not None else None,
+            }
+    except Exception:
+        pass
+
+    return {
+        "reduce_count_180d": reduce_cnt,
+        "increase_count_180d": increase_cnt,
+        "latest_change": latest_change,
+        "forecast": forecast,
+    }, " / ".join(sources)
+
+
+def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) -> dict[str, Any]:
+    """买方基本面排雷与单季财报拐点体检（程序先算客观事实，杜绝模型编数字）。"""
+    _ = db
+    c = normalize_code(code)
+    if not c:
+        return {"ok": False, "error": "无效证券代码"}
+    now_ts = time.time()
+    with _LOCK:
+        hit = _AUDIT_CACHE.get(c)
+        if not force_refresh and hit and (now_ts - hit[0]) < AUDIT_TTL:
+            return hit[1]
+
+    fetched_at = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    if is_etf_code(c):
+        res = {
+            "ok": True,
+            "code": c,
+            "is_etf": True,
+            "grade": "pass",
+            "verdict_label": "场内 ETF · 天然分散无个股爆雷",
+            "plain_summary": "ETF 持有一篮子证券，不存在单只公司质押、解禁或财报造假风险；重点关注场内溢价率、成交流动性与行业净申购。",
+            "inflection_label": "ETF 无需单季财报",
+            "red_flags": [],
+            "yellow_flags": [],
+            "green_highlights": ["分散持仓无单票黑天鹅", "场内免印花税"],
+            "quarters": [],
+            "business_mix": [],
+            "pledge": None,
+            "upcoming_lifts": [],
+            "holder_activity": None,
+            "forecast": None,
+            "sources_used": ["本地品种判定"],
+            "fetched_at": fetched_at,
+        }
+        with _LOCK:
+            _AUDIT_CACHE[c] = (now_ts, res)
+        return res
+
+    quarters: list[dict[str, Any]] = []
+    biz_mix: list[dict[str, Any]] = []
+    pledge: dict[str, Any] | None = None
+    lifts: list[dict[str, Any]] = []
+    hf: dict[str, Any] = {"reduce_count_180d": 0, "increase_count_180d": 0, "latest_change": None, "forecast": None}
+    sources: list[str] = []
+
+    def _safe(fn):
+        try:
+            return fn(c)
+        except Exception:
+            return None, ""
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_q = ex.submit(_safe, _fetch_f10_quarters)
+        f_b = ex.submit(_safe, _fetch_f10_business)
+        f_p = ex.submit(_safe, _fetch_pledge)
+        f_l = ex.submit(_safe, _fetch_upcoming_lift)
+        f_h = ex.submit(_safe, _fetch_holder_and_forecast)
+        r_q, s_q = f_q.result()
+        r_b, s_b = f_b.result()
+        r_p, s_p = f_p.result()
+        r_l, s_l = f_l.result()
+        r_h, s_h = f_h.result()
+
+    if r_q:
+        quarters = r_q
+        if s_q:
+            sources.append(s_q)
+    if r_b:
+        biz_mix = r_b
+        if s_b:
+            sources.append(s_b)
+    if r_p:
+        pledge = r_p
+        if s_p:
+            sources.append(s_p)
+    if r_l is not None:
+        lifts = r_l
+        if s_l:
+            sources.append(s_l)
+    if r_h:
+        hf = r_h
+        if s_h:
+            sources.extend([x.strip() for x in s_h.split("/") if x.strip()])
+
+    red_flags: list[str] = []
+    yellow_flags: list[str] = []
+    green_highlights: list[str] = []
+    inflection_label = "数据待补"
+
+    if quarters:
+        q0 = quarters[0]
+        rev0 = q0.get("rev_yoy")
+        prof0 = q0.get("profit_yoy")
+        prof1 = quarters[1].get("profit_yoy") if len(quarters) > 1 else None
+        if prof0 is not None and rev0 is not None:
+            if prof0 >= 20 and (prof1 is None or prof0 >= prof1):
+                inflection_label = "业绩加速"
+                green_highlights.append(f"{q0['period']} 利润同比 {prof0:+.1f}%（加速）")
+            elif prof0 > 0 and rev0 > 0:
+                inflection_label = "稳健增长"
+                green_highlights.append(f"{q0['period']} 营收/利润双增")
+            elif rev0 > 0 and prof0 <= 0:
+                inflection_label = "增收不增利"
+                yellow_flags.append(f"{q0['period']} 营收 {rev0:+.1f}% 但利润 {prof0:+.1f}%（增收不增利）")
+            elif prof0 <= -25:
+                inflection_label = "业绩明显承压"
+                red_flags.append(f"{q0['period']} 利润同比下滑 {prof0:.1f}%")
+            else:
+                inflection_label = "业绩偏弱"
+                yellow_flags.append(f"{q0['period']} 利润同比 {prof0:+.1f}%")
+        if q0.get("roe") is not None and q0["roe"] >= 10:
+            green_highlights.append(f"ROE 达 {q0['roe']:.1f}%")
+        if q0.get("eps") is not None and q0.get("ocf_ps") is not None:
+            if q0["eps"] > 0 and q0["ocf_ps"] < 0:
+                yellow_flags.append(f"现金流背离：EPS ¥{q0['eps']:.2f} 为正但每股现金流 ¥{q0['ocf_ps']:.2f} 为负")
+            elif q0["ocf_ps"] > q0["eps"] > 0:
+                green_highlights.append("现金流充沛（高于每股收益）")
+
+    if pledge:
+        pr = pledge["ratio_pct"]
+        if pr >= 30.0:
+            red_flags.append(f"高质押雷区：股权质押比例达 {pr:.2f}%")
+        elif pr >= 15.0:
+            yellow_flags.append(f"关注质押：股权质押比例 {pr:.2f}%")
+        elif pr < 5.0:
+            green_highlights.append(f"质押极低（{pr:.2f}%）")
+
+    if lifts:
+        max_lift = max(lifts, key=lambda x: x["ratio_pct"])
+        if max_lift["ratio_pct"] >= 5.0:
+            red_flags.append(f"大额解禁：{max_lift['date']} 将解禁总股本 {max_lift['ratio_pct']:.2f}%")
+        elif max_lift["ratio_pct"] >= 1.0:
+            yellow_flags.append(f"近期解禁：{max_lift['date']} 将解禁 {max_lift['ratio_pct']:.2f}%")
+
+    if hf.get("reduce_count_180d", 0) >= 2:
+        yellow_flags.append(f"近半年股东减持记录 {hf['reduce_count_180d']} 笔")
+    elif hf.get("increase_count_180d", 0) >= 1 and hf.get("reduce_count_180d", 0) == 0:
+        green_highlights.append(f"近半年股东增持 {hf['increase_count_180d']} 笔")
+
+    fc = hf.get("forecast")
+    if fc and fc.get("type"):
+        ft = fc["type"]
+        if any(k in ft for k in ("首亏", "续亏", "预减", "略减")):
+            yellow_flags.append(f"最新业绩预告：{ft}（{fc.get('notice_date', '')}）")
+        elif any(k in ft for k in ("预增", "扭亏", "略增")):
+            green_highlights.append(f"最新业绩预告：{ft}")
+
+    if red_flags:
+        grade = "danger"
+        verdict_label = f"高风险 · 触发 {len(red_flags)} 项红灯"
+        plain_summary = f"存在明显基本面/事件雷区（{red_flags[0]}），小白建议优先回避或等风险落地。"
+    elif len(yellow_flags) >= 2:
+        grade = "caution"
+        verdict_label = f"偏谨慎 · {len(yellow_flags)} 项黄灯提示"
+        plain_summary = f"没有硬伤红灯，但需留意「{yellow_flags[0]}」等黄灯项，控制仓位不追高。"
+    else:
+        grade = "pass"
+        verdict_label = "排雷通过 · 未见明显硬伤"
+        plain_summary = (
+            f"当前未发现高质押或大额解禁硬雷，财报状态为「{inflection_label}」；仍需配合 K 线买点与止损纪律。"
+        )
+
+    res = {
+        "ok": True,
+        "code": c,
+        "is_etf": False,
+        "grade": grade,
+        "verdict_label": verdict_label,
+        "plain_summary": plain_summary,
+        "inflection_label": inflection_label,
+        "red_flags": red_flags,
+        "yellow_flags": yellow_flags,
+        "green_highlights": green_highlights,
+        "quarters": quarters,
+        "business_mix": biz_mix,
+        "pledge": pledge,
+        "upcoming_lifts": lifts,
+        "holder_activity": {
+            "reduce_count_180d": hf.get("reduce_count_180d", 0),
+            "increase_count_180d": hf.get("increase_count_180d", 0),
+            "latest_change": hf.get("latest_change"),
+        },
+        "forecast": fc,
+        "sources_used": list(dict.fromkeys(sources)),
+        "fetched_at": fetched_at,
+    }
+    with _LOCK:
+        _AUDIT_CACHE[c] = (now_ts, res)
+    return res
+
+
+def _fetch_margin_balance() -> dict[str, Any]:
+    qs = urllib.parse.urlencode(
+        {
+            "reportName": "RPTA_RZRQ_LSHJ",
+            "columns": "DIM_DATE,RZYE,RZJME,RZRQYE",
+            "pageSize": "12",
+            "sortColumns": "DIM_DATE",
+            "sortTypes": "-1",
+        }
+    )
+    data = _get_json(f"{DATACENTER_URL}?{qs}", referer="https://data.eastmoney.com/", timeout=6.0)
+    rows = ((data or {}).get("result") or {}).get("data") or []
+    valid = [r for r in rows if r.get("RZYE") is not None]
+    if not valid:
+        return {"ok": False, "series": []}
+    valid = valid[:10]
+    series = [
+        {
+            "date": str(r.get("DIM_DATE") or "")[:10],
+            "balance_yi": round(float(r["RZYE"]) / 1e8, 1),
+            "net_buy_yi": round(float(r.get("RZJME") or 0.0) / 1e8, 2),
+        }
+        for r in reversed(valid)
+    ]
+    latest = series[-1]
+    sum_5d = round(sum(x["net_buy_yi"] for x in series[-5:]), 2)
+    if sum_5d > 50:
+        trend_label = "杠杆资金明显加仓"
+    elif sum_5d < -50:
+        trend_label = "杠杆资金偏谨慎流出"
+    else:
+        trend_label = "杠杆资金基本平稳"
+    return {
+        "ok": True,
+        "date": latest["date"],
+        "balance_yi": latest["balance_yi"],
+        "net_buy_yi": latest["net_buy_yi"],
+        "trend_5d_yi": sum_5d,
+        "trend_label": trend_label,
+        "series": series,
+        "source": "东财两融汇总",
+    }
+
+
+def _fetch_exchange_etf_shares(db: Any) -> dict[str, Any]:
+    now_d = cal.now_cn().date()
+    sse_map: dict[str, tuple[str, float, str]] = {}
+    sse_date = ""
+    for delta in range(0, 7):
+        d_s = (now_d - timedelta(days=delta)).isoformat()
+        try:
+            qs = urllib.parse.urlencode(
+                {"sqlId": "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L", "STAT_DATE": d_s}
+            )
+            data = _get_json(f"{SSE_ETF_URL}?{qs}", referer="https://www.sse.com.cn/", timeout=6.0)
+            rows = (data or {}).get("result") or []
+            if rows:
+                sse_date = d_s
+                for r in rows:
+                    sc = str(r.get("SEC_CODE") or "").strip()
+                    vol = _to_float(r.get("TOT_VOL"))
+                    if sc and vol is not None:
+                        sse_map[sc] = (str(r.get("SEC_NAME") or sc), vol, d_s)
+                break
+        except Exception:
+            continue
+
+    sz_map: dict[str, tuple[str, float, str]] = {}
+    try:
+        for page in (1, 2, 3):
+            qs = urllib.parse.urlencode(
+                {"SHOWTYPE": "JSON", "CATALOGID": "1945", "TABKEY": "tab1", "PAGENO": str(page), "PAGESIZE": "100"}
+            )
+            data = _get_json(f"{SZSE_ETF_URL}?{qs}", referer="https://fund.szse.cn/", timeout=6.0)
+            if not isinstance(data, list) or not data:
+                break
+            rows = data[0].get("data") or []
+            for r in rows:
+                raw_code = re.sub(r"<[^>]+>", "", str(r.get("sys_key") or "")).strip()
+                raw_name = re.sub(r"<[^>]+>", "", str(r.get("kzjcurl") or "")).strip()
+                vol = _to_float(r.get("dqgm"))
+                if raw_code and vol is not None:
+                    sz_map[raw_code] = (raw_name, vol, sse_date or now_d.isoformat())
+            if all(c in sz_map for c, _, ex in WATCH_ETFS if ex == "sz"):
+                break
+    except Exception:
+        pass
+
+    snap_date = sse_date or now_d.isoformat()
+    hist_raw = db.read_state(ETF_SHARES_HIST_KEY) or {}
+    days_map: dict[str, dict[str, float]] = hist_raw.get("days") if isinstance(hist_raw.get("days"), dict) else {}
+    cur_shares: dict[str, float] = {}
+    for code, _, ex in WATCH_ETFS:
+        hit = sse_map.get(code) if ex == "sh" else sz_map.get(code)
+        if hit:
+            cur_shares[code] = round(hit[1] / 10000.0, 2)  # 万份 -> 亿份
+
+    if cur_shares:
+        days_map[snap_date] = cur_shares
+        keep_keys = sorted(days_map.keys())[-15:]
+        days_map = {k: days_map[k] for k in keep_keys}
+        try:
+            db.save_state(ETF_SHARES_HIST_KEY, {"days": days_map})
+        except Exception:
+            pass
+
+    prev_keys = sorted([k for k in days_map.keys() if k < snap_date])
+    prev_map = days_map[prev_keys[-1]] if prev_keys else {}
+    prev_date = prev_keys[-1] if prev_keys else ""
+
+    items: list[dict[str, Any]] = []
+    for code, fallback_name, ex in WATCH_ETFS:
+        hit = sse_map.get(code) if ex == "sh" else sz_map.get(code)
+        if not hit:
+            continue
+        shares_yi = round(hit[1] / 10000.0, 2)
+        prev_v = prev_map.get(code)
+        delta_yi = round(shares_yi - prev_v, 2) if prev_v is not None else None
+        items.append(
+            {
+                "code": code,
+                "name": fallback_name,
+                "exchange": "上交所" if ex == "sh" else "深交所",
+                "shares_yi": shares_yi,
+                "delta_yi": delta_yi,
+            }
+        )
+    items.sort(key=lambda x: -(x["shares_yi"] or 0.0))
+    return {
+        "ok": bool(items),
+        "date": snap_date,
+        "prev_date": prev_date,
+        "items": items[:8],
+        "source": "上交所 & 深交所官方",
+    }
+
+
+def _compute_emotion_curve(db: Any) -> dict[str, Any]:
+    rows_out: list[dict[str, Any]] = []
+    try:
+        sql_rows = db._conn.execute(
+            "SELECT key, value FROM kv_settings WHERE key LIKE 'radar:pool:%' ORDER BY key DESC LIMIT 12"
+        ).fetchall()
+    except Exception:
+        sql_rows = []
+
+    parsed: list[tuple[str, list[dict[str, Any]]]] = []
+    for k, vj in sql_rows:
+        day_s = str(k).replace("radar:pool:", "")
+        try:
+            obj = json.loads(vj or "{}")
+            val = obj.get("value") if isinstance(obj.get("value"), dict) else obj
+            rlist = val.get("rows") or []
+            if rlist:
+                parsed.append((day_s, rlist))
+        except Exception:
+            continue
+    parsed.sort(key=lambda x: x[0])
+
+    prev_lu = 0
+    for day_s, rlist in parsed[-10:]:
+        lu = len(rlist)
+        streak = sum(1 for r in rlist if int(r.get("height") or 1) >= 2)
+        max_h = max((int(r.get("height") or 1) for r in rlist), default=0)
+        promo = round(streak / prev_lu * 100.0, 1) if prev_lu > 0 else None
+        rows_out.append(
+            {
+                "date": day_s,
+                "limit_up": lu,
+                "streak": streak,
+                "max_height": max_h,
+                "promotion_rate_pct": promo,
+            }
+        )
+        prev_lu = lu
+
+    if rows_out:
+        last = rows_out[-1]
+        if last["limit_up"] >= 70 and last["max_height"] >= 5:
+            emo = "活跃进攻"
+        elif last["limit_up"] >= 40:
+            emo = "震荡修复"
+        elif last["limit_up"] >= 20:
+            emo = "偏冷防守"
+        else:
+            emo = "冰点谨慎"
+    else:
+        emo = "待积累归档"
+    return {
+        "ok": bool(rows_out),
+        "emotion_label": emo,
+        "days": rows_out,
+        "latest": rows_out[-1] if rows_out else None,
+        "source": "本地涨停归档",
+    }
+
+
+def fetch_market_macro_pulse(db: Any, *, force_refresh: bool = False) -> dict[str, Any]:
+    """市场宏微观温度脉搏：两融余额 + 交易所官方 ETF 份额 + 短线连板情绪晋级率。"""
+    global _MACRO_CACHE
+    now_ts = time.time()
+    with _LOCK:
+        if not force_refresh and _MACRO_CACHE and (now_ts - _MACRO_CACHE[0]) < MACRO_TTL:
+            return _MACRO_CACHE[1]
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_m = ex.submit(_fetch_margin_balance)
+        f_e = ex.submit(_fetch_exchange_etf_shares, db)
+        try:
+            margin = f_m.result()
+        except Exception:
+            margin = {"ok": False, "series": []}
+        try:
+            etf_shares = f_e.result()
+        except Exception:
+            etf_shares = {"ok": False, "items": []}
+
+    emotion = _compute_emotion_curve(db)
+    res = {
+        "ok": True,
+        "fetched_at": cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        "margin": margin,
+        "etf_shares": etf_shares,
+        "emotion": emotion,
+    }
+    with _LOCK:
+        _MACRO_CACHE = (now_ts, res)
+    return res
+
+
+def _guess_theme_bucket(code: str, name: str, is_etf: bool) -> str:
+    n = str(name or "")
+    if any(k in n for k in ("红利", "高股息", "银行", "保险", "国债")):
+        return "红利/金融"
+    if any(k in n for k in ("300", "500", "50", "1000", "创业板", "科创")):
+        return "宽基指数"
+    if any(k in n for k in ("半导体", "芯片", "电子", "科技", "AI", "算力", "软件", "通信")):
+        return "科技/成长"
+    if any(k in n for k in ("证券", "券商")):
+        return "券商"
+    if any(k in n for k in ("医药", "医疗", "消费", "酒", "家电")):
+        return "消费/医药"
+    if is_etf:
+        return "行业ETF"
+    return f"个股:{code[:2]}"
+
+
+def build_portfolio_health(ctx: Any, book: str = "real") -> dict[str, Any]:
+    """持仓组合四维集中度与回撤体检（不调用模型、毫秒级确定性计算）。"""
+    db = ctx.db
+    bkey = "paper" if str(book or "").lower() == "paper" else "real"
+    rows: list[dict[str, Any]] = []
+    if bkey == "paper":
+        acc = db.get_account() or {}
+        cash = float(acc.get("cash") or 0.0)
+        for p in db.list_positions() or []:
+            qty = int(p.get("qty") or 0)
+            if qty <= 0:
+                continue
+            code = normalize_code(str(p.get("code") or ""))
+            cost = float(p.get("avg_cost") or 0.0)
+            sl = float(p.get("stop_loss") or 0.0)
+            is_etf = bool(p.get("is_etf")) or is_etf_code(code)
+            rows.append({"code": code, "name": str(p.get("name") or code), "is_etf": is_etf, "qty": qty, "cost": cost, "stop_loss": sl})
+    else:
+        acc = db.get_real_account() or {}
+        cash = float(acc.get("cash") or 0.0)
+        for h in db.list_holdings(status="open") or []:
+            if str(h.get("account_type") or "real") != "real":
+                continue
+            qty = int(h.get("qty") or 0)
+            if qty <= 0:
+                continue
+            code = normalize_code(str(h.get("code") or ""))
+            cost = float(h.get("avg_cost") or 0.0)
+            sl = float(h.get("stop_loss") or 0.0)
+            is_etf = bool(h.get("is_etf")) or is_etf_code(code)
+            rows.append({"code": code, "name": str(h.get("name") or code), "is_etf": is_etf, "qty": qty, "cost": cost, "stop_loss": sl})
+
+    if not rows:
+        return {
+            "ok": True,
+            "book": bkey,
+            "score": 100,
+            "grade": "empty",
+            "summary": "当前账户空仓等待中，现金 100%，无集中度或回撤风险。",
+            "metrics": {
+                "cash": round(cash, 2),
+                "total_equity": round(cash, 2),
+                "holdings_mv": 0.0,
+                "position_pct": 0.0,
+                "max_single_pct": 0.0,
+                "stop_coverage_pct": 100.0,
+                "worst_loss_yuan": 0.0,
+                "worst_loss_pct": 0.0,
+                "holding_count": 0,
+            },
+            "warnings": [],
+            "suggestions": ["等待绿灯买点轻仓试探，首笔建议控制在总资金 20%–30% 以内。"],
+            "items": [],
+        }
+
+    # 拉取最新价（异常时回退成本价，绝不阻塞页面）
+    items: list[dict[str, Any]] = []
+    buckets: dict[str, float] = {}
+    holdings_mv = 0.0
+    covered = 0
+    worst_loss_yuan = 0.0
+    for r in rows:
+        cur_p = r["cost"]
+        try:
+            ana = ctx.analyze_symbol(r["code"], period="1d", force_refresh=False)
+            p_dec = float((ana.get("decision") or {}).get("last_price") or 0.0)
+            if p_dec > 0:
+                cur_p = p_dec
+        except Exception:
+            pass
+        mv = cur_p * r["qty"]
+        holdings_mv += mv
+        has_sl = r["stop_loss"] > 0
+        if has_sl:
+            covered += 1
+            loss = max(0.0, (cur_p - r["stop_loss"]) * r["qty"])
+        else:
+            loss = mv * 0.08  # 无止损按 8% 估算保守风险
+        worst_loss_yuan += loss
+        bname = _guess_theme_bucket(r["code"], r["name"], r["is_etf"])
+        buckets[bname] = buckets.get(bname, 0.0) + mv
+        items.append({**r, "price": round(cur_p, 3 if r["is_etf"] else 2), "mv": round(mv, 2), "bucket": bname, "has_stop": has_sl, "est_risk_yuan": round(loss, 2)})
+
+    total_eq = max(holdings_mv + cash, 1e-6)
+    pos_pct = holdings_mv / total_eq * 100.0
+    max_single_mv = max(x["mv"] for x in items)
+    max_single_pct = max_single_mv / total_eq * 100.0
+    top_bucket_name, top_bucket_mv = max(buckets.items(), key=lambda kv: kv[1])
+    top_bucket_pct = top_bucket_mv / max(holdings_mv, 1e-6) * 100.0
+    stop_cov_pct = covered / len(items) * 100.0
+    worst_loss_pct = worst_loss_yuan / total_eq * 100.0
+
+    for x in items:
+        x["weight_pct"] = round(x["mv"] / total_eq * 100.0, 1)
+
+    warnings: list[str] = []
+    suggestions: list[str] = []
+
+    # 四维评分（各 25 分）
+    s_pos = 25 if pos_pct <= 60 else (18 if pos_pct <= 80 else 10)
+    if pos_pct > 80:
+        warnings.append(f"总仓位高达 {pos_pct:.1f}%，现金缓冲偏薄")
+        suggestions.append("留出至少 20% 机动现金，避免大盘回调时被动挨打。")
+
+    s_single = 25 if max_single_pct <= 25 else (18 if max_single_pct <= 35 else 8)
+    if max_single_pct > 35:
+        top_it = max(items, key=lambda x: x["mv"])
+        warnings.append(f"单票过于集中：{top_it['name']} 占总资产 {max_single_pct:.1f}%（超过 35% 警戒线）")
+        suggestions.append(f"逢高可适当减持 {top_it['name']}，将单票权重控回 25% 以内。")
+
+    s_div = 25 if (len(items) == 1 or top_bucket_pct <= 55) else (16 if top_bucket_pct <= 75 else 8)
+    if len(items) >= 2 and top_bucket_pct > 60:
+        warnings.append(f"行业/主题扎堆：「{top_bucket_name}」占持仓 {top_bucket_pct:.1f}%，容易同涨同跌")
+        suggestions.append("分散搭配不同相关性品种（如宽基/红利低波 ETF 平衡成长股）。")
+
+    s_stop = round(25 * (stop_cov_pct / 100.0))
+    if stop_cov_pct < 100:
+        missing = [x["name"] for x in items if not x["has_stop"]]
+        warnings.append(f"{len(missing)} 只持仓未设止损线：{'、'.join(missing[:3])}")
+        suggestions.append("每笔持仓务必补齐硬止损价，明确最坏亏损金额。")
+    elif worst_loss_pct > 5.0:
+        s_stop = max(10, s_stop - 8)
+        warnings.append(f"全部同时触发止损时，最大回撤约 ¥{worst_loss_yuan:.0f}（占总资金 {worst_loss_pct:.1f}%）")
+
+    score = max(0, min(100, s_pos + s_single + s_div + s_stop))
+    if score >= 80:
+        grade = "good"
+        summary = f"组合健康（{score} 分）：仓位、分散度与止损保护整体均衡。"
+    elif score >= 60:
+        grade = "caution"
+        summary = f"组合尚可但需留意（{score} 分）：存在 {len(warnings)} 项可优化风险点。"
+    else:
+        grade = "danger"
+        summary = f"组合风险偏高（{score} 分）：建议优先补齐止损并降低集中度。"
+
+    return {
+        "ok": True,
+        "book": bkey,
+        "score": score,
+        "grade": grade,
+        "summary": summary,
+        "metrics": {
+            "cash": round(cash, 2),
+            "total_equity": round(total_eq, 2),
+            "holdings_mv": round(holdings_mv, 2),
+            "position_pct": round(pos_pct, 1),
+            "max_single_pct": round(max_single_pct, 1),
+            "top_bucket": top_bucket_name,
+            "top_bucket_pct": round(top_bucket_pct, 1),
+            "stop_coverage_pct": round(stop_cov_pct, 1),
+            "worst_loss_yuan": round(worst_loss_yuan, 2),
+            "worst_loss_pct": round(worst_loss_pct, 2),
+            "holding_count": len(items),
+        },
+        "warnings": warnings,
+        "suggestions": suggestions or ["当前风控纪律良好，按计划执行止盈止损即可。"],
+        "items": items,
+    }

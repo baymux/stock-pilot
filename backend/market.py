@@ -196,6 +196,9 @@ def _fetch_tencent_daily_klines(code: str, limit: int, period: str = "1d") -> di
         if (not all(math.isfinite(x) for x in (o,c,h,l,v)) or v < 0
                 or not 0 < l <= min(o,c) <= max(o,c) <= h):
             raise ValueError("日线价格或成交量异常")
+        # 腾讯 K 线成交量口径：科创板（688/689）单位为「股」，其余板块与 ETF 为「手（100股）」，统一折算为手
+        if code.startswith(("688", "689")):
+            v = round(v / 100.0, 2)
         amt: float | None = None
         if len(row) > 8 and row[8] not in (None, "", {}):
             try:

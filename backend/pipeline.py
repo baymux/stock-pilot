@@ -355,6 +355,16 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     intel = fetch_enriched_stock_intel(db, code, cand["name"])
                 except Exception:
                     intel = {}
+                audit_line = ""
+                try:
+                    from . import buyer_intel
+                    ba = buyer_intel.fetch_stock_buyer_audit(db, code, force_refresh=False)
+                    if ba.get("ok"):
+                        rf = "；".join(ba.get("red_flags") or []) or "无"
+                        yf = "；".join(ba.get("yellow_flags") or []) or "无"
+                        audit_line = f"\n买方F10排雷：{ba.get('verdict_label')}（拐点：{ba.get('inflection_label')}）｜红灯：{rf}｜黄灯：{yf}"
+                except Exception:
+                    audit_line = ""
                 dec = ana.get("decision") or {}
                 ks = ana.get("kline_studio") or {}
                 cs = ks.get("current_state") or {}
@@ -366,7 +376,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     f"系统信号：{dec.get('badge')}（{dec.get('headline')}）\n"
                     f"K线状态：{cs.get('label', '--')} — {cs.get('reason', '')}\n"
                     f"8指标共振：{con.get('verdict', '--')}（多{con.get('bull',0)}/中{con.get('neutral',0)}/空{con.get('bear',0)}）\n"
-                    f"硬雷命中：{','.join(intel.get('hard_risk_hits') or []) or '无'}"
+                    f"硬雷命中：{','.join(intel.get('hard_risk_hits') or []) or '无'}{audit_line}"
                 )
                 s3_res = llm.ai_analyze_module(ctx, "chart", s_dossier)
                 s3_md = str(s3_res.get("content") or "") if s3_res.get("ok") else ""
