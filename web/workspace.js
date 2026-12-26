@@ -90,28 +90,243 @@ async function loadRecap() {
   } catch (e) { $("recapResult").textContent = e.message; }
 }
 
-const jobStates = {partial:"部分数据缺失",waiting:"已启用", stopped:"急停", paused:"已暂停", closed:"休市等待", calendar:"日历未知", blocked:"已拦截", ok:"成功", failed:"失败或数据不全"};
+const jobStates = {partial:"部分缺失",waiting:"已启用", stopped:"急停", paused:"已暂停", closed:"休市等待", calendar:"日历未知", blocked:"已拦截", ok:"成功", failed:"失败或不全"};
+const MODULE_ICONS = {desk:"📊", selection:"🎯", watch:"⭐", holdings:"💼", review:"📝"};
+let lastScheduleData = null;
+let selectionDraft = null;
+let selectionDirty = false;
+let timerHistoryModalEl = null;
+let timerHistoryKey = "";
+
+function stateTone(st) {
+  if (st === "waiting" || st === "ok") return "is-on";
+  if (st === "closed" || st === "calendar") return "is-closed";
+  if (st === "stopped" || st === "blocked" || st === "failed") return "is-stopped";
+  return "is-paused";
+}
 function runsHtml(rows) {
-  return rows.map(r => `<div class="run"><time>${r.at}</time> <b>${jobStates[r.state]}</b> · ${escapeHtml(r.note)} ${r.duration==null?"":r.duration+" 秒"} ${r.retry?" · 失败后重试":""}
+  return rows.map(r => `<div class="run"><time>${escapeHtml(r.at || "")}</time> <b>${escapeHtml(jobStates[r.state] || r.state || "")}</b> · ${escapeHtml(r.note || "")} ${r.duration==null?"":r.duration+" 秒"} ${r.retry?" · 失败后重试":""}
     ${r.observation?`<div>开始 ${escapeHtml(r.started_at)} · 采集 ${escapeHtml(r.observation.captured)} · 有效 ${r.observation.valid}/${r.observation.total} · 新提醒 ${r.observation.new_alerts} 条</div><div>源报价 ${escapeHtml(r.observation.quote_start||"缺失")} 至 ${escapeHtml(r.observation.quote_end||"缺失")} · 分时最晚 ${escapeHtml(r.observation.minute_through||"缺失")}</div>`:""}
     ${(r.actions || []).map(a => `<div>${escapeHtml(a.code)} ${escapeHtml(a.name)} · ${({CHECK:"判断",SKIP:"跳过",ERROR:"失败",BLOCKED:"拦截",SELL:"模拟卖出",BUY:"模拟买入",STALE:"旧行情"})[a.event] || escapeHtml(a.event)} · ${escapeHtml(a.detail)}</div>`).join("")}</div>`).join("") ||
     '<div class="small muted">还没有执行记录</div>';
 }
+function allScheduledJobs(data) {
+  const list = [...(data?.jobs || [])];
+  if (data?.selection_schedule) list.push(data.selection_schedule);
+  return list;
+}
+function ensureTimerHistoryModal() {
+  if (timerHistoryModalEl && timerHistoryModalEl.isConnected) return timerHistoryModalEl;
+  const host = document.createElement("div");
+  host.id = "timerHistoryModal";
+  host.className = "tm-h-backdrop";
+  host.hidden = true;
+  host.addEventListener("click", (e) => {
+    if (e.target === host) { closeTimerHistoryModal(); return; }
+    const b = e.target.closest("button");
+    if (!b) return;
+    if ("tmClose" in b.dataset) closeTimerHistoryModal();
+    else if ("tmRefresh" in b.dataset) {
+      loadTimers().then(() => { if (timerHistoryKey) openTimerHistoryModal(timerHistoryKey); });
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && timerHistoryModalEl && !timerHistoryModalEl.hidden) closeTimerHistoryModal();
+  });
+  document.body.appendChild(host);
+  timerHistoryModalEl = host;
+  return host;
+}
+function closeTimerHistoryModal() {
+  timerHistoryKey = "";
+  if (timerHistoryModalEl) timerHistoryModalEl.hidden = true;
+}
+function openTimerHistoryModal(jobKey) {
+  const job = allScheduledJobs(lastScheduleData).find(x => x.key === jobKey);
+  if (!job) return;
+  timerHistoryKey = jobKey;
+  const host = ensureTimerHistoryModal();
+  const runs = Array.isArray(job.runs) ? job.runs : [];
+  const okN = runs.filter(r => r.state === "ok").length;
+  const failN = runs.filter(r => r.state === "failed" || r.state === "partial").length;
+  const latestDur = runs[0]?.duration != null ? runs[0].duration + " 秒" : "—";
+  const actionLabels = {CHECK:"判断",SKIP:"跳过",ERROR:"失败",BLOCKED:"拦截",SELL:"模拟卖出",BUY:"模拟买入",STALE:"旧行情",ADD:"加入",REMOVE:"移出"};
+  const itemsHtml = runs.length ? runs.map(r => {
+    const tone = stateTone(r.state);
+    const acts = (r.actions || []).map(a =>
+      `<div class="tm-h-act"><b>${escapeHtml(a.name || "")} ${escapeHtml(a.code || "")}</b><span class="tm-h-ev">${escapeHtml(actionLabels[a.event] || a.event)}</span><span>${escapeHtml(a.detail || "")}</span></div>`
+    ).join("");
+    const obs = r.observation ? `<div class="tm-h-obs">开始 ${escapeHtml(r.started_at || "")} · 采集 ${escapeHtml(r.observation.captured || "")} · 有效 ${r.observation.valid}/${r.observation.total} · 新提醒 ${r.observation.new_alerts} 条（源报价 ${escapeHtml(r.observation.quote_start||"缺失")} ~ ${escapeHtml(r.observation.quote_end||"缺失")}）</div>` : "";
+    const failedList = (r.failed && r.failed.length) ? `<div class="tm-h-obs tm-h-warn">缺失标的：${escapeHtml(r.failed.join("、"))}</div>` : "";
+    return `<article class="tm-h-item">
+      <div class="tm-h-row">
+        <span class="tm-pill ${tone}">${escapeHtml(jobStates[r.state] || r.state || "")}</span>
+        <time>${escapeHtml(r.at || "")}</time>
+        ${r.duration != null ? `<small class="tm-h-dur">耗时 ${r.duration}s</small>` : ""}
+        ${r.retry ? `<span class="tm-h-retry">失败后重试</span>` : ""}
+      </div>
+      <p class="tm-h-note">${escapeHtml(r.note || "")}</p>
+      ${obs}${failedList}${acts ? `<div class="tm-h-acts">${acts}</div>` : ""}
+    </article>`;
+  }).join("") : `<div class="tm-h-empty">暂无运行记录（任务将在交易时段触发后自动记录）</div>`;
+  host.innerHTML = `<div class="tm-h-modal" role="dialog" aria-modal="true" aria-label="${escapeHtml(job.title)} 运行历史">
+    <header class="tm-h-head">
+      <div>
+        <div class="tm-h-badges"><span class="tm-mod-tag">${MODULE_ICONS[job.module] || "•"} ${escapeHtml(job.module_label || "")}</span><span class="tm-pill ${stateTone(job.state)}">${escapeHtml(jobStates[job.state] || job.state || "")}</span></div>
+        <h3>${escapeHtml(job.title)} · 运行历史</h3>
+        <small>${escapeHtml(job.what || "")}</small>
+      </div>
+      <div class="tm-h-hbtns">
+        <button type="button" class="btn btn-secondary btn-sm" data-tm-refresh>↻ 刷新</button>
+        <button type="button" class="tm-h-x" data-tm-close aria-label="关闭">✕</button>
+      </div>
+    </header>
+    <div class="tm-h-kpis">
+      <div><small>累计记录</small><b>${runs.length}</b></div>
+      <div><small>成功次数</small><b class="price-down">${okN}</b></div>
+      <div><small>失败 / 不全</small><b class="${failN?"price-up":""}">${failN}</b></div>
+      <div><small>最近耗时</small><b>${escapeHtml(latestDur)}</b></div>
+    </div>
+    <div class="tm-h-list">${itemsHtml}</div>
+  </div>`;
+  host.hidden = false;
+}
+function renderSelectionCard(sel) {
+  if (!sel) return "";
+  if (!selectionDraft) {
+    selectionDraft = {enabled: Boolean(sel.enabled), times: [...(sel.times || [])]};
+    selectionDirty = false;
+  }
+  const latest = sel.runs?.[0];
+  const timeChips = selectionDraft.times.map((t, i) =>
+    `<span class="tm-time-chip"><input type="time" data-sel-time="${i}" value="${escapeHtml(t)}" aria-label="筛选时刻 ${i+1}"><button type="button" class="tm-time-del" data-sel-del="${i}" title="移除时刻" ${selectionDraft.times.length<=1?"disabled":""}>×</button></span>`
+  ).join("");
+  return `<article class="tm-card">
+    <div class="tm-card-head">
+      <div class="tm-card-title"><b>${escapeHtml(sel.title)}</b><span class="tm-pill ${stateTone(sel.state)}">${escapeHtml(jobStates[sel.state] || sel.state)}</span></div>
+      <label class="tm-toggle"><input type="checkbox" id="selTimerEnabled" ${selectionDraft.enabled?"checked":""}> 启用</label>
+    </div>
+    <div class="tm-what"><span>运行内容</span><p>${escapeHtml(sel.what)}</p></div>
+    <div class="tm-meta">
+      <span>运行时段：${escapeHtml(sel.window)}</span>
+      <span>下次运行：${escapeHtml(sel.next || "暂不运行")}</span>
+    </div>
+    <div class="tm-times-row">
+      <span class="tm-times-lbl">每日时刻</span>
+      <div class="tm-times">${timeChips}<button type="button" class="tm-time-add" id="selAddTime" ${selectionDraft.times.length>=10?"disabled":""}>＋ 添加</button></div>
+    </div>
+    <div class="tm-foot">
+      <span class="tm-last">${latest ? `最近：${escapeHtml(latest.at)} · <b class="tm-st-${escapeHtml(latest.state)}">${escapeHtml(jobStates[latest.state] || latest.state)}</b> · ${escapeHtml(latest.note)}` : "最近：暂无执行记录"}</span>
+      <button type="button" class="tm-hist-btn" data-timer-history="selection_pool">📜 运行历史 (${(sel.runs || []).length})</button>
+    </div>
+  </article>`;
+}
+function renderJobCard(j, watchRules) {
+  const latest = j.runs?.[0];
+  const rightCtrl = j.switch === "auto_pilot_enabled"
+    ? `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><button type="button" class="btn btn-secondary btn-sm" data-hold="automation">管理托管 ↗</button>`
+    : `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><label class="tm-toggle"><input type="checkbox" data-timer="${j.switch}" ${j.enabled ? "checked":""}> 启用</label>`;
+  const watchRulesHtml = j.key === "watch_auto" && watchRules ? `<details class="tm-rules-box">
+    <summary>⚙️ 自动增减阈值（名额 ${watchRules.watch_auto_limit} 只 · 加入 ≥ ${watchRules.watch_auto_enter} 分 · 移除 &lt; ${watchRules.watch_auto_exit} 分）</summary>
+    <div class="tm-rules-grid">
+      <label><input type="checkbox" data-rule="watch_auto_ranked" ${watchRules.watch_auto_ranked?"checked":""}> 按分组排名增减</label>
+      <label>连续两批前 <input type="number" min="1" max="100" data-rule="watch_rank_enter" value="${watchRules.watch_rank_enter}" required> 名加入</label>
+      <label>连续三批跌出 <input type="number" min="1" max="200" data-rule="watch_rank_exit" value="${watchRules.watch_rank_exit}" required> 名移除</label>
+      <label>自动名额 <input type="number" min="1" max="20" data-rule="watch_auto_limit" value="${watchRules.watch_auto_limit}" required> 只</label>
+      <label>加入 ≥ <input type="number" min="1" max="99" data-rule="watch_auto_enter" value="${watchRules.watch_auto_enter}" required> 分</label>
+      <label>移除 &lt; <input type="number" min="1" max="98" data-rule="watch_auto_exit" value="${watchRules.watch_auto_exit}" required> 分</label>
+    </div>
+  </details>` : "";
+  return `<article class="tm-card">
+    <div class="tm-card-head">
+      <div class="tm-card-title"><b>${escapeHtml(j.title)}</b><span class="tm-pill ${stateTone(j.state)}">${escapeHtml(jobStates[j.state] || j.state)}</span></div>
+      <div class="tm-controls">${rightCtrl}</div>
+    </div>
+    <div class="tm-what"><span>运行内容</span><p>${escapeHtml(j.what || "")}</p></div>
+    <div class="tm-meta">
+      <span>运行时段：${escapeHtml(j.window || "交易日盘中")}</span>
+      <span>下次运行：${escapeHtml(j.next || "暂不运行")}</span>
+    </div>
+    ${watchRulesHtml}
+    <div class="tm-foot">
+      <span class="tm-last">${latest ? `最近：${escapeHtml(latest.at)} · <b class="tm-st-${escapeHtml(latest.state)}">${escapeHtml(jobStates[latest.state] || latest.state)}</b> · ${escapeHtml((latest.note || "").slice(0, 68))}` : "最近：暂无执行记录"}</span>
+      <button type="button" class="tm-hist-btn" data-timer-history="${escapeHtml(j.key)}">📜 运行历史 (${(j.runs || []).length})</button>
+    </div>
+  </article>`;
+}
+function renderTimerModules() {
+  const data = lastScheduleData;
+  if (!data) return;
+  const host = $("timerRows");
+  if (!host) return;
+  const mods = data.modules || [
+    {key:"desk", label:"行情看板", desc:""},
+    {key:"selection", label:"策略选股", desc:""},
+    {key:"watch", label:"自选管理", desc:""},
+    {key:"holdings", label:"持仓与模拟盘", desc:""},
+    {key:"review", label:"交易复盘", desc:""},
+  ];
+  const all = allScheduledJobs(data);
+  const enabledN = all.filter(x => x.enabled).length;
+  const pausedN = all.filter(x => !x.enabled).length;
+  const sumEl = $("timerSummary");
+  if (sumEl) sumEl.textContent = `共 ${all.length} 项定时任务 · 已启用 ${enabledN} · 已暂停 ${pausedN} · 每项保留最近 30 轮`;
+  host.innerHTML = mods.map(m => {
+    const items = all.filter(x => x.module === m.key);
+    if (!items.length) return "";
+    const onCount = items.filter(x => x.enabled).length;
+    return `<section class="tm-module">
+      <div class="tm-mod-head">
+        <div><b>${MODULE_ICONS[m.key] || "•"} ${escapeHtml(m.label)}</b>${m.desc ? `<small>${escapeHtml(m.desc)}</small>` : ""}</div>
+        <span class="tm-mod-cnt">已启用 ${onCount} / ${items.length}</span>
+      </div>
+      <div class="tm-mod-body">
+        ${items.map(item => item.key === "selection_pool" ? renderSelectionCard(item) : renderJobCard(item, data.watch_rules)).join("")}
+      </div>
+    </section>`;
+  }).join("");
+  host.onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.timerHistory) { openTimerHistoryModal(b.dataset.timerHistory); return; }
+    if (b.dataset.selDel !== undefined && selectionDraft) {
+      selectionDraft.times.splice(Number(b.dataset.selDel), 1);
+      selectionDirty = true;
+      renderTimerModules();
+      return;
+    }
+    if (b.id === "selAddTime" && selectionDraft && selectionDraft.times.length < 10) {
+      selectionDraft.times.push("10:00");
+      selectionDirty = true;
+      renderTimerModules();
+    }
+  };
+  host.onchange = (e) => {
+    const t = e.target;
+    if (t.id === "selTimerEnabled" && selectionDraft) {
+      selectionDraft.enabled = t.checked;
+      selectionDirty = true;
+    } else if (t.dataset.selTime !== undefined && selectionDraft) {
+      selectionDraft.times[Number(t.dataset.selTime)] = t.value;
+      selectionDirty = true;
+    }
+  };
+}
 async function loadTimers(paperOnly=false) {
   try {
-    const {jobs,watch_rules} = await apiGet("/api/schedules");
+    const data = await apiGet("/api/schedules");
+    const {jobs} = data;
     const paper = jobs.filter(j=>j.switch === "auto_pilot_enabled").reverse();
-    $("strategyRuns").innerHTML = paper.map(j => `<h4>${j.title} · ${jobStates[j.state]} · 每 ${j.interval} 秒</h4>
-        ${runsHtml(j.runs.slice(0,1))}<details><summary>此前记录</summary>${runsHtml(j.runs.slice(1))}</details>`).join("");
+    if ($("strategyRuns")) {
+      $("strategyRuns").innerHTML = paper.map(j => `<h4>${j.title} · ${jobStates[j.state]} · 每 ${j.interval} 秒</h4>
+          ${runsHtml(j.runs.slice(0,1))}<details><summary>此前记录</summary>${runsHtml(j.runs.slice(1))}</details>`).join("");
+    }
     if (paperOnly) return;
-    for (const el of document.querySelectorAll("[data-rule]")) el[el.type==="checkbox"?"checked":"value"] = watch_rules[el.dataset.rule];
-    $("timerRows").innerHTML = jobs.map(j => `<article class="timer-row">
-      <b>${j.title}<small style="display:block">北京 · ${j.next || "暂不运行"}</small></b><span>${jobStates[j.state]}</span>
-      <label>每 <input type="number" min="${j.minimum}" max="86400" aria-label="${j.title}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label>
-      ${j.switch === "auto_pilot_enabled" ? '<button class="quiet" data-hold="automation">管理托管 ↗</button>' :
-        `<label><input type="checkbox" data-timer="${j.switch}" ${j.enabled ? "checked":""}> 启用</label>`}
-      <details ${j.key==="watch_auto" && j.runs.length ? "open":""}><summary>${j.runs.length ? j.runs[0].at+" · "+jobStates[j.runs[0].state] : "暂无记录"}　查看明细</summary>${runsHtml(j.runs)}</details></article>`).join("");
-  } catch(e) { $(paperOnly ? "strategyRuns" : "timerRows").textContent = e.message; }
+    lastScheduleData = data;
+    selectionDraft = data.selection_schedule ? {enabled: Boolean(data.selection_schedule.enabled), times: [...(data.selection_schedule.times || [])]} : null;
+    selectionDirty = false;
+    renderTimerModules();
+  } catch(e) { const box = $(paperOnly ? "strategyRuns" : "timerRows"); if (box) box.textContent = e.message; }
 }
 async function saveTimers() {
   const values = {};
@@ -124,8 +339,21 @@ async function saveTimers() {
     values[input.dataset.timer] = input.type === "checkbox" ? input.checked : Number(input.value);
   }
   const r = await apiPost("/api/schedules",values);
-  if (r.ok) { await loadTimers(); if (state.activeTab==="desk") loadDesk(); if ($("htab-automation").classList.contains("active")) loadAutoTradeStatus(); }
-  showToast(r.ok ? "已保存，后台按新周期运行" : r.error,r.ok ? "ok":"error");
+  if (!r.ok) { showToast(r.error, "error"); return; }
+  if (selectionDirty && selectionDraft && lastScheduleData?.selection_schedule?.config) {
+    const times = selectionDraft.times.map(t => String(t || "").trim());
+    if (!times.length || times.some(t => !t) || new Set(times).size !== times.length) {
+      showToast("统一选股池运行时刻须填写完整且不能重复", "error");
+      return;
+    }
+    const scfg = {...lastScheduleData.selection_schedule.config, enabled: selectionDraft.enabled, times};
+    const sr = await apiPost("/api/selection/settings", scfg);
+    if (!sr.ok) { showToast(sr.error || "选股池定时保存失败", "error"); return; }
+  }
+  await loadTimers();
+  if (state.activeTab==="desk") loadDesk();
+  if ($("htab-automation")?.classList.contains("active")) loadAutoTradeStatus();
+  showToast("已保存，后台按新策略运行", "ok");
 }
 
 let healthRequest = 0;

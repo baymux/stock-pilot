@@ -1502,21 +1502,17 @@
           <button class="btn btn-secondary" data-hold="compare">策略收益对比</button>
         </div>
         <div id="ctab-timers" class="cfg-panel">
-          <button class="btn btn-secondary" id="poolSettings">分类选股 · 每日时刻与记录 ↗</button>
-          <div class="card-head"><h3>后台定时策略</h3><button class="quiet" id="reloadTimers">刷新执行记录</button></div>
-          <p class="small muted">本机服务运行时按北京时间执行。收盘复盘从交易日 15:05 开始，其他任务仅在 09:30–11:30、13:00–15:00 运行。每项保留最近 30 轮。</p>
-          <fieldset class="watch-rules">
-            <legend>自动自选 · 仅管理观察名单</legend>
-            <label><input type="checkbox" data-rule="watch_auto_ranked"> 按分组排名增减</label>
-            <label>连续两批前 <input type="number" min="1" max="100" data-rule="watch_rank_enter" required> 名加入</label>
-            <label>连续三批跌出 <input type="number" min="1" max="200" data-rule="watch_rank_exit" required> 名移除</label>
-            <label>自动名额 <input type="number" min="1" max="20" data-rule="watch_auto_limit" required> 只</label>
-            <label>加入 ≥ <input type="number" min="1" max="99" data-rule="watch_auto_enter" required> 分</label>
-            <label>移除 &lt; <input type="number" min="1" max="98" data-rule="watch_auto_exit" required> 分</label>
-            <p class="small muted">盘中评估核心 ETF、蓝筹和指数权重股。自选分取基础、放量、短线、中线四项技术评分的平均值。按分数从高到低补足空位，避开风险信号。连续两次新报价低于移除线或出现风险信号才自动移除。</p>
-            <p class="small muted">手动添加、固定、持仓和有效计划均保留。手动移除后当天不再自动加入。调低名额只限制新增。缺价不移除。此功能不会下单。</p>
-          </fieldset>
-          <div id="timerRows"></div><button id="saveTimers" class="btn btn-primary">保存定时策略</button>
+          <div class="tm-top-bar">
+            <div>
+              <h3>定时策略</h3>
+              <div id="timerSummary" class="tm-summary"></div>
+            </div>
+            <div class="tm-top-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="reloadTimers">↻ 刷新记录</button>
+              <button type="button" class="btn btn-primary btn-sm" id="saveTimers">保存定时策略</button>
+            </div>
+          </div>
+          <div id="timerRows" class="tm-modules"></div>
         </div>
         <div id="ctab-health" class="cfg-panel"><h3>密钥可用性</h3>
           <p class="muted">根据最近实际调用或手动测试自动更新。修改凭据后重新验证。查看本页不会调用模型或发送消息。</p><div id="keyRows"></div></div>

@@ -1054,7 +1054,7 @@
     if(!r.ok)throw Error(r.error||"保存失败");
     return r;
   }
-  $("poolSettings").onclick=()=>{$("btnCloseConfig").click();printer="timer";switchTab("recommend","library")};
+  if ($("poolSettings")) $("poolSettings").onclick=()=>{$("btnCloseConfig").click();printer="timer";switchTab("recommend","library")};
   $("saveOpenLimit").onclick=async()=>{
     const i=$("atMaxDailyBuys");
     if(!i.reportValidity())return;

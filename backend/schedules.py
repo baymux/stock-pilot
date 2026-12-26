@@ -43,6 +43,78 @@ def worker_status(now):
     return dict(state, alive=0 <= now.timestamp()-state.get("timestamp",0) <= 90)
 
 
+MODULES = [
+    ("desk", "行情看板", "盘中行情、资金流与异动采集"),
+    ("selection", "策略选股", "统一选股池每日定时筛选"),
+    ("watch", "自选管理", "自选报价、日线分析与自动增减"),
+    ("holdings", "持仓与模拟盘", "持仓风控巡检与模拟盘条件单"),
+    ("review", "交易复盘", "盘后汇总与日报冻结"),
+]
+
+JOB_META = {
+    "breadth": dict(
+        module="desk",
+        module_label="行情看板",
+        what="拉取沪深涨跌家数、涨跌停统计与个股主力资金流快照",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "sector": dict(
+        module="desk",
+        module_label="行情看板",
+        what="刷新行业板块与热门概念主力资金净流入/流出排行",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "radar": dict(
+        module="desk",
+        module_label="行情看板",
+        what="盘中监测大盘、板块与自选异动，15:05 补采收盘分时快照",
+        window="交易日 09:30–11:30、13:00–15:00（15:05 补采）",
+    ),
+    "watch": dict(
+        module="watch",
+        module_label="自选管理",
+        what="批量拉取自选股实时报价并校验时效，写入本地行情缓存",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "analysis": dict(
+        module="watch",
+        module_label="自选管理",
+        what="逐只更新自选股日 K 线技术指标、均线结构与三关红绿灯判定",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "watch_auto": dict(
+        module="watch",
+        module_label="自选管理",
+        what="按技术综合分与排名自动补位或移出观察自选（保留手动与持仓股，不下单）",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "monitor": dict(
+        module="holdings",
+        module_label="持仓与模拟盘",
+        what="巡检实盘与模拟持仓的止损线、保本位与浮盈减仓信号，按设置推送提醒",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "conditions": dict(
+        module="holdings",
+        module_label="持仓与模拟盘",
+        what="检查模拟盘已激活的条件单触发价，满足时执行模拟撮合",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "strategy": dict(
+        module="holdings",
+        module_label="持仓与模拟盘",
+        what="按模拟托管策略扫描候选池、校验仓位风控并执行模拟开平仓",
+        window="交易日 09:30–11:30、13:00–14:57",
+    ),
+    "recap": dict(
+        module="review",
+        module_label="交易复盘",
+        what="汇总当日成交、费用与盈亏，冻结订单流日报并生成次日核对清单",
+        window="交易日 15:05 起",
+    ),
+}
+
+
 def policy(cfg, key, t):
     title, switch, field, minimum, default = JOBS[key]
     enabled = bool(cfg.get(switch, switch in ("monitor_enabled", "recap_enabled", "watch_enabled", "radar_enabled")))
@@ -62,8 +134,13 @@ def policy(cfg, key, t):
             state = "closed"
     elif not (radar_open(t) if key == "radar" else market_open(t)):
         state = "closed"
+    meta = JOB_META.get(key) or {}
     return dict(key=key, title=title, enabled=enabled, interval=interval, minimum=minimum,
-                switch=switch, field=field, state=state)
+                switch=switch, field=field, state=state,
+                module=meta.get("module", "other"),
+                module_label=meta.get("module_label", "其他"),
+                what=meta.get("what", ""),
+                window=meta.get("window", "交易日盘中"))
 
 
 def save(db, fields):
@@ -168,6 +245,55 @@ def finish(db, key, state, note, actions=None, *, close=False, observation=None)
         db.save_state("runs:" + key, {"rows": [item] + history[:29]})
 
 
+def _selection_schedule(db):
+    try:
+        from . import selection_pool
+        sv = selection_pool.view(db)
+        scfg = sv.get("config") or {}
+        enabled = bool(scfg.get("enabled"))
+        if sv.get("stopped"):
+            st = "stopped"
+        elif not enabled:
+            st = "paused"
+        else:
+            st = "waiting"
+        runs = []
+        for x in (sv.get("past") or [])[:30]:
+            label = str(x.get("status") or "")
+            failed = list(x.get("failed") or [])
+            slot = str(x.get("slot") or "")
+            size = int(x.get("size") or 0)
+            rs = "ok" if label == "已完成" else ("partial" if "部分" in label else "failed")
+            note = f"触发 {slot} · 入池 {size} 只" + (f" · 缺失 {len(failed)} 只" if failed else "")
+            runs.append(dict(
+                at=str(x.get("at") or ""),
+                state=rs,
+                note=note,
+                slot=slot,
+                size=size,
+                status_label=label,
+                failed=failed,
+                duration=None,
+            ))
+        return dict(
+            key="selection_pool",
+            module="selection",
+            module_label="策略选股",
+            title="统一选股池定时筛选",
+            what="按设定时刻扫描核心 ETF、蓝筹与热门候选，更新统一选股池规则评分与信号",
+            window="交易日自定义时刻（最多 10 个）",
+            enabled=enabled,
+            times=list(scfg.get("times") or []),
+            next=str(sv.get("next") or ""),
+            state=st,
+            running=bool(sv.get("running")),
+            config=scfg,
+            runs=runs,
+        )
+    except Exception:
+        return None
+
+
 def status(db):
     now = cal.now_cn()
     cfg = db.get_risk_config()
@@ -179,8 +305,14 @@ def status(db):
         if key=="radar":
             job["worker"]=worker_status(now)
         jobs.append(job)
-    return dict(jobs=jobs, market=cal.get_trading_phase(now), strategy=cfg.get("auto_strategy"),
-                watch_rules={k: cfg[k] for k in ("watch_auto_limit", "watch_auto_enter", "watch_auto_exit","watch_auto_ranked","watch_rank_enter","watch_rank_exit")})
+    return dict(
+        jobs=jobs,
+        modules=[dict(key=k, label=lbl, desc=desc) for k, lbl, desc in MODULES],
+        selection_schedule=_selection_schedule(db),
+        market=cal.get_trading_phase(now),
+        strategy=cfg.get("auto_strategy"),
+        watch_rules={k: cfg[k] for k in ("watch_auto_limit", "watch_auto_enter", "watch_auto_exit","watch_auto_ranked","watch_rank_enter","watch_rank_exit")},
+    )
 
 
 def run_local(ctx, key):

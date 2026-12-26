@@ -275,6 +275,34 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertEqual(len(picks), 2)
         self.assertIn("全票共识 2/2", next(x for x in picks if x["code"] == "600519")["basis"])
 
+    def test_schedules_status_grouped_by_module_with_selection_schedule(self) -> None:
+        from backend import schedules
+        st = schedules.status(self.db)
+        mod_keys = [m["key"] for m in st["modules"]]
+        self.assertEqual(mod_keys, ["desk", "selection", "watch", "holdings", "review"])
+        for j in st["jobs"]:
+            self.assertIn(j["module"], mod_keys)
+            self.assertTrue(j["module_label"])
+            self.assertTrue(j["what"])
+            self.assertTrue(j["window"])
+        sel = st["selection_schedule"]
+        self.assertIsNotNone(sel)
+        self.assertEqual(sel["key"], "selection_pool")
+        self.assertEqual(sel["module"], "selection")
+        self.assertTrue(sel["what"])
+        self.assertIsInstance(sel["times"], list)
+        self.assertIsInstance(sel["runs"], list)
+
+        idx_html = Path("web/index.html").read_text(encoding="utf-8")
+        ws_js = Path("web/workspace.js").read_text(encoding="utf-8")
+        ws_css = Path("web/workspace.css").read_text(encoding="utf-8")
+        self.assertNotIn('id="poolSettings"', idx_html)
+        self.assertNotIn('class="watch-rules"', idx_html)
+        self.assertIn("openTimerHistoryModal", ws_js)
+        self.assertIn("data-timer-history", ws_js)
+        self.assertIn(".tm-module", ws_css)
+        self.assertIn(".tm-h-modal", ws_css)
+
     def test_nl_screener_ashare_preset_prefers_fast_eastmoney(self) -> None:
         handler_cls = server.make_handler(self.ctx)
         req = object.__new__(handler_cls)
