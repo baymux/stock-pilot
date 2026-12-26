@@ -489,6 +489,34 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     view_data["budget"] = float(ctx.db.get_risk_config().get("budget") or 0.0)
                     self._send_json(dict(ok=True, **view_data))
                     return
+                if path == "/api/selection/analysis-records":
+                    from . import prompt_runner
+                    self._send_json(
+                        prompt_runner.list_analysis_records(
+                            ctx.db,
+                            prompt_key=qs.get("prompt_key", [""])[0],
+                            category=qs.get("category", [""])[0],
+                            query=qs.get("q", [""])[0],
+                            limit=int(qs.get("limit", ["100"])[0] or 100),
+                        )
+                    )
+                    return
+                if path == "/api/selection/dispatch":
+                    from . import pool_dispatch
+                    self._send_json(dict(ok=True, last=pool_dispatch.get_last_dispatch(ctx.db)))
+                    return
+                if path in ("/api/selection/studio-batch",) or re.fullmatch(r"/api/selection/studio-batch/[0-9a-fA-F]+", path):
+                    from . import prompt_runner
+                    if path == "/api/selection/studio-batch":
+                        self._send_json(prompt_runner.list_batches(ctx.db))
+                    else:
+                        bid = path.rsplit("/", 1)[-1]
+                        batch = prompt_runner.get_batch(ctx.db, bid)
+                        if not batch:
+                            self._send_json(dict(ok=False, error="未找到该批量任务"), status=404)
+                        else:
+                            self._send_json(dict(ok=True, batch=batch))
+                    return
                 if path in ("/api/selection/studio-jobs",) or re.fullmatch(r"/api/selection/studio-jobs/[0-9a-fA-F]+", path):
                     from . import prompt_runner
                     if path == "/api/selection/studio-jobs":
@@ -1282,6 +1310,23 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             path = parsed.path
             try:
                 body = self._read_json_body()
+                if path == "/api/selection/studio-batch-run":
+                    from . import prompt_runner
+                    batch = prompt_runner.start_batch(ctx, body if isinstance(body, dict) else {})
+                    self._send_json(dict(ok=True, batch=batch))
+                    return
+                if path == "/api/selection/dispatch":
+                    from . import pool_dispatch
+                    b = body if isinstance(body, dict) else {}
+                    res = pool_dispatch.review_and_dispatch(
+                        ctx,
+                        max_count=int(b.get("max_count") or 3),
+                        codes=b.get("codes") if isinstance(b.get("codes"), list) else None,
+                        add_paper=bool(b.get("add_paper", True)),
+                        add_real_plan=bool(b.get("add_real_plan", True)),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
                 if path == "/api/selection/studio-run":
                     from . import prompt_runner
                     if self.headers.get_content_type() != "application/json":
@@ -2350,6 +2395,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_pick_del:
                 removed = ctx.db.delete_prompt_stock_pick(int(m_pick_del.group(1)))
                 self._send_json({"ok": removed, "removed": removed, "message": "已删除该条推荐记录" if removed else "未找到该条记录"})
+                return
+            m_ana_del = re.fullmatch(r"/api/selection/analysis-records/(\d+)", path)
+            if m_ana_del:
+                removed = ctx.db.delete_prompt_analysis_record(int(m_ana_del.group(1)))
+                self._send_json({"ok": removed, "removed": removed, "message": "已删除该条分析记录" if removed else "未找到该条记录"})
                 return
             m_aph = re.fullmatch(r"/api/llm/picks/history/(\d+)", path)
             if m_aph:

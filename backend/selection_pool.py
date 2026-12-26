@@ -143,6 +143,12 @@ def collect(db):
         codes[item["code"]]=item["name"]
     for item in db.list_positions():
         codes[item["code"]]=item["name"]
+    try:
+        for pick in db.list_prompt_stock_picks(limit=60):
+            if pick.get("code"):
+                codes[pick["code"]] = pick.get("name") or pick["code"]
+    except Exception:
+        pass
     for ledger in db.read_state("selection:books").get("books",{}).values():
         for code, pos in ledger["positions"].items():
             codes[code]=pos["name"]
@@ -161,6 +167,20 @@ def assemble(db, data, cfg, now, valuations=None):
     if advice and advice.get("at","")<=at<=advice.get("valid_until","") and advice.get("day")==at[:10]:
         radar={r["code"]:r for r in advice["rows"]}
     mode=data["market_regime"]["mode"]
+    ai_pick_map={}
+    try:
+        for pk in db.list_prompt_stock_picks(limit=80):
+            c=str(pk.get("code") or "").strip()
+            if not c:
+                continue
+            ai_pick_map.setdefault(c, []).append(dict(
+                prompt_label=str(pk.get("prompt_label") or "AI 选股"),
+                model_name=str(pk.get("model_name") or ""),
+                recommended_at=str(pk.get("recommended_at") or ""),
+                basis=str(pk.get("basis") or "")[:120],
+            ))
+    except Exception:
+        ai_pick_map={}
     rows=[]
     missing=set(data.get("missing",[]))
     active=cfg["groups"]
@@ -193,6 +213,7 @@ def assemble(db, data, cfg, now, valuations=None):
         rows.append(dict(info,code=code,name=x["name"],etf=bool(x["is_etf"]),price=x["last_price"],
                          date=x["last_bar_date"],quote=x.get("market_time",""),state=q["state"],action=x["action"],
                          lot=x["lot_cost"],source=x.get("source"),tags=x.get("pool_tags",[]),
+                         ai_picks=ai_pick_map.get(code, [])[:3],
                          reason=(x.get("reasons") or [x.get("headline","")])[0]))
         if research:
             signal = radar.get(code, {})
@@ -320,6 +341,23 @@ def view(db):
             past[0]["synthesis"] = run["synthesis"]
     if run.get("at") and run.get("rows") and "prompts" not in run:
         run = dict(run, legacy=True, prompts=prompts.legacy_results(run))
+    if run.get("rows"):
+        try:
+            ai_map = {}
+            for pk in db.list_prompt_stock_picks(limit=80):
+                c = str(pk.get("code") or "").strip()
+                if not c:
+                    continue
+                ai_map.setdefault(c, []).append(dict(
+                    prompt_label=str(pk.get("prompt_label") or "AI 选股"),
+                    model_name=str(pk.get("model_name") or ""),
+                    recommended_at=str(pk.get("recommended_at") or ""),
+                    basis=str(pk.get("basis") or "")[:120],
+                ))
+            if ai_map:
+                run = dict(run, rows=[dict(r, ai_picks=ai_map.get(r["code"], [])[:3]) for r in run["rows"]])
+        except Exception:
+            pass
     risk=db.get_risk_config()
     books=db.read_state("selection:books")
     if books.get("session")!=db.get_account()["session_id"]:

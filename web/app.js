@@ -3319,7 +3319,7 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
-    if (["pool","library","picks"].includes(k)) window.selectionOpen(k);
+    if (["pool","library","picks","analyses"].includes(k)) window.selectionOpen(k);
     if (k === "tree") loadDecisionTree(false);
     if (k === "kol_audit") loadKolCenter();
   });

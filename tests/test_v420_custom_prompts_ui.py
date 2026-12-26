@@ -275,6 +275,109 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertEqual(len(picks), 2)
         self.assertIn("全票共识 2/2", next(x for x in picks if x["code"] == "600519")["basis"])
 
+    def test_module_ai_review_prompts_are_distinct_and_returned(self) -> None:
+        from backend import llm
+        prompts = llm.MODULE_SYSTEM_PROMPTS
+        for key in ("overview", "watch", "boards", "fundflow", "lhb", "hot", "notices", "policy", "recommend", "chart", "plan", "holdings", "review"):
+            self.assertIn(key, prompts)
+            title, body = prompts[key]
+            self.assertTrue(len(title) >= 6)
+            self.assertTrue(len(body) >= 120)
+        bodies = [b for _, b in prompts.values()]
+        self.assertEqual(len(set(bodies)), len(bodies), "each module must have its own dedicated prompt")
+        with patch.object(llm, "call_llm", return_value={"ok": True, "model_alias": "test", "content": "结论"}):
+            r = llm.ai_analyze_module(self.ctx, "chart", "现价 42.5")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["prompt_title"], prompts["chart"][0])
+        self.assertEqual(r["prompt_system"], prompts["chart"][1])
+
+    def test_analysis_records_auto_archive_and_api_crud(self) -> None:
+        cp = manual.save_custom(
+            self.db,
+            {
+                "label": "机构诊股记录测试",
+                "kind": "analysis",
+                "category": "价值与财务",
+                "requires_symbol": True,
+                "guide": "请深度分析【股票代码/名称】估值与护城河",
+            },
+        )
+        self.ctx.analyze_symbol.return_value = {
+            "code": "000831",
+            "name": "中国稀土",
+            "is_etf": False,
+            "market_time": "2026-12-26 15:00:00",
+            "decision": {"last_price": 42.5, "last_pct": 1.2, "pct_5d": 3.4, "badge": "观察", "trend": "向上", "headline": "震荡偏强"},
+            "kline_studio": {"current_state": {"label": "回踩买点", "reason": "缩量回踩"}, "consensus": {"verdict": "偏多", "bull": 5, "neutral": 2, "bear": 1, "items": []}},
+            "indicators": {},
+            "chanlun": {"pens": [], "centers": []},
+            "quote_freshness": {"label": "收盘"},
+        }
+        with (
+            patch.object(prompt_runner, "fetch_enriched_stock_intel", return_value={"fundamentals": {"pe_ttm": 25.0}, "announcements": [], "reports": [], "longhubang": [], "base_news": []}),
+            patch.object(prompt_runner.llm, "call_llm", return_value={"ok": True, "model_alias": "test-llm", "content": "## 结论\n建议观望等回踩"}),
+        ):
+            job = prompt_runner.start(self.ctx, {"key": cp["key"], "symbol": "000831"})
+            done = _wait_job(self.db, job["id"])
+        self.assertEqual(done["status"], "ok")
+        self.assertGreater(done.get("analysis_record_id", 0), 0)
+
+        listing = prompt_runner.list_analysis_records(self.db)
+        self.assertEqual(listing["summary"]["total"], 1)
+        self.assertEqual(listing["summary"]["single_stock_count"], 1)
+        rec_id = listing["items"][0]["id"]
+        self.assertEqual(listing["items"][0]["target_code"], "000831")
+
+        # Handler DELETE
+        handler_cls = server.make_handler(self.ctx)
+        req_del = object.__new__(handler_cls)
+        req_del.path = f"/api/selection/analysis-records/{rec_id}"
+        req_del._send_json = Mock()
+        req_del.do_DELETE()
+        self.assertTrue(req_del._send_json.call_args.args[0]["ok"])
+        self.assertEqual(prompt_runner.list_analysis_records(self.db)["summary"]["total"], 0)
+
+    def test_pool_dispatch_converges_filters_and_creates_paper_and_real_plan(self) -> None:
+        from backend import pool_dispatch, selection_pool
+        self.db.save_real_account_cash = getattr(self.db, "save_real_account_cash", None)
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE real_account SET cash = 20000 WHERE id = 1")
+            self.db._conn.execute("UPDATE account SET cash = 50000 WHERE id = 1")
+        self.db.save_prompt_stock_picks([
+            {"job_id": "j1", "prompt_key": "text_1", "prompt_label": "价值粗选", "code": "510300", "name": "沪深300ETF", "recommended_at": "2026-12-26 10:00:00", "rec_price": 4.0, "basis": "共识看好"},
+            {"job_id": "j2", "prompt_key": "text_2", "prompt_label": "短线强攻", "code": "002086", "name": "东方海洋", "recommended_at": "2026-12-26 10:05:00", "rec_price": 7.0, "basis": "大涨追高"},
+        ])
+        collected = selection_pool.collect(self.db)
+        self.assertIn("510300", collected)
+        self.assertIn("002086", collected)
+
+        def fake_analyze(code, period="1d", force_refresh=False):
+            if code == "002086":
+                return {"code": code, "name": "东方海洋", "is_etf": False, "quote_freshness": {"state": "live"},
+                        "decision": {"action": "FORBID", "badge": "禁止买入", "headline": "大涨禁止追高", "last_price": 7.06}}
+            return {"code": code, "name": "沪深300ETF", "is_etf": True, "quote_freshness": {"state": "live"},
+                    "decision": {"action": "BUY", "badge": "建议买入", "headline": "回踩支撑", "last_price": 4.0, "stop_loss": 3.88, "buy_low": 3.96, "buy_high": 4.02},
+                    "indicators": {"ma20": [3.95], "atr": [0.06]}}
+
+        self.ctx.analyze_symbol.side_effect = fake_analyze
+        res = pool_dispatch.review_and_dispatch(self.ctx, max_count=3)
+        self.assertTrue(res["ok"])
+        self.assertEqual([p["code"] for p in res["added_plans"]], ["510300"])
+        self.assertEqual([o["code"] for o in res["added_paper_orders"]], ["510300"])
+        self.assertTrue(any(s["code"] == "002086" for s in res["skipped"]))
+
+        # Deduplication on second run
+        res2 = pool_dispatch.review_and_dispatch(self.ctx, max_count=3)
+        self.assertEqual(len(res2["added_plans"]), 0)
+        self.assertEqual(len(res2["added_paper_orders"]), 0)
+        self.assertEqual(len(res2["existing_plans"]), 1)
+        self.assertEqual(len(res2["existing_paper_orders"]), 1)
+
+        # Emergency stop guard
+        self.db.save_risk_config({"emergency_stop": True})
+        res3 = pool_dispatch.review_and_dispatch(self.ctx, max_count=3)
+        self.assertFalse(res3["ok"])
+
     def test_schedules_status_grouped_by_module_with_selection_schedule(self) -> None:
         from backend import schedules
         st = schedules.status(self.db)
@@ -339,7 +442,7 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         idx_html = Path("web/index.html").read_text(encoding="utf-8")
         coach_js = Path("web/coach.js").read_text(encoding="utf-8")
         self.assertIn('data-rtab="library">AI 选股<', idx_html)
-        for keep in ("pool", "library", "picks", "nl_screen", "tree", "kol_audit"):
+        for keep in ("pool", "library", "picks", "analyses", "nl_screen", "tree", "kol_audit"):
             self.assertIn(f'data-rtab="{keep}"', idx_html)
         for gone in ("trace", "list", "quick", "rules"):
             self.assertNotIn(f'data-rtab="{gone}"', idx_html)

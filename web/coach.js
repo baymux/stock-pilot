@@ -378,7 +378,13 @@
       }
       badgeEl.textContent = res.model_alias || res.model || "已配模型";
       badgeEl.classList.remove("hidden");
-      bodyEl.innerHTML = formatAiMarkdown(res.content);
+      const promptBanner = res.prompt_title
+        ? `<div class="coach-prompt-meta" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px;padding:7px 11px;border-radius:9px;background:#f5f3ff;border:1px solid #e2dcf9;font-size:12px;color:#4629b8;">
+            <span><b>📋 专属提示词：</b>${esc(res.prompt_title)}</span>
+          </div>`
+          + (res.prompt_system ? `<details style="margin:0 0 10px;padding:7px 10px;border:1px solid #e6e4f4;border-radius:8px;background:#faf9ff;font-size:12px;"><summary style="cursor:pointer;color:#5334d7;font-weight:600;">查看本次专属提示词</summary><pre style="white-space:pre-wrap;margin:6px 0 0;font-family:inherit;line-height:1.65;color:#454766;">${esc(res.prompt_system)}</pre></details>` : "")
+        : "";
+      bodyEl.innerHTML = promptBanner + formatAiMarkdown(res.content);
     } catch (err) {
       bodyEl.innerHTML = `<div class="coach-ai-err">⚠️ 请求失败：${esc(err.message)}</div>`;
     } finally {

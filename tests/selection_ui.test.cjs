@@ -187,6 +187,27 @@ test("个股分析类提示词先弹出标的输入框，未选定前不会误�
   assert.match(modal.innerHTML,/请输入要分析的股票标的/);
   assert.match(modal.innerHTML,/pkSymInput/);
 });
+test("AI 选股页支持一键AI选股，分析记录页正常渲染",async()=>{
+  const {el}=await promptPage();
+  assert.match(el.innerHTML,/data-batch-pick/);
+  assert.match(el.innerHTML,/分析记录/);
+  const d=fixture();
+  const a=app(d);
+  a.context.apiGet=async()=>({ok:true,items:[{id:1,prompt_key:"text_16",prompt_label:"机构分析",prompt_category:"价值与财务",scope:"single_stock",target_code:"000831",target_name:"中国稀土",analyzed_at:"2026-12-26 15:00:00",model_summary:"2 模型交叉验证",consensus_label:"高度一致",consensus_summary:"2 个模型立场一致：偏空/回避",stance:"偏空/回避",report_markdown:"## 报告",model_results:[],cross_validation:{}}],summary:{total:1,unique_prompts:1,single_stock_count:1,market_count:0,latest_at:"2026-12-26 15:00:00"},prompt_options:[],category_options:[]});
+  await a.context.window.selectionOpen("analyses");
+  const html=a.$("rtab-analyses").innerHTML;
+  assert.match(html,/分析记录/);
+  assert.match(html,/中国稀土/);
+  assert.match(html,/高度一致/);
+  assert.match(html,/查看报告/);
+});
+test("统一选股池展示 AI 推荐汇聚标签与派发按钮",async()=>{
+  const d=fixture();
+  d.run.rows[0].ai_picks=[{prompt_label:"价值粗选"}];
+  const a=app(d);await a.load();
+  assert.match(a.$("rtab-pool").innerHTML,/data-pool-dispatch/);
+  assert.match(a.html(),/AI推荐×1/);
+});
 test("统一选股池支持「只看买得起」预算过滤",async()=>{
   const d=fixture();
   d.cash=1000;

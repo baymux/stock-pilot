@@ -639,6 +639,27 @@ class Database:
             cp_cols = {r["name"] for r in cur.execute("PRAGMA table_info(custom_prompts)").fetchall()}
             if "requires_symbol" not in cp_cols:
                 cur.execute("ALTER TABLE custom_prompts ADD COLUMN requires_symbol INTEGER NOT NULL DEFAULT 0")
+            cur.execute("""CREATE TABLE IF NOT EXISTS prompt_analysis_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL DEFAULT '',
+                prompt_key TEXT NOT NULL,
+                prompt_label TEXT NOT NULL DEFAULT '',
+                prompt_category TEXT NOT NULL DEFAULT '',
+                scope TEXT NOT NULL DEFAULT 'market_analysis',
+                target_code TEXT NOT NULL DEFAULT '',
+                target_name TEXT NOT NULL DEFAULT '',
+                analyzed_at TEXT NOT NULL,
+                model_summary TEXT NOT NULL DEFAULT '',
+                consensus_label TEXT NOT NULL DEFAULT '',
+                consensus_summary TEXT NOT NULL DEFAULT '',
+                stance TEXT NOT NULL DEFAULT '',
+                data_summary TEXT NOT NULL DEFAULT '',
+                report_markdown TEXT NOT NULL DEFAULT '',
+                model_results_json TEXT NOT NULL DEFAULT '[]',
+                cross_validation_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_analysis_at ON prompt_analysis_records(analyzed_at DESC, id DESC)""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_analysis_prompt ON prompt_analysis_records(prompt_key, analyzed_at DESC)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS manual_receipts (
                 request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, result TEXT NOT NULL)""")
             log_cols = {r["name"] for r in cur.execute("PRAGMA table_info(holding_logs)")}
@@ -4176,5 +4197,87 @@ class Database:
             return False
         with self._lock:
             cur = self._conn.execute("DELETE FROM custom_prompts WHERE prompt_key = ?", (pk,))
+            self._commit_if_outer()
+            return cur.rowcount > 0
+
+    # ==================== AI 选股 · 分析记录 (v4.3.0) ====================
+    def save_prompt_analysis_record(self, rec: dict[str, Any]) -> int:
+        now_s = now_str()
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO prompt_analysis_records (
+                    job_id, prompt_key, prompt_label, prompt_category, scope,
+                    target_code, target_name, analyzed_at, model_summary,
+                    consensus_label, consensus_summary, stance, data_summary,
+                    report_markdown, model_results_json, cross_validation_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(rec.get("job_id") or ""),
+                    str(rec.get("prompt_key") or ""),
+                    str(rec.get("prompt_label") or ""),
+                    str(rec.get("prompt_category") or ""),
+                    str(rec.get("scope") or "market_analysis"),
+                    str(rec.get("target_code") or ""),
+                    str(rec.get("target_name") or ""),
+                    str(rec.get("analyzed_at") or now_s),
+                    str(rec.get("model_summary") or ""),
+                    str(rec.get("consensus_label") or ""),
+                    str(rec.get("consensus_summary") or ""),
+                    str(rec.get("stance") or ""),
+                    str(rec.get("data_summary") or ""),
+                    str(rec.get("report_markdown") or ""),
+                    json.dumps(rec.get("model_results") or [], ensure_ascii=False),
+                    json.dumps(rec.get("cross_validation") or {}, ensure_ascii=False),
+                    now_s,
+                ),
+            )
+            self._commit_if_outer()
+            return int(cur.lastrowid)
+
+    def list_prompt_analysis_records(
+        self,
+        *,
+        prompt_key: str = "",
+        category: str = "",
+        query: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if prompt_key:
+            clauses.append("prompt_key = ?")
+            params.append(prompt_key)
+        if category:
+            clauses.append("prompt_category = ?")
+            params.append(category)
+        if query:
+            like = f"%{query}%"
+            clauses.append("(target_code LIKE ? OR target_name LIKE ? OR prompt_label LIKE ? OR consensus_summary LIKE ?)")
+            params.extend([like, like, like, like])
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        lim = max(1, min(300, int(limit or 100)))
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM prompt_analysis_records{where} ORDER BY analyzed_at DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["model_results"] = json.loads(d.pop("model_results_json", "[]") or "[]")
+            except Exception:
+                d["model_results"] = []
+            try:
+                d["cross_validation"] = json.loads(d.pop("cross_validation_json", "{}") or "{}")
+            except Exception:
+                d["cross_validation"] = {}
+            out.append(d)
+        return out
+
+    def delete_prompt_analysis_record(self, record_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM prompt_analysis_records WHERE id = ?", (int(record_id),))
             self._commit_if_outer()
             return cur.rowcount > 0

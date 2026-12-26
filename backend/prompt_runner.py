@@ -855,7 +855,32 @@ def _run_worker(ctx, job: dict[str, Any], prompt: dict[str, Any], models: list[d
                 saved_n = db.save_prompt_stock_picks(records)
             arch_detail = f"已完成交叉验证，归档 {saved_n} 只候选标的" if saved_n > 0 else "交叉验证完成，未产出具体推荐股票"
         else:
-            arch_detail = xv["summary"]
+            saved_rec_id = 0
+            try:
+                saved_rec_id = db.save_prompt_analysis_record(
+                    dict(
+                        job_id=job["id"],
+                        prompt_key=prompt["key"],
+                        prompt_label=prompt["label"],
+                        prompt_category=str(prompt.get("category") or ""),
+                        scope=scope,
+                        target_code=target_code,
+                        target_name=target_name,
+                        analyzed_at=finished_at,
+                        model_summary=model_label,
+                        consensus_label=str(xv.get("consensus_label") or ""),
+                        consensus_summary=str(xv.get("summary") or ""),
+                        stance=str(first_ok.get("stance") or ""),
+                        data_summary=str(job.get("data_summary") or ""),
+                        report_markdown=primary_md,
+                        model_results=job["model_results"],
+                        cross_validation=xv,
+                    )
+                )
+            except Exception:
+                saved_rec_id = 0
+            job["analysis_record_id"] = saved_rec_id
+            arch_detail = f"已写入「分析记录」· {xv['summary']}" if saved_rec_id else xv["summary"]
 
         with lock:
             job["steps"][2]["status"] = "done"
@@ -956,3 +981,270 @@ def start(ctx, body: dict[str, Any]) -> dict[str, Any]:
     _save_job(ctx.db, job)
     threading.Thread(target=_run_worker, args=(ctx, job, prompt, models), daemon=True, name="StudioPrompt").start()
     return job
+
+
+# ==================== 分析记录查询 (v4.3.0) ====================
+def list_analysis_records(
+    db,
+    *,
+    prompt_key: str = "",
+    category: str = "",
+    query: str = "",
+    limit: int = 100,
+) -> dict[str, Any]:
+    all_items = db.list_prompt_analysis_records(limit=300)
+    items = db.list_prompt_analysis_records(
+        prompt_key=prompt_key,
+        category=category,
+        query=query,
+        limit=limit,
+    )
+    prompt_opts: dict[str, str] = {}
+    cat_opts: set[str] = set()
+    single_n = 0
+    for x in all_items:
+        pk = str(x.get("prompt_key") or "")
+        pl = str(x.get("prompt_label") or pk)
+        if pk:
+            prompt_opts[pk] = pl
+        c = str(x.get("prompt_category") or "").strip()
+        if c:
+            cat_opts.add(c)
+        if x.get("scope") == "single_stock":
+            single_n += 1
+    return dict(
+        ok=True,
+        items=items,
+        summary=dict(
+            total=len(all_items),
+            unique_prompts=len(prompt_opts),
+            single_stock_count=single_n,
+            market_count=len(all_items) - single_n,
+            latest_at=str(all_items[0].get("analyzed_at") or "") if all_items else "",
+        ),
+        prompt_options=[dict(key=k, label=v) for k, v in prompt_opts.items()],
+        category_options=sorted(cat_opts),
+    )
+
+
+# ==================== AI 选股 · 一键批量执行 (v4.3.0) ====================
+STUDIO_BATCHES = "selection:studio_batches"
+DEFAULT_BATCH_KEYS = ("text_1", "text_2", "text_4", "text_17")
+
+
+def _load_batches(db) -> list[dict[str, Any]]:
+    rows = db.read_state(STUDIO_BATCHES).get("rows", [])
+    return rows if isinstance(rows, list) else []
+
+
+def _save_batch(db, batch: dict[str, Any]) -> None:
+    with db.transaction(immediate=True):
+        rows = _load_batches(db)
+        rows = [batch] + [r for r in rows if r.get("id") != batch.get("id")]
+        db.save_state(STUDIO_BATCHES, dict(rows=rows[:15]))
+
+
+def list_batches(db) -> dict[str, Any]:
+    rows = _load_batches(db)
+    return dict(ok=True, running=any(r.get("status") == "running" for r in rows), batches=rows)
+
+
+def get_batch(db, batch_id: str) -> dict[str, Any] | None:
+    for r in _load_batches(db):
+        if r.get("id") == batch_id:
+            return r
+    return None
+
+
+def _resolve_batch_prompts(db, keys: list[str] | None = None) -> list[dict[str, Any]]:
+    pool_all = list(db.list_custom_prompts() or [])
+    customs = [lib.enrich_custom_prompt(x) for x in pool_all]
+    originals = lib.originals()
+    pick_map = {p["key"]: p for p in [*customs, *originals] if p.get("scope") == "market_pick"}
+    selected: list[dict[str, Any]] = []
+    if keys:
+        for k in keys:
+            kk = str(k or "").strip()
+            if kk in pick_map and all(x["key"] != kk for x in selected):
+                selected.append(pick_map[kk])
+            if len(selected) >= 6:
+                break
+    if not selected:
+        for k in DEFAULT_BATCH_KEYS:
+            if k in pick_map:
+                selected.append(pick_map[k])
+    if not selected:
+        # 兜底取不同类别的前 4 条全市场选股提示词
+        seen_cat: set[str] = set()
+        for p in pick_map.values():
+            cat = str(p.get("category") or "")
+            if cat not in seen_cat:
+                seen_cat.add(cat)
+                selected.append(p)
+            if len(selected) >= 4:
+                break
+    return selected
+
+
+def _run_batch_worker(ctx, batch: dict[str, Any], prompts_list: list[dict[str, Any]], models: list[dict[str, Any]]) -> None:
+    db = ctx.db
+    lock = threading.Lock()
+    try:
+        dossier, pool_map, data_summary = _collect_market_wide(ctx, {"style": "balanced", "group": "multi"})
+        with lock:
+            batch["data_summary"] = data_summary
+            _save_batch(db, batch)
+
+        now_stamp = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+        agg: dict[str, dict[str, Any]] = {}
+
+        def _run_prompt(idx: int, p: dict[str, Any]) -> None:
+            t0 = time.time()
+            user_msg = (
+                f"### 实时数据上下文（采集时间：{now_stamp}）\n"
+                f"{dossier}\n\n"
+                f"---\n"
+                f"### 用户提示词要求\n"
+                f"{p['guide']}"
+            )
+            m_results: list[dict[str, Any]] = []
+
+            def _call_m(m: dict[str, Any]) -> dict[str, Any]:
+                mid_arg = None if m["id"] == "__fallback__" else m["id"]
+                try:
+                    reply = llm.call_llm(
+                        db,
+                        "studio_cross",
+                        user_msg,
+                        model_id=mid_arg,
+                        system_override=_MARKET_PICK_SYS,
+                        max_tokens=8192,
+                        timeout_limit=100,
+                    )
+                except Exception as exc:
+                    return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(exc)[:100], picks=[], report_markdown="")
+                if not reply.get("ok"):
+                    return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(reply.get("error") or "失败"), picks=[], report_markdown="")
+                content = str(reply.get("content") or "").strip()
+                clean_md, m_picks = _extract_picks(content, pool_map)
+                return dict(
+                    model_id=m["id"],
+                    model_alias=str(reply.get("model_alias") or m["alias"]),
+                    status="ok" if content else "failed",
+                    reason="已完成" if content else "返回为空",
+                    picks=m_picks,
+                    report_markdown=clean_md,
+                )
+
+            with ThreadPoolExecutor(max_workers=max(1, min(len(models), 4))) as m_ex:
+                m_results = list(m_ex.map(_call_m, models))
+
+            xv = _build_cross_validation("market_pick", m_results, pool_map)
+            finished_at = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+            elapsed = round(time.time() - t0, 1)
+            saved_n = 0
+            if xv["ok_models"] > 0 and xv["consensus_picks"]:
+                first_ok = next(r for r in m_results if r.get("status") == "ok")
+                records = [
+                    dict(
+                        job_id=f"{batch['id']}_{p['key']}",
+                        prompt_key=p["key"],
+                        prompt_label=p["label"],
+                        prompt_category=str(p.get("category") or ""),
+                        prompt_style=str(p.get("style") or ""),
+                        code=cp["code"],
+                        name=cp["name"],
+                        recommended_at=finished_at,
+                        snapshot_at=finished_at,
+                        rec_price=float(cp.get("price") or 0.0),
+                        basis=f"[一键批量·{cp['consensus_level']} {cp['vote_count']}/{cp['total_ok_models']}] {cp['reason']}",
+                        conclusion=first_ok["report_markdown"][:1200],
+                        risks=[cp["risk"]] if cp.get("risk") else [],
+                        model_name="、".join(cp["supporters"]),
+                    )
+                    for cp in xv["consensus_picks"]
+                ]
+                saved_n = db.save_prompt_stock_picks(records)
+
+            with lock:
+                for cp in xv["consensus_picks"]:
+                    c = cp["code"]
+                    if c not in agg:
+                        agg[c] = dict(code=c, name=cp["name"], price=cp["price"], prompt_labels=[], vote_sum=0, reason=cp["reason"])
+                    if p["label"] not in agg[c]["prompt_labels"]:
+                        agg[c]["prompt_labels"].append(p["label"])
+                    agg[c]["vote_sum"] += int(cp["vote_count"])
+                batch["items"][idx].update(
+                    status="ok" if xv["ok_models"] > 0 else "failed",
+                    elapsed_sec=elapsed,
+                    ok_models=xv["ok_models"],
+                    total_models=xv["total_models"],
+                    picks_count=len(xv["consensus_picks"]),
+                    saved_picks_count=saved_n,
+                    summary=xv["summary"],
+                )
+                batch["done_count"] = sum(1 for it in batch["items"] if it["status"] != "running")
+                batch["all_picks"] = sorted(agg.values(), key=lambda x: (-len(x["prompt_labels"]), -x["vote_sum"], x["code"]))
+                batch["total_saved_picks"] = sum(int(it.get("saved_picks_count") or 0) for it in batch["items"])
+                _save_batch(db, batch)
+
+        with ThreadPoolExecutor(max_workers=max(1, min(len(prompts_list), 3))) as p_ex:
+            futs = [p_ex.submit(_run_prompt, idx, p) for idx, p in enumerate(prompts_list)]
+            for f in futs:
+                f.result()
+
+        with lock:
+            ok_cnt = sum(1 for it in batch["items"] if it["status"] == "ok")
+            batch["status"] = "ok" if ok_cnt > 0 else "failed"
+            batch["finished_at"] = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+            batch["summary"] = (
+                f"完成 {ok_cnt}/{len(prompts_list)} 条选股策略 · 汇聚去重 {len(batch['all_picks'])} 只推荐股票"
+            )
+            _save_batch(db, batch)
+    except Exception as exc:
+        with lock:
+            batch["status"] = "failed"
+            batch["summary"] = f"批量执行异常：{str(exc)[:140]}"
+            batch["finished_at"] = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+            _save_batch(db, batch)
+
+
+def start_batch(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    body = body if isinstance(body, dict) else {}
+    raw_keys = body.get("keys")
+    keys = [str(k) for k in raw_keys] if isinstance(raw_keys, list) else None
+    prompts_list = _resolve_batch_prompts(ctx.db, keys)
+    if not prompts_list:
+        raise ValueError("没有可执行的全市场选股提示词")
+    models = _list_target_models(ctx.db)
+    batch = dict(
+        id=uuid4().hex,
+        status="running",
+        started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        finished_at="",
+        total_prompts=len(prompts_list),
+        done_count=0,
+        total_models=len(models),
+        data_summary="",
+        total_saved_picks=0,
+        all_picks=[],
+        summary=f"正在并发执行 {len(prompts_list)} 条选股策略 × {len(models)} 个模型…",
+        items=[
+            dict(
+                key=p["key"],
+                label=p["label"],
+                category=str(p.get("category") or ""),
+                status="running",
+                elapsed_sec=0.0,
+                ok_models=0,
+                total_models=len(models),
+                picks_count=0,
+                saved_picks_count=0,
+                summary="等待执行…",
+            )
+            for p in prompts_list
+        ],
+    )
+    _save_batch(ctx.db, batch)
+    threading.Thread(target=_run_batch_worker, args=(ctx, batch, prompts_list, models), daemon=True, name="StudioBatch").start()
+    return batch
