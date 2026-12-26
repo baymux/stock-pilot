@@ -73,8 +73,8 @@ def _is_cancelled(db, pid: str) -> bool:
     return bool(j and j.get("cancelled"))
 
 
-def _extract_stage1_signals(md: str, raw_dossier: str) -> dict[str, Any]:
-    """从 Stage 1 行情分析报告中提炼结构化上下文供 Stage 2 策略选股承接。"""
+def _extract_stage1_signals(md: str, raw_dossier: str, macro_pulse: dict[str, Any] | None = None) -> dict[str, Any]:
+    """从 Stage 1 行情分析报告中提炼结构化上下文，并叠加两融/情绪确定性硬闸门。"""
     txt = str(md or "")
     pos_cap = 20
     m_cap = re.search(r"(?:总仓位上限|仓位上限|上限)\s*[:：≤<~]?\s*(\d{1,3})\s*%", txt)
@@ -92,6 +92,22 @@ def _extract_stage1_signals(md: str, raw_dossier: str) -> dict[str, Any]:
         regime = "caution"
         regime_label = "震荡分化"
         prefer_styles = ["pullback", "long", "etf"]
+
+    macro_gate = ""
+    if isinstance(macro_pulse, dict):
+        mg = macro_pulse.get("margin") or {}
+        em = macro_pulse.get("emotion") or {}
+        emo_lbl = str(em.get("emotion_label") or "")
+        t5 = float(mg.get("trend_5d_yi") or 0.0) if mg.get("ok") else 0.0
+        if emo_lbl in ("冰点谨慎", "偏冷防守") and mg.get("ok") and t5 < -50.0:
+            pos_cap = min(pos_cap, 30)
+            regime = "defense"
+            regime_label = "防守/偏冷"
+            prefer_styles = ["etf", "long", "pullback"]
+            macro_gate = f"情绪偏冷+两融5日净流出({t5:.1f}亿)，仓位硬上限收紧至 ≤30%"
+        elif emo_lbl == "活跃进攻" and mg.get("ok") and t5 > 50.0:
+            macro_gate = f"情绪活跃+两融5日净流入(+{t5:.1f}亿)，允许正常进攻"
+
     # 从领涨/流入文本里粗提行业词
     focus: list[str] = []
     avoid: list[str] = []
@@ -112,6 +128,7 @@ def _extract_stage1_signals(md: str, raw_dossier: str) -> dict[str, Any]:
         prefer_styles=prefer_styles,
         focus_sectors=focus[:5],
         avoid_sectors=avoid[:5],
+        macro_gate=macro_gate,
         excerpt=prompt_runner._extract_excerpt(txt, 140),
     )
 
@@ -140,11 +157,15 @@ def _select_stage2_prompts(db, mode: str, prefer_styles: list[str], max_pick_pro
     return selected, skipped
 
 
-def _is_stock_keep(ana: dict[str, Any], ai_md: str) -> tuple[bool, str]:
+def _is_stock_keep(ana: dict[str, Any], ai_md: str, buyer_audit: dict[str, Any] | None = None) -> tuple[bool, str]:
     dec = ana.get("decision") or {}
     action = str(dec.get("action") or "WAIT").upper()
     if action in ("FORBID", "SELL") or dec.get("hard_veto"):
         return False, str(dec.get("headline") or dec.get("badge") or "触发技术红灯，禁止追高/买入")[:90]
+    if isinstance(buyer_audit, dict) and buyer_audit.get("ok"):
+        rflags = buyer_audit.get("red_flags") or []
+        if buyer_audit.get("grade") == "danger" and rflags:
+            return False, f"买方排雷红灯拦截：{str(rflags[0])[:80]}"
     head = str(ai_md or "")[:360]
     if any(k in head for k in ("坚决放弃", "禁止买入", "不建议买", "回避为主", "偏空/回避")):
         return False, "AI 个股复核明确提示回避/放弃"
@@ -182,7 +203,13 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         s1_md = str(s1_res.get("content") or "") if s1_res.get("ok") else ""
         if not s1_res.get("ok"):
             s1_md = f"行情分析调用降级：{s1_res.get('error') or '未知原因'}；使用客观行情数据继续。"
-        sig = _extract_stage1_signals(s1_md, dossier)
+        macro_pulse = None
+        try:
+            from . import buyer_intel
+            macro_pulse = buyer_intel.fetch_market_macro_pulse(db, force_refresh=False)
+        except Exception:
+            macro_pulse = None
+        sig = _extract_stage1_signals(s1_md, dossier, macro_pulse=macro_pulse)
         # 归档 Stage 1 至分析记录
         if s1_res.get("ok"):
             try:
@@ -356,6 +383,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 except Exception:
                     intel = {}
                 audit_line = ""
+                ba = None
                 try:
                     from . import buyer_intel
                     ba = buyer_intel.fetch_stock_buyer_audit(db, code, force_refresh=False)
@@ -380,7 +408,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 )
                 s3_res = llm.ai_analyze_module(ctx, "chart", s_dossier)
                 s3_md = str(s3_res.get("content") or "") if s3_res.get("ok") else ""
-                is_keep, reason_s = _is_stock_keep(ana, s3_md)
+                is_keep, reason_s = _is_stock_keep(ana, s3_md, buyer_audit=ba)
                 if s3_res.get("ok"):
                     try:
                         db.save_prompt_analysis_record(dict(

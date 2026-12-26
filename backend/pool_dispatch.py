@@ -148,8 +148,38 @@ def review_and_dispatch(
     existing_plans: list[dict[str, Any]] = []
     existing_paper: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    portfolio_blocked: list[dict[str, Any]] = []
     reviewed = 0
     approved = 0
+
+    from . import buyer_intel
+
+    try:
+        paper_health = buyer_intel.build_portfolio_health(ctx, book="paper")
+    except Exception:
+        paper_health = {}
+    try:
+        real_health = buyer_intel.build_portfolio_health(ctx, book="real")
+    except Exception:
+        real_health = {}
+
+    def _portfolio_allows_buy(health: dict[str, Any], bcode: str, bname: str, is_etf_flag: bool) -> tuple[bool, str]:
+        if not health or not health.get("ok"):
+            return True, ""
+        hm = health.get("metrics") or {}
+        if int(hm.get("holding_count") or 0) < 1:
+            return True, ""
+        pos_pct = float(hm.get("position_pct") or 0.0)
+        if pos_pct >= 85.0:
+            return False, f"组合仓位已达 {pos_pct:.1f}%（≥85%），先减仓再买新票"
+        cand_bucket = buyer_intel._guess_theme_bucket(bcode, bname, is_etf_flag)
+        if (
+            int(hm.get("holding_count") or 0) >= 2
+            and str(hm.get("top_bucket") or "") == cand_bucket
+            and float(hm.get("top_bucket_pct") or 0.0) >= 60.0
+        ):
+            return False, f"组合防扎堆：「{cand_bucket}」已占持仓 {float(hm.get('top_bucket_pct') or 0):.1f}%，禁止继续加码同方向"
+        return True, ""
 
     active_paper_sell_codes = set()
     try:
@@ -159,7 +189,9 @@ def review_and_dispatch(
     except Exception:
         pass
 
-    # 自动巡检模拟盘现有持仓：触发止损/卖点则自动挂卖出条件单
+    default_sl_pct = float(risk_cfg.get("default_stop_loss_pct") or 3.0) / 100.0
+
+    # 自动巡检模拟盘现有持仓：触发止损/卖点或缺失止损线时自动挂卖出/止损保护单
     if add_paper:
         try:
             for pos in db.list_positions() or []:
@@ -167,23 +199,26 @@ def review_and_dispatch(
                 qty_held = max(0, int(pos.get("qty") or 0) - int(pos.get("locked_qty") or 0))
                 if not pcode or qty_held < 100 or pcode in active_paper_sell_codes:
                     continue
+                is_pos_etf = bool(pos.get("is_etf"))
+                prec_p = 3 if is_pos_etf else 2
                 try:
                     pana = ctx.analyze_symbol(pcode, period="1d", force_refresh=False)
                 except Exception:
-                    continue
-                pdec = pana.get("decision") or {}
+                    pana = {}
+                pdec = (pana or {}).get("decision") or {}
                 pprice = float(pdec.get("last_price") or 0.0)
                 pstop = float(pos.get("stop_loss") or 0.0)
+                pcost = float(pos.get("avg_cost") or 0.0)
                 paction = str(pdec.get("action") or "").upper()
                 should_sell = (paction == "SELL") or (pstop > 0 and pprice > 0 and pprice <= pstop)
                 if should_sell and pprice > 0:
                     sell_qty = (qty_held // 100) * 100
-                    trig = round(pstop if (pstop > 0 and pprice <= pstop) else pprice, 3 if bool(pos.get("is_etf")) else 2)
+                    trig = round(pstop if (pstop > 0 and pprice <= pstop) else pprice, prec_p)
                     reason_s = "触及止损线" if (pstop > 0 and pprice <= pstop) else "日线触发卖出信号"
                     oid = db.add_condition_order({
                         "code": pcode,
                         "name": str(pos.get("name") or pcode),
-                        "is_etf": bool(pos.get("is_etf")),
+                        "is_etf": is_pos_etf,
                         "order_type": "STOP_LOSS" if pstop > 0 and pprice <= pstop else "TAKE_PROFIT",
                         "side": "SELL",
                         "trigger_price": trig,
@@ -202,6 +237,33 @@ def review_and_dispatch(
                         "trigger_price": trig,
                         "qty": sell_qty,
                         "reason": reason_s,
+                    })
+                elif pstop <= 0 and (pcost > 0 or pprice > 0):
+                    sell_qty = (qty_held // 100) * 100
+                    base_sl = pcost if pcost > 0 else pprice
+                    def_sl = round(base_sl * (1.0 - default_sl_pct), prec_p)
+                    oid = db.add_condition_order({
+                        "code": pcode,
+                        "name": str(pos.get("name") or pcode),
+                        "is_etf": is_pos_etf,
+                        "order_type": "STOP_LOSS",
+                        "side": "SELL",
+                        "trigger_price": def_sl,
+                        "qty": sell_qty,
+                        "stop_loss": def_sl,
+                        "status": "active",
+                        "broker_mode": "paper",
+                        "source": "pool_dispatch",
+                        "note": "组合风控自动补齐止损保护单",
+                    })
+                    active_paper_sell_codes.add(pcode)
+                    added_paper_sells.append({
+                        "id": oid,
+                        "code": pcode,
+                        "name": str(pos.get("name") or pcode),
+                        "trigger_price": def_sl,
+                        "qty": sell_qty,
+                        "reason": "缺失止损自动补齐保护",
                     })
         except Exception:
             pass
@@ -242,6 +304,20 @@ def review_and_dispatch(
             })
             continue
 
+        # 买方 F10 / 事件硬排雷（高质押 / 大额解禁 / 业绩大幅下滑）
+        if not is_etf:
+            try:
+                ba = buyer_intel.fetch_stock_buyer_audit(db, code, force_refresh=False)
+                if ba.get("ok") and ba.get("grade") == "danger" and ba.get("red_flags"):
+                    skipped.append({
+                        "code": code,
+                        "name": name,
+                        "reason": f"买方排雷红灯：{str(ba['red_flags'][0])[:80]}",
+                    })
+                    continue
+            except Exception:
+                pass
+
         real_plan = generate_operation_plan(ana, usable_budget=real_budget, risk_cfg=risk_cfg)
         stop_loss = float(real_plan.get("stop_loss") or round(last_price * 0.96, 3 if is_etf else 2))
         buy_low = float(real_plan.get("buy_low") or round(last_price * 0.99, 3 if is_etf else 2))
@@ -260,12 +336,32 @@ def review_and_dispatch(
         real_ok = bool(add_real_plan and real_plan.get("allow_new_buy", True) and (real_qty >= 100 or (real_budget >= min_lot > 0)))
         paper_ok = bool(add_paper and paper_qty >= 100)
 
+        # 组合层防扎堆与高仓位硬护栏（仅拦截新开仓，不把优质标的从选股池永久丢弃）
+        port_reasons: list[str] = []
+        if real_ok:
+            r_allow, r_why = _portfolio_allows_buy(real_health, code, name, is_etf)
+            if not r_allow:
+                real_ok = False
+                port_reasons.append(f"实盘:{r_why}")
+        if paper_ok:
+            p_allow, p_why = _portfolio_allows_buy(paper_health, code, name, is_etf)
+            if not p_allow:
+                paper_ok = False
+                port_reasons.append(f"模拟:{p_why}")
+
         if not real_ok and not paper_ok:
-            skipped.append({
-                "code": code,
-                "name": name,
-                "reason": f"1手约 ¥{min_lot:.0f}，超出当前实盘/模拟盘单只可用额度",
-            })
+            if port_reasons:
+                portfolio_blocked.append({
+                    "code": code,
+                    "name": name,
+                    "reason": "；".join(port_reasons),
+                })
+            else:
+                skipped.append({
+                    "code": code,
+                    "name": name,
+                    "reason": f"1手约 ¥{min_lot:.0f}，超出当前实盘/模拟盘单只可用额度",
+                })
             continue
 
         src_parts = []
@@ -343,6 +439,7 @@ def review_and_dispatch(
     summary = (
         f"汇聚 {len(candidates)} 只候选，复核 {reviewed} 只："
         f"新增实盘计划 {len(added_plans)} 条、模拟买单 {len(added_paper)} 笔、模拟卖单 {len(added_paper_sells)} 笔"
+        + (f" · 组合拦截 {len(portfolio_blocked)} 只" if portfolio_blocked else "")
         + (f" · 已丢弃不适标的 {pruned_count} 只" if pruned_count else (f"（跳过 {len(skipped)} 只）" if skipped else ""))
     )
     result = {
@@ -355,6 +452,7 @@ def review_and_dispatch(
         "added_paper_sells": added_paper_sells,
         "existing_plans": existing_plans,
         "existing_paper_orders": existing_paper,
+        "portfolio_blocked": portfolio_blocked,
         "skipped": skipped,
         "pruned_count": pruned_count,
         "summary": summary,

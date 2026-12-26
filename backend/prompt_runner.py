@@ -369,6 +369,35 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
         for n in news[:10]:
             lines.append(f"- [{str(n.get('time') or n.get('date') or '')[:16]}] {str(n.get('title') or '')[:90]}")
 
+    try:
+        from . import buyer_intel
+        mp = buyer_intel.fetch_market_macro_pulse(ctx.db, force_refresh=False)
+        mg = mp.get("margin") or {}
+        em = mp.get("emotion") or {}
+        ef = mp.get("etf_shares") or {}
+        if mg.get("ok") or em.get("ok") or ef.get("ok"):
+            lines.append("\n## 两融杠杆 / 短线情绪 / 交易所 ETF 份额")
+            if mg.get("ok"):
+                lines.append(
+                    f"- 两融余额（{mg.get('date', '')}）：{mg.get('balance_yi')} 亿元｜"
+                    f"当日净买入 {mg.get('net_buy_yi')} 亿元｜近5日累计 {mg.get('trend_5d_yi')} 亿元（{mg.get('trend_label', '')}）"
+                )
+            if em.get("ok") and em.get("latest"):
+                el = em["latest"]
+                pr_s = f"{el['promotion_rate_pct']}%" if el.get("promotion_rate_pct") is not None else "待积累"
+                lines.append(
+                    f"- 短线情绪：{em.get('emotion_label', '')}｜涨停 {el.get('limit_up', 0)} 家 · "
+                    f"连板 {el.get('streak', 0)} 家 · 最高 {el.get('max_height', 0)} 板 · 晋级率 {pr_s}"
+                )
+            if ef.get("ok") and ef.get("items"):
+                ef_parts = []
+                for it in ef["items"][:5]:
+                    dl = f"{it['delta_yi']:+.2f}" if it.get("delta_yi") is not None else "基准"
+                    ef_parts.append(f"{it['name']}({it['code']}) {it['shares_yi']}亿份({dl})")
+                lines.append("- 官方 ETF 份额：" + "、".join(ef_parts))
+    except Exception:
+        pass
+
     data_summary = f"全市场 {len(pool_items)} 只候选标的 · {len(indices)} 大指数 · {ff_count} 个资金主线 · {len(news)} 条快讯"
     return "\n".join(lines), pool_map, data_summary
 

@@ -891,3 +891,295 @@ def build_portfolio_health(ctx: Any, book: str = "real") -> dict[str, Any]:
         "suggestions": suggestions or ["当前风控纪律良好，按计划执行止盈止损即可。"],
         "items": items,
     }
+
+
+def _score_metrics(pos_pct: float, max_single_pct: float, top_bucket_pct: float, stop_cov_pct: float, worst_loss_pct: float, count: int) -> int:
+    s_pos = 25 if pos_pct <= 60 else (18 if pos_pct <= 80 else 10)
+    s_single = 25 if max_single_pct <= 25 else (18 if max_single_pct <= 35 else 8)
+    s_div = 25 if (count <= 1 or top_bucket_pct <= 55) else (16 if top_bucket_pct <= 75 else 8)
+    s_stop = round(25 * (stop_cov_pct / 100.0))
+    if stop_cov_pct >= 100 and worst_loss_pct > 5.0:
+        s_stop = max(10, s_stop - 8)
+    return max(0, min(100, s_pos + s_single + s_div + s_stop))
+
+
+def build_portfolio_rebalance(ctx: Any, book: str = "real") -> dict[str, Any]:
+    """根据四维体检结果生成精确到 100 股的可执行调仓方案及前后分数对比。"""
+    db = ctx.db
+    bkey = "paper" if str(book or "").lower() == "paper" else "real"
+    health = build_portfolio_health(ctx, book=bkey)
+    m = health.get("metrics") or {}
+    items = [dict(x) for x in (health.get("items") or [])]
+    before_score = int(health.get("score") or 100)
+    total_eq = float(m.get("total_equity") or 0.0)
+    cash = float(m.get("cash") or 0.0)
+
+    if not items or total_eq <= 0:
+        return {
+            "ok": True,
+            "book": bkey,
+            "before_score": before_score,
+            "projected_score": before_score,
+            "score_gain": 0,
+            "before_position_pct": 0.0,
+            "projected_position_pct": 0.0,
+            "before_max_single_pct": 0.0,
+            "projected_max_single_pct": 0.0,
+            "released_cash_yuan": 0.0,
+            "actions": [],
+            "summary": "当前空仓，无需调仓。",
+        }
+
+    locked_map: dict[str, int] = {}
+    if bkey == "paper":
+        try:
+            for p in db.list_positions() or []:
+                locked_map[normalize_code(str(p.get("code") or ""))] = int(p.get("locked_qty") or 0)
+        except Exception:
+            pass
+
+    risk_cfg = db.get_risk_config()
+    default_sl_pct = float(risk_cfg.get("default_stop_loss_pct") or 3.0) / 100.0
+    actions: list[dict[str, Any]] = []
+    trim_by_code: dict[str, int] = {}
+    stop_updates: dict[str, float] = {}
+    released_cash = 0.0
+
+    sim_items = {x["code"]: dict(x) for x in items}
+    for x in items:
+        code = x["code"]
+        locked = locked_map.get(code, 0)
+        sellable = max(0, int(x["qty"]) - locked)
+        x["sellable_qty"] = sellable
+        sim_items[code]["sellable_qty"] = sellable
+        if not x["has_stop"] and float(x.get("price") or 0) > 0:
+            prec = 3 if x.get("is_etf") else 2
+            new_sl = round(float(x["price"]) * (1.0 - default_sl_pct), prec)
+            stop_updates[code] = new_sl
+            sim_items[code]["stop_loss"] = new_sl
+            sim_items[code]["has_stop"] = True
+            actions.append({
+                "type": "SET_STOP",
+                "code": code,
+                "name": x["name"],
+                "is_etf": bool(x.get("is_etf")),
+                "price": float(x["price"]),
+                "stop_loss": new_sl,
+                "qty": sellable if sellable >= 100 else int(x["qty"]),
+                "pending_t1": sellable < 100,
+                "released_yuan": 0.0,
+                "reason": f"缺失止损线，按 -{default_sl_pct*100:.1f}% 补齐硬止损保护 ¥{new_sl}",
+            })
+
+    # 1) 单票超 30% 减仓至约 25%
+    for x in sorted(items, key=lambda it: -float(it.get("weight_pct") or 0.0)):
+        code = x["code"]
+        price = float(x.get("price") or 0.0)
+        if price <= 0 or float(x.get("weight_pct") or 0.0) <= 30.0:
+            continue
+        target_mv = total_eq * 0.25
+        excess_mv = max(0.0, float(x["mv"]) - target_mv)
+        raw_lots = int(round(excess_mv / (price * 100.0)))
+        if raw_lots < 1 and excess_mv >= price * 100.0:
+            raw_lots = 1
+        max_lots = max(0, (int(x["qty"]) - 100) // 100)
+        trim_lots = min(raw_lots, max_lots)
+        if trim_lots < 1:
+            continue
+        trim_qty = trim_lots * 100
+        sellable = sim_items[code]["sellable_qty"]
+        rel = round(trim_qty * price, 2)
+        trim_by_code[code] = trim_by_code.get(code, 0) + trim_qty
+        sim_items[code]["qty"] = max(0, int(sim_items[code]["qty"]) - trim_qty)
+        sim_items[code]["mv"] = round(sim_items[code]["qty"] * price, 2)
+        released_cash += rel
+        actions.append({
+            "type": "TRIM",
+            "code": code,
+            "name": x["name"],
+            "is_etf": bool(x.get("is_etf")),
+            "price": price,
+            "stop_loss": float(sim_items[code].get("stop_loss") or 0.0),
+            "qty": trim_qty,
+            "pending_t1": sellable < trim_qty,
+            "released_yuan": rel,
+            "reason": f"单票占比 {x['weight_pct']}% 过高，减仓 {trim_qty} 股降至约 25%（释放 ¥{rel:.0f}）" + ("（今日 T+1 锁定，次日执行）" if sellable < trim_qty else ""),
+        })
+
+    # 2) 若减仓后总仓位仍 > 75%，继续按最大权重减至 ≤ 75%
+    def _proj_mv() -> float:
+        return sum(float(it["mv"]) for it in sim_items.values())
+
+    target_total_mv = total_eq * 0.75
+    for _ in range(len(sim_items) + 1):
+        cur_mv = _proj_mv()
+        if cur_mv <= target_total_mv:
+            break
+        candidates = [it for it in sim_items.values() if int(it["qty"]) >= 200 and float(it.get("price") or 0) > 0]
+        if not candidates:
+            break
+        largest = max(candidates, key=lambda it: float(it["mv"]))
+        price = float(largest["price"])
+        need_mv = cur_mv - target_total_mv
+        need_lots = int((need_mv + price * 100.0 - 1e-6) // (price * 100.0))
+        max_lots = max(0, (int(largest["qty"]) - 100) // 100)
+        trim_lots = min(max(1, need_lots), max_lots)
+        if trim_lots < 1:
+            break
+        trim_qty = trim_lots * 100
+        code = largest["code"]
+        sellable = largest["sellable_qty"]
+        rel = round(trim_qty * price, 2)
+        largest["qty"] = int(largest["qty"]) - trim_qty
+        largest["mv"] = round(largest["qty"] * price, 2)
+        trim_by_code[code] = trim_by_code.get(code, 0) + trim_qty
+        released_cash += rel
+        existing_act = next((a for a in actions if a["type"] == "TRIM" and a["code"] == code), None)
+        if existing_act:
+            existing_act["qty"] += trim_qty
+            existing_act["released_yuan"] = round(existing_act["released_yuan"] + rel, 2)
+            existing_act["pending_t1"] = sellable < existing_act["qty"]
+            existing_act["reason"] = f"降低单票与总仓位至 ≤75%，合计建议减仓 {existing_act['qty']} 股（释放 ¥{existing_act['released_yuan']:.0f}）" + ("（含 T+1 锁定份额）" if existing_act["pending_t1"] else "")
+        else:
+            actions.append({
+                "type": "TRIM",
+                "code": code,
+                "name": largest["name"],
+                "is_etf": bool(largest.get("is_etf")),
+                "price": price,
+                "stop_loss": float(largest.get("stop_loss") or 0.0),
+                "qty": trim_qty,
+                "pending_t1": sellable < trim_qty,
+                "released_yuan": rel,
+                "reason": f"总仓位偏高，减仓 {trim_qty} 股压降至 ≤75%（释放 ¥{rel:.0f}）" + ("（今日 T+1 锁定，次日执行）" if sellable < trim_qty else ""),
+            })
+
+    proj_mv = _proj_mv()
+    proj_eq = max(proj_mv + cash + released_cash, 1e-6)
+    proj_pos_pct = proj_mv / proj_eq * 100.0
+    proj_max_single_pct = max((float(it["mv"]) for it in sim_items.values()), default=0.0) / proj_eq * 100.0
+    proj_buckets: dict[str, float] = {}
+    proj_loss = 0.0
+    proj_cov = 0
+    for it in sim_items.values():
+        b = _guess_theme_bucket(it["code"], it["name"], bool(it.get("is_etf")))
+        proj_buckets[b] = proj_buckets.get(b, 0.0) + float(it["mv"])
+        if it.get("has_stop") and float(it.get("stop_loss") or 0) > 0:
+            proj_cov += 1
+            proj_loss += max(0.0, (float(it["price"]) - float(it["stop_loss"])) * int(it["qty"]))
+        else:
+            proj_loss += float(it["mv"]) * 0.08
+    proj_top_bucket_pct = (max(proj_buckets.values()) / max(proj_mv, 1e-6) * 100.0) if (proj_buckets and proj_mv > 0) else 0.0
+    proj_stop_cov = proj_cov / len(sim_items) * 100.0
+    proj_loss_pct = proj_loss / proj_eq * 100.0
+    projected_score = _score_metrics(proj_pos_pct, proj_max_single_pct, proj_top_bucket_pct, proj_stop_cov, proj_loss_pct, len(sim_items))
+    gain = projected_score - before_score
+
+    if actions:
+        summary = (
+            f"共 {len(actions)} 项优化：体检分预计 {before_score} → {projected_score}（{gain:+d}），"
+            f"总仓位 {m.get('position_pct', 0):.1f}% → {proj_pos_pct:.1f}%，预计释放现金 ¥{released_cash:.0f}"
+        )
+    else:
+        summary = "当前组合结构均衡，无需调整。"
+
+    return {
+        "ok": True,
+        "book": bkey,
+        "before_score": before_score,
+        "projected_score": projected_score,
+        "score_gain": gain,
+        "before_position_pct": round(float(m.get("position_pct") or 0.0), 1),
+        "projected_position_pct": round(proj_pos_pct, 1),
+        "before_max_single_pct": round(float(m.get("max_single_pct") or 0.0), 1),
+        "projected_max_single_pct": round(proj_max_single_pct, 1),
+        "released_cash_yuan": round(released_cash, 2),
+        "actions": actions,
+        "summary": summary,
+    }
+
+
+def apply_paper_rebalance(ctx: Any) -> dict[str, Any]:
+    """一键将调仓优化方案写入模拟盘条件单（仅限 broker_mode='paper'，绝不触碰实盘）。"""
+    db = ctx.db
+    if db.get_risk_config().get("emergency_stop"):
+        return {"ok": False, "error": "急停已开启，暂停生成模拟盘调仓条件单"}
+
+    plan = build_portfolio_rebalance(ctx, book="paper")
+    actions = plan.get("actions") or []
+    if not actions:
+        return {"ok": True, "created_orders": [], "skipped_existing": [], "projected_score": plan["projected_score"], "summary": "当前模拟盘无需调仓"}
+
+    existing_sell: set[tuple[str, str]] = set()
+    try:
+        for od in db.list_condition_orders(broker_mode="paper") or []:
+            if str(od.get("status") or "") == "active" and str(od.get("side") or "").upper() == "SELL":
+                existing_sell.add((normalize_code(str(od.get("code") or "")), str(od.get("order_type") or "")))
+    except Exception:
+        pass
+
+    created: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for act in actions:
+        code = act["code"]
+        qty = int(act.get("qty") or 0)
+        if qty < 100:
+            continue
+        if act["type"] == "TRIM":
+            key = (code, "TAKE_PROFIT")
+            if key in existing_sell:
+                skipped.append({"code": code, "name": act["name"], "reason": "已有模拟减仓挂单"})
+                continue
+            oid = db.add_condition_order({
+                "code": code,
+                "name": act["name"],
+                "is_etf": bool(act.get("is_etf")),
+                "order_type": "TAKE_PROFIT",
+                "side": "SELL",
+                "trigger_price": float(act["price"]),
+                "qty": qty,
+                "stop_loss": float(act.get("stop_loss") or 0.0),
+                "status": "active",
+                "broker_mode": "paper",
+                "source": "portfolio_rebalance",
+                "note": str(act.get("reason") or "组合调仓减仓")[:100],
+            })
+            existing_sell.add(key)
+            created.append({"id": oid, "type": "TRIM", "code": code, "name": act["name"], "qty": qty, "trigger_price": float(act["price"])})
+        elif act["type"] == "SET_STOP":
+            sl_p = float(act["stop_loss"])
+            try:
+                with db.transaction(immediate=True):
+                    db._conn.execute("UPDATE positions SET stop_loss = ? WHERE code = ? AND stop_loss <= 0", (sl_p, code))
+            except Exception:
+                pass
+            key = (code, "STOP_LOSS")
+            if key in existing_sell:
+                skipped.append({"code": code, "name": act["name"], "reason": "已有模拟止损挂单"})
+                continue
+            oid = db.add_condition_order({
+                "code": code,
+                "name": act["name"],
+                "is_etf": bool(act.get("is_etf")),
+                "order_type": "STOP_LOSS",
+                "side": "SELL",
+                "trigger_price": sl_p,
+                "qty": qty,
+                "stop_loss": sl_p,
+                "status": "active",
+                "broker_mode": "paper",
+                "source": "portfolio_rebalance",
+                "note": str(act.get("reason") or "组合体检补齐止损")[:100],
+            })
+            existing_sell.add(key)
+            created.append({"id": oid, "type": "SET_STOP", "code": code, "name": act["name"], "qty": qty, "trigger_price": sl_p})
+
+    summary = f"已写入 {len(created)} 笔模拟盘调仓/止损条件单" + (f"（跳过重复 {len(skipped)} 笔）" if skipped else "")
+    return {
+        "ok": True,
+        "created_orders": created,
+        "skipped_existing": skipped,
+        "projected_score": plan["projected_score"],
+        "summary": summary,
+    }
+

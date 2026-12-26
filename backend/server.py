@@ -1080,6 +1080,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(buyer_intel.build_portfolio_health(ctx, book=book_q))
                     return
 
+                if path == "/api/holdings/portfolio-rebalance":
+                    from . import buyer_intel
+                    book_q = qs.get("book", ["real"])[0]
+                    self._send_json(buyer_intel.build_portfolio_rebalance(ctx, book=book_q))
+                    return
+
                 if path.startswith("/api/broker-export/"):
                     from . import broker_export
                     day_tag = today_str().replace("-", "")
@@ -1483,6 +1489,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     desk = condition_desk.build(ctx, screen)
                     record = condition_desk.verify(ctx, screen, desk, body["key"])
                     self._send_json(dict(ok=True, record=record))
+                    return
+
+                if path == "/api/holdings/portfolio-rebalance/apply":
+                    from . import buyer_intel
+                    res = buyer_intel.apply_paper_rebalance(ctx)
+                    self._send_json(res, status=200 if res.get("ok") else 403)
                     return
 
                 if path == "/api/broker-tickets/dispatch-qmt":
