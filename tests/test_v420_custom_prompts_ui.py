@@ -275,12 +275,48 @@ class TestV420CustomPromptsAndRunner(unittest.TestCase):
         self.assertEqual(len(picks), 2)
         self.assertIn("全票共识 2/2", next(x for x in picks if x["code"] == "600519")["basis"])
 
+    def test_nl_screener_ashare_preset_prefers_fast_eastmoney(self) -> None:
+        handler_cls = server.make_handler(self.ctx)
+        req = object.__new__(handler_cls)
+        req.path = "/api/screener/nl"
+        req._read_json_body = Mock(return_value={"keyword": "A股价格低于10元，成交额至少1亿元", "only_affordable": False, "run_safety_check": False})
+        req._send_json = Mock()
+        with (
+            patch.object(server, "search_eastmoney_smart_tag", return_value={"ok": True, "source": "eastmoney", "items": [{"code": "600000", "name": "浦发银行", "price": 9.5, "min_lot_cost": 950.0}], "total": 1}) as em_mock,
+            patch.object(server.market_snapshot, "preset_search") as snap_mock,
+        ):
+            req.do_POST()
+            em_mock.assert_called_once()
+            snap_mock.assert_not_called()
+        payload = req._send_json.call_args.args[0]
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["source"], "eastmoney")
+
+        # Fallback when eastmoney fails
+        req2 = object.__new__(handler_cls)
+        req2.path = "/api/screener/nl"
+        req2._read_json_body = Mock(return_value={"keyword": "A股价格低于10元，成交额至少1亿元", "only_affordable": False, "run_safety_check": False})
+        req2._send_json = Mock()
+        with (
+            patch.object(server, "search_eastmoney_smart_tag", return_value={"ok": False, "items": []}) as em_mock2,
+            patch.object(server.market_snapshot, "preset_search", return_value={"ok": True, "source": "snapshot", "items": [], "total": 0}) as snap_mock2,
+        ):
+            req2.do_POST()
+            em_mock2.assert_called_once()
+            snap_mock2.assert_called_once()
+
     def test_frontend_static_redesign_present(self) -> None:
         sel_js = Path("web/selection.js").read_text(encoding="utf-8")
         sel_css = Path("web/selection.css").read_text(encoding="utf-8")
         idx_html = Path("web/index.html").read_text(encoding="utf-8")
         coach_js = Path("web/coach.js").read_text(encoding="utf-8")
         self.assertIn('data-rtab="library">AI 选股<', idx_html)
+        for keep in ("pool", "library", "picks", "nl_screen", "tree", "kol_audit"):
+            self.assertIn(f'data-rtab="{keep}"', idx_html)
+        for gone in ("trace", "list", "quick", "rules"):
+            self.assertNotIn(f'data-rtab="{gone}"', idx_html)
+        self.assertIn("pickAffordable", sel_js)
+        self.assertIn("selectionAnalyzeSymbol", sel_js)
         self.assertNotIn("提示词与定时", idx_html)
         self.assertNotIn("提示词与定时", coach_js)
         self.assertNotIn("提示词与定时", sel_js)

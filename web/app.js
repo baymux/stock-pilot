@@ -1635,6 +1635,7 @@ function screenParams() {
 }
 
 async function loadScreener() {
+  if (!$("recBody")) return;
   const revision = ++state.screenRev;
   state.lastScreen = null;
   $("filterDetails").textContent = "";
@@ -1761,6 +1762,7 @@ function renderCapitalPlan(cp) {
 }
 
 function renderScreener(d) {
+  if (!$("recBody")) return;
   const sorting = state.lastScreen === d;
   state.lastScreen = d;
   $("scoreSort").textContent = (d.style === "all" ? "综合分" : "分类分") + (state.ascending ? " ↑" : " ↓");
@@ -3148,7 +3150,7 @@ function bindEvents() {
 
   // 预算预设与自定义输入 + 子标签绑定
   document.querySelectorAll("#budgetPresetGroup .chip").forEach((c) => c.addEventListener("click", () => saveBudgetQuick(c.dataset.budget)));
-  $("btnApplyBudget").addEventListener("click", () => saveBudgetQuick($("budgetCustomInput").value));
+  $("btnApplyBudget")?.addEventListener("click", () => saveBudgetQuick($("budgetCustomInput")?.value));
   $("btnBudgetPill").addEventListener("click", () => openConfigCenter("budget"));
   $("btnRefreshPlans").addEventListener("click", () => loadOperationPlans());
   $("btnRefreshAiHist").addEventListener("click", () => loadAiPickHistory());
@@ -3218,8 +3220,8 @@ function bindEvents() {
           meta.textContent="已保留条件「"+r.retained.keyword+"」 · "+(r.retained.only_affordable?"仅看买得起":"不限资金")+"，可手动改用本地条件。";
           const fallback=document.createElement("button");
           fallback.className="btn btn-secondary";
-          fallback.textContent="打开已保存的本地预设";
-          fallback.onclick=()=>switchTab("studio","quick");
+          fallback.textContent="打开统一选股池";
+          fallback.onclick=()=>switchTab("recommend","pool");
           meta.append(fallback);
         } else if (r.need_cookie) openConfigCenter("sources");
         return;
@@ -3248,16 +3250,15 @@ function bindEvents() {
             <td class="reason-wrap">${escapeHtml(it.headline || "前 6 只已自动体检，其余可点看图查看详情")}</td>
             <td class="num small col-nowrap">${slStr}<div class="muted">${tpStr}</div></td>
             <td class="center action-cell">
-              <button class="btn btn-primary btn-sm btn-nl-buy" data-idx="${idx}">核对计划</button>
+              <button class="btn btn-primary btn-sm btn-nl-ai" data-code="${escapeHtml(it.code)}">🤖 多模型诊股</button>
               <button class="btn btn-secondary btn-sm btn-nl-view" data-code="${escapeHtml(it.code)}">看图</button>
             </td>
           </tr>
         `;
       }).join("");
       body.querySelectorAll(".btn-nl-view").forEach((b) => b.addEventListener("click", () => { state.currentCode = b.dataset.code; switchTab("chart"); }));
-      body.querySelectorAll(".btn-nl-buy").forEach((b) => b.addEventListener("click", () => {
-        const it = items[Number(b.dataset.idx)];
-        openPlan(it.code);
+      body.querySelectorAll(".btn-nl-ai").forEach((b) => b.addEventListener("click", () => {
+        window.selectionAnalyzeSymbol?.(b.dataset.code);
       }));
     } catch (err) {
       if (body) body.innerHTML = `<tr><td colspan="8" class="center price-up pad-lg">查询出错：${escapeHtml(err.message)}</td></tr>`;
@@ -3318,10 +3319,7 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
-    if (["pool","library","picks","trace","books"].includes(k)) window.selectionOpen(k);
-    if (k==="quick") return window.inlineStudio("quick");
-    if (k === "list") loadScreener();
-    if (k === "rules") loadSavedRules();
+    if (["pool","library","picks"].includes(k)) window.selectionOpen(k);
     if (k === "tree") loadDecisionTree(false);
     if (k === "kol_audit") loadKolCenter();
   });
@@ -3914,9 +3912,9 @@ function bindEvents() {
     }
     loadScreener();
   }));
-  $("btnRunScreen").addEventListener("click", () => loadScreener());
-  $("btnRefreshTracked").addEventListener("click", () => loadTrackedRecommendations());
-  $("btnAiPick").addEventListener("click", async () => {
+  $("btnRunScreen")?.addEventListener("click", () => loadScreener());
+  $("btnRefreshTracked")?.addEventListener("click", () => loadTrackedRecommendations());
+  $("btnAiPick")?.addEventListener("click", async () => {
     const box = $("aiPickBox");
     box.classList.remove("hidden");
     box.innerHTML = "🤖 正在复核候选，请稍候…";
@@ -4376,10 +4374,9 @@ function invalidatePreview(event) {
   ruleRevision++;
   if (event && _pendingRuleDraft) apiPost("/api/rules/draft", {session:ruleSession,revision:ruleRevision,invalidate:true}).catch(() => {});
   _pendingRuleDraft = null;
-  $("btnSaveRuleDraft").disabled = true;
-  $("btnSaveRuleDraft").classList.add("hidden");
-  $("rulePreviewBox").classList.add("hidden");
-  $("ruleDraftMsg").textContent = "请重新预览";
+  if ($("btnSaveRuleDraft")) { $("btnSaveRuleDraft").disabled = true; $("btnSaveRuleDraft").classList.add("hidden"); }
+  if ($("rulePreviewBox")) $("rulePreviewBox").classList.add("hidden");
+  if ($("ruleDraftMsg")) $("ruleDraftMsg").textContent = "请重新预览";
 }
 
 async function loadCapitalPlanHub(quiet=false) {
@@ -4655,7 +4652,7 @@ function bindV21Events() {
       previewRuleDraft();
     });
   });
-  for (const id of ["ruleNameInput","ruleTextInput"]) $(id).oninput = invalidatePreview;
+  for (const id of ["ruleNameInput","ruleTextInput"]) if ($(id)) $(id).oninput = invalidatePreview;
   for (const id of ["evDay","evCode","evRule","evDelivery"]) $(id).onchange = loadAlertEvents;
   $("btnPreviewRule")?.addEventListener("click", previewRuleDraft);
   $("btnSaveRuleDraft")?.addEventListener("click", saveRuleDraft);

@@ -484,7 +484,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/selection":
-                    self._send_json(dict(ok=True, **selection_pool.view(ctx.db)))
+                    view_data = selection_pool.view(ctx.db)
+                    view_data["cash"] = float(ctx.db.get_real_account().get("cash") or 0.0)
+                    view_data["budget"] = float(ctx.db.get_risk_config().get("budget") or 0.0)
+                    self._send_json(dict(ok=True, **view_data))
                     return
                 if path in ("/api/selection/studio-jobs",) or re.fullmatch(r"/api/selection/studio-jobs/[0-9a-fA-F]+", path):
                     from . import prompt_runner
@@ -1866,8 +1869,15 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     query=dict(at=tape.stamp(),keyword=keyword,engine=engine,only_affordable=only_aff,check=run_check,limit=limit)
                     try:
                         if keyword in market_snapshot.PRESETS:
-                            query.update(engine="本机预设",filters=market_snapshot.PRESETS[keyword])
-                            raw = market_snapshot.preset_search(ctx.db, keyword)
+                            scope = market_snapshot.PRESETS[keyword][0]
+                            query.update(engine="东财快筛" if scope == "ashare" else "本机预设", filters=market_snapshot.PRESETS[keyword])
+                            if scope == "ashare":
+                                raw = search_eastmoney_smart_tag(ctx.db, keyword, page_size=max(limit, 18))
+                                if not raw.get("ok"):
+                                    query.update(engine="本机预设")
+                                    raw = market_snapshot.preset_search(ctx.db, keyword)
+                            else:
+                                raw = market_snapshot.preset_search(ctx.db, keyword)
                         elif engine == "iwencai":
                             raw = search_iwencai_screener(ctx.db, keyword, page_size=max(limit, 15))
                         else:

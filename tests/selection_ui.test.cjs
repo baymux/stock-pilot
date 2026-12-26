@@ -187,6 +187,19 @@ test("个股分析类提示词先弹出标的输入框，未选定前不会误�
   assert.match(modal.innerHTML,/请输入要分析的股票标的/);
   assert.match(modal.innerHTML,/pkSymInput/);
 });
+test("统一选股池支持「只看买得起」预算过滤",async()=>{
+  const d=fixture();
+  d.cash=1000;
+  d.run.rows[0].lot=1500;
+  d.run.rows[1].lot=800;
+  d.run.rows[2].lot=300;
+  const a=app(d);await a.load();
+  assert.match(a.html(),/样本0/);
+  a.$("pickAffordable").onchange({target:{checked:true}});
+  assert.doesNotMatch(a.html(),/样本0/);
+  assert.match(a.html(),/样本1/);
+  assert.match(a.html(),/样本2/);
+});
 test("Markdown 报告正确渲染表格与引用块",async()=>{
   const {modal,trigger}=await promptPage();
   const d=fixture();

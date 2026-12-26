@@ -201,7 +201,7 @@ document.addEventListener("pilot-ready", () => {
   bindSubtabGroup("planSubtabs","ptab","ptab-",openPlanSection);
   $("analysisSearch").onsubmit = lookupAnalysis;
   $("analysisQuery").oninput = () => $("analysisMatches").replaceChildren();
-  $("scoreSort").onclick = () => {
+  if ($("scoreSort")) $("scoreSort").onclick = () => {
     if (!state.lastScreen) return;
     state.ascending = !state.ascending;
     renderScreener(state.lastScreen);

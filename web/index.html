@@ -188,183 +188,34 @@
         <button class="subtab-btn active" data-rtab="pool">统一选股池</button>
         <button class="subtab-btn" data-rtab="library">AI 选股</button>
         <button class="subtab-btn" data-rtab="picks">股票推荐记录</button>
-        <button class="subtab-btn" data-rtab="trace">信号与复盘</button>
-        <button class="subtab-btn" data-rtab="list">按策略筛选</button>
-        <button class="subtab-btn" data-rtab="quick">新手预设</button>
-        <button class="subtab-btn" data-rtab="rules">自定义规则</button>
         <button class="subtab-btn" data-rtab="nl_screen">问句选股</button>
         <button class="subtab-btn" data-rtab="tree">情报决策树</button>
         <button class="subtab-btn" data-rtab="kol_audit">观点核验</button>
       </div>
 
-      <div class="subtab-panel sp-stage" id="rtab-quick"></div>
       <div id="rtab-pool" class="subtab-panel active picks"></div>
       <div id="rtab-library" class="subtab-panel picks"></div>
       <div id="rtab-picks" class="subtab-panel picks"></div>
-      <div id="rtab-trace" class="subtab-panel picks"></div>
-      <div id="rtab-books" class="subtab-panel picks"></div>
-      <div id="rtab-list" class="subtab-panel">
-      <div class="card preference">
-
-        <div class="profiles" id="riskProfiles">
-          <button data-profile="steady"><strong>稳健</strong>等价格靠近均线，少追涨<small>预设单只 10% · 总仓 30%</small></button>
-          <button data-profile="normal"><strong>正常</strong>看趋势，也看成交量<small>预设单只 15% · 总仓 45%</small></button>
-          <button data-profile="active"><strong>激进</strong>关注放量走强，波动可能更大<small>预设单只 20% · 总仓 60%</small></button>
-        </div>
-        <div class="profile-tip" id="profileTip"></div><button class="quiet" data-setting="budget">调整实盘仓位 →</button>
-      </div>
-      <div id="dataHealthBanner" class="data-health-banner">
-        <div id="dataHealthText" class="small">正在检测行情来源与候选池覆盖率…</div>
-        <div class="toolbar">
-          <button type="button" id="btnBannerToCaps" class="btn btn-ghost btn-sm">数据状态 ↗</button>
-        </div>
-      </div>
-
-      <div class="card screener-tools">
-        <details><summary>调整预算与筛选范围</summary>
-        <div class="budget-row">
-          <div class="budget-controls">
-            <strong class="small">入场预算</strong>
-            <div class="btn-group" id="budgetPresetGroup">
-              <button class="chip" data-budget="1000">¥1,000</button>
-              <button class="chip" data-budget="3000">¥3,000</button>
-              <button class="chip" data-budget="5000">¥5,000</button>
-              <button class="chip active" data-budget="10000">¥10,000</button>
-              <button class="chip" data-budget="0">暂停新增</button>
-            </div>
-            <div class="budget-input-wrap">
-              <input id="budgetCustomInput" type="number" min="0" step="500" value="10000" />
-              <button id="btnApplyBudget" class="btn btn-secondary btn-sm">改预算</button>
-            </div>
-          </div>
-          <div id="regimeMiniBadge" class="regime-mini">正在检测大盘…</div>
-        </div>
-
-            <div class="btn-group" id="recAssetGroup">
-              <button class="chip active" data-asset="all">全部</button>
-              <button class="chip" data-asset="etf">仅ETF</button>
-              <button class="chip" data-asset="stock">仅A股</button>
-            </div>
-        </details>
-
-        <div class="chart-controls">
-          <div class="toolbar" style="flex-wrap:wrap">
-            <div class="btn-group" id="recStyleGroup">
-              <button class="chip active" data-style="all">全部</button>
-              <button class="chip" data-style="etf_rotation">ETF 轮动</button>
-              <button class="chip" data-style="ashare_steady">A 股精选</button>
-              <button class="chip" data-style="sequoia">放量强势</button>
-              <button class="chip" data-style="short">短线动量</button>
-              <button class="chip" data-style="mid">中线波段</button>
-              <button class="chip" data-style="news">新闻利好</button>
-            </div>
-
-          </div>
-          <div class="toolbar">
-            <select id="quickModelPick" class="quick-model-select" title="选择本次使用的 AI 模型"></select>
-            <button id="btnRunScreen" class="btn btn-secondary btn-sm">↻ 刷新</button>
-            <button id="btnAiPick" class="btn btn-ai btn-sm">AI 复核</button>
-          </div>
-        </div>
-
-        <div id="budgetFilterBanner" class="budget-filter-banner hidden"></div>
-      </div>
-
-
-      <div id="aiPickBox" class="card ai-pick-compact hidden"></div>
-
-
-      <div class="screen-state">
-        <span id="recScreenMeta" class="muted small" role="status">等待扫描</span>
-        <button id="btnCtaGoPlan" class="quiet">核对资金分配 →</button>
-      </div>
-      <div id="screenVerdict" role="status"></div>
-      <details class="explainer"><summary>候选从哪里来？为什么只供研究？</summary>
-        “全部”合并核心 ETF、蓝筹、权重、自选、热门与新闻候选，按代码去重，并非全市场排名。
-        综合分是对应类别基础分、放量强势、短线动量、中线波段与新闻分的平均值，各占 20%。切换分类后显示该类得分。
-        先检查一手含费门槛、行业重复和风险偏好，再检查盘中报价、买入信号与实际资金。分高也可能没有可执行额度。
-        <div id="filterDetails"></div></details>
-
-        <div class="card table-card">
-          <div class="card-head pad-card-head">
-            <div id="hotNewsSectorStrip" class="hot-sector-strip"></div>
-            <span id="recSourcePill" class="source-pill"></span>
-          </div>
-          <table class="data-table candidates">
-            <thead>
-              <tr>
-                <th>证券 / 信号 <button id="scoreSort" class="quiet">综合分 ↓</button></th>
-                <th class="num">现价 / 涨跌</th>
-                <th class="num">一手费用合计</th>
-                <th>依据与风险</th>
-                <th class="center">操作</th>
-              </tr>
-            </thead>
-            <tbody id="recBody">
-              <tr><td colspan="5" class="center muted pad-lg">正在加载候选池…</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div id="rtab-rules" class="subtab-panel">
-        <div class="card pad-card">
-          <div class="card-head">
-            <div>
-              <h3>自定义规则</h3>
-              <span class="muted small">规则只为候选添加标签，不改变筛选顺序。每个条件用逗号分开，预览后确认启用。</span>
-            </div>
-            <span class="tag tag-etf">安全白名单引擎</span>
-          </div>
-          <div class="nl-chips mt-8" id="rulePresetChips">
-            <button type="button" class="chip" data-r="收盘站上20日均线，成交量放大，排除行情过期标的">高于近20日均价且成交放大</button>
-            <button type="button" class="chip" data-r="只看ETF，均线多头，不追高，排除行情过期标的">ETF 短期走强，价格不偏高</button>
-            <button type="button" class="chip" data-r="只看A股，价格小于15元，量比大于1.2，乖离率小于4%">15元以下 A 股，成交放大</button>
-            <button type="button" class="chip" data-r="得分大于70，5日涨幅小于6%，排除过期">70分以上，近5日涨幅不到6%</button>
-          </div>
-          <div class="form-grid mt-8">
-            <label><span>规则名称（选填）</span><input id="ruleNameInput" type="text" placeholder="例如：稳健站上20日线" /></label>
-            <label><span>规则条件</span><input id="ruleTextInput" type="text" placeholder="例如：收盘站上20日均线，成交量放大，排除行情过期标的" /></label>
-          </div>
-          <div class="toolbar mt-8">
-            <button type="button" id="btnPreviewRule" class="btn btn-primary btn-sm">预览规则</button>
-            <button type="button" id="btnSaveRuleDraft" class="btn btn-buy btn-sm hidden">确认启用此规则</button>
-            <span id="ruleDraftMsg" class="small muted"></span>
-          </div>
-          <div id="rulePreviewBox" class="rule-preview-box hidden mt-8"></div>
-        </div>
-        <div class="card table-card mt-10">
-          <div class="card-head pad-card-head">
-            <h3>已保存的自定义规则</h3>
-            <button type="button" id="btnRefreshRules" class="btn btn-secondary btn-sm">↻ 刷新</button>
-          </div>
-          <table class="data-table">
-            <thead><tr><th>规则名称</th><th>范围</th><th>校验后条件</th><th>状态</th><th class="center">操作</th></tr></thead>
-            <tbody id="savedRulesBody"><tr><td colspan="5" class="center muted pad-lg">暂无自定义规则，在上方输入大白话生成一条吧！</td></tr></tbody>
-          </table>
-        </div>
-      </div>
 
       <div id="rtab-nl_screen" class="subtab-panel">
         <div class="card pad-card">
           <div class="card-head">
-            <div>
-              <h3>用一句话找股票或 ETF</h3>
-              <span class="muted small">点一个条件直接查。预设按沪深完整行情筛选，排除停牌、零成交、ST 和退市标的，价格类预设限定涨跌幅 −5% 至 6%。自由问句由外部数据源解析。</span>
-            </div>
+            <h3>问句选股</h3>
           </div>
           <div class="nl-chips mt-8" id="nlPresetChips">
-            <button class="chip" data-q="A股价格低于10元，成交额至少1亿元">10元以下的活跃 A 股</button>
-            <button class="chip" data-q="A股涨幅0到3%，成交额至少1亿元">小幅上涨的活跃 A 股</button>
-            <button class="chip" data-q="ETF涨跌幅在正负2%内，成交额至少1亿元">涨跌不超过 2% 的活跃 ETF</button>
-            <button class="chip" data-q="ETF价格低于3元，成交额至少1亿元">3元以下的活跃 ETF</button>
+            <button type="button" class="chip" data-q="A股价格低于10元，成交额至少1亿元">10元以下活跃A股</button>
+            <button type="button" class="chip" data-q="A股涨幅0到3%，成交额至少1亿元">温和上涨活跃A股</button>
+            <button type="button" class="chip" data-q="股价小于15元 且 成交额大于2亿 且 市盈率大于0小于20">低估值活跃A股</button>
+            <button type="button" class="chip" data-q="市净率大于0小于2 且 股息率大于3% 且 成交额大于1亿">高股息低PB A股</button>
+            <button type="button" class="chip" data-q="ETF涨跌幅在正负2%内，成交额至少1亿元">稳健活跃ETF</button>
+            <button type="button" class="chip" data-q="ETF价格低于3元，成交额至少1亿元">3元以下活跃ETF</button>
           </div>
           <div class="nl-search-row mt-8">
-            <input id="nlQueryInput" type="text" placeholder="用大白话输入选股条件，例如：股价小于10元 且 成交额大于1亿 且 市盈率大于0小于25" />
-            <label class="checkbox-row col-nowrap"><input id="nlOnlyAffordable" type="checkbox" checked /><span>只看当前剩余现金买得起</span></label>
+            <input id="nlQueryInput" type="text" placeholder="输入条件，如：股价小于10元 且 成交额大于1亿 且 市盈率大于0小于25" />
+            <label class="checkbox-row col-nowrap"><input id="nlOnlyAffordable" type="checkbox" checked /><span>只看买得起</span></label>
             <button id="btnRunNlScreen" class="btn btn-primary">全市场筛选</button>
           </div>
-          <div id="nlScreenMeta" class="muted small mt-6">点上方快捷问句，或输入自己的大白话条件即可实时筛选全市场。</div>
+          <div id="nlScreenMeta" class="muted small mt-6"></div>
         </div>
 
         <div class="card table-card mt-10">
@@ -382,7 +233,7 @@
               </tr>
             </thead>
             <tbody id="nlScreenBody">
-              <tr><td colspan="8" class="center muted pad-lg">尚未执行问句选股。点击上方快捷条件试试看！</td></tr>
+              <tr><td colspan="8" class="center muted pad-lg">点击上方条件或输入问句筛选全市场</td></tr>
             </tbody>
           </table>
         </div>

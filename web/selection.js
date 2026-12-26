@@ -20,7 +20,7 @@
   const labels=d=>Object.fromEntries(d.groups.map(([key,label])=>[key,label]));
   const list=xs=>`<ul>${xs.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`;
   const mode={defense:"防守",normal:"趋势向上",caution:"震荡"};
-  const filter={style:"all",asset:"all",signal:"all",source:"",query:"",sort:"",asc:false};
+  const filter={style:"all",asset:"all",signal:"all",source:"",query:"",sort:"",asc:false,affordableOnly:false};
   let latest,revision=0,timer,draft=null,printer="original",selectedPrompt="",historyAt="",book="",offline=false;
   const isBuy=x=>!x.blocked&&x.action==="BUY"&&x.state==="live";
   function signal(x){
@@ -58,7 +58,7 @@
     const stale=!!r.at&&r.at.slice(0,10)!==d.day;
     const info=r.at?`${r.at} 快照　·　${mode[r.mode]||"环境待核"}　·　下次 ${d.next}`:"下次筛选 "+d.next;
     const message=[d.stopped?"急停已开启，筛选已暂停。":"",last&&last.status!=="已完成"?`最近一轮 ${last.at}　${last.status}　${last.failed?.join("、")||""}`:"",stale?"历史快照，仅用于复盘。":""].filter(Boolean).join("　");
-    const toolbar=btn("刷新列表","data-reload")+go("AI 选股","library")+go("信号与复盘","trace")+btn(d.running?"正在筛选…":"立即筛选",d.running||d.stopped||offline?"disabled":"data-prun",true);
+    const toolbar=btn("刷新列表","data-reload")+go("AI 选股","library")+go("问句选股","nl_screen")+btn(d.running?"正在筛选…":"立即筛选",d.running||d.stopped||offline?"disabled":"data-prun",true);
     el.innerHTML=header("统一选股池",info,toolbar)+(message?`<div class="pk-notice">${esc(message)}</div>`:"")+'<div id="pickBoard"></div>';
     const board=$("pickBoard");
     if(!rows.length){board.innerHTML=empty(d.running?"正在采集行情，完成后会自动显示":"还没有选股结果。可立即筛选或等待下次定时任务。");return}
@@ -73,11 +73,13 @@
     const countBuy=candidates.filter(x=>opinions.get(x.code)?.verdict==="buy").length;
     const reason=(s?.status==="disabled"&&d.config.synthesis_enabled&&d.config.ai?"该批次未启用，等待新一轮筛选。":s?.reason)||(d.config.synthesis_enabled&&d.config.ai?"该批次尚无逐只评分，等待下一轮筛选。":"开启 AI 综合研判后，模型会对各类有效候选逐只评分。");
     const summary=`<div class="pk-notice pk-between"><span><b>AI 已评 ${opinions.size} / ${s?.total??candidates.length} 只　·　AI 判断有买点 ${opinions.size?countBuy:"—"}</b>　${esc(reason)}</span><div class="pk-flex">${Array.isArray(d.prompt_jobs)?btn("查看并执行提示词",'data-run-tab="synthesis"',true):""}${btn("研判设置",'data-to-timer')}</div></div>`;
+    const cap=Number(d.cash||d.budget||0);
     board.innerHTML=`<div class="pk-tabs" aria-label="按策略风格查看">${Object.entries({all:"全部",...defaults,ai:"AI 综合研判"}).map(([k,t])=>choice("style",k,`${t} <span>${scope(k).length}</span>`,filter.style===k)).join("")}</div>
       ${ai?summary+scoringGuide(s?.prompt||d.synthesis_prompt,!!s?.batches):""}
       <div class="pk-tools"><div class="pk-switch">${Object.entries({all:"全部",stock:"A 股",etf:"ETF"}).map(([k,t])=>choice("asset",k,t,filter.asset===k)).join("")}</div>
-      <select id="pickGroup" aria-label="按来源策略筛选">${options({"":"全部来源策略",...names,custom:"自定义规则"},filter.source)}</select>
+      <select id="pickGroup" aria-label="按来源策略筛选">${options({"":"全部来源策略",...names},filter.source)}</select>
       <select id="pickSignal" aria-label="按买点筛选">${options({all:"全部判断",...Object.fromEntries(Object.entries(verdicts).map(([k,v])=>["ai-"+k,"AI · "+v])),unrated:"AI 未评分",buy:"规则买点",watch:"规则观察",blocked:"暂不买入",sell:"卖出提示"},filter.signal)}</select>
+      ${cap>0?`<label class="pk-near-toggle"><input id="pickAffordable" type="checkbox" ${filter.affordableOnly?"checked":""}> 只看买得起 (≤ ¥${Math.floor(cap).toLocaleString()})</label>`:""}
       <input id="pickQuery" type="search" aria-label="在池中搜索" placeholder="代码或名称" value="${esc(filter.query)}">
       <span id="pickTotal" aria-live="polite"></span>${btn("重置","data-clear")}</div>
       <div id="pickResult"></div><small>${ai?"评分只代表快照时的模型观点，不代表胜率。":"同一只证券可符合多种风格。"} 规则信号与模型判断分开记录。${r.mode==="defense"?"当前防守，双池模拟只考虑防守型 ETF。":""}</small>`;
@@ -87,6 +89,7 @@
         const v=opinions.get(x.code);
         return (filter.asset==="all"||x.etf===(filter.asset==="etf"))
         &&(!filter.source||(filter.source==="custom"?x.custom?.length:x.hits[filter.source]))
+        &&(!filter.affordableOnly||cap<=0||(Number(x.lot||0)>0&&Number(x.lot)<=cap))
         &&(["all",v?"ai-"+v.verdict:"unrated",x.action==="SELL"?"sell":x.blocked||x.action==="FORBID"?"blocked":isBuy(x)?"buy":"watch"].includes(filter.signal))
         &&(x.name+x.code).toLowerCase().includes(q);
       });
@@ -115,6 +118,8 @@
         }).join("")}</tbody></table></div>`;
     }
     $("pickQuery").oninput=e=>{filter.query=e.target.value;render()};
+    const affEl=$("pickAffordable");
+    if(affEl)affEl.onchange=e=>{filter.affordableOnly=e.target.checked;render()};
     [["pickGroup","source"],["pickSignal","signal"]].forEach(([id,k])=>$(id).onchange=e=>{filter[k]=e.target.value;render()});
     board.onclick=e=>{
       const b=e.target.closest("button");if(!b)return;
@@ -140,7 +145,7 @@
     };
     render();
   }
-  function reset(){Object.assign(filter,{asset:"all",style:"all",source:"",query:"",signal:"all",sort:"",asc:false})}
+  function reset(){Object.assign(filter,{asset:"all",style:"all",source:"",query:"",signal:"all",sort:"",asc:false,affordableOnly:false})}
   function evidence(x,d){
     const names=labels(d),hits=Object.entries(x.hits),gaps=Object.entries(x.gaps);
     const reviews=(d.run.prompts||[]).filter(p=>p.source==="model"&&p.codes.includes(x.code));
@@ -981,6 +986,19 @@
       return d;
     }finally{clearTimeout(timeout)}
   }
+  window.selectionAnalyzeSymbol=async code=>{
+    const c=String(code||"").trim();
+    if(!c)return;
+    if(!texts.length&&typeof apiGet==="function"){
+      try{
+        const t=await apiGet("/api/selection/prompt-texts");
+        texts=t.original_prompts||[];
+        customTexts=t.custom_prompts||[];
+        dedupInfo=t.dedup_summary||null;
+      }catch{}
+    }
+    openRunModal("text_16",c);
+  };
   window.selectionOpen=async k=>{
     if(!Object.hasOwn(show,k))return;
     const id=++revision,el=$("rtab-"+k);
@@ -1043,7 +1061,7 @@
     try{
       await save("/api/risk/config",{auto_max_daily_buys:i.valueAsNumber});
       $("openingHint").textContent="每日模拟开仓 · "+(i.valueAsNumber?i.value+" 笔":"不限");
-      if(state.activeTab==="recommend"&&$("rtab-trace").classList.contains("active"))window.selectionOpen("trace");
+      if(state.activeTab==="recommend"&&$("rtab-trace")?.classList.contains("active"))window.selectionOpen("trace");
       showToast("全局模拟开仓上限已保存","ok");
     }catch(e){showToast(readable(e),"err")}
   };

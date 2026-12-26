@@ -353,14 +353,14 @@ function chooseProfile(key) {
   state.profile = Object.hasOwn(profiles,key) ? key : "steady";
   localStorage.setItem("pilotProfile",state.profile);
   $("planProfile").value = state.profile;
-  for (const btn of $("riskProfiles").children) btn.setAttribute("aria-pressed",btn.dataset.profile === state.profile);
-  $("profileTip").textContent = profiles[state.profile] + " 盘中使用前五个交易日同刻累计量对照，缺样本时估算仅供参考。手动仓位只改变额度，仍受大盘限制。";
+  if ($("riskProfiles")) for (const btn of $("riskProfiles").children) btn.setAttribute("aria-pressed",btn.dataset.profile === state.profile);
+  if ($("profileTip")) $("profileTip").textContent = profiles[state.profile] + " 盘中使用前五个交易日同刻累计量对照，缺样本时估算仅供参考。手动仓位只改变额度，仍受大盘限制。";
   $("planCode").dispatchEvent(new Event("input"));
 }
 document.addEventListener("pilot-ready", () => {
   chooseProfile(state.profile);
   $("startScreen").onclick = () => switchTab("recommend");
-  $("riskProfiles").onclick = e => {
+  if ($("riskProfiles")) $("riskProfiles").onclick = e => {
     const btn = e.target.closest("[data-profile]");
     if (btn) { chooseProfile(btn.dataset.profile); loadScreener(); }
   };

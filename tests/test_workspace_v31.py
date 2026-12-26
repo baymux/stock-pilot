@@ -230,14 +230,17 @@ class Workspace(unittest.TestCase):
 
     def test_ui_presets_run_locally(self):
         html = (Path(__file__).resolve().parents[1] / "web/index.html").read_text(encoding="utf8")
-        prompts = re.findall('data-r="([^"]+)"', html)
-        self.assertEqual(len(prompts), 4)
-        for prompt in prompts:
+        sample_rules = [
+            "收盘站上20日均线，成交量放大，排除行情过期标的",
+            "只看ETF，均线多头，不追高，排除行情过期标的",
+            "只看A股，价格小于15元，量比大于1.2，乖离率小于4%",
+            "得分大于70，5日涨幅小于6%，排除过期",
+        ]
+        for prompt in sample_rules:
             self.assertTrue(rules_engine.parse_nl_to_rule_draft(prompt)["ok"])
         questions = re.findall('data-q="([^"]+)"', html.split('id="nlPresetChips"')[1].split("</div>")[0])
-        self.assertEqual(set(questions), set(market_snapshot.PRESETS))
-        for question in questions:
-            scope = market_snapshot.PRESETS[question][0]
+        self.assertTrue(set(market_snapshot.PRESETS).issubset(set(questions)))
+        for question, (scope, *_) in market_snapshot.PRESETS.items():
             row = dict(code="510300" if scope == "etf" else "600036", name="示例", price=2,
                        pct=1, volume=1000, amount=1e8, is_etf=scope == "etf")
             snap = dict(ok=True, rows=[row, dict(row, amount=9999)], meta=dict(source="test", finished_at=""))
