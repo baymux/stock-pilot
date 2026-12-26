@@ -98,7 +98,8 @@ class TestV460BuyerIntelAndFallbacks(unittest.TestCase):
              patch("backend.buyer_intel._fetch_f10_business", return_value=([{"item_name": "核心产品", "revenue_pct": 68.5, "gross_margin_pct": 25.0}], "东财 F10 主营")), \
              patch("backend.buyer_intel._fetch_pledge", return_value=({"date": "2026-12-25", "ratio_pct": 35.2}, "中证登质押")), \
              patch("backend.buyer_intel._fetch_upcoming_lift", return_value=([{"date": "2027-01-15", "ratio_pct": 6.5, "market_cap_yi": 12.0, "type": "首发"}], "东财限售解禁")), \
-             patch("backend.buyer_intel._fetch_holder_and_forecast", return_value=({"reduce_count_180d": 3, "increase_count_180d": 0, "latest_change": None, "forecast": {"type": "预减", "notice_date": "2026-12-20"}}, "东财股东增减持")):
+             patch("backend.buyer_intel._fetch_holder_and_forecast", return_value=({"reduce_count_180d": 3, "increase_count_180d": 0, "latest_change": None, "forecast": {"type": "预减", "notice_date": "2026-12-20"}}, "东财股东增减持")), \
+             patch("backend.buyer_intel._fetch_valuation_extras", return_value=({}, "")):
             res = buyer_intel.fetch_stock_buyer_audit(self.db, "000999", force_refresh=True)
 
         self.assertEqual(res["grade"], "danger")
@@ -126,6 +127,8 @@ class TestV460BuyerIntelAndFallbacks(unittest.TestCase):
             return {}
 
         with patch("backend.buyer_intel._get_json", side_effect=_fake_get), \
+             patch("backend.buyer_intel._backfill_emotion_days", return_value=0), \
+             patch("backend.buyer_intel._fetch_tencent_valuation_quotes", return_value={}), \
              patch("backend.calendar_cn.now_cn", return_value=datetime(2026, 12, 25, 16, 0)):
             pulse = buyer_intel.fetch_market_macro_pulse(self.db, force_refresh=True)
 

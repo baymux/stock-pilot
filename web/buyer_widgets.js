@@ -23,10 +23,21 @@
     const eDays = em.days || [];
     const maxLu = Math.max(10, ...eDays.map((x) => Number(x.limit_up) || 0));
     const eBars = eDays.map((x) => {
-      const h = Math.max(16, Math.round(((Number(x.limit_up) || 0) / maxLu) * 100));
-      return `<i style="height:${h}%" title="${esc(x.date)} 涨停 ${x.limit_up} · 连板 ${x.streak} · 晋级率 ${x.promotion_rate_pct ?? "--"}%"></i>`;
+      const lu = Number(x.limit_up) || 0;
+      const h = Math.max(16, Math.round((lu / maxLu) * 100));
+      const cls = lu >= 60 ? "is-up" : lu < 30 ? "is-down" : "";
+      return `<i class="${cls}" style="height:${h}%" title="${esc(x.date)} 涨停 ${lu} · 连板 ${x.streak} · 最高 ${x.max_height} 板 · 晋级率 ${x.promotion_rate_pct ?? "--"}%"></i>`;
     }).join("");
     const eLat = em.latest;
+    const yp = em.yesterday_premium || {};
+    const ypTone = yp.feedback_grade === "strong" ? "is-good" : yp.feedback_grade === "cold" ? "is-danger" : "is-caution";
+    const ypAvg = Number(yp.avg_premium_pct || 0);
+    const ypPill = yp.ok
+      ? `<span class="bw-pill ${ypTone}" title="昨日(${esc(yp.prev_day)})涨停 ${yp.sample_count} 只今日平均涨跌 · ${esc(yp.feedback_label)}">昨涨停溢价 ${ypAvg >= 0 ? "+" : ""}${ypAvg.toFixed(2)}%</span>`
+      : "";
+    const eSpan = eDays.length >= 2
+      ? `<div class="bw-bar-ticks"><span>${esc(String(eDays[0].date || "").slice(5))}</span><span>${eDays.length} 个交易日</span><span>${esc(String(eDays[eDays.length - 1].date || "").slice(5))}</span></div>`
+      : "";
 
     const etfRows = (ef.items || []).slice(0, 5).map((x) => {
       const dTxt = x.delta_yi == null ? "基准已存" : ((x.delta_yi >= 0 ? "+" : "") + x.delta_yi.toFixed(2) + "亿份");
@@ -48,15 +59,17 @@
       </article>
 
       <article class="bw-card">
-        <div class="bw-card-head"><b>短线情绪 & 晋级率</b><span class="bw-src">${esc(em.source || "本地归档")}</span></div>
+        <div class="bw-card-head"><b>短线情绪 & 晋级率</b><span class="bw-src">${eDays.length ? `近 ${eDays.length} 日 · ` : ""}${esc(em.source || "本地归档")}</span></div>
         ${eLat ? `
-          <div class="bw-big">${esc(em.emotion_label || "")} <small style="font-size:12.5px;font-weight:600;color:#5334d7">${eLat.limit_up} 家涨停</small></div>
+          <div class="bw-big" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${esc(em.emotion_label || "")} <small style="font-size:12.5px;font-weight:600;color:#5334d7">${eLat.limit_up} 家涨停</small>${ypPill}</div>
           <div class="bw-sub">
             <span>连板 <b>${eLat.streak}</b> 家</span>
             <span>最高 <b>${eLat.max_height}</b> 板</span>
             <span>晋级率 <b>${eLat.promotion_rate_pct != null ? eLat.promotion_rate_pct + "%" : "积累中"}</b></span>
+            ${yp.ok ? `<span>昨涨停红盘率 <b>${Number(yp.positive_ratio_pct || 0).toFixed(0)}%</b></span>` : ""}
           </div>
           <div class="bw-mini-bars" aria-label="近10日涨停家数">${eBars}</div>
+          ${eSpan}
         ` : `<div class="bw-sub">暂无多日涨停归档，盘后复盘将自动累积。</div>`}
       </article>
 
@@ -108,6 +121,29 @@
       </div>
     `).join("");
 
+    const val = d.valuation || {};
+    const vTone = val.valuation_grade === "undervalued"
+      ? "is-good"
+      : val.valuation_grade === "overvalued"
+        ? "is-danger"
+        : val.valuation_grade === "rich"
+          ? "is-caution"
+          : "is-soft";
+    const valBlock = (!d.is_etf && val.ok) ? `
+      <div class="bw-val-strip">
+        <div class="bw-val-head">
+          <div class="bw-val-tags">
+            <b style="font-size:12.5px;color:#211d49">买方估值锚</b>
+            <span class="bw-pill is-soft">${esc(val.company_type_label || "")}</span>
+            <span class="bw-pill ${vTone}">${esc(val.valuation_label || "")}</span>
+          </div>
+          <span class="bw-src">${esc(val.framework_label || "")}${val.industry ? ` · ${esc(val.industry)}` : ""}</span>
+        </div>
+        ${(val.metrics || []).length ? `<div class="bw-val-kpis">${val.metrics.map((m) => `<div class="bw-val-kpi"><small>${esc(m.label)}</small><b>${esc(m.value)}</b></div>`).join("")}</div>` : ""}
+        <div class="bw-val-note">${esc(val.plain_note || "")}</div>
+      </div>
+    ` : "";
+
     host.innerHTML = `
       <div class="bw-audit-head">
         <h3>买方基本面排雷 & 财报拐点 <span class="bw-pill ${tone}">${esc(d.verdict_label)}</span><span class="bw-pill is-soft">${esc(d.inflection_label || "")}</span></h3>
@@ -118,6 +154,7 @@
       </div>
       <p class="bw-summary">${esc(d.plain_summary || "")}</p>
       ${flags ? `<div class="bw-flags">${flags}</div>` : ""}
+      ${valBlock}
       ${(!d.is_etf && (qRows || bizRows)) ? `
         <div class="bw-audit-grid">
           ${qRows ? `<div class="bw-table-wrap"><table class="bw-table"><thead><tr><th>报告期</th><th>营收同比</th><th>利润同比</th><th>ROE</th><th>每股现金流</th></tr></thead><tbody>${qRows}</tbody></table></div>` : ""}

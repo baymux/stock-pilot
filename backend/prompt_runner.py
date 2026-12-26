@@ -208,6 +208,19 @@ def _collect_single_stock(ctx, code: str, name_hint: str) -> tuple[str, dict[str
         lines.append(f"- PE(TTM)={funda.get('pe_ttm', '--')}，PB={funda.get('pb', '--')}，股息率={funda.get('dv_ttm', '--')}%，总市值={funda.get('total_mv_yi', '--')}亿，换手率={funda.get('turnover_rate', '--')}%，标签={','.join(funda.get('tags') or [])}")
     else:
         lines.append("- 估值数据（PE/PB/市值）：当前未获取或为ETF，标注待核")
+    try:
+        from . import buyer_intel
+        ba = _safe(lambda: buyer_intel.fetch_stock_buyer_audit(ctx.db, code, force_refresh=False), {})
+        val = (ba or {}).get("valuation") or {}
+        if ba.get("ok") and val.get("ok"):
+            m_txt = "、".join(f"{m['label']}={m['value']}" for m in (val.get("metrics") or []))
+            m_seg = f"{m_txt}｜" if m_txt else ""
+            lines.append(
+                f"- 买方分类型估值锚（{val.get('framework_label', '')}）："
+                f"{val.get('valuation_label', '')}｜{m_seg}{val.get('plain_note', '')}"
+            )
+    except Exception:
+        pass
     fina = intel.get("fina_info")
     if isinstance(fina, dict):
         lines.append(f"- 财务指标（{fina.get('end_date', '')}）：ROE={fina.get('roe', '--')}%，净利同比={fina.get('netprofit_yoy', '--')}%，资产负债率={fina.get('debt_to_assets', '--')}%")
@@ -388,6 +401,13 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
                 lines.append(
                     f"- 短线情绪：{em.get('emotion_label', '')}｜涨停 {el.get('limit_up', 0)} 家 · "
                     f"连板 {el.get('streak', 0)} 家 · 最高 {el.get('max_height', 0)} 板 · 晋级率 {pr_s}"
+                )
+            yp = em.get("yesterday_premium") or {}
+            if yp.get("ok"):
+                lines.append(
+                    f"- 昨日涨停今日溢价（{yp.get('prev_day', '')} {yp.get('sample_count', 0)} 只）："
+                    f"均溢价 {float(yp.get('avg_premium_pct') or 0):+.2f}% · 红盘率 {float(yp.get('positive_ratio_pct') or 0):.0f}% · "
+                    f"大面 {yp.get('big_loss_count', 0)} 只（{yp.get('feedback_label', '')}）"
                 )
             if ef.get("ok") and ef.get("items"):
                 ef_parts = []

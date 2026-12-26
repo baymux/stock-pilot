@@ -99,14 +99,35 @@ def _extract_stage1_signals(md: str, raw_dossier: str, macro_pulse: dict[str, An
         em = macro_pulse.get("emotion") or {}
         emo_lbl = str(em.get("emotion_label") or "")
         t5 = float(mg.get("trend_5d_yi") or 0.0) if mg.get("ok") else 0.0
+        gates: list[str] = []
         if emo_lbl in ("冰点谨慎", "偏冷防守") and mg.get("ok") and t5 < -50.0:
             pos_cap = min(pos_cap, 30)
             regime = "defense"
             regime_label = "防守/偏冷"
             prefer_styles = ["etf", "long", "pullback"]
-            macro_gate = f"情绪偏冷+两融5日净流出({t5:.1f}亿)，仓位硬上限收紧至 ≤30%"
+            gates.append(f"情绪偏冷+两融5日净流出({t5:.1f}亿)，仓位硬上限收紧至 ≤30%")
         elif emo_lbl == "活跃进攻" and mg.get("ok") and t5 > 50.0:
-            macro_gate = f"情绪活跃+两融5日净流入(+{t5:.1f}亿)，允许正常进攻"
+            gates.append(f"情绪活跃+两融5日净流入(+{t5:.1f}亿)，允许正常进攻")
+        yp = em.get("yesterday_premium") or {}
+        latest_promo = (em.get("latest") or {}).get("promotion_rate_pct")
+        if yp.get("ok"):
+            avg_yp = float(yp.get("avg_premium_pct") or 0.0)
+            pos_yp = float(yp.get("positive_ratio_pct") or 100.0)
+            if avg_yp <= -2.0 or (avg_yp <= -1.0 and pos_yp <= 35.0):
+                pos_cap = min(pos_cap, 25)
+                regime = "defense"
+                regime_label = "防守/偏冷"
+                prefer_styles = ["etf", "long", "pullback"]
+                gates.append(
+                    f"昨日涨停今日均溢价 {avg_yp:+.2f}%（红盘率 {pos_yp:.0f}%，{yp.get('feedback_label') or '亏钱效应'}），仓位硬上限收紧至 ≤25%"
+                )
+        elif latest_promo is not None and float(latest_promo) < 10.0 and emo_lbl in ("冰点谨慎", "偏冷防守"):
+            pos_cap = min(pos_cap, 30)
+            regime = "defense"
+            regime_label = "防守/偏冷"
+            prefer_styles = ["etf", "long", "pullback"]
+            gates.append(f"连板晋级率仅 {float(latest_promo):.1f}% 且短线偏冷，仓位硬上限收紧至 ≤30%")
+        macro_gate = "；".join(gates)
 
     # 从领涨/流入文本里粗提行业词
     focus: list[str] = []
@@ -391,6 +412,9 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                         rf = "；".join(ba.get("red_flags") or []) or "无"
                         yf = "；".join(ba.get("yellow_flags") or []) or "无"
                         audit_line = f"\n买方F10排雷：{ba.get('verdict_label')}（拐点：{ba.get('inflection_label')}）｜红灯：{rf}｜黄灯：{yf}"
+                        val = ba.get("valuation") or {}
+                        if val.get("ok"):
+                            audit_line += f"\n买方估值锚（{val.get('framework_label', '')}）：{val.get('valuation_label', '')}｜{val.get('plain_note', '')}"
                 except Exception:
                     audit_line = ""
                 dec = ana.get("decision") or {}

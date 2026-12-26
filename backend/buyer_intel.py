@@ -11,7 +11,7 @@ from __future__ import annotations
   - 本地涨停归档（radar:pool:YYYY-MM-DD）计算的短线情绪与连板晋级率曲线
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import date, datetime, timedelta
 import json
 import re
@@ -93,13 +93,99 @@ def _em_sym(code: str) -> str:
     return f"SH{code}" if code.startswith(("5", "6", "9")) else f"SZ{code}"
 
 
+QT_QUOTE_URL = "https://qt.gtimg.cn/q="
+_FIN_VALUE_KEYWORDS: tuple[str, ...] = (
+    "银行", "证券", "保险", "多元金融", "房地产", "煤炭", "石油", "电力", "公用事业",
+)
+
+
+def _fetch_tencent_valuation_quotes(codes: list[str]) -> dict[str, dict[str, Any]]:
+    """批量拉取腾讯实时行情与估值（PE-TTM / PB / 总市值 / 流通市值）。"""
+    clean_codes = list(dict.fromkeys(c for c in (normalize_code(x) for x in codes) if re.fullmatch(r"\d{6}", c)))
+    if not clean_codes:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(clean_codes), 50):
+        chunk = clean_codes[i:i + 50]
+        syms = [f"{'sh' if c.startswith(('5', '6', '9')) else 'sz'}{c}" for c in chunk]
+        url = QT_QUOTE_URL + ",".join(syms)
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"},
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                raw = resp.read().decode("gbk", errors="replace")
+        except Exception:
+            continue
+        for line in raw.splitlines():
+            m = re.search(r'="([^"]*)"', line)
+            if not m:
+                continue
+            parts = m.group(1).split("~")
+            if len(parts) < 47:
+                continue
+            c = normalize_code(parts[2])
+            if not re.fullmatch(r"\d{6}", c):
+                continue
+            price = _to_float(parts[3])
+            prev_close = _to_float(parts[4])
+            pct = _to_float(parts[32])
+            if pct is None and price is not None and prev_close and prev_close > 0:
+                pct = round((price / prev_close - 1.0) * 100.0, 2)
+            out[c] = {
+                "code": c,
+                "name": str(parts[1] or c).strip(),
+                "price": price,
+                "prev_close": prev_close,
+                "pct": round(pct, 2) if pct is not None else None,
+                "pe_ttm": _to_float(parts[39]),
+                "float_mcap_yi": _to_float(parts[44]),
+                "total_mcap_yi": _to_float(parts[45]),
+                "pb": _to_float(parts[46]),
+            }
+    return out
+
+
+def _compute_ttm_revenue_yi(raw_rows: list[dict[str, Any]]) -> float | None:
+    """根据最近多期累计营收计算 TTM 营收（亿元）。"""
+    by_date: dict[str, float] = {}
+    for r in raw_rows or []:
+        rd = str(r.get("REPORT_DATE") or "")[:10]
+        rev = _to_float(r.get("TOTALOPERATEREVE"))
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", rd) and rev is not None and rev > 0:
+            by_date[rd] = rev
+    if not by_date:
+        return None
+    dates = sorted(by_date.keys(), reverse=True)
+    latest_d = dates[0]
+    latest_rev = by_date[latest_d]
+    if latest_d.endswith("-12-31"):
+        return round(latest_rev / 1e8, 2)
+    yr = int(latest_d[:4])
+    md = latest_d[5:]
+    prev_annual = by_date.get(f"{yr - 1}-12-31")
+    prev_same_q = by_date.get(f"{yr - 1}-{md}")
+    if prev_annual is not None and prev_same_q is not None:
+        ttm = latest_rev + prev_annual - prev_same_q
+        if ttm > 0:
+            return round(ttm / 1e8, 2)
+    month = int(latest_d[5:7])
+    if month in (3, 6, 9):
+        return round((latest_rev * 12.0 / month) / 1e8, 2)
+    return round(latest_rev / 1e8, 2)
+
+
 def _fetch_f10_quarters(code: str) -> tuple[list[dict[str, Any]], str]:
     qs = urllib.parse.urlencode(
         {
             "reportName": "RPT_F10_FINANCE_MAINFINADATA",
-            "columns": "REPORT_DATE_NAME,TOTALOPERATEREVETZ,KCFJCXSYJLRTZ,PARENTNETPROFITTZ,XSMLL,ROEJQ,MGJYXJJE,EPSJB",
+            "columns": (
+                "REPORT_DATE,REPORT_DATE_NAME,TOTALOPERATEREVE,PARENTNETPROFIT,"
+                "TOTALOPERATEREVETZ,KCFJCXSYJLRTZ,PARENTNETPROFITTZ,XSMLL,ROEJQ,MGJYXJJE,EPSJB,BPS,ZCFZL"
+            ),
             "filter": f'(SECUCODE="{_secucode(code)}")',
-            "pageSize": "4",
+            "pageSize": "8",
             "sortColumns": "REPORT_DATE",
             "sortTypes": "-1",
             "source": "HSF10",
@@ -108,6 +194,7 @@ def _fetch_f10_quarters(code: str) -> tuple[list[dict[str, Any]], str]:
     )
     data = _get_json(f"{F10_FIN_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
     rows = ((data or {}).get("result") or {}).get("data") or []
+    rev_ttm_yi = _compute_ttm_revenue_yi(rows)
     out: list[dict[str, Any]] = []
     for r in rows[:4]:
         rev = _to_float(r.get("TOTALOPERATEREVETZ"))
@@ -117,18 +204,354 @@ def _fetch_f10_quarters(code: str) -> tuple[list[dict[str, Any]], str]:
         roe = _to_float(r.get("ROEJQ"))
         ocf_ps = _to_float(r.get("MGJYXJJE"))
         eps = _to_float(r.get("EPSJB"))
-        out.append(
+        bps = _to_float(r.get("BPS"))
+        debt = _to_float(r.get("ZCFZL"))
+        rev_abs = _to_float(r.get("TOTALOPERATEREVE"))
+        prof_abs = _to_float(r.get("PARENTNETPROFIT"))
+        rd = str(r.get("REPORT_DATE") or "")[:10]
+        item: dict[str, Any] = {
+            "period": str(r.get("REPORT_DATE_NAME") or ""),
+            "report_date": rd,
+            "rev_yoy": round(rev, 2) if rev is not None else None,
+            "profit_yoy": round(kf if kf is not None else np_yoy, 2) if (kf is not None or np_yoy is not None) else None,
+            "gross_margin": round(gm, 2) if gm is not None else None,
+            "roe": round(roe, 2) if roe is not None else None,
+            "ocf_ps": round(ocf_ps, 2) if ocf_ps is not None else None,
+            "eps": round(eps, 2) if eps is not None else None,
+            "bps": round(bps, 2) if bps is not None else None,
+            "debt_ratio": round(debt, 2) if debt is not None else None,
+            "rev_yi": round(rev_abs / 1e8, 2) if rev_abs is not None else None,
+            "profit_yi": round(prof_abs / 1e8, 2) if prof_abs is not None else None,
+        }
+        out.append(item)
+    if out and rev_ttm_yi is not None:
+        out[0]["rev_ttm_yi"] = rev_ttm_yi
+    return out, "东财 F10 财报" if out else ""
+
+
+def _fetch_valuation_extras(code: str) -> tuple[dict[str, Any], str]:
+    """并发拉取分类型估值锚所需的行情、研发费用、净现金、近一年分红与所属行业。"""
+    extras: dict[str, Any] = {}
+    used_src: list[str] = []
+    secu = _secucode(code)
+
+    def _load_qt():
+        return _fetch_tencent_valuation_quotes([code]).get(code) or {}
+
+    def _load_inc():
+        qs = urllib.parse.urlencode(
             {
-                "period": str(r.get("REPORT_DATE_NAME") or ""),
-                "rev_yoy": round(rev, 2) if rev is not None else None,
-                "profit_yoy": round(kf if kf is not None else np_yoy, 2) if (kf is not None or np_yoy is not None) else None,
-                "gross_margin": round(gm, 2) if gm is not None else None,
-                "roe": round(roe, 2) if roe is not None else None,
-                "ocf_ps": round(ocf_ps, 2) if ocf_ps is not None else None,
-                "eps": round(eps, 2) if eps is not None else None,
+                "reportName": "RPT_F10_FINANCE_GINCOME",
+                "columns": "REPORT_DATE,TOTAL_OPERATE_INCOME,RESEARCH_EXPENSE",
+                "filter": f'(SECUCODE="{secu}")',
+                "pageSize": "2",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+                "source": "HSF10",
+                "client": "PC",
             }
         )
-    return out, "东财 F10 财报" if out else ""
+        d = _get_json(f"{F10_FIN_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
+        return ((d or {}).get("result") or {}).get("data") or []
+
+    def _load_bal():
+        qs = urllib.parse.urlencode(
+            {
+                "reportName": "RPT_F10_FINANCE_GBALANCE",
+                "columns": "REPORT_DATE,MONETARYFUNDS,SHORT_LOAN,LONG_LOAN,NONCURRENT_LIAB_1YEAR,BOND_PAYABLE",
+                "filter": f'(SECUCODE="{secu}")',
+                "pageSize": "1",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+                "source": "HSF10",
+                "client": "PC",
+            }
+        )
+        d = _get_json(f"{F10_FIN_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
+        return ((d or {}).get("result") or {}).get("data") or []
+
+    def _load_div():
+        qs = urllib.parse.urlencode(
+            {
+                "reportName": "RPT_SHAREBONUS_DET",
+                "columns": "REPORT_DATE,PRETAX_BONUS_RMB,EX_DIVIDEND_DATE",
+                "filter": f'(SECUCODE="{secu}")',
+                "pageSize": "4",
+                "sortColumns": "REPORT_DATE",
+                "sortTypes": "-1",
+                "source": "HSF10",
+                "client": "PC",
+            }
+        )
+        d = _get_json(f"{DATACENTER_URL}?{qs}", referer="https://data.eastmoney.com/", timeout=6.0)
+        return ((d or {}).get("result") or {}).get("data") or []
+
+    def _load_ind():
+        qs = urllib.parse.urlencode(
+            {
+                "reportName": "RPT_F10_BASIC_ORGINFO",
+                "columns": "SECUCODE,EM2016,INDUSTRYCSRC1",
+                "filter": f'(SECUCODE="{secu}")',
+                "pageSize": "1",
+                "sortColumns": "SECUCODE",
+                "sortTypes": "-1",
+                "source": "HSF10",
+                "client": "PC",
+            }
+        )
+        d = _get_json(f"{F10_FIN_URL}?{qs}", referer="https://emweb.securities.eastmoney.com/", timeout=6.0)
+        return ((d or {}).get("result") or {}).get("data") or []
+
+    def _safe_call(fn):
+        try:
+            return fn()
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_qt = ex.submit(_safe_call, _load_qt)
+        f_inc = ex.submit(_safe_call, _load_inc)
+        f_bal = ex.submit(_safe_call, _load_bal)
+        f_div = ex.submit(_safe_call, _load_div)
+        f_ind = ex.submit(_safe_call, _load_ind)
+        qt = f_qt.result() or {}
+        inc_rows = f_inc.result() or []
+        bal_rows = f_bal.result() or []
+        div_rows = f_div.result() or []
+        ind_rows = f_ind.result() or []
+
+    if qt:
+        for k in ("price", "pe_ttm", "pb", "total_mcap_yi", "float_mcap_yi"):
+            if qt.get(k) is not None:
+                extras[k] = qt[k]
+        used_src.append("腾讯估值")
+
+    em_hit = False
+    if inc_rows:
+        r0 = inc_rows[0]
+        rev = _to_float(r0.get("TOTAL_OPERATE_INCOME"))
+        rd = _to_float(r0.get("RESEARCH_EXPENSE"))
+        if rev is not None and rev > 0 and rd is not None and rd >= 0:
+            extras["rd_ratio_pct"] = round(rd / rev * 100.0, 2)
+            extras["rd_expense_yi"] = round(rd / 1e8, 2)
+            em_hit = True
+
+    if bal_rows:
+        b0 = bal_rows[0]
+        cash = _to_float(b0.get("MONETARYFUNDS"), 0.0) or 0.0
+        debt = sum(
+            _to_float(b0.get(k), 0.0) or 0.0
+            for k in ("SHORT_LOAN", "LONG_LOAN", "NONCURRENT_LIAB_1YEAR", "BOND_PAYABLE")
+        )
+        extras["cash_yi"] = round(cash / 1e8, 2)
+        extras["interest_debt_yi"] = round(debt / 1e8, 2)
+        extras["net_cash_yi"] = round((cash - debt) / 1e8, 2)
+        em_hit = True
+
+    if div_rows:
+        cutoff_d = (cal.now_cn().date() - timedelta(days=460)).isoformat()
+        seen_dates: set[str] = set()
+        bonus_sum_10 = 0.0
+        for dr in div_rows:
+            rd_s = str(dr.get("REPORT_DATE") or "")[:10]
+            if not rd_s or rd_s < cutoff_d or rd_s in seen_dates:
+                continue
+            b_val = _to_float(dr.get("PRETAX_BONUS_RMB"))
+            if b_val is None or b_val <= 0:
+                continue
+            seen_dates.add(rd_s)
+            bonus_sum_10 += b_val
+            if len(seen_dates) >= 2:
+                break
+        if bonus_sum_10 > 0:
+            dps_ttm = bonus_sum_10 / 10.0
+            extras["dps_ttm"] = round(dps_ttm, 4)
+            px = _to_float(extras.get("price"))
+            if px is not None and px > 0:
+                extras["dividend_yield_pct"] = round(dps_ttm / px * 100.0, 2)
+            em_hit = True
+
+    if ind_rows:
+        ind_str = str(ind_rows[0].get("EM2016") or ind_rows[0].get("INDUSTRYCSRC1") or "").strip()
+        if ind_str:
+            extras["industry"] = ind_str
+            em_hit = True
+
+    if em_hit:
+        used_src.append("东财财务分红")
+    return extras, " / ".join(used_src)
+
+
+def _fmt_num(val: float | None, suffix: str = "", digits: int = 2) -> str:
+    if val is None:
+        return "—"
+    return f"{val:.{digits}f}{suffix}"
+
+
+def _build_buyer_valuation(
+    code: str,
+    quarters: list[dict[str, Any]],
+    extras: dict[str, Any],
+    *,
+    is_etf: bool = False,
+) -> dict[str, Any]:
+    """按公司类型分流买方估值框架（杜绝亏损科技股套负 PE 或高息金融股盲套 PS）。"""
+    if is_etf:
+        return {
+            "ok": True,
+            "company_type": "etf",
+            "company_type_label": "场内 ETF",
+            "framework_label": "ETF · 跟踪指数估值",
+            "industry": "",
+            "valuation_grade": "neutral",
+            "valuation_label": "指数品种",
+            "plain_note": "场内 ETF 跟踪一篮子指数成分，不适用单票 PE/PS 框架。",
+            "pe_ttm": None,
+            "pb": None,
+            "ps_ttm": None,
+            "ev_sales": None,
+            "rd_ratio_pct": None,
+            "net_cash_yi": None,
+            "dividend_yield_pct": None,
+            "total_mcap_yi": None,
+            "rev_ttm_yi": None,
+            "metrics": [],
+        }
+
+    q0 = quarters[0] if quarters else {}
+    pe_ttm = _to_float(extras.get("pe_ttm"))
+    pb = _to_float(extras.get("pb"))
+    total_mcap_yi = _to_float(extras.get("total_mcap_yi"))
+    rd_ratio_pct = _to_float(extras.get("rd_ratio_pct"))
+    net_cash_yi = _to_float(extras.get("net_cash_yi"))
+    dividend_yield_pct = _to_float(extras.get("dividend_yield_pct"))
+    industry = str(extras.get("industry") or "").strip()
+    rev_ttm_yi = _to_float(q0.get("rev_ttm_yi"))
+    if rev_ttm_yi is None:
+        rev_ttm_yi = _to_float(extras.get("rev_ttm_yi"))
+    rev_yoy = _to_float(q0.get("rev_yoy"))
+    profit_yoy = _to_float(q0.get("profit_yoy"))
+
+    ps_ttm = round(total_mcap_yi / rev_ttm_yi, 2) if (total_mcap_yi is not None and rev_ttm_yi and rev_ttm_yi > 0) else None
+    ev_yi = round(total_mcap_yi - net_cash_yi, 2) if (total_mcap_yi is not None and net_cash_yi is not None) else None
+    ev_sales = round(ev_yi / rev_ttm_yi, 2) if (ev_yi is not None and ev_yi > 0 and rev_ttm_yi and rev_ttm_yi > 0) else None
+
+    if any(k in industry for k in _FIN_VALUE_KEYWORDS):
+        company_type = "financial_value"
+        company_type_label = "金融/高息价值"
+        framework_label = "成熟金融/周期 · PB / PE / 股息率框架"
+        if (pb is not None and pb >= 4.0) or (pe_ttm is not None and pe_ttm >= 45.0):
+            grade, vlabel = "overvalued", "估值严重透支"
+            note = f"金融/价值股 PB={_fmt_num(pb)}、PE={_fmt_num(pe_ttm)}，显著高于行业合理中枢，严禁追高。"
+        elif (pb is not None and pb >= 2.2) or (pe_ttm is not None and pe_ttm >= 25.0):
+            grade, vlabel = "rich", "估值偏高谨慎"
+            note = f"PB={_fmt_num(pb)}、PE={_fmt_num(pe_ttm)}，高于常规防守区间，注意回调风险。"
+        elif (pb is not None and 0 < pb <= 1.0 and (pe_ttm is None or 0 < pe_ttm <= 12.0)) or (
+            dividend_yield_pct is not None and dividend_yield_pct >= 4.0 and (pe_ttm is None or 0 < pe_ttm <= 15.0)
+        ):
+            grade, vlabel = "undervalued", "低估安全区"
+            note = (
+                f"PB={_fmt_num(pb)}、PE={_fmt_num(pe_ttm)}、股息率 {_fmt_num(dividend_yield_pct, '%')}，"
+                "具备明显价值安全垫。"
+            )
+        elif pe_ttm is not None or pb is not None:
+            grade, vlabel = "fair", "估值合理区间"
+            note = f"PB={_fmt_num(pb)}、PE={_fmt_num(pe_ttm)}、股息率 {_fmt_num(dividend_yield_pct, '%')}，处于常态波动带。"
+        else:
+            grade, vlabel = "unknown", "估值数据待补"
+            note = "暂未获取实时 PB/PE 估值数据。"
+        metrics = [
+            {"label": "PE-TTM", "value": _fmt_num(pe_ttm, "x", 1) if pe_ttm is not None and pe_ttm > 0 else ("亏损" if pe_ttm is not None else "—")},
+            {"label": "PB 市净率", "value": _fmt_num(pb, "x", 2)},
+            {"label": "股息率(TTM)", "value": _fmt_num(dividend_yield_pct, "%", 2)},
+            {"label": "总市值", "value": _fmt_num(total_mcap_yi, "亿", 0)},
+        ]
+    elif (
+        code.startswith(("688", "689"))
+        or (rd_ratio_pct is not None and rd_ratio_pct >= 5.0)
+        or (pe_ttm is not None and pe_ttm <= 0)
+        or (profit_yoy is not None and profit_yoy >= 30.0 and pe_ttm is not None and pe_ttm >= 40.0)
+    ):
+        company_type = "growth_rd"
+        company_type_label = "高研发成长"
+        framework_label = "高研发/成长股 · PS / EV-Sales / 研发率 / 净现金框架"
+        pe_prefix = "PE为负已失效，改用PS/研发/净现金框架评估；" if (pe_ttm is not None and pe_ttm <= 0) else ""
+        if (ps_ttm is not None and ps_ttm >= 25.0) or (
+            ps_ttm is not None and ps_ttm >= 18.0 and rev_yoy is not None and rev_yoy < 5.0
+        ):
+            grade, vlabel = "overvalued", "估值严重透支"
+            note = f"{pe_prefix}PS-TTM={_fmt_num(ps_ttm)}x、EV/Sales={_fmt_num(ev_sales)}x，营收预期透支严重。"
+        elif (ps_ttm is not None and ps_ttm >= 12.0) or (ev_sales is not None and ev_sales >= 12.0):
+            grade, vlabel = "rich", "估值偏高谨慎"
+            note = f"{pe_prefix}PS-TTM={_fmt_num(ps_ttm)}x、研发率 {_fmt_num(rd_ratio_pct, '%', 1)}，需高增速持续兑现。"
+        elif (ps_ttm is not None and 0 < ps_ttm <= 3.5 and (rev_yoy is None or rev_yoy >= -10.0)) or (
+            ps_ttm is not None and ps_ttm <= 6.0 and rd_ratio_pct is not None and rd_ratio_pct >= 8.0 and net_cash_yi is not None and net_cash_yi > 0
+        ):
+            grade, vlabel = "undervalued", "成长低估区"
+            note = f"{pe_prefix}PS-TTM={_fmt_num(ps_ttm)}x、研发率 {_fmt_num(rd_ratio_pct, '%', 1)}、净现金 {_fmt_num(net_cash_yi, '亿', 1)}，成长赔率占优。"
+        elif ps_ttm is not None or rd_ratio_pct is not None or total_mcap_yi is not None:
+            grade, vlabel = "fair", "成长合理区间"
+            note = f"{pe_prefix}PS-TTM={_fmt_num(ps_ttm)}x、研发率 {_fmt_num(rd_ratio_pct, '%', 1)}，结合景气拐点跟踪。"
+        else:
+            grade, vlabel = "unknown", "估值数据待补"
+            note = "暂未获取成长股 PS/研发/净现金数据。"
+        nc_str = f"{net_cash_yi:+.1f}亿" if net_cash_yi is not None else "—"
+        metrics = [
+            {"label": "PS-TTM", "value": _fmt_num(ps_ttm, "x", 2)},
+            {"label": "EV/Sales", "value": _fmt_num(ev_sales, "x", 2)},
+            {"label": "研发费用率", "value": _fmt_num(rd_ratio_pct, "%", 1)},
+            {"label": "账面净现金", "value": nc_str},
+        ]
+    else:
+        company_type = "value_mature"
+        company_type_label = "成熟盈利"
+        framework_label = "成熟盈利股 · PE-TTM / PB / 股息率框架"
+        if (pe_ttm is not None and pe_ttm >= 80.0) or (
+            pe_ttm is not None and pe_ttm >= 50.0 and profit_yoy is not None and profit_yoy < 0
+        ):
+            grade, vlabel = "overvalued", "估值严重透支"
+            note = f"成熟股 PE-TTM={_fmt_num(pe_ttm, 'x', 1)}，明显偏离盈利匹配区间，严禁追高。"
+        elif pe_ttm is not None and pe_ttm >= 35.0:
+            grade, vlabel = "rich", "估值偏高谨慎"
+            note = f"PE-TTM={_fmt_num(pe_ttm, 'x', 1)}、PB={_fmt_num(pb)}，估值偏贵建议等回踩。"
+        elif (pe_ttm is not None and 0 < pe_ttm <= 15.0) or (
+            pe_ttm is not None and 0 < pe_ttm <= 20.0 and dividend_yield_pct is not None and dividend_yield_pct >= 3.0
+        ):
+            grade, vlabel = "undervalued", "低估安全区"
+            note = f"PE-TTM={_fmt_num(pe_ttm, 'x', 1)}、股息率 {_fmt_num(dividend_yield_pct, '%')}，估值具备安全边际。"
+        elif pe_ttm is not None or pb is not None:
+            grade, vlabel = "fair", "估值合理区间"
+            note = f"PE-TTM={_fmt_num(pe_ttm, 'x', 1)}、PB={_fmt_num(pb)}、股息率 {_fmt_num(dividend_yield_pct, '%')}。"
+        else:
+            grade, vlabel = "unknown", "估值数据待补"
+            note = "暂未获取成熟股 PE/PB 估值数据。"
+        metrics = [
+            {"label": "PE-TTM", "value": _fmt_num(pe_ttm, "x", 1)},
+            {"label": "PB 市净率", "value": _fmt_num(pb, "x", 2)},
+            {"label": "股息率(TTM)", "value": _fmt_num(dividend_yield_pct, "%", 2)},
+            {"label": "总市值", "value": _fmt_num(total_mcap_yi, "亿", 0)},
+        ]
+
+    return {
+        "ok": True,
+        "company_type": company_type,
+        "company_type_label": company_type_label,
+        "framework_label": framework_label,
+        "industry": industry,
+        "valuation_grade": grade,
+        "valuation_label": vlabel,
+        "plain_note": note,
+        "pe_ttm": pe_ttm,
+        "pb": pb,
+        "ps_ttm": ps_ttm,
+        "ev_sales": ev_sales,
+        "rd_ratio_pct": rd_ratio_pct,
+        "net_cash_yi": net_cash_yi,
+        "dividend_yield_pct": dividend_yield_pct,
+        "total_mcap_yi": total_mcap_yi,
+        "rev_ttm_yi": rev_ttm_yi,
+        "metrics": metrics,
+    }
 
 
 def _fetch_f10_business(code: str) -> tuple[list[dict[str, Any]], str]:
@@ -326,6 +749,7 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
             "upcoming_lifts": [],
             "holder_activity": None,
             "forecast": None,
+            "valuation": _build_buyer_valuation(c, [], {}, is_etf=True),
             "sources_used": ["本地品种判定"],
             "fetched_at": fetched_at,
         }
@@ -338,6 +762,7 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
     pledge: dict[str, Any] | None = None
     lifts: list[dict[str, Any]] = []
     hf: dict[str, Any] = {"reduce_count_180d": 0, "increase_count_180d": 0, "latest_change": None, "forecast": None}
+    val_extras: dict[str, Any] = {}
     sources: list[str] = []
 
     def _safe(fn):
@@ -346,17 +771,19 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
         except Exception:
             return None, ""
 
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         f_q = ex.submit(_safe, _fetch_f10_quarters)
         f_b = ex.submit(_safe, _fetch_f10_business)
         f_p = ex.submit(_safe, _fetch_pledge)
         f_l = ex.submit(_safe, _fetch_upcoming_lift)
         f_h = ex.submit(_safe, _fetch_holder_and_forecast)
+        f_v = ex.submit(_safe, _fetch_valuation_extras)
         r_q, s_q = f_q.result()
         r_b, s_b = f_b.result()
         r_p, s_p = f_p.result()
         r_l, s_l = f_l.result()
         r_h, s_h = f_h.result()
+        r_v, s_v = f_v.result()
 
     if r_q:
         quarters = r_q
@@ -378,6 +805,10 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
         hf = r_h
         if s_h:
             sources.extend([x.strip() for x in s_h.split("/") if x.strip()])
+    if r_v:
+        val_extras = r_v
+        if s_v:
+            sources.extend([x.strip() for x in s_v.split("/") if x.strip()])
 
     red_flags: list[str] = []
     yellow_flags: list[str] = []
@@ -442,6 +873,15 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
         elif any(k in ft for k in ("预增", "扭亏", "略增")):
             green_highlights.append(f"最新业绩预告：{ft}")
 
+    valuation = _build_buyer_valuation(c, quarters, val_extras, is_etf=False)
+    vgrade = valuation.get("valuation_grade")
+    if vgrade == "overvalued":
+        red_flags.append(f"买方估值严重透支（{valuation['company_type_label']}）：{valuation['plain_note']}")
+    elif vgrade == "rich":
+        yellow_flags.append(f"估值偏高（{valuation['company_type_label']}）：{valuation['plain_note']}")
+    elif vgrade == "undervalued":
+        green_highlights.append(f"买方估值占优（{valuation['company_type_label']}）：{valuation['valuation_label']}")
+
     if red_flags:
         grade = "danger"
         verdict_label = f"高风险 · 触发 {len(red_flags)} 项红灯"
@@ -478,6 +918,7 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
             "latest_change": hf.get("latest_change"),
         },
         "forecast": fc,
+        "valuation": valuation,
         "sources_used": list(dict.fromkeys(sources)),
         "fetched_at": fetched_at,
     }
@@ -623,7 +1064,130 @@ def _fetch_exchange_etf_shares(db: Any) -> dict[str, Any]:
     }
 
 
-def _compute_emotion_curve(db: Any) -> dict[str, Any]:
+def _recent_trading_days(count: int = 10) -> list[str]:
+    """返回截至当前最近 count 个 A 股交易日（升序 YYYY-MM-DD）。"""
+    from . import radar
+    now = cal.now_cn()
+    try:
+        cur = date.fromisoformat(radar.trade_day(now))
+    except Exception:
+        cur = now.date()
+    days: list[str] = []
+    for _ in range(40):
+        if cal.is_trading_day(cur):
+            days.append(cur.isoformat())
+            if len(days) >= count:
+                break
+        cur -= timedelta(days=1)
+    days.reverse()
+    return days
+
+
+def _backfill_emotion_days(db: Any, days: list[str]) -> int:
+    """自动回填缺失的近 10 日涨停归档；已收盘历史日永久缓存只抓一次。"""
+    if not days:
+        return 0
+    from . import radar
+    now = cal.now_cn()
+    try:
+        today_td = radar.trade_day(now)
+    except Exception:
+        today_td = now.date().isoformat()
+    missing: list[str] = []
+    for d in days:
+        try:
+            st = db.read_state(f"radar:pool:{d}") or {}
+        except Exception:
+            st = {}
+        val = st.get("value") if isinstance(st.get("value"), dict) else st
+        has_rows = bool(val.get("rows")) if isinstance(val, dict) else False
+        if d < today_td:
+            if has_rows:
+                continue
+        else:
+            fetched_s = str(val.get("fetched") or "") if isinstance(val, dict) else ""
+            attempt_s = str(st.get("attempt") or "")
+            if has_rows and fetched_s >= f"{d} 15:05:00":
+                continue
+            if has_rows and attempt_s:
+                try:
+                    age = (now.replace(tzinfo=None) - datetime.strptime(attempt_s, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                    if 0 <= age < 120:
+                        continue
+                except Exception:
+                    pass
+        missing.append(d)
+    if not missing:
+        return 0
+    filled = 0
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = {ex.submit(radar.pool, db, d): d for d in missing}
+        try:
+            for fut in as_completed(futs, timeout=6.0):
+                try:
+                    res = fut.result()
+                    if isinstance(res, dict) and res.get("rows"):
+                        filled += 1
+                except Exception:
+                    continue
+        except FuturesTimeoutError:
+            pass
+    return filled
+
+
+def _compute_yesterday_premium(
+    prev_day: str,
+    prev_rows: list[dict[str, Any]],
+    latest_day: str,
+) -> dict[str, Any]:
+    """用腾讯批量行情计算昨日涨停标的今日平均溢价率与接力赚钱效应。"""
+    codes = list(
+        dict.fromkeys(
+            normalize_code(str(r.get("code") or ""))
+            for r in (prev_rows or [])
+            if re.fullmatch(r"\d{6}", normalize_code(str(r.get("code") or "")))
+        )
+    )[:60]
+    if not codes:
+        return {"ok": False, "prev_day": prev_day, "latest_day": latest_day, "sample_count": 0}
+    quotes = _fetch_tencent_valuation_quotes(codes)
+    pcts = [float(q["pct"]) for q in quotes.values() if q.get("pct") is not None]
+    if not pcts:
+        return {"ok": False, "prev_day": prev_day, "latest_day": latest_day, "sample_count": 0}
+    sorted_pcts = sorted(pcts)
+    avg_p = round(sum(pcts) / len(pcts), 2)
+    med_p = round(sorted_pcts[len(sorted_pcts) // 2], 2)
+    pos_r = round(sum(1 for x in pcts if x > 0) / len(pcts) * 100.0, 1)
+    big_loss = sum(1 for x in pcts if x <= -5.0)
+    big_win = sum(1 for x in pcts if x >= 5.0)
+    if avg_p >= 2.0 and pos_r >= 60.0:
+        grade, label = "strong", "接力赚钱效应强"
+    elif avg_p <= -1.5 or pos_r <= 35.0:
+        grade, label = "cold", "核按钮亏钱效应"
+    else:
+        grade, label = "neutral", "接力分化震荡"
+    return {
+        "ok": True,
+        "prev_day": prev_day,
+        "latest_day": latest_day,
+        "sample_count": len(pcts),
+        "avg_premium_pct": avg_p,
+        "median_premium_pct": med_p,
+        "positive_ratio_pct": pos_r,
+        "big_loss_count": big_loss,
+        "big_win_count": big_win,
+        "feedback_grade": grade,
+        "feedback_label": label,
+        "source": "腾讯实时行情",
+    }
+
+
+def _compute_emotion_curve(db: Any, *, backfill: bool = True) -> dict[str, Any]:
+    if backfill:
+        try:
+            _backfill_emotion_days(db, _recent_trading_days(10))
+        except Exception:
+            pass
     rows_out: list[dict[str, Any]] = []
     try:
         sql_rows = db._conn.execute(
@@ -662,6 +1226,13 @@ def _compute_emotion_curve(db: Any) -> dict[str, Any]:
         )
         prev_lu = lu
 
+    yesterday_premium: dict[str, Any] = {"ok": False}
+    if len(parsed) >= 2:
+        try:
+            yesterday_premium = _compute_yesterday_premium(parsed[-2][0], parsed[-2][1], parsed[-1][0])
+        except Exception:
+            yesterday_premium = {"ok": False}
+
     if rows_out:
         last = rows_out[-1]
         if last["limit_up"] >= 70 and last["max_height"] >= 5:
@@ -672,28 +1243,38 @@ def _compute_emotion_curve(db: Any) -> dict[str, Any]:
             emo = "偏冷防守"
         else:
             emo = "冰点谨慎"
+        if (
+            yesterday_premium.get("ok")
+            and float(yesterday_premium.get("avg_premium_pct") or 0.0) <= -2.0
+            and last["limit_up"] < 50
+            and emo == "震荡修复"
+        ):
+            emo = "偏冷防守"
     else:
         emo = "待积累归档"
     return {
         "ok": bool(rows_out),
         "emotion_label": emo,
         "days": rows_out,
+        "days_count": len(rows_out),
         "latest": rows_out[-1] if rows_out else None,
-        "source": "本地涨停归档",
+        "yesterday_premium": yesterday_premium,
+        "source": "同花顺/本地10日涨停归档",
     }
 
 
 def fetch_market_macro_pulse(db: Any, *, force_refresh: bool = False) -> dict[str, Any]:
-    """市场宏微观温度脉搏：两融余额 + 交易所官方 ETF 份额 + 短线连板情绪晋级率。"""
+    """市场宏微观温度脉搏：两融余额 + 交易所官方 ETF 份额 + 近10日短线情绪与昨日涨停溢价。"""
     global _MACRO_CACHE
     now_ts = time.time()
     with _LOCK:
         if not force_refresh and _MACRO_CACHE and (now_ts - _MACRO_CACHE[0]) < MACRO_TTL:
             return _MACRO_CACHE[1]
 
-    with ThreadPoolExecutor(max_workers=2) as ex:
+    with ThreadPoolExecutor(max_workers=3) as ex:
         f_m = ex.submit(_fetch_margin_balance)
         f_e = ex.submit(_fetch_exchange_etf_shares, db)
+        f_em = ex.submit(_compute_emotion_curve, db, backfill=True)
         try:
             margin = f_m.result()
         except Exception:
@@ -702,8 +1283,11 @@ def fetch_market_macro_pulse(db: Any, *, force_refresh: bool = False) -> dict[st
             etf_shares = f_e.result()
         except Exception:
             etf_shares = {"ok": False, "items": []}
+        try:
+            emotion = f_em.result()
+        except Exception:
+            emotion = {"ok": False, "emotion_label": "待积累归档", "days": [], "days_count": 0, "latest": None, "yesterday_premium": {"ok": False}}
 
-    emotion = _compute_emotion_curve(db)
     res = {
         "ok": True,
         "fetched_at": cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
