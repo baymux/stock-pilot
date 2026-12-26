@@ -2,6 +2,7 @@
 (() => {
   document.addEventListener("DOMContentLoaded", () => {
     document.dispatchEvent(new Event("pilot-ready"));
+    if (typeof window.restoreSavedRoute === "function") window.restoreSavedRoute();
     fetch("/api/health", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
       .then((d) => {

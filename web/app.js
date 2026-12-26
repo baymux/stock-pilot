@@ -258,6 +258,82 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
+const VALID_TABS = new Set(["desk", "recommend", "chart", "plan", "holdings", "review"]);
+const SUBTAB_BARS = {
+  desk: ["marketTabs", "mtab"],
+  recommend: ["recSubtabs", "rtab"],
+  plan: ["planSubtabs", "ptab"],
+  holdings: ["holdSubtabs", "htab"],
+  review: ["revSubtabs", "vtab"],
+};
+const BAR_TO_TAB = Object.fromEntries(Object.entries(SUBTAB_BARS).map(([t, [bar]]) => [bar, t]));
+
+function getActiveSubtabKey(tab) {
+  if (tab === "chart") return String(state.currentCode || "");
+  const spec = SUBTAB_BARS[tab];
+  if (!spec) return "";
+  const active = document.querySelector(`#${spec[0]} .subtab-btn.active`);
+  return active ? String(active.dataset[spec[1]] || "") : "";
+}
+
+function persistRoute(tab, subtab = "") {
+  if (!VALID_TABS.has(tab)) return;
+  const sub = tab === "chart"
+    ? String(subtab || state.currentCode || "")
+    : String(subtab || getActiveSubtabKey(tab) || "");
+  const route = sub ? `${tab}/${sub}` : tab;
+  try { localStorage.setItem("sp_last_route", route); } catch (_) {}
+  try {
+    if (window.location.hash !== "#" + route) {
+      history.replaceState(null, "", "#" + route);
+    }
+  } catch (_) {}
+}
+
+function parseRoute(raw) {
+  const clean = String(raw || "").replace(/^#/, "").trim();
+  if (!clean) return null;
+  const [tab, subtab = ""] = clean.split("/");
+  if (!VALID_TABS.has(tab)) return null;
+  return { tab, subtab: String(subtab || "").trim() };
+}
+
+window.restoreSavedRoute = function (fromHashChange = false) {
+  let parsed = parseRoute(window.location.hash);
+  if (!parsed && !fromHashChange) {
+    try { parsed = parseRoute(localStorage.getItem("sp_last_route")); } catch (_) {}
+  }
+  if (!parsed) return false;
+  const { tab, subtab } = parsed;
+  if (!fromHashChange && tab === "desk" && (!subtab || subtab === "overview")) {
+    return false;
+  }
+  if (tab === "chart") {
+    if (/^\d{6}$/.test(subtab)) state.currentCode = subtab;
+    if (fromHashChange && state.activeTab === "chart" && (!subtab || state.currentAnalysis?.code === subtab)) {
+      return false;
+    }
+    switchTab("chart");
+    return true;
+  }
+  let validSub = subtab;
+  const spec = SUBTAB_BARS[tab];
+  if (spec && validSub) {
+    const exists = document.querySelector(`#${spec[0]} [data-${spec[1]}="${validSub}"]`);
+    if (!exists) validSub = "";
+  }
+  const defaultSubs = { desk: "overview", recommend: "pool", plan: "execute", holdings: "coach", review: "overview" };
+  if (fromHashChange && state.activeTab === tab && getActiveSubtabKey(tab) === (validSub || defaultSubs[tab] || "")) {
+    return false;
+  }
+  switchTab(tab, validSub);
+  return true;
+};
+
+window.addEventListener("hashchange", () => {
+  window.restoreSavedRoute(true);
+});
+
 function switchTab(tab, subtab = "") {
   if (tab === "tree") {
     tab = "recommend";
@@ -273,22 +349,30 @@ function switchTab(tab, subtab = "") {
   window.scrollTo({ top: 0, behavior: "instant" });
 
   if (tab === "desk") {
-    document.querySelector('#marketTabs [data-mtab="' + (subtab || "overview") + '"]').click();
+    const key = subtab || "overview";
+    persistRoute("desk", key);
+    const btn = document.querySelector('#marketTabs [data-mtab="' + key + '"]') || document.querySelector('#marketTabs [data-mtab="overview"]');
+    btn?.click();
     loadDesk(false, state.currentCode);
   } else if (tab === "recommend") {
     const key = subtab || "pool";
+    persistRoute("recommend", key);
     document.querySelector(`#recSubtabs [data-rtab="${key}"]`)?.click();
   } else if (tab === "plan") {
+    const key = subtab || "execute";
+    persistRoute("plan", key);
     $("planCode").value = state.currentCode;
     $("planCode").dispatchEvent(new Event("input"));
     $("plansBody").textContent = "正在核验计划…";
-    activateSubtab("planSubtabs","ptab","ptab-",subtab || "execute");
-    return openPlanSection(subtab || "execute");
+    activateSubtab("planSubtabs","ptab","ptab-",key);
+    return openPlanSection(key);
   } else if (tab === "holdings") {
     subtab ||= "coach";
+    persistRoute("holdings", subtab);
     if (subtab) activateSubtab("holdSubtabs", "htab", "htab-", subtab);
     loadHoldingSection(subtab);
   } else if (tab === "chart") {
+    persistRoute("chart", state.currentCode);
     const p = state.currentPeriod || "1d";
     const sameStock = state.currentAnalysis && state.currentAnalysis.code === state.currentCode;
     const samePeriod = p === "intraday"
@@ -301,6 +385,7 @@ function switchTab(tab, subtab = "") {
     }
   } else if (tab === "review") {
     subtab ||= "overview";
+    persistRoute("review", subtab);
     if (subtab) activateSubtab("revSubtabs", "vtab", "vtab-", subtab);
     if (subtab==="report") return window.inlineStudio("report");
     if (subtab === "capabilities") loadCapabilitiesMatrix();
@@ -321,6 +406,8 @@ function bindSubtabGroup(barId, dataAttr, prefix, onSwitch) {
       bar.parentElement.querySelectorAll(`:scope > .subtab-panel[id^="${prefix}"]`).forEach((p) => {
         p.classList.toggle("active", p.id === prefix + key);
       });
+      const ownerTab = BAR_TO_TAB[barId];
+      if (ownerTab && state.activeTab === ownerTab) persistRoute(ownerTab, key);
       if (onSwitch) onSwitch(key);
     });
   });
@@ -611,6 +698,9 @@ function resizeActiveCharts() {
 /* ---------- Tab 2: 看盘与分时 ---------- */
 async function loadChartView(code, period = "1d", forceRefresh = false) {
   const revision = ++state.chartRev;
+  if (state.activeTab === "chart" && /^\d{6}$/.test(String(code || ""))) {
+    persistRoute("chart", String(code));
+  }
   const chartTabEl = $("tab-chart");
   const isIntra = period === "intraday";
   const klinePeriod = isIntra ? "1d" : period;
