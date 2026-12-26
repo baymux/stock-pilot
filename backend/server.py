@@ -501,6 +501,19 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         )
                     )
                     return
+                if path == "/api/pipeline/latest":
+                    from . import pipeline, selection_library
+                    self._send_json(dict(ok=True, job=pipeline.get_latest(ctx.db), market_slot=selection_library.current_market_slot()))
+                    return
+                if re.fullmatch(r"/api/pipeline/status/[0-9a-fA-F]+", path):
+                    from . import pipeline
+                    pid = path.rsplit("/", 1)[-1]
+                    job = pipeline.get_status(ctx.db, pid)
+                    if not job:
+                        self._send_json(dict(ok=False, error="未找到该流水线任务"), status=404)
+                    else:
+                        self._send_json(dict(ok=True, job=job))
+                    return
                 if path == "/api/selection/dispatch":
                     from . import pool_dispatch
                     self._send_json(dict(ok=True, last=pool_dispatch.get_last_dispatch(ctx.db)))
@@ -536,6 +549,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             original_prompts=selection_manual.originals(),
                             custom_prompts=selection_manual.custom_prompts(ctx.db),
                             dedup_summary=selection_library.dedup_summary(),
+                            market_slot=selection_library.current_market_slot(),
                         )
                     elif path.endswith("/prompt-jobs"):
                         result = selection_manual.jobs(ctx.db)
@@ -1310,6 +1324,21 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             path = parsed.path
             try:
                 body = self._read_json_body()
+                if path == "/api/pipeline/run":
+                    from . import pipeline
+                    job = pipeline.start_pipeline(ctx, body if isinstance(body, dict) else {})
+                    self._send_json(dict(ok=True, job=job))
+                    return
+                if re.fullmatch(r"/api/pipeline/cancel/[0-9a-fA-F]+", path):
+                    from . import pipeline
+                    pid = path.rsplit("/", 1)[-1]
+                    ok = pipeline.cancel_pipeline(ctx.db, pid)
+                    self._send_json(dict(ok=ok))
+                    return
+                if path == "/api/selection/pruned/restore":
+                    n = selection_pool.clear_pruned(ctx.db)
+                    self._send_json(dict(ok=True, restored=n, message=f"已恢复 {n} 只已丢弃标的"))
+                    return
                 if path == "/api/selection/studio-batch-run":
                     from . import prompt_runner
                     batch = prompt_runner.start_batch(ctx, body if isinstance(body, dict) else {})

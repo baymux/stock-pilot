@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from . import calendar_cn as cal
+from . import calendar_cn as cal, selection_pool
 from .config import calc_min_lot_cost
 from .strategy import generate_operation_plan
 
@@ -92,6 +92,7 @@ def review_and_dispatch(
     codes: list[str] | None = None,
     add_paper: bool = True,
     add_real_plan: bool = True,
+    prune_unsuitable: bool = True,
 ) -> dict[str, Any]:
     db = ctx.db
     now = cal.now_cn()
@@ -143,11 +144,67 @@ def review_and_dispatch(
 
     added_plans: list[dict[str, Any]] = []
     added_paper: list[dict[str, Any]] = []
+    added_paper_sells: list[dict[str, Any]] = []
     existing_plans: list[dict[str, Any]] = []
     existing_paper: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     reviewed = 0
     approved = 0
+
+    active_paper_sell_codes = set()
+    try:
+        for od in db.list_condition_orders(broker_mode="paper"):
+            if str(od.get("status") or "") == "active" and str(od.get("side") or "").upper() == "SELL":
+                active_paper_sell_codes.add(str(od.get("code") or ""))
+    except Exception:
+        pass
+
+    # 自动巡检模拟盘现有持仓：触发止损/卖点则自动挂卖出条件单
+    if add_paper:
+        try:
+            for pos in db.list_positions() or []:
+                pcode = str(pos.get("code") or "").strip()
+                qty_held = max(0, int(pos.get("qty") or 0) - int(pos.get("locked_qty") or 0))
+                if not pcode or qty_held < 100 or pcode in active_paper_sell_codes:
+                    continue
+                try:
+                    pana = ctx.analyze_symbol(pcode, period="1d", force_refresh=False)
+                except Exception:
+                    continue
+                pdec = pana.get("decision") or {}
+                pprice = float(pdec.get("last_price") or 0.0)
+                pstop = float(pos.get("stop_loss") or 0.0)
+                paction = str(pdec.get("action") or "").upper()
+                should_sell = (paction == "SELL") or (pstop > 0 and pprice > 0 and pprice <= pstop)
+                if should_sell and pprice > 0:
+                    sell_qty = (qty_held // 100) * 100
+                    trig = round(pstop if (pstop > 0 and pprice <= pstop) else pprice, 3 if bool(pos.get("is_etf")) else 2)
+                    reason_s = "触及止损线" if (pstop > 0 and pprice <= pstop) else "日线触发卖出信号"
+                    oid = db.add_condition_order({
+                        "code": pcode,
+                        "name": str(pos.get("name") or pcode),
+                        "is_etf": bool(pos.get("is_etf")),
+                        "order_type": "STOP_LOSS" if pstop > 0 and pprice <= pstop else "TAKE_PROFIT",
+                        "side": "SELL",
+                        "trigger_price": trig,
+                        "qty": sell_qty,
+                        "stop_loss": pstop,
+                        "status": "active",
+                        "broker_mode": "paper",
+                        "source": "pool_dispatch",
+                        "note": f"持仓复核自动挂卖（{reason_s}）",
+                    })
+                    active_paper_sell_codes.add(pcode)
+                    added_paper_sells.append({
+                        "id": oid,
+                        "code": pcode,
+                        "name": str(pos.get("name") or pcode),
+                        "trigger_price": trig,
+                        "qty": sell_qty,
+                        "reason": reason_s,
+                    })
+        except Exception:
+            pass
 
     scan_limit = max(limit_n * 4, 12)
     for cand in candidates[:scan_limit]:
@@ -279,10 +336,14 @@ def review_and_dispatch(
         if did_any or code in active_plans_codes or code in active_paper_buy_codes:
             approved += 1
 
+    pruned_count = 0
+    if prune_unsuitable and skipped:
+        pruned_count = selection_pool.mark_pruned(db, skipped)
+
     summary = (
         f"汇聚 {len(candidates)} 只候选，复核 {reviewed} 只："
-        f"新增实盘计划 {len(added_plans)} 条、新增模拟条件单 {len(added_paper)} 笔"
-        + (f"（跳过 {len(skipped)} 只）" if skipped else "")
+        f"新增实盘计划 {len(added_plans)} 条、模拟买单 {len(added_paper)} 笔、模拟卖单 {len(added_paper_sells)} 笔"
+        + (f" · 已丢弃不适标的 {pruned_count} 只" if pruned_count else (f"（跳过 {len(skipped)} 只）" if skipped else ""))
     )
     result = {
         "ok": True,
@@ -291,9 +352,11 @@ def review_and_dispatch(
         "reviewed_count": reviewed,
         "added_plans": added_plans,
         "added_paper_orders": added_paper,
+        "added_paper_sells": added_paper_sells,
         "existing_plans": existing_plans,
         "existing_paper_orders": existing_paper,
         "skipped": skipped,
+        "pruned_count": pruned_count,
         "summary": summary,
     }
     db.save_state(LAST_DISPATCH, result)

@@ -92,7 +92,8 @@ async function promptPage(extraPrompts=[]){
   Object.assign(d,{prompt_jobs:[],prompt_running:false});
   const a=app(d),el=a.$("rtab-library"),parts={};
   const modal={id:"pkPromptModal",hidden:true,isConnected:true,innerHTML:"",
-    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null}};
+    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null},querySelectorAll(){return []}};
+  a.context.showToast=()=>{};
   a.context.document={createElement:()=>modal,body:{appendChild(){}}};
   a.context.clearInterval=()=>{};
   a.context.setInterval=()=>1;
@@ -136,7 +137,8 @@ test("多模型交叉验证弹窗展示汇总卡并支持切换各模型报告�
   Object.assign(d,{prompt_jobs:[],prompt_running:false});
   const a=app(d),el=a.$("rtab-library"),parts={};
   const modal={id:"pkPromptModal",hidden:true,isConnected:true,innerHTML:"",
-    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null}};
+    addEventListener(ev,fn){this["on_"+ev]=fn},querySelector(){return null},querySelectorAll(){return []}};
+  a.context.showToast=()=>{};
   a.context.document={createElement:()=>modal,body:{appendChild(){}}};
   a.context.clearInterval=()=>{};a.context.setInterval=()=>1;
   const node=sel=>parts[sel]??={innerHTML:"",scrollTop:0,isConnected:true,querySelector:node};
@@ -240,4 +242,32 @@ test("Markdown 报告正确渲染表格与引用块",async()=>{
   assert.match(m.innerHTML,/<table class="pk-md-table">/);
   assert.match(m.innerHTML,/<th>项目<\/th><th>结论<\/th>/);
   assert.match(m.innerHTML,/<td><strong>偏多<\/strong><\/td>/);
+});
+test("统一选股池展示已丢弃标的计数与恢复按钮",async()=>{
+  const d=fixture();
+  d.pruned_count=3;
+  d.pruned_items=[{code:"600519",name:"贵州茅台",reason:"风控拦截"}];
+  const a=app(d);await a.load();
+  assert.match(a.$("pickBoard").innerHTML,/已丢弃 3 只/);
+  assert.match(a.$("pickBoard").innerHTML,/data-restore-pruned/);
+});
+test("一键 AI 选股弹窗支持按时段智能选、全选全部与时段标签且无 6 条上限",async()=>{
+  const extras=Array.from({length:8},(_,i)=>({
+    key:`custom_p${i}`,kind:"pick",group:"value",category:"价值与财务",category_order:1,
+    type_label:"选股 · 长线",scope:"market_pick",scope_label:"全市场选股",requires_symbol:false,
+    time_slot:i===0?"morning":"anytime",time_slot_label:i===0?"早盘":"全时段",
+    purpose:"test",guide:"正文",style:"long",label:`扩展策略${i}`,
+  }));
+  const {el,modal,trigger}=await promptPage(extras);
+  await trigger({batchPick:""});
+  assert.equal(modal.hidden,false);
+  assert.match(modal.innerHTML,/data-batch-smart/);
+  assert.match(modal.innerHTML,/data-batch-all/);
+  assert.match(modal.innerHTML,/全选全部 \(9\)/);
+  assert.match(modal.innerHTML,/pk-slot-tag/);
+  assert.match(modal.innerHTML,/扩展策略7/);
+  assert.doesNotMatch(modal.innerHTML,/最多 6 条/);
+  // 模拟点击全选全部 -> 开始按钮应显示 9 条
+  modal.on_click({target:{closest:()=>({dataset:{batchAll:""}})}});
+  assert.match(modal.innerHTML,/开始一键执行 \(9\)/);
 });

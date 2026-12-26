@@ -43,6 +43,57 @@ SCOPE_LABELS = {
     "market_pick": "全市场选股",
     "market_analysis": "全市场研判",
 }
+TIME_SLOT_LABELS = {
+    "morning": "早盘",
+    "intraday": "盘中",
+    "tail": "尾盘",
+    "post_close": "盘后复盘",
+    "anytime": "全时段",
+}
+
+
+def classify_time_slot(label: str, category: str = "") -> str:
+    txt = f"{label} {category}"
+    if any(k in txt for k in ("收盘复盘", "盘后", "今日复盘", "今日总结")):
+        return "post_close"
+    if ("早盘" in txt or "集合竞价" in txt) and "自适应" not in txt:
+        return "morning"
+    if "尾盘" in txt:
+        return "tail"
+    if any(k in txt for k in ("盘前/盘中", "超短线", "大游资", "打板", "短线量价")):
+        return "intraday"
+    return "anytime"
+
+
+def current_market_slot(now=None) -> dict[str, Any]:
+    from . import calendar_cn as cal
+    t = now or cal.now_cn()
+    hm = t.strftime("%H:%M")
+    is_td = bool(cal.is_trading_day(t.date()))
+    if not is_td:
+        return dict(slot="holiday", label="休市/复盘时段", is_trading_day=False, hm=hm)
+    if hm < "11:30":
+        return dict(slot="morning", label="早盘时段", is_trading_day=True, hm=hm)
+    if hm < "14:00":
+        return dict(slot="afternoon", label="午盘时段", is_trading_day=True, hm=hm)
+    if hm < "15:00":
+        return dict(slot="tail", label="尾盘时段", is_trading_day=True, hm=hm)
+    return dict(slot="post_close", label="盘后复盘时段", is_trading_day=True, hm=hm)
+
+
+def check_prompt_time_eligibility(prompt: dict[str, Any], now=None) -> tuple[bool, str]:
+    ms = current_market_slot(now)
+    ps = str(prompt.get("time_slot") or classify_time_slot(str(prompt.get("label") or ""), str(prompt.get("category") or "")))
+    cur = ms["slot"]
+    if ps == "morning":
+        return (True, "早盘窗口适用") if cur == "morning" else (False, "仅早盘时段执行，当前已过早盘")
+    if ps == "post_close":
+        return (True, "盘后复盘适用") if cur in ("post_close", "holiday") else (False, "尚未收盘，收盘后（15:00后）执行")
+    if ps == "tail":
+        return (True, "尾盘窗口适用") if cur == "tail" else (False, "仅尾盘时段（14:00–14:59）执行")
+    if ps == "intraday":
+        return (True, "盘中窗口适用") if cur in ("morning", "afternoon", "tail") else (False, "盘中短线策略，当前已休市")
+    return True, "全时段适用"
 _SINGLE_STOCK_HINTS = ("【股票", "[股票", "对我提供的股票", "指定股票", "目标股票", "目标标的", "输入股票")
 PURPOSES = {
     1: "按 PE(TTM)、3 年扣非盈利、ROE、营收增速与现金流粗筛价值股",
@@ -143,10 +194,12 @@ def enrich_custom_prompt(row: dict[str, Any]) -> dict[str, Any]:
     if kind == "pick" and not raw_req:
         req_sym = False
     scope = _scope_of(kind, req_sym)
+    label_s = str(row.get("label") or pk).strip()
+    tslot = classify_time_slot(label_s, category)
     return dict(
         key=pk,
-        label=str(row.get("label") or pk).strip(),
-        title=str(row.get("label") or pk).strip(),
+        label=label_s,
+        title=label_s,
         guide=guide,
         group=grp,
         category=category,
@@ -160,6 +213,8 @@ def enrich_custom_prompt(row: dict[str, Any]) -> dict[str, Any]:
         scope=scope,
         scope_label=SCOPE_LABELS[scope],
         requires_symbol=req_sym,
+        time_slot=tslot,
+        time_slot_label=TIME_SLOT_LABELS[tslot],
         purpose=purpose,
         near_duplicate_of="",
         is_custom=True,
@@ -205,13 +260,16 @@ def originals():
         grp = CATEGORIES[n]
         kind = "pick" if n in STYLE else "analysis"
         style = STYLE.get(n, "")
+        lbl = TITLES.get(n, title)
+        cat_lbl = GROUP_LABELS.get(grp, grp)
+        tslot = classify_time_slot(lbl, cat_lbl)
         result.append(dict(
             key=f"text_{n}",
-            label=TITLES.get(n, title),
+            label=lbl,
             title=title,
             guide=text,
             group=grp,
-            category=GROUP_LABELS.get(grp, grp),
+            category=cat_lbl,
             category_order=GROUP_ORDER.get(grp, 99),
             category_desc=GROUP_DESCS.get(grp, ""),
             kind=kind,
@@ -222,6 +280,8 @@ def originals():
             scope=_scope_of(kind, n in SINGLE_STOCK_IDS),
             scope_label=SCOPE_LABELS[_scope_of(kind, n in SINGLE_STOCK_IDS)],
             requires_symbol=(n in SINGLE_STOCK_IDS),
+            time_slot=tslot,
+            time_slot_label=TIME_SLOT_LABELS[tslot],
             purpose=PURPOSES.get(n) or _fallback_purpose(text),
             near_duplicate_of=NEAR_DUPLICATES.get(n, ""),
             is_custom=False,

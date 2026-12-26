@@ -618,8 +618,15 @@ class Database:
                 conclusion TEXT NOT NULL DEFAULT '',
                 risks_json TEXT NOT NULL DEFAULT '[]',
                 model_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                prune_reason TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 UNIQUE(job_id, code))""")
+            pk_cols = {r["name"] for r in cur.execute("PRAGMA table_info(prompt_stock_picks)").fetchall()}
+            if "status" not in pk_cols:
+                cur.execute("ALTER TABLE prompt_stock_picks ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "prune_reason" not in pk_cols:
+                cur.execute("ALTER TABLE prompt_stock_picks ADD COLUMN prune_reason TEXT NOT NULL DEFAULT ''")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_time ON prompt_stock_picks(recommended_at DESC, id DESC)""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_prompt_picks_prompt ON prompt_stock_picks(prompt_key, recommended_at DESC)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS custom_prompts (
@@ -4069,9 +4076,12 @@ class Database:
         category: str = "",
         code: str = "",
         limit: int = 200,
+        include_pruned: bool = False,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_pruned:
+            clauses.append("COALESCE(status, 'active') = 'active'")
         pk = str(prompt_key or "").strip()
         cat = str(category or "").strip()
         kw = str(code or "").strip()
@@ -4112,6 +4122,27 @@ class Database:
     def clear_prompt_stock_picks(self) -> int:
         with self._lock:
             cur = self._conn.execute("DELETE FROM prompt_stock_picks")
+            self._commit_if_outer()
+            return cur.rowcount
+
+    def prune_prompt_stock_picks(self, codes: list[str], reason: str = "") -> int:
+        clean = [str(c).strip() for c in codes if str(c).strip()]
+        if not clean:
+            return 0
+        placeholders = ",".join("?" for _ in clean)
+        with self._lock:
+            cur = self._conn.execute(
+                f"UPDATE prompt_stock_picks SET status = 'pruned', prune_reason = ? WHERE code IN ({placeholders}) AND COALESCE(status, 'active') = 'active'",
+                [str(reason or "复核未通过")[:160], *clean],
+            )
+            self._commit_if_outer()
+            return cur.rowcount
+
+    def restore_pruned_picks(self) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE prompt_stock_picks SET status = 'active', prune_reason = '' WHERE status = 'pruned'"
+            )
             self._commit_if_outer()
             return cur.rowcount
 

@@ -1056,34 +1056,43 @@ def get_batch(db, batch_id: str) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_batch_prompts(db, keys: list[str] | None = None) -> list[dict[str, Any]]:
+def _resolve_batch_prompts(
+    db,
+    keys: list[str] | None = None,
+    mode: str = "smart_time",
+    now=None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     pool_all = list(db.list_custom_prompts() or [])
     customs = [lib.enrich_custom_prompt(x) for x in pool_all]
     originals = lib.originals()
     pick_map = {p["key"]: p for p in [*customs, *originals] if p.get("scope") == "market_pick"}
     selected: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
     if keys:
-        for k in keys:
-            kk = str(k or "").strip()
-            if kk in pick_map and all(x["key"] != kk for x in selected):
-                selected.append(pick_map[kk])
-            if len(selected) >= 6:
-                break
-    if not selected:
-        for k in DEFAULT_BATCH_KEYS:
-            if k in pick_map:
-                selected.append(pick_map[k])
-    if not selected:
-        # 兜底取不同类别的前 4 条全市场选股提示词
-        seen_cat: set[str] = set()
-        for p in pick_map.values():
-            cat = str(p.get("category") or "")
-            if cat not in seen_cat:
-                seen_cat.add(cat)
-                selected.append(p)
-            if len(selected) >= 4:
-                break
-    return selected
+        candidates = [pick_map[k] for k in dict.fromkeys(str(x or "").strip() for x in keys) if k in pick_map]
+    elif mode == "all":
+        candidates = list(pick_map.values())
+    else:
+        candidates = [pick_map[k] for k in DEFAULT_BATCH_KEYS if k in pick_map]
+        if not candidates:
+            seen_cat: set[str] = set()
+            for p in pick_map.values():
+                cat = str(p.get("category") or "")
+                if cat not in seen_cat:
+                    seen_cat.add(cat)
+                    candidates.append(p)
+                if len(candidates) >= 4:
+                    break
+
+    for p in candidates:
+        if mode == "smart_time":
+            ok, reason = lib.check_prompt_time_eligibility(p, now)
+            if not ok:
+                skipped.append(dict(key=p["key"], label=p["label"], time_slot_label=p.get("time_slot_label", ""), reason=reason))
+                continue
+        selected.append(p)
+    return selected, skipped
 
 
 def _run_batch_worker(ctx, batch: dict[str, Any], prompts_list: list[dict[str, Any]], models: list[dict[str, Any]]) -> None:
@@ -1211,16 +1220,22 @@ def _run_batch_worker(ctx, batch: dict[str, Any], prompts_list: list[dict[str, A
 
 def start_batch(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
     body = body if isinstance(body, dict) else {}
+    mode = "all" if str(body.get("mode") or "") == "all" else "smart_time"
     raw_keys = body.get("keys")
     keys = [str(k) for k in raw_keys] if isinstance(raw_keys, list) else None
-    prompts_list = _resolve_batch_prompts(ctx.db, keys)
+    now = cal.now_cn()
+    ms = lib.current_market_slot(now)
+    prompts_list, skipped = _resolve_batch_prompts(ctx.db, keys, mode=mode, now=now)
     if not prompts_list:
-        raise ValueError("没有可执行的全市场选股提示词")
+        raise ValueError("当前时段没有可执行的全市场选股提示词，可切换「全部执行」")
     models = _list_target_models(ctx.db)
     batch = dict(
         id=uuid4().hex,
         status="running",
-        started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        mode=mode,
+        market_slot=ms,
+        skipped_prompts=skipped,
+        started_at=now.strftime("%Y-%m-%d %H:%M:%S"),
         finished_at="",
         total_prompts=len(prompts_list),
         done_count=0,
@@ -1228,12 +1243,13 @@ def start_batch(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
         data_summary="",
         total_saved_picks=0,
         all_picks=[],
-        summary=f"正在并发执行 {len(prompts_list)} 条选股策略 × {len(models)} 个模型…",
+        summary=f"正在并发执行 {len(prompts_list)} 条选股策略 × {len(models)} 个模型" + (f"（按时段跳过 {len(skipped)} 条）" if skipped else "") + "…",
         items=[
             dict(
                 key=p["key"],
                 label=p["label"],
                 category=str(p.get("category") or ""),
+                time_slot_label=str(p.get("time_slot_label") or "全时段"),
                 status="running",
                 elapsed_sec=0.0,
                 ok_models=0,

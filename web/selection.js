@@ -61,7 +61,8 @@
     const toolbar=btn("刷新列表","data-reload")+go("AI 选股","library")+go("问句选股","nl_screen")+btn("🚀 复核并派发计划","data-pool-dispatch")+btn(d.running?"正在筛选…":"立即筛选",d.running||d.stopped||offline?"disabled":"data-prun",true);
     el.innerHTML=header("统一选股池",info,toolbar)+(message?`<div class="pk-notice">${esc(message)}</div>`:"")+'<div id="pickBoard"></div>';
     const board=$("pickBoard");
-    if(!rows.length){board.innerHTML=empty(d.running?"正在采集行情，完成后会自动显示":"还没有选股结果。可立即筛选或等待下次定时任务。");return}
+    const prunedChip=Number(d.pruned_count||0)>0?`<span class="pk-pruned-chip" title="已从选股池与推荐记录移除">🗑 已丢弃 ${d.pruned_count} 只 <button type="button" class="pk-link" data-restore-pruned>恢复</button></span>`:"";
+    if(!rows.length){board.innerHTML=empty(d.running?"正在采集行情，完成后会自动显示":"还没有选股结果。可立即筛选或等待下次定时任务。",prunedChip);return}
     const opinions=new Map((s?.results||[]).map(v=>[v.code,v]));
     const styles=new Map(rows.map(x=>[x.code,assignments(r,x)]));
     const missing=new Map((s?.missing||[]).map(m=>[m.code,m.reason]));
@@ -81,7 +82,7 @@
       <select id="pickSignal" aria-label="按买点筛选">${options({all:"全部判断",...Object.fromEntries(Object.entries(verdicts).map(([k,v])=>["ai-"+k,"AI · "+v])),unrated:"AI 未评分",buy:"规则买点",watch:"规则观察",blocked:"暂不买入",sell:"卖出提示"},filter.signal)}</select>
       ${cap>0?`<label class="pk-near-toggle"><input id="pickAffordable" type="checkbox" ${filter.affordableOnly?"checked":""}> 只看买得起 (≤ ¥${Math.floor(cap).toLocaleString()})</label>`:""}
       <input id="pickQuery" type="search" aria-label="在池中搜索" placeholder="代码或名称" value="${esc(filter.query)}">
-      <span id="pickTotal" aria-live="polite"></span>${btn("重置","data-clear")}</div>
+      <span id="pickTotal" aria-live="polite"></span>${prunedChip}${btn("重置","data-clear")}</div>
       <div id="pickResult"></div><small>${ai?"评分只代表快照时的模型观点，不代表胜率。":"同一只证券可符合多种风格。"} 规则信号与模型判断分开记录。${r.mode==="defense"?"当前防守，双池模拟只考虑防守型 ETF。":""}</small>`;
     function render(){
       const q=filter.query.trim().toLowerCase();
@@ -178,7 +179,7 @@
   let texts=[],customTexts=[],studioJobs=[],dedupInfo=null,textError="",manualSeq=0,jobTimer,submitting=false,requestUncertain=false;
   let picksData=null,picksFilter={prompt_key:"",category:"",code:""};
   let analysesData=null,analysesFilter={prompt_key:"",category:"",q:""};
-  let batchTimer=null;
+  let batchTimer=null,marketSlotInfo=null;
   let modalState=null,modalTimer=null,modalEl=null,modalTickTimer=null;
   const query={kind:"all",category:"",style:"",text:"",key:"",hideNearDup:false,viewMode:"cards"};
   const jobLabel={ok:"已完成",partial:"部分完成",failed:"执行失败",running:"执行中"};
@@ -274,6 +275,20 @@
       else if("modalGotoPaper" in z){closePromptModal();switchTab("holdings","paper")}
       else if("modalDispatchNow" in z){triggerPoolDispatch()}
       else if("batchStart" in z){startBatchPick()}
+      else if("batchSmart" in z&&modalState?.mode==="batch_pick"){
+        const cands=allPrompts().filter(p=>p.scope==="market_pick");
+        modalState.batchMode="smart_time";
+        modalState.batchKeys=cands.filter(p=>isSlotEligible(p)).map(p=>p.key);
+        renderSpecialModal();
+      }else if("batchAll" in z&&modalState?.mode==="batch_pick"){
+        const cands=allPrompts().filter(p=>p.scope==="market_pick");
+        modalState.batchMode="all";
+        modalState.batchKeys=cands.map(p=>p.key);
+        renderSpecialModal();
+      }else if("batchClear" in z&&modalState?.mode==="batch_pick"){
+        modalState.batchKeys=[];
+        renderSpecialModal();
+      }
       else if(z.pickSym&&modalState?.mode==="pick_symbol"){
         const inp=host.querySelector("#pkSymInput");
         if(inp)inp.value=z.pickSym;
@@ -439,6 +454,15 @@
       <footer class="pk-modal-foot">${job?.scope==="market_pick"&&savedN>0?`<button type="button" class="pk-btn pk-primary" data-modal-goto-picks>查看股票推荐记录 →</button><button type="button" class="pk-btn" data-modal-dispatch-now>🚀 汇聚复核并派发计划</button>`:""}${job?.scope!=="market_pick"&&job?.status==="ok"&&job?.analysis_record_id?`<button type="button" class="pk-btn pk-primary" data-modal-goto-analyses>查看分析记录 →</button>`:""}<button type="button" class="pk-btn" data-modal-close>${running?"后台继续运行并关闭":"关闭"}</button></footer>
     </div>`;
   }
+  function isSlotEligible(p){
+    const cur=marketSlotInfo?.slot||"anytime";
+    const ps=p?.time_slot||"anytime";
+    if(ps==="morning")return cur==="morning"||cur==="anytime";
+    if(ps==="post_close")return cur==="post_close"||cur==="holiday"||cur==="anytime";
+    if(ps==="tail")return cur==="tail"||cur==="anytime";
+    if(ps==="intraday")return cur==="morning"||cur==="afternoon"||cur==="tail"||cur==="anytime";
+    return true;
+  }
   function renderSpecialModal(){
     const host=ensureModal();
     if(!host||!modalState)return false;
@@ -446,15 +470,24 @@
     if(mode==="batch_pick"){
       const candidates=allPrompts().filter(p=>p.scope==="market_pick");
       const selKeys=modalState.batchKeys||[];
+      const bMode=modalState.batchMode||"smart_time";
       const running=batch?.status==="running";
-      const itemsHtml=batch?`<div class="pk-batch-list">${(batch.items||[]).map(it=>{
+      const slotHint=marketSlotInfo?.label?`当前北京时段：${marketSlotInfo.label}`:"按时段智能筛选";
+      const skippedHtml=(batch?.skipped_prompts||[]).length?`<div class="pk-notice">🕒 按时段跳过 ${(batch.skipped_prompts||[]).length} 条：${(batch.skipped_prompts||[]).map(x=>esc(x.label)+"（"+esc(x.time_slot_label||"")+"）").join("、")}</div>`:"";
+      const itemsHtml=batch?`${skippedHtml}<div class="pk-batch-list">${(batch.items||[]).map(it=>{
         const ico=it.status==="ok"?"✓":it.status==="failed"?"✕":"◌";
         return `<div class="pk-batch-item is-${esc(it.status)}"><span class="pk-step-dot">${ico}</span><div class="pk-batch-info"><b>${esc(it.label)}</b><small>${esc(it.summary||"")} ${it.elapsed_sec?`· ${it.elapsed_sec}s`:""}</small></div><span class="pk-cat-chip">${it.picks_count||0} 只</span></div>`;
-      }).join("")}</div>${batch.all_picks?.length?`<div class="pk-rec-banner"><b>汇聚去重 ${batch.all_picks.length} 只推荐股票</b><div class="pk-rec-chips">${batch.all_picks.slice(0,12).map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>${x.prompt_labels.length}策略</small></button>`).join("")}</div></div>`:""}`:
-      `<div class="pk-batch-sel">${candidates.slice(0,16).map(p=>`<label class="pk-batch-chk"><input type="checkbox" data-batch-key="${esc(p.key)}" ${selKeys.includes(p.key)?"checked":""}><span><b>${esc(p.label)}</b><small>${esc(p.category||"选股")}</small></span></label>`).join("")}</div>`;
+      }).join("")}</div>${batch.all_picks?.length?`<div class="pk-rec-banner"><b>汇聚去重 ${batch.all_picks.length} 只推荐股票</b><div class="pk-rec-chips">${batch.all_picks.slice(0,16).map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>${x.prompt_labels.length}策略</small></button>`).join("")}</div></div>`:""}`:
+      `<div class="pk-batch-tools"><div class="pk-flex"><button type="button" class="pk-btn ${bMode==="smart_time"?"pk-primary":""}" data-batch-smart>🕒 按当前时段智能选</button><button type="button" class="pk-btn ${bMode==="all"?"pk-primary":""}" data-batch-all>☑️ 全选全部 (${candidates.length})</button><button type="button" class="pk-btn" data-batch-clear>清空</button></div><small>${esc(slotHint)} · 已选 ${selKeys.length} 条（无数量限制）</small></div>
+      <div class="pk-batch-sel">${candidates.map(p=>{
+        const ok=isSlotEligible(p);
+        const sLbl=p.time_slot_label||"全时段";
+        const dim=!ok&&bMode==="smart_time";
+        return `<label class="pk-batch-chk ${dim?"is-outside":""}"><input type="checkbox" data-batch-key="${esc(p.key)}" ${selKeys.includes(p.key)?"checked":""}><span><b>${esc(p.label)}</b><small>${esc(p.category||"选股")} <em class="pk-slot-tag ${dim?"is-dim":""}">${esc(sLbl)}${dim?" · 时段外":""}</em></small></span></label>`;
+      }).join("")}</div>`;
       host.hidden=false;
       host.innerHTML=`<div class="pk-modal pk-modal-wide" role="dialog" aria-modal="true" aria-label="一键 AI 选股">
-        <header class="pk-modal-head"><div><div class="pk-flex"><span class="pk-type-badge is-pick">批量并发</span>${batch?badge(running?"执行中":batch.status==="ok"?"已完成":"失败",running?"":batch.status==="ok"?"good":"warn"):""}</div><h3>⚡ 一键 AI 选股</h3><small>${esc(batch?.summary||"选择最多 6 条全市场选股策略，共享最新行情一次性并发跑完并汇聚至推荐记录与统一选股池。")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
+        <header class="pk-modal-head"><div><div class="pk-flex"><span class="pk-type-badge is-pick">${bMode==="all"?"全量执行":"按时段智能"}</span>${batch?badge(running?"执行中":batch.status==="ok"?"已完成":"失败",running?"":batch.status==="ok"?"good":"warn"):""}</div><h3>⚡ 一键 AI 选股</h3><small>${esc(batch?.summary||"支持按当前北京时段智能筛选（下午跳过早盘、未收盘跳过盘后复盘），或一键勾选全部策略并发执行。")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
         <div class="pk-modal-body">${itemsHtml}${error?`<div class="pk-risk">${esc(error)}</div>`:""}</div>
         <footer class="pk-modal-foot">${!batch?`<button type="button" class="pk-btn pk-primary" data-batch-start>▶ 开始一键执行 (${selKeys.length})</button>`:(batch.status==="ok"?`<button type="button" class="pk-btn" data-modal-goto-picks>查看推荐记录</button><button type="button" class="pk-btn pk-primary" data-modal-dispatch-now>🚀 复核并派发模拟盘/实盘计划</button>`:"")}<button type="button" class="pk-btn" data-modal-close>${running?"后台运行并关闭":"关闭"}</button></footer>
       </div>`;
@@ -462,13 +495,14 @@
         chk.onchange=()=>{
           const k=chk.dataset.batchKey;
           if(chk.checked){
-            if(modalState.batchKeys.length>=6){chk.checked=false;showToast("单次一键最多选 6 条","warn");return}
             if(!modalState.batchKeys.includes(k))modalState.batchKeys.push(k);
           }else{
             modalState.batchKeys=modalState.batchKeys.filter(x=>x!==k);
           }
           const btn=host.querySelector("[data-batch-start]");
           if(btn)btn.textContent=`▶ 开始一键执行 (${modalState.batchKeys.length})`;
+          const cnt=host.querySelector(".pk-batch-tools small");
+          if(cnt)cnt.textContent=`${slotHint} · 已选 ${modalState.batchKeys.length} 条（无数量限制）`;
         };
       });
       return true;
@@ -478,13 +512,14 @@
       const loading=!dispatch&&!error;
       host.hidden=false;
       host.innerHTML=`<div class="pk-modal pk-modal-wide" role="dialog" aria-modal="true" aria-label="统一选股池复核与派发">
-        <header class="pk-modal-head"><div><div class="pk-flex"><span class="pk-type-badge is-pick">策略复核闭环</span>${d.ok?badge("已完成","good"):error?badge("失败","warn"):badge("复核中…","")}</div><h3>🚀 统一选股池复核 & 自动派发</h3><small>${esc(d.summary||"正在汇聚 AI 选股推荐与选股池候选，执行红绿灯/止损/预算复核…")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
+        <header class="pk-modal-head"><div><div class="pk-flex"><span class="pk-type-badge is-pick">策略复核闭环</span>${d.ok?badge("已完成","good"):error?badge("失败","warn"):badge("复核中…","")}</div><h3>🚀 统一选股池复核 & 自动派发</h3><small>${esc(d.summary||"正在汇聚 AI 选股推荐与选股池候选，执行红绿灯/止损/预算复核并自动丢弃不适标的…")}</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
         <div class="pk-modal-body">${loading?`<div class="pk-empty">正在逐只复核行情、红绿灯与 1 手门槛…</div>`:error?`<div class="pk-risk">${esc(error)}</div>`:`
-          <div class="pk-kpi-grid">${metric("汇聚候选",d.converged_count||0)}${metric("本次复核",d.reviewed_count||0)}${metric("新增实盘计划",(d.added_plans||[]).length)}${metric("新增模拟条件单",(d.added_paper_orders||[]).length)}</div>
+          <div class="pk-kpi-grid">${metric("汇聚候选",d.converged_count||0)}${metric("新增实盘计划",(d.added_plans||[]).length)}${metric("新增模拟买单",(d.added_paper_orders||[]).length)}${metric("已丢弃不适标的",d.pruned_count||0)}</div>
           ${(d.added_plans||[]).length?`<h4>✅ 已加入实盘交易计划（待人工核对）</h4><div class="pk-xv-picks">${d.added_plans.map(p=>`<div class="pk-xv-pick-row"><div class="pk-xv-pick-main"><b>${esc(p.name)}</b> <span class="pk-char-cnt">${esc(p.code)}</span> · 买区 ¥${p.buy_low}–¥${p.buy_high} · 止损 ¥${p.stop_loss} · 建议 ${p.qty} 股<small>${esc(p.source||"")}</small></div><button type="button" class="pk-btn" data-pcode="${esc(p.code)}">看图 ›</button></div>`).join("")}</div>`:""}
-          ${(d.added_paper_orders||[]).length?`<h4>🤖 已加入模拟盘条件单</h4><div class="pk-xv-picks">${d.added_paper_orders.map(o=>`<div class="pk-xv-pick-row"><div class="pk-xv-pick-main"><b>${esc(o.name)}</b> <span class="pk-char-cnt">${esc(o.code)}</span> · 限价触发 ¥${o.trigger_price} · 止损 ¥${o.stop_loss} · ${o.qty} 股<small>${esc(o.source||"")}</small></div><button type="button" class="pk-btn" data-pcode="${esc(o.code)}">看图 ›</button></div>`).join("")}</div>`:""}
+          ${(d.added_paper_orders||[]).length?`<h4>🤖 已加入模拟盘买入条件单</h4><div class="pk-xv-picks">${d.added_paper_orders.map(o=>`<div class="pk-xv-pick-row"><div class="pk-xv-pick-main"><b>${esc(o.name)}</b> <span class="pk-char-cnt">${esc(o.code)}</span> · 限价触发 ¥${o.trigger_price} · 止损 ¥${o.stop_loss} · ${o.qty} 股<small>${esc(o.source||"")}</small></div><button type="button" class="pk-btn" data-pcode="${esc(o.code)}">看图 ›</button></div>`).join("")}</div>`:""}
+          ${(d.added_paper_sells||[]).length?`<h4>🛡 已为模拟盘持仓挂出止损/卖出单</h4><div class="pk-xv-picks">${d.added_paper_sells.map(o=>`<div class="pk-xv-pick-row"><div class="pk-xv-pick-main"><b>${esc(o.name)}</b> <span class="pk-char-cnt">${esc(o.code)}</span> · 触发 ¥${o.trigger_price} · ${o.qty} 股 · ${esc(o.reason||"")}</div><button type="button" class="pk-btn" data-pcode="${esc(o.code)}">看图 ›</button></div>`).join("")}</div>`:""}
           ${(d.existing_plans||[]).length||(d.existing_paper_orders||[]).length?`<div class="pk-notice">已有去重跳过：实盘计划 ${(d.existing_plans||[]).map(x=>x.name).join("、")||"无"} ｜ 模拟盘 ${(d.existing_paper_orders||[]).map(x=>x.name+"("+x.reason+")").join("、")||"无"}</div>`:""}
-          ${(d.skipped||[]).length?`<h4>未通过复核（${d.skipped.length} 只）</h4><div class="pk-skip-list">${d.skipped.map(s=>`<div class="pk-skip-row"><b>${esc(s.name)} ${esc(s.code)}</b><span>${esc(s.reason)}</span></div>`).join("")}</div>`:""}
+          ${(d.skipped||[]).length?`<h4>🗑 已丢弃未通过复核标的（${d.skipped.length} 只，可于选股池顶部恢复）</h4><div class="pk-skip-list">${d.skipped.map(s=>`<div class="pk-skip-row"><b>${esc(s.name)} ${esc(s.code)}</b><span>${esc(s.reason)}</span></div>`).join("")}</div>`:""}
         `}</div>
         <footer class="pk-modal-foot">${d.ok?`<button type="button" class="pk-btn" data-modal-goto-plan>去交易计划 →</button><button type="button" class="pk-btn pk-primary" data-modal-goto-paper>去模拟盘 →</button>`:""}<button type="button" class="pk-btn" data-modal-close>关闭</button></footer>
       </div>`;
@@ -494,18 +529,16 @@
   }
   function openBatchPickModal(){
     clearTimeout(modalTimer);clearTimeout(batchTimer);clearInterval(modalTickTimer);
-    const defaultsKeys=["text_1","text_2","text_4","text_17"];
-    const pickKeys=allPrompts().filter(p=>p.scope==="market_pick").map(p=>p.key);
-    let initKeys=defaultsKeys.filter(k=>pickKeys.includes(k));
-    if(!initKeys.length)initKeys=pickKeys.slice(0,4);
-    modalState={mode:"batch_pick",batchKeys:initKeys,batch:null,error:"",steps:[],job:null,elapsedSec:0};
+    const candidates=allPrompts().filter(p=>p.scope==="market_pick");
+    const initKeys=candidates.filter(p=>isSlotEligible(p)).map(p=>p.key);
+    modalState={mode:"batch_pick",batchMode:"smart_time",batchKeys:initKeys.length?initKeys:candidates.map(p=>p.key),batch:null,error:"",steps:[],job:null,elapsedSec:0};
     renderSpecialModal();
   }
   async function startBatchPick(){
     if(!modalState||modalState.mode!=="batch_pick")return;
     if(!modalState.batchKeys.length){showToast("请至少选择 1 条选股策略","warn");return}
     try{
-      const r=await apiPost("/api/selection/studio-batch-run",{keys:modalState.batchKeys});
+      const r=await apiPost("/api/selection/studio-batch-run",{keys:modalState.batchKeys,mode:modalState.batchMode||"smart_time"});
       if(!r.ok)throw Error(r.error||"启动失败");
       modalState.batch=r.batch;
       renderSpecialModal();
@@ -539,6 +572,9 @@
       if(!r.ok)throw Error(r.error||"复核派发失败");
       modalState.dispatch=r;
       renderSpecialModal();
+      refreshPicksIfOpen();
+      const poolEl=$("rtab-pool");
+      if(poolEl?.classList.contains("active")&&state.activeTab==="recommend")window.selectionOpen("pool");
       showToast(r.summary||"复核派发完成","ok");
     }catch(e){
       modalState.error=readable(e);
@@ -1205,7 +1241,7 @@
       try{
         const list=await apiGet("/api/selection/prompt-texts");
         if(!active())return;
-        texts=list.original_prompts||[];customTexts=list.custom_prompts||[];dedupInfo=list.dedup_summary||null;textError="";
+        texts=list.original_prompts||[];customTexts=list.custom_prompts||[];dedupInfo=list.dedup_summary||null;if(list.market_slot)marketSlotInfo=list.market_slot;textError="";
       }catch(e){
         if(!active())return;
         texts=[];customTexts=[];dedupInfo=null;textError="未能读取本机提示词库，请重新读取。";
@@ -1266,6 +1302,15 @@
       if("analysesClear" in z){analysesFilter={prompt_key:"",category:"",q:""};return loadAnalyses(el)}
       if("batchPick" in z)return openBatchPickModal();
       if("poolDispatch" in z)return triggerPoolDispatch();
+      if("restorePruned" in z){
+        b.disabled=true;
+        try{
+          const r=await apiPost("/api/selection/pruned/restore",{});
+          if(r.ok){showToast(`已恢复 ${r.restored||0} 只曾丢弃标的`,"ok");await window.selectionOpen("pool")}
+          else throw Error(r.error||"恢复失败");
+        }catch(err){b.disabled=false;showToast(readable(err),"err")}
+        return;
+      }
       if(z.viewAnalysis){
         const rec=(analysesData?.items||[]).find(x=>String(x.id)===String(z.viewAnalysis));
         if(rec)openAnalysisRecordModal(rec);

@@ -10,7 +10,59 @@ DEFAULT = dict(enabled=True, times=["09:40","10:45","13:20","14:40","15:35"],
                ai=False, synthesis_enabled=False, groups=list(rules.LABELS), prompt_styles=dict(prompts.DEFAULT_STYLES))
 CONFIG = "selection:config"
 LATEST = "selection:latest"
+PRUNED = "selection:pruned"
 TICKET = "selection:ticket"
+
+
+def get_pruned(db) -> dict:
+    raw = db.read_state(PRUNED) or {}
+    items = raw.get("items") or {}
+    return items if isinstance(items, dict) else {}
+
+
+def mark_pruned(db, items: list[dict]) -> int:
+    """将复核不通过的标的移出统一选股池与推荐记录（留其精华）。"""
+    if not items:
+        return 0
+    now_s = stamp(cal.now_cn())
+    with db.transaction(immediate=True):
+        cur = get_pruned(db)
+        codes = []
+        for x in items:
+            c = str(x.get("code") or "").strip()
+            if not c:
+                continue
+            codes.append(c)
+            cur[c] = dict(
+                code=c,
+                name=str(x.get("name") or c),
+                reason=str(x.get("reason") or "未通过复核")[:120],
+                at=now_s,
+            )
+        db.save_state(PRUNED, dict(items=cur, updated_at=now_s))
+        latest = db.read_state(LATEST)
+        if latest and latest.get("rows"):
+            latest["rows"] = [r for r in latest["rows"] if str(r.get("code") or "") not in set(codes)]
+            db.save_state(LATEST, latest)
+        try:
+            for x in items:
+                c = str(x.get("code") or "").strip()
+                if c:
+                    db.prune_prompt_stock_picks([c], str(x.get("reason") or "未通过复核"))
+        except Exception:
+            pass
+    return len(codes)
+
+
+def clear_pruned(db) -> int:
+    cur = get_pruned(db)
+    n = len(cur)
+    db.save_state(PRUNED, dict(items={}, updated_at=stamp(cal.now_cn())))
+    try:
+        db.restore_pruned_picks()
+    except Exception:
+        pass
+    return n
 HISTORY = "selection:history"
 LEGACY_REVIEW = "selection:legacy_review"
 
@@ -342,6 +394,9 @@ def view(db):
     if run.get("at") and run.get("rows") and "prompts" not in run:
         run = dict(run, legacy=True, prompts=prompts.legacy_results(run))
     if run.get("rows"):
+        pruned_map = get_pruned(db)
+        if pruned_map:
+            run = dict(run, rows=[r for r in run["rows"] if str(r.get("code") or "") not in pruned_map])
         try:
             ai_map = {}
             for pk in db.list_prompt_stock_picks(limit=80):
@@ -358,6 +413,8 @@ def view(db):
                 run = dict(run, rows=[dict(r, ai_picks=ai_map.get(r["code"], [])[:3]) for r in run["rows"]])
         except Exception:
             pass
+    else:
+        pruned_map = get_pruned(db)
     risk=db.get_risk_config()
     books=db.read_state("selection:books")
     if books.get("session")!=db.get_account()["session_id"]:
@@ -370,6 +427,7 @@ def view(db):
                 prompts=prompts.catalog(cfg),styles=prompts.STYLES,legacy_review=db.read_state(LEGACY_REVIEW),
                 next=next_slot(cfg,now),running=active,synthesis_limits=synthesis.LIMITS,
                 synthesis_prompt=synthesis.PROMPT,prompt_system=prompts.SYSTEM,**jobs(db),
+                pruned_count=len(pruned_map),pruned_items=list(pruned_map.values())[:50],
                 past=past,run=run,day=str(now.date()),
                 limit=risk["auto_max_daily_buys"],used=db.count_today_auto_buys(str(now.date())),
                 strategy=risk["auto_strategy"],stopped=bool(risk.get("emergency_stop")),
