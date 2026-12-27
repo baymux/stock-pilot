@@ -14,6 +14,7 @@ from .config import DATA_DIR
 from .pool_rules import DUPLICATES, GROUPS
 
 PATH = DATA_DIR / "selection_library.json"
+BUILTIN_PATH = Path(__file__).resolve().with_name("default_selection_library.json")
 CATEGORIES = {n: group for group, _, numbers, _ in GROUPS for n in numbers if n not in DUPLICATES}
 STYLES = {
     "pullback": (8, 9, 15, 28, 49),
@@ -250,10 +251,7 @@ def parse_workbook(path):
     return {str(n): rows[n] for n in sorted(CATEGORIES)}
 
 
-def originals():
-    if not PATH.exists():
-        return []
-    rows = json.loads(PATH.read_text(encoding="utf-8"))
+def _rows_to_items(rows: dict[str, Any], *, is_builtin: bool = False) -> list[dict[str, Any]]:
     result = []
     for n in sorted(CATEGORIES):
         title, text = rows[str(n)]
@@ -263,7 +261,7 @@ def originals():
         lbl = TITLES.get(n, title)
         cat_lbl = GROUP_LABELS.get(grp, grp)
         tslot = classify_time_slot(lbl, cat_lbl)
-        result.append(dict(
+        item = dict(
             key=f"text_{n}",
             label=lbl,
             title=title,
@@ -285,254 +283,25 @@ def originals():
             purpose=PURPOSES.get(n) or _fallback_purpose(text),
             near_duplicate_of=NEAR_DUPLICATES.get(n, ""),
             is_custom=False,
-        ))
+        )
+        if is_builtin:
+            item["is_builtin"] = True
+        result.append(item)
     return result
 
 
-BUILTIN_PROMPT_SPECS: list[dict[str, Any]] = [
-    {
-        "key": "builtin_value_leader",
-        "label": "价值与现金流选股",
-        "group": "value",
-        "kind": "pick",
-        "style": "long",
-        "scope": "market_pick",
-        "time_slot": "anytime",
-        "purpose": "筛选低估值、盈利稳健、现金流扎实的价值核心标的",
-        "guide": (
-            "请基于当前提供的全市场真实行情、估值、资金流与公告线索，筛选基本面扎实的价值与现金流候选标的：\n"
-            "1. 优先剔除亏损、ST、近期减持/解禁/问询等风险标的；\n"
-            "2. 重点关注估值合理（PE/PB 相对稳健）、盈利持续性好、分红或现金流质量较高的行业核心资产；\n"
-            "3. 说明每只候选股的核心安全边际、催化因素与潜在风险，缺失财务指标标注「待核」；\n"
-            "4. 给出观察价格区间与失效条件，严禁承诺收益，最多推荐 5 只。"
-        ),
-    },
-    {
-        "key": "builtin_trend_mid",
-        "label": "中线趋势主升选股",
-        "group": "trend",
-        "kind": "pick",
-        "style": "mid",
-        "scope": "market_pick",
-        "time_slot": "anytime",
-        "purpose": "捕捉站稳中期均线、趋势向上且资金承接良好的波段标的",
-        "guide": (
-            "请基于当前全市场行情与候选池数据，筛选具备中线趋势特征的波段候选标的：\n"
-            "1. 优先选择均线结构向上（站稳 20 日线且中期趋势未破坏）、偏离度不过热的标的；\n"
-            "2. 结合板块强弱、成交活跃度与基本面逻辑，剔除高位情绪加速或放量破位个股；\n"
-            "3. 对每只候选标的说明趋势依据、支撑/压力参考与趋势失效止损条件；\n"
-            "4. 若当前大盘处于弱势防守阶段，可减少推荐数量或给出空数组。"
-        ),
-    },
-    {
-        "key": "builtin_pullback_low",
-        "label": "趋势回踩低吸选股",
-        "group": "pullback",
-        "kind": "pick",
-        "style": "pullback",
-        "scope": "market_pick",
-        "time_slot": "anytime",
-        "purpose": "寻找强势股或主线 ETF 回踩支撑位、缩量企稳的低吸机会",
-        "guide": (
-            "请从当前全市场行情与活跃候选池中筛选适合「回踩低吸」而非追高的标的：\n"
-            "1. 优先筛选前期趋势向好、近期温和回踩 5 日/10 日/20 日线附近且跌势趋缓的标的；\n"
-            "2. 严格区分「缩量健康整理」与「放量破位下跌」，剔除基本面利空与连续阴跌弱势股；\n"
-            "3. 明确写出观察支撑位、放量确认信号与跌破止损线，禁止追高打板；\n"
-            "4. 数据不足之处请标注「待核」，最多推荐 5 只。"
-        ),
-    },
-    {
-        "key": "builtin_short_theme",
-        "label": "主线题材短线选股",
-        "group": "speed",
-        "kind": "pick",
-        "style": "short",
-        "scope": "market_pick",
-        "time_slot": "intraday",
-        "purpose": "盘中聚焦主线热点与量价共振的短线强势观察标的",
-        "guide": (
-            "请结合当前盘中指数、资金主线、热股榜单与快讯催化，筛选短线题材强势候选：\n"
-            "1. 聚焦当日资金认可度高、板块联动性强的核心主线，避免无量孤立异动股；\n"
-            "2. 核查连板/涨幅位置与情绪拥挤度，提示追高风险并剔除明显利空或高位派发标的；\n"
-            "3. 每只标的输出催化逻辑、分时/均线观察位及严格的短线止损位；\n"
-            "4. 若市场退潮或跌停家数明显占优，应优先提示防守观望，允许空数组。"
-        ),
-    },
-    {
-        "key": "builtin_morning_open",
-        "label": "早盘强弱与承接选股",
-        "group": "open",
-        "kind": "pick",
-        "style": "short",
-        "scope": "market_pick",
-        "time_slot": "morning",
-        "purpose": "早盘观察开盘强弱、板块发酵与资金承接情况筛选候选",
-        "guide": (
-            "请基于当前早盘行情数据、涨跌广度、主线题材与最新隔夜/早间快讯进行早盘筛选：\n"
-            "1. 优先识别早盘强于大盘、成交活跃且承接稳定的板块核心标的或宽基/行业 ETF；\n"
-            "2. 剔除大幅高开无承接或明显低开破位的标的，警惕早盘冲高回落陷阱；\n"
-            "3. 若缺少同刻量比或竞价细节，请明确标注「待核」并仅作盘中观察；\n"
-            "4. 给出清晰的跟踪条件与纪律止损参考，最多推荐 5 只。"
-        ),
-    },
-    {
-        "key": "builtin_tail_pick",
-        "label": "尾盘低风险潜伏选股",
-        "group": "pullback",
-        "kind": "pick",
-        "style": "short",
-        "scope": "market_pick",
-        "time_slot": "tail",
-        "purpose": "尾盘筛选全天承接稳健、趋势未坏且隔夜风险可控的标的",
-        "guide": (
-            "请结合尾盘最新行情、全天板块强弱与资金流向，筛选隔夜风险相对可控的观察标的：\n"
-            "1. 优先关注全天震荡抗跌、尾盘稳步站在日内均价或短期均线上方的强势主线或 ETF；\n"
-            "2. 排除尾盘偷袭急拉、炸板回落、公告风险不明或情绪退潮方向的标的；\n"
-            "3. 明确写出次日开盘验证条件（高开/平开/低开应对）与防守止损位；\n"
-            "4. 缺失逐笔或集合竞价信息时标注「待核」，最多推荐 5 只。"
-        ),
-    },
-    {
-        "key": "builtin_etf_rotation",
-        "label": "核心 ETF 轮动选股",
-        "group": "etf",
-        "kind": "pick",
-        "style": "etf",
-        "scope": "market_pick",
-        "time_slot": "anytime",
-        "purpose": "在宽基、红利、行业与商品 ETF 中筛选动量占优的低费率标的",
-        "guide": (
-            "请仅在 ETF 标的范围内（如宽基指数、红利低波、消费、医药、半导体、黄金、券商/银行 ETF 等）进行轮动筛选：\n"
-            "1. 结合当前市场风险偏好，弱市优先防守型（红利/债券/黄金等），强市关注高弹性主线 ETF；\n"
-            "2. 评估动量强弱、波动率与流动性，跨境 ETF 需额外提醒溢价率与海外休市风险（缺失写「待核」）；\n"
-            "3. 给出仓位分层建议、分批低吸参考区间与止损纪律，不输出个股；\n"
-            "4. 最多推荐 5 只 ETF。"
-        ),
-    },
-    {
-        "key": "builtin_multi_balanced",
-        "label": "多维共振综合选股",
-        "group": "multi",
-        "kind": "pick",
-        "style": "balanced",
-        "scope": "market_pick",
-        "time_slot": "anytime",
-        "purpose": "综合趋势、资金、估值、催化与风控筛选稳健高胜率标的",
-        "guide": (
-            "请综合市场环境、板块资金流向、趋势结构、基本面/估值与消息催化执行多维共振选股：\n"
-            "1. 先明确当前大盘属于进攻、震荡还是防守阶段，并设定合理的候选风险偏好；\n"
-            "2. 从活跃候选池与 ETF 池中筛选多维度共振度最高、且无明显硬伤/风险红灯的标的；\n"
-            "3. 对每只入选标的同时列出「核心支撑理由」「主要反面风险」与「失效退出条件」；\n"
-            "4. 未提供的指标明确标注「待核」，最多推荐 5 只。"
-        ),
-    },
-    {
-        "key": "builtin_post_close_recap",
-        "label": "每日收盘全景复盘",
-        "group": "market",
-        "kind": "analysis",
-        "style": "",
-        "scope": "market_analysis",
-        "time_slot": "post_close",
-        "purpose": "盘后全面梳理指数、广度、资金主线、风险与下一交易日应对",
-        "guide": (
-            "请基于当前提供的收盘行情、涨跌广度、资金流向、热点题材与快讯，生成一份小白也能看懂的盘后全景复盘：\n"
-            "1. **一句话定调**：今天市场偏强、震荡还是防守退潮？建议总仓位上限区间是多少？\n"
-            "2. **指数与情绪**：比较沪深创强弱与短线赚钱效应，指出分歧或冰点信号；\n"
-            "3. **主线与回避**：列出最值得持续跟踪的 2–3 个方向，以及明显退潮/流出需回避的方向；\n"
-            "4. **明日预案**：给出强/弱两种情景下的开盘观察重点与风控纪律。缺失数据请写「待核」。"
-        ),
-    },
-    {
-        "key": "builtin_policy_catalyst",
-        "label": "政策催化与主线研判",
-        "group": "news",
-        "kind": "analysis",
-        "style": "",
-        "scope": "market_analysis",
-        "time_slot": "anytime",
-        "purpose": "拆解最新政策新闻与重大事件对行业及资金主线的传导影响",
-        "guide": (
-            "请基于当前提供的快讯、政策事件、市场热点与板块表现，完成一次消息面与产业主线研判：\n"
-            "1. 提炼真正有实质影响的利好/利空事件，严格区分「已落地政策」与「市场传闻/预期」；\n"
-            "2. 按事件 → 受益/受损行业 → 资金是否验证的顺序拆解传导逻辑；\n"
-            "3. 提醒哪些题材已大幅透支需防利好兑现，哪些方向仍处于低位观察阶段；\n"
-            "4. 不推荐直接追高，未提供的细节标注「待核」。"
-        ),
-    },
-    {
-        "key": "builtin_stock_clinic",
-        "label": "个股全面体检深诊",
-        "group": "value",
-        "kind": "analysis",
-        "style": "",
-        "scope": "single_stock",
-        "requires_symbol": True,
-        "time_slot": "anytime",
-        "purpose": "对指定个股/ETF 进行基本面、估值、技术位与风险点全面体检",
-        "guide": (
-            "请对【股票代码/名称】执行一次结构化全面体检，用新手也能看懂的中文输出：\n"
-            "1. **综合结论**：当前偏「可观察 / 持有跟踪 / 谨慎回避」哪一档？一句话讲明原因；\n"
-            "2. **基本面与风险排查**：结合已有公告、研报、质押/解禁/亏损等线索标出红黄灯风险；\n"
-            "3. **估值与性价比**：用对应框架（成长看 PS/研发/现金，价值/金融看 PE/PB/股息）评估当前位置，缺失项写「待核」；\n"
-            "4. **技术位置与纪律**：给出关键支撑位、压力位、追高警戒线与建议止损参考。"
-        ),
-    },
-    {
-        "key": "builtin_chan_structure",
-        "label": "个股走势结构与买卖点",
-        "group": "structure",
-        "kind": "analysis",
-        "style": "",
-        "scope": "single_stock",
-        "requires_symbol": True,
-        "time_slot": "anytime",
-        "purpose": "剖析指定个股的趋势阶段、均线/中枢结构与关键买卖防守位",
-        "guide": (
-            "请结合【股票代码/名称】的日K线、均线系统、成交量与多指标共振状态，分析其走势结构：\n"
-            "1. **当前阶段判断**：处于上升趋势、箱体震荡、回踩确认还是下跌寻底？\n"
-            "2. **多空关键位**：列出上方压力区、下方支撑区与短期多空分界线；\n"
-            "3. **量价与背离观察**：分析近期上涨/下跌的量能配合情况，指出潜在背离或突破失效条件（缺分时/逐笔写「待核」）；\n"
-            "4. **执行计划建议**：分别说明空仓者（等什么位置/信号）与持仓者（什么时候减仓/止损）的纪律。"
-        ),
-    },
-]
+def originals():
+    if not PATH.exists():
+        return []
+    rows = json.loads(PATH.read_text(encoding="utf-8"))
+    return _rows_to_items(rows, is_builtin=False)
 
 
 def builtin_originals() -> list[dict[str, Any]]:
-    result = []
-    for spec in BUILTIN_PROMPT_SPECS:
-        grp = str(spec["group"])
-        kind = str(spec["kind"])
-        style = str(spec.get("style") or "")
-        cat_lbl = GROUP_LABELS.get(grp, grp)
-        scope = str(spec["scope"])
-        tslot = str(spec.get("time_slot") or classify_time_slot(spec["label"], cat_lbl))
-        result.append(dict(
-            key=spec["key"],
-            label=spec["label"],
-            title=spec["label"],
-            guide=spec["guide"],
-            group=grp,
-            category=cat_lbl,
-            category_order=GROUP_ORDER.get(grp, 99),
-            category_desc=GROUP_DESCS.get(grp, ""),
-            kind=kind,
-            kind_label="选股" if kind == "pick" else "分析",
-            style=style,
-            style_label=STYLE_LABELS.get(style, "") if kind == "pick" else "",
-            type_label=_type_label(kind, style),
-            scope=scope,
-            scope_label=SCOPE_LABELS[scope],
-            requires_symbol=bool(spec.get("requires_symbol", scope == "single_stock")),
-            time_slot=tslot,
-            time_slot_label=TIME_SLOT_LABELS[tslot],
-            purpose=spec["purpose"],
-            near_duplicate_of="",
-            is_custom=False,
-            is_builtin=True,
-        ))
-    return result
+    if not BUILTIN_PATH.exists():
+        return []
+    rows = json.loads(BUILTIN_PATH.read_text(encoding="utf-8"))
+    return _rows_to_items(rows, is_builtin=True)
 
 
 def effective_originals() -> list[dict[str, Any]]:
@@ -558,8 +327,8 @@ def dedup_summary():
         ))
     return dict(
         source_mode=source_mode,
-        raw_total=(len(CATEGORIES) + len(DUPLICATES)) if local else len(items),
-        exact_duplicates_removed=len(DUPLICATES) if local else 0,
+        raw_total=(len(CATEGORIES) + len(DUPLICATES)) if items else 0,
+        exact_duplicates_removed=len(DUPLICATES) if items else 0,
         near_duplicate_count=sum(1 for x in items if x.get("near_duplicate_of")),
         unique_total=len(items),
         pick_count=sum(1 for x in items if x["kind"] == "pick"),

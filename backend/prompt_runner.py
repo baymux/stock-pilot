@@ -82,6 +82,7 @@ def _replace_symbol_placeholder(guide: str, name: str, code: str) -> str:
     out = str(guide or "")
     for pat in (r"【股票代码/名称】", r"\[股票代码/名称\]", r"【股票名称/代码】", r"\[股票名称/代码\]", r"【股票代码】", r"\[股票代码\]", r"【目标股票】"):
         out = re.sub(pat, target, out)
+    out = out.replace("{公司名称}", str(name or "")).replace("{股票代码}", str(code or ""))
     return out
 
 

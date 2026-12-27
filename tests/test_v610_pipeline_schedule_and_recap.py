@@ -165,20 +165,49 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
         with patch.object(lib, "PATH", missing_path):
             self.assertEqual(lib.originals(), [])
             eff = lib.effective_originals()
-            self.assertEqual(len(eff), 12)
-            self.assertTrue(all(x["key"].startswith("builtin_") and x.get("is_builtin") for x in eff))
+            self.assertEqual(len(eff), 45)
+            self.assertEqual(sum(1 for x in eff if x["kind"] == "pick"), 28)
+            self.assertEqual(sum(1 for x in eff if x["kind"] == "analysis"), 17)
+            self.assertTrue(all(x["key"].startswith("text_") and x.get("is_builtin") for x in eff))
             self.assertEqual({x["scope"] for x in eff}, {"market_pick", "market_analysis", "single_stock"})
-            self.assertEqual({x["time_slot"] for x in eff}, {"morning", "intraday", "tail", "post_close", "anytime"})
+            self.assertEqual({x["time_slot"] for x in eff}, {"morning", "intraday", "post_close", "anytime"})
             ds = lib.dedup_summary()
             self.assertEqual(ds["source_mode"], "builtin_default")
-            self.assertEqual(ds["unique_total"], 12)
-            self.assertEqual(len(manual.originals()), 12)
-            self.assertEqual(manual._definition("builtin_value_leader", {}, self.db)["key"], "builtin_value_leader")
-            resolved = prompt_runner._resolve_prompt(self.db, "builtin_value_leader")
-            self.assertEqual(resolved["scope"], "market_pick")
+            self.assertEqual(ds["raw_total"], 53)
+            self.assertEqual(ds["exact_duplicates_removed"], 8)
+            self.assertEqual(ds["unique_total"], 45)
+            self.assertEqual(len(manual.originals()), 45)
+            self.assertEqual(manual._definition("text_1", {}, self.db)["key"], "text_1")
+            self.assertEqual(prompt_runner._resolve_prompt(self.db, "text_1")["scope"], "market_pick")
+            self.assertEqual(prompt_runner._resolve_prompt(self.db, "text_16")["scope"], "single_stock")
             sel, _ = pipeline._select_stage2_prompts(self.db, "smart_time", ["pullback"], 3, datetime(2026, 12, 28, 10, 0))
             self.assertEqual(len(sel), 3)
-            self.assertTrue(all(x["key"].startswith("builtin_") for x in sel))
+            self.assertTrue(all(x["key"].startswith("text_") for x in sel))
+
+    def test_builtin_prompts_quality_hygiene(self) -> None:
+        from backend import prompt_runner, selection_library as lib
+        import re
+
+        items = lib.builtin_originals()
+        self.assertEqual(len(items), 45)
+        bad_patterns = (
+            r"go-stock",
+            r"buy\(|sell\(",
+            r"\{\{|\{date\}",
+            r"2025年年报",
+            r"调用工具|工具调用",
+            r"保存股票推荐记录",
+            r"复制粘贴到",
+            r"确保总数≥150条",
+            r"GetMarketData|GlobalStockIndexesReadable",
+        )
+        for item in items:
+            txt = item["guide"]
+            self.assertGreaterEqual(len(txt), 80, f"{item['key']} too short")
+            for pat in bad_patterns:
+                self.assertIsNone(re.search(pat, txt, re.I), f"{item['key']} matched forbidden pattern: {pat}")
+        replaced = prompt_runner._replace_symbol_placeholder("分析 {公司名称}（{股票代码}）与【股票代码/名称】", "招商银行", "600036")
+        self.assertEqual(replaced, "分析 招商银行（600036）与招商银行（600036）")
 
 
 if __name__ == "__main__":
