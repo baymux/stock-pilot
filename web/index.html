@@ -1638,11 +1638,39 @@
         </div>
 
         <div id="ctab-sources" class="cfg-panel">
-          <div class="guide-box mb-10"><strong>已内置免费底座：</strong>东方财富实时行情/日K/分时/快讯/资讯 + 腾讯断线兜底。以下为可选增强源：</div>
-          <div id="dsGuideCards" class="ds-cards-grid"></div>
-          <div class="toolbar mt-10" style="justify-content:flex-end">
-            <button id="btnSaveSources" class="btn btn-primary">保存全部增强数据源 Key</button>
+          <div class="ds-core-card mb-10">
+            <div class="ds-core-head">
+              <div>
+                <strong>已内置免费直连底座 · 零 Key 开箱可用</strong>
+                <div class="small muted mt-4">只需在「大模型」页签配置至少 1 个模型即可使用全部 AI 能力；以下所有增强数据源均为选填，不填不影响选股、排雷、看图、一键投研与定时扫描。</div>
+              </div>
+              <span class="tag pill-buy">已就绪</span>
+            </div>
+            <div id="dsFreeSourcesList" class="ds-free-grid">
+              <div class="ds-free-item"><strong>腾讯行情</strong><span>实时行情 / 日K / 分时 / 板块资金流 · 免配置</span></div>
+              <div class="ds-free-item"><strong>东方财富数据中心</strong><span>F10 财报 / 估值 / 质押解禁两融 / 公告研报 / 龙虎榜 / 免登录问句选股 · 免配置</span></div>
+              <div class="ds-free-item"><strong>同花顺 / 财联社</strong><span>连板情绪 / 10日情绪曲线 / 7×24 快讯 · 免配置</span></div>
+              <div class="ds-free-item"><strong>上交所 / 深交所</strong><span>官方 ETF 份额与资金流 · 免配置</span></div>
+            </div>
           </div>
+          <details id="dsOptionalDetails" class="ds-optional-details">
+            <summary class="ds-optional-summary">
+              <div class="ds-optional-title">
+                <strong>进阶选填数据源（不配也可 100% 正常使用）</strong>
+                <span class="small muted">Tushare · 博查 · Tavily</span>
+              </div>
+              <div class="ds-optional-meta">
+                <span id="dsOptionalCount" class="tag tag-neutral">已配 0 / 3</span>
+                <span class="ds-optional-chevron" aria-hidden="true">›</span>
+              </div>
+            </summary>
+            <div class="ds-optional-body">
+              <div id="dsGuideCards" class="ds-cards-grid"></div>
+              <div class="toolbar mt-10" style="justify-content:flex-end">
+                <button id="btnSaveSources" class="btn btn-primary">保存全部增强数据源 Key</button>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div id="ctab-notify" class="cfg-panel">

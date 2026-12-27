@@ -93,6 +93,7 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
         opts = dict(mode="smart_time", scan_mode="fast_scan", max_pick_prompts=3, max_stock_analyze=2, max_dispatch=2, add_real_plan=False, add_paper=False)
 
         with patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"margin": {"ok": False}, "emotion": {"ok": False}}), \
+             patch("backend.buyer_intel.fetch_stock_buyer_audit", return_value={"ok": False}), \
              patch("backend.hub.build_hub_summary", return_value={"indices": [], "breadth": {}}), \
              patch("backend.llm.call_llm", side_effect=AssertionError("fast_scan must not call LLM")), \
              patch("backend.llm.ai_analyze_module", side_effect=AssertionError("fast_scan must not call LLM")):
@@ -100,6 +101,8 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
 
         saved = pipeline.get_status(self.db, "fast0001")
         self.assertEqual(saved["status"], "ok")
+        self.assertIn("极速量化初筛", saved["stages"][1]["summary"])
+        self.assertGreater(len(saved["stages"][1]["data"]["kept_candidates"]), 0)
         hs = saved["stages"][3]["data"]["holdings_scan"]
         self.assertEqual(hs["total"], 2)
         sigs = {x["code"]: x["signal"] for x in hs["items"]}
@@ -155,6 +158,27 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
         readme = Path("README.md").read_text(encoding="utf-8")
         self.assertTrue(readme.startswith('<div align="center">'))
         self.assertNotIn("file:///Users/", readme)
+
+    def test_builtin_default_prompts_fallback_when_no_local_library(self) -> None:
+        from backend import prompt_runner, selection_library as lib, selection_manual as manual
+        missing_path = Path(self._tmp.name) / "nonexistent_selection_library.json"
+        with patch.object(lib, "PATH", missing_path):
+            self.assertEqual(lib.originals(), [])
+            eff = lib.effective_originals()
+            self.assertEqual(len(eff), 12)
+            self.assertTrue(all(x["key"].startswith("builtin_") and x.get("is_builtin") for x in eff))
+            self.assertEqual({x["scope"] for x in eff}, {"market_pick", "market_analysis", "single_stock"})
+            self.assertEqual({x["time_slot"] for x in eff}, {"morning", "intraday", "tail", "post_close", "anytime"})
+            ds = lib.dedup_summary()
+            self.assertEqual(ds["source_mode"], "builtin_default")
+            self.assertEqual(ds["unique_total"], 12)
+            self.assertEqual(len(manual.originals()), 12)
+            self.assertEqual(manual._definition("builtin_value_leader", {}, self.db)["key"], "builtin_value_leader")
+            resolved = prompt_runner._resolve_prompt(self.db, "builtin_value_leader")
+            self.assertEqual(resolved["scope"], "market_pick")
+            sel, _ = pipeline._select_stage2_prompts(self.db, "smart_time", ["pullback"], 3, datetime(2026, 12, 28, 10, 0))
+            self.assertEqual(len(sel), 3)
+            self.assertTrue(all(x["key"].startswith("builtin_") for x in sel))
 
 
 if __name__ == "__main__":

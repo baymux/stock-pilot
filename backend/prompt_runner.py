@@ -108,8 +108,8 @@ def _resolve_prompt(db, key: str) -> dict[str, Any]:
         if not row:
             raise ValueError("未找到该自定义提示词")
         return lib.enrich_custom_prompt(row)
-    if k.startswith("text_"):
-        for item in lib.originals():
+    if k.startswith(("text_", "builtin_")):
+        for item in lib.effective_originals():
             if item["key"] == k:
                 return item
         raise ValueError("未找到该预装提示词")
@@ -1113,7 +1113,7 @@ def _resolve_batch_prompts(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     pool_all = list(db.list_custom_prompts() or [])
     customs = [lib.enrich_custom_prompt(x) for x in pool_all]
-    originals = lib.originals()
+    originals = lib.effective_originals()
     pick_map = {p["key"]: p for p in [*customs, *originals] if p.get("scope") == "market_pick"}
     selected: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -1124,6 +1124,8 @@ def _resolve_batch_prompts(
         candidates = list(pick_map.values())
     else:
         candidates = [pick_map[k] for k in DEFAULT_BATCH_KEYS if k in pick_map]
+        if not candidates:
+            candidates = [p for p in pick_map.values() if p.get("is_builtin")][:4]
         if not candidates:
             seen_cat: set[str] = set()
             for p in pick_map.values():

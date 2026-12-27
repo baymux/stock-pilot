@@ -169,7 +169,7 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         x_mode = "Tavily 全网检索 (x.com)"
     else:
         x_mode = "未连接"
-    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw, em_bid_raw, x_bearer_raw, x_rss_raw, wb_cookie_raw) if x)
+    enabled_count = sum(1 for x in (tushare_raw, bocha_raw, tavily_raw) if x)
     return {
         "has_tushare": bool(tushare_raw),
         "tushare_token_masked": _mask_secret(tushare_raw),
@@ -194,10 +194,10 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "notify_enabled": bool(cfg.get("notify_enabled", False)),
         "enabled_count": enabled_count,
         "free_sources": [
-            {"name": "东方财富公开行情 / 日K / 分时 / 官方公告", "status": "已内置 · 免配置"},
-            {"name": "东方财富妙想 / 智能问句选股（全市场5,000+）", "status": "已内置 · 免登录直连"},
-            {"name": "腾讯行情（断线第 2 备源）", "status": "已内置 · 免配置"},
-            {"name": "东方财富股吧人气榜 / 7×24快讯 / 个股资讯", "status": "已内置 · 免配置"},
+            {"name": "腾讯实时行情 / 日K / 分时 / 板块资金流", "status": "已内置 · 免配置"},
+            {"name": "东方财富数据中心 F10 财报 / 估值 / 质押解禁两融 / 公告研报 / 龙虎榜 / 免登录问句选股", "status": "已内置 · 免配置"},
+            {"name": "同花顺与财联社连板情绪 / 10日情绪曲线 / 7×24 快讯", "status": "已内置 · 免配置"},
+            {"name": "上交所 / 深交所官方 ETF 份额与资金流", "status": "已内置 · 免配置"},
         ],
         "guide": DATASOURCE_GUIDE,
         "notify_guide": NOTIFY_GUIDE,

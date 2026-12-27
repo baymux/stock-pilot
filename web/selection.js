@@ -1212,7 +1212,11 @@
         dedupInfo=t.dedup_summary||null;
       }catch{}
     }
-    openRunModal("text_16",c);
+    const clinicPrompt=texts.find(x=>x.key==="text_16")
+      ||texts.find(x=>x.key==="builtin_stock_clinic")
+      ||texts.find(x=>x.requires_symbol)
+      ||customTexts.find(x=>x.requires_symbol);
+    openRunModal(clinicPrompt?clinicPrompt.key:"text_16",c);
   };
   window.selectionOpen=async k=>{
     if(!Object.hasOwn(show,k))return;

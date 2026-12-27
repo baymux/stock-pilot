@@ -99,7 +99,7 @@ class TestV600PipelineHistoryAndIA(unittest.TestCase):
             'id="mvMacroPulse"',
             'id="holdSubtabs"',
             'id="recSubtabs"',
-            "Stock Pilot v6.0",
+            "Stock Pilot v6.1",
         ):
             self.assertIn(needle, html)
         self.assertIn("#spPipelineBar", css)

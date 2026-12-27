@@ -23,7 +23,7 @@ pick 只可在有证据支持时从所引样本中选至多三个代码。analys
 
 def originals():
     try:
-        from .selection_library import originals as read
+        from .selection_library import effective_originals as read
         return read()
     except (ImportError, OSError, ValueError, TypeError, KeyError, IndexError):
         raise ValueError("本机原文库不可用，请检查导入记录") from None
@@ -97,7 +97,7 @@ def _definition(key, cfg, db=None):
             raise ValueError("未找到该自定义提示词")
         from .selection_library import enrich_custom_prompt
         return dict(enrich_custom_prompt(row), original=True)
-    if key.startswith("text_"):
+    if key.startswith(("text_", "builtin_")):
         for item in originals():
             if item["key"] == key:
                 return dict(item, original=True)
@@ -238,7 +238,7 @@ def preview(db, key=None, id=None):
 def _one(db, view, work):
     key, item = view["key"], work["item"]
     item.update(status="failed", source="none", conclusion="", risks=[], reason="模型调用失败")
-    original = key.startswith("text_") or key.startswith("custom_")
+    original = key.startswith(("text_", "builtin_", "custom_"))
     try:
         reply = llm.call_llm(db, "selection_prompt", json.dumps(view["inputs"][0],ensure_ascii=False,
                          separators=(",",":"),allow_nan=False),system_override=view["system"],

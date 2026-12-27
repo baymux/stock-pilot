@@ -942,14 +942,27 @@ class TestV03NewsRecommenderLLM(unittest.TestCase):
         self.assertEqual(extract_weibo_uid("1638782947"), "1638782947")
 
     def test_v10_decision_tree_tavily_social_and_clean_config(self):
-        # 1. 配置中心已剔除失效 Cookie 项
+        # 1. 配置中心已剔除失效 Cookie 及冗余旧源，仅保留 3 个进阶选填源
         guide_ids = {g["id"] for g in DATASOURCE_GUIDE}
         self.assertNotIn("x_auth_token", guide_ids)
         self.assertNotIn("x_ct0", guide_ids)
         self.assertNotIn("iwencai_cookie", guide_ids)
         self.assertNotIn("xueqiu_cookie", guide_ids)
-        self.assertIn("tavily", guide_ids)
-        self.assertIn("eastmoney_qgqp_bid", guide_ids)
+        self.assertNotIn("eastmoney_qgqp_bid", guide_ids)
+        self.assertNotIn("x_bearer_token", guide_ids)
+        self.assertNotIn("x_rss_base_url", guide_ids)
+        self.assertNotIn("weibo_cookie", guide_ids)
+        self.assertEqual(guide_ids, {"tushare", "bocha", "tavily"})
+        # 即使旧库留有 eastmoney_qgqp_bid，enabled_count 也不超过可见增强源数量
+        self.db.save_datasource_config({
+            "tushare_token": "ts_demo",
+            "bocha_api_key": "sk-demo",
+            "tavily_api_key": "tvly-demo",
+            "eastmoney_qgqp_bid": "legacy_bid",
+        })
+        masked_ds = get_masked_datasource_config(self.db)
+        self.assertEqual(masked_ds["enabled_count"], 3)
+        self.assertLessEqual(masked_ds["enabled_count"], len(DATASOURCE_GUIDE))
 
         # 2. Tavily 社交结果解析（x.com / weibo.com）
         posts = parse_tavily_social_results(

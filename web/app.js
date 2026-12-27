@@ -199,9 +199,9 @@ async function refreshConfigBadge() {
       $("ovLlmText").className = "cfg-ov-status" + (modelCnt > 0 ? " ok" : "");
     }
     if ($("ovSourcesText")) {
-      const totalDs = (dsR.data.guide || []).length || 11;
-      $("ovSourcesText").textContent = `${dsCnt} / ${totalDs} 已开启`;
-      $("ovSourcesText").className = "cfg-ov-status" + (dsCnt > 0 ? " ok" : "");
+      const totalDs = (dsR.data.guide || []).length || 3;
+      $("ovSourcesText").textContent = dsCnt > 0 ? `免费底座已就绪 · 增强 ${dsCnt}/${totalDs}` : "免费底座已就绪（增强选填）";
+      $("ovSourcesText").className = "cfg-ov-status ok";
     }
     if ($("ovNotifyText")) {
       $("ovNotifyText").textContent = dsR.data.has_notify ? `✅ 已配推送` : "未配置（选填）";
@@ -2757,6 +2757,15 @@ function renderLlmGuideCard() {
 }
 
 function renderDatasourceCards(ds) {
+  const freeList = $("dsFreeSourcesList");
+  if (freeList && Array.isArray(ds.free_sources) && ds.free_sources.length) {
+    freeList.innerHTML = ds.free_sources.map((f) => `
+      <div class="ds-free-item">
+        <strong>${escapeHtml(f.name)}</strong>
+        <span>${escapeHtml(f.status || "已内置 · 免配置")}</span>
+      </div>
+    `).join("");
+  }
   const container = $("dsGuideCards");
   if (!container) return;
   const guide = ds.guide || [];
@@ -2769,6 +2778,14 @@ function renderDatasourceCards(ds) {
     x_rss_base_url: { has: ds.has_x_rss, masked: ds.x_rss_base_url, isUrl: true },
     weibo_cookie: { has: ds.has_weibo_cookie, masked: ds.weibo_cookie_masked },
   };
+  const syncOptionalCount = () => {
+    const cntEl = $("dsOptionalCount");
+    if (!cntEl) return;
+    const configuredCnt = guide.reduce((acc, g) => acc + ((stateMap[g.id] && stateMap[g.id].has) ? 1 : 0), 0);
+    cntEl.textContent = `已配 ${configuredCnt} / ${guide.length}`;
+    cntEl.className = "tag " + (configuredCnt > 0 ? "pill-buy" : "tag-neutral");
+  };
+  syncOptionalCount();
   container.innerHTML = guide.map((g) => {
     const st = stateMap[g.id] || { has: false, masked: "", isUrl: false };
     const maskCls = st.isUrl ? "" : "secret-mask";
@@ -2803,8 +2820,10 @@ function renderDatasourceCards(ds) {
     const r = await apiPost("/api/datasources/config", { [field]: val });
     if (r.ok) {
       state.dsConfig = r.data;
+      if (stateMap[sid]) stateMap[sid].has = true;
       const badge = $(`dsBadge-${sid}`);
       if (badge) { badge.textContent = "✅ 已配置"; badge.className = "tag pill-buy"; }
+      syncOptionalCount();
       const freshMasked = r.data[`${field}_masked`] || (field === "x_rss_base_url" ? r.data.x_rss_base_url : "");
       if (inp && field !== "x_rss_base_url") {
         inp.value = "";

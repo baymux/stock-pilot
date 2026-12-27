@@ -216,7 +216,7 @@ def _extract_stage1_signals(md: str, raw_dossier: str, macro_pulse: dict[str, An
 
 def _select_stage2_prompts(db, mode: str, prefer_styles: list[str], max_pick_prompts: int | None, now) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     customs = [lib.enrich_custom_prompt(x) for x in (db.list_custom_prompts() or [])]
-    originals = lib.originals()
+    originals = lib.effective_originals()
     all_picks = [p for p in [*customs, *originals] if p.get("scope") == "market_pick"]
     selected: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -228,10 +228,11 @@ def _select_stage2_prompts(db, mode: str, prefer_styles: list[str], max_pick_pro
                 continue
         selected.append(p)
     # 优先排 Stage 1 推荐的风格
+    _prio_keys = ("text_1", "text_2", "text_4", "text_9", "builtin_value_leader", "builtin_pullback_low", "builtin_etf_rotation", "builtin_multi_balanced")
     def _rank(p):
         st = str(p.get("style") or "")
         st_rank = prefer_styles.index(st) if st in prefer_styles else 99
-        return (0 if p.get("is_custom") else 1, st_rank, 0 if p.get("key") in ("text_1", "text_2", "text_4", "text_9") else 1)
+        return (0 if p.get("is_custom") else 1, st_rank, 0 if p.get("key") in _prio_keys else 1)
     selected.sort(key=_rank)
     if max_pick_prompts and max_pick_prompts > 0:
         selected = selected[:max_pick_prompts]
@@ -567,14 +568,64 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
 
         # 合并统一选股池已有高分非拦截标的作为候选补充（保证 Stage 3 有精华可审）
         merged_map = dict(pick_candidates)
-        for r in (db.read_state(selection_pool.LATEST) or {}).get("rows") or []:
+        pool_rows = [
+            r for r in ((db.read_state(selection_pool.LATEST) or {}).get("rows") or [])
+            if str(r.get("code") or "").strip() and not r.get("blocked")
+        ]
+        source_tags: list[str] = []
+        if pick_candidates:
+            source_tags.append("AI选股")
+        if pool_rows:
+            source_tags.append("统一选股池")
+        for r in pool_rows:
             c = str(r.get("code") or "").strip()
-            if not c or r.get("blocked"):
-                continue
             if c not in merged_map:
                 merged_map[c] = dict(code=c, name=str(r.get("name") or c), reason=str(r.get("reason") or "选股池高分"), prompts=["统一选股池"], votes=0, score=float(r.get("score") or 0))
             else:
                 merged_map[c]["score"] = float(r.get("score") or 0)
+
+        # 冷启动兜底（0 Token）：选股池为空时自动从自选/观察池与核心 ETF 池补充免费量化候选
+        if not merged_map:
+            added_watch = False
+            added_etf = False
+            try:
+                for w in (db.list_watchlist() or []):
+                    wc = str(w.get("code") or "").strip()
+                    if not wc or wc in merged_map:
+                        continue
+                    merged_map[wc] = dict(
+                        code=wc,
+                        name=str(w.get("name") or wc),
+                        reason=str(w.get("note") or "自选/观察池冷启动扫描"),
+                        prompts=["自选/观察池极速扫描"],
+                        votes=0,
+                        score=50.0,
+                    )
+                    added_watch = True
+            except Exception:
+                pass
+            if len(merged_map) < max_stock_analyze * 2:
+                for ec, en in prompt_runner.DEFAULT_ETF_UNIVERSE:
+                    if ec in merged_map:
+                        continue
+                    merged_map[ec] = dict(
+                        code=ec,
+                        name=en,
+                        reason="核心宽基/行业 ETF 冷启动扫描",
+                        prompts=["核心ETF极速扫描"],
+                        votes=0,
+                        score=40.0,
+                    )
+                    added_etf = True
+                    if len(merged_map) >= max(max_stock_analyze * 2, 8):
+                        break
+            if added_watch and added_etf:
+                source_tags.append("自选与核心ETF池")
+            elif added_watch:
+                source_tags.append("自选/观察池")
+            elif added_etf:
+                source_tags.append("核心ETF池")
+        source_tag = " + ".join(source_tags) if source_tags else "暂无候选"
 
         ranked_cands = sorted(merged_map.values(), key=lambda x: (-len(x["prompts"]), -int(x.get("votes", 0)), -float(x.get("score", 0))))
         # 快速初筛去芜（预算 / 明显禁追）
@@ -605,10 +656,15 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         if stage2_discarded:
             selection_pool.mark_pruned(db, stage2_discarded)
 
+        stage2_summary = (
+            f"极速量化初筛（0 Token · 未调 AI 提示词）· 来源：{source_tag} · 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华"
+            if scan_mode == "fast_scan"
+            else f"执行 {len(selected_prompts)} 策略（按时段跳过 {len(skipped_prompts)} 条）· 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华"
+        )
         _set_stage(
             1,
             "done",
-            f"执行 {len(selected_prompts)} 策略（按时段跳过 {len(skipped_prompts)} 条）· 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华",
+            stage2_summary,
             finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
             data=dict(
                 executed_prompts=stage2_prompt_logs,
@@ -616,6 +672,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 kept_candidates=stage2_kept,
                 discarded=stage2_discarded,
                 ai_picked_count=len(pick_candidates),
+                source_tag=source_tag,
             ),
         )
         if _is_cancelled(db, pid):
@@ -632,10 +689,11 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             try:
                 ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
                 intel = {}
-                try:
-                    intel = fetch_enriched_stock_intel(db, code, cand["name"])
-                except Exception:
-                    intel = {}
+                if scan_mode != "fast_scan":
+                    try:
+                        intel = fetch_enriched_stock_intel(db, code, cand["name"])
+                    except Exception:
+                        intel = {}
                 audit_line = ""
                 ba = None
                 try:
