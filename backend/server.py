@@ -1088,6 +1088,26 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(hub.build_hub_summary(ctx, force_refresh=ref))
                     return
 
+                if path == "/api/themes/radar":
+                    from . import theme_radar
+                    sort_q = qs.get("sort", ["1d"])[0]
+                    ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(theme_radar.build_theme_radar(ctx.db, sort_by=sort_q, refresh=ref))
+                    return
+
+                if path == "/api/themes/detail":
+                    from . import theme_radar
+                    name_q = qs.get("name", [""])[0]
+                    ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    self._send_json(theme_radar.build_theme_detail(ctx.db, name_q, refresh=ref))
+                    return
+
+                if path == "/api/themes/kline":
+                    from . import theme_radar
+                    code_q = qs.get("code", [""])[0]
+                    self._send_json(theme_radar.fetch_theme_stock_kline(ctx.db, code_q))
+                    return
+
                 if path == "/api/chat/sessions":
                     from . import ai_chat
                     self._send_json(ai_chat.list_sessions(ctx.db))

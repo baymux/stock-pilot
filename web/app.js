@@ -258,7 +258,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "pipeline", "boards", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
+const VALID_TABS = new Set(["hub", "pipeline", "boards", "themes", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
   recommend: ["recSubtabs", "rtab"],
@@ -357,6 +357,9 @@ function switchTab(tab, subtab = "") {
   } else if (tab === "boards") {
     persistRoute("boards", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadBoardsPage === "function") window.workbenchV5.loadBoardsPage(false);
+  } else if (tab === "themes") {
+    persistRoute("themes", "");
+    if (window.themesRadar && typeof window.themesRadar.load === "function") window.themesRadar.load(false);
   } else if (tab === "chat") {
     persistRoute("chat", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadChat === "function") window.workbenchV5.loadChat();

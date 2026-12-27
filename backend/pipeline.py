@@ -474,12 +474,26 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     ))
                 except Exception:
                     pass
+        theme_sig: dict[str, Any] = {}
+        try:
+            from . import theme_radar
+            theme_sig = theme_radar.get_pipeline_theme_signals(db, limit=5)
+            fnames = list(theme_sig.get("focus_names") or [])
+            if fnames:
+                cur_focus = list(sig.get("focus_sectors") or [])
+                for fn in fnames:
+                    if fn not in cur_focus and len(cur_focus) < 5:
+                        cur_focus.append(fn)
+                sig["focus_sectors"] = cur_focus
+                s1_md = s1_md.rstrip() + "\n- **主线趋势题材**：" + "、".join(fnames[:4]) + "\n"
+        except Exception:
+            theme_sig = {}
         _set_stage(
             0,
             "done",
             f"{sig['regime_label']} · 建议仓位上限 ≤{sig['max_pos_pct']}% · 主线：{'、'.join(sig['focus_sectors'][:3]) or '待核'}",
             finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
-            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, prompt_title="极速客观扫描" if scan_mode == "fast_scan" else ""),
+            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, theme_leaders=theme_sig.get("leaders") or [], prompt_title="极速客观扫描" if scan_mode == "fast_scan" else ""),
         )
         if _is_cancelled(db, pid):
             return
@@ -618,10 +632,35 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     merged_map[c]["prompts"].append("统一选股池")
                 merged_map[c]["score"] = float(r.get("score") or 0)
 
-        # 冷启动兜底（0 Token）：选股池与推荐记录均为空时自动从自选/观察池与核心 ETF 池补充免费量化候选
+        # 主线题材龙头上浮优先级（仅标注已有候选，冷启动时优先补入）
+        theme_leaders = list(theme_sig.get("leaders") or [])
+        for tl in theme_leaders:
+            tc = str(tl.get("code") or "").strip()
+            if tc and tc in merged_map:
+                if "主线题材" not in merged_map[tc]["prompts"]:
+                    merged_map[tc]["prompts"].append("主线题材")
+                merged_map[tc]["votes"] = int(merged_map[tc].get("votes", 0)) + 1
+
+        # 冷启动兜底（0 Token）：选股池与推荐记录均为空时优先补入活跃主线龙头，再补自选/核心 ETF
         if not merged_map:
+            added_theme = False
             added_watch = False
             added_etf = False
+            for tl in theme_leaders:
+                tc = str(tl.get("code") or "").strip()
+                if not tc or tc in merged_map:
+                    continue
+                merged_map[tc] = dict(
+                    code=tc,
+                    name=str(tl.get("name") or tc),
+                    reason=f"活跃趋势主线「{tl.get('theme', '')}」核心龙头",
+                    prompts=["主线题材"],
+                    votes=1,
+                    score=65.0,
+                )
+                added_theme = True
+            if added_theme:
+                source_tags.append("主线题材龙头")
             try:
                 for w in (db.list_watchlist() or []):
                     wc = str(w.get("code") or "").strip()

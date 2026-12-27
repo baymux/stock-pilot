@@ -50,6 +50,7 @@
     chat: ["AI 对话", "附带今日大盘、持仓体检或个股估值锚，与已配置大模型持续研究"],
     desk: ["行情总览", "核心指数、资金流向、龙虎榜、热门题材、公司公告与政策情报"],
     boards: ["短线连板", "10日短线情绪时间轴、昨日涨停反馈、连板梯队与涨停板块排行"],
+    themes: ["趋势题材雷达", "炒作主线、趋势热度、主线个股梯队与等权指数 K 线联动工作台"],
     recommend: ["策略选股", "统一选股池、45条投研提示词、多模型交叉验证与推荐台账"],
     chart: ["个股分析", "K线买卖点提示、6卡量化雷达、买方排雷与分类型估值锚"],
     plan: ["实盘计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
@@ -1159,6 +1160,7 @@
     if (tab === "hub") loadHub(false);
     else if (tab === "pipeline") loadPipelinePage();
     else if (tab === "boards") loadBoardsPage(false);
+    else if (tab === "themes" && window.themesRadar) window.themesRadar.load(false);
     else if (tab === "chart") loadChartRailData();
     else if (tab === "chat") loadChat();
   });
