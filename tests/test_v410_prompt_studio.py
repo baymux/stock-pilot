@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""Stock Pilot v4.1.0 提示词分类去重表 + 执行过程步骤 + 股票推荐记录专项测试（全离线）。"""
+"""Stock Pilot v4.1.0 提示词分类去重表 + 执行过程步骤 + AI推荐记录专项测试（全离线）。"""
 
 import json
 import tempfile
@@ -144,7 +144,7 @@ class TestV410PromptStudio(unittest.TestCase):
         sel_css = Path("web/selection.css").read_text(encoding="utf-8")
         self.assertIn('data-rtab="picks"', html)
         self.assertIn('id="rtab-picks"', html)
-        self.assertIn("股票推荐记录", html)
+        self.assertIn("AI推荐记录", html)
         self.assertIn("pk-unified-table", sel_js)
         self.assertIn("pk-card-grid", sel_js)
         self.assertIn("pk-stepper", sel_js)

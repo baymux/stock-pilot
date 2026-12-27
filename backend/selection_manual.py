@@ -353,7 +353,7 @@ def _update_steps(steps, *, status, reason, saved_picks=0):
         if not ok:
             updated[3]["detail"] = "未归档推荐标的"
         elif saved_picks > 0:
-            updated[3]["detail"] = f"已自动写入 {saved_picks} 只股票到「股票推荐记录」"
+            updated[3]["detail"] = f"已自动写入 {saved_picks} 只股票到「AI推荐记录」"
         else:
             updated[3]["detail"] = "本次无推荐标的，已归档执行记录"
     return updated
@@ -488,7 +488,7 @@ def start(db, body):
             dict(id="validate", title="校验快照与提示词", status="done", detail=f"已锁定快照 {view['at']}（共 {view['total']} 只样本）"),
             dict(id="prepare", title="组装行情与候选证据", status="done", detail=f"准备送审 {len(view['candidates'])} 只候选，共 {view['batches']} 批"),
             dict(id="llm", title="调用大模型推理分析", status="running", detail="正在等待模型返回结构化结论…"),
-            dict(id="archive", title="校验结果并归档推荐", status="pending", detail="选股类结果将自动写入「股票推荐记录」" if view["kind"] == "pick" else "完成后归档到执行记录"),
+            dict(id="archive", title="校验结果并归档推荐", status="pending", detail="选股类结果将自动写入「AI推荐记录」" if view["kind"] == "pick" else "完成后归档到执行记录"),
         ]
         job = dict(id=uuid4().hex, key=view["key"],label=view["label"],kind=view["kind"],
                    group=group_key, category=category, style=style_key,

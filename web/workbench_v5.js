@@ -565,7 +565,8 @@
     trading_hours_only: true,
     status_label: "未开启",
   };
-  let pipeForm = {
+  const PIPE_FORM_KEY = "sp_pipe_form_v1";
+  const DEFAULT_PIPE_FORM = {
     scan_mode: "fast_scan",
     mode: "smart_time",
     maxP: 3,
@@ -573,6 +574,32 @@
     addReal: true,
     addPaper: true,
   };
+  function _loadPipeForm() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PIPE_FORM_KEY) || "null");
+      if (!raw || typeof raw !== "object") return { ...DEFAULT_PIPE_FORM };
+      const scan_mode = raw.scan_mode === "full_ai" ? "full_ai" : "fast_scan";
+      const mode = raw.mode === "all" ? "all" : "smart_time";
+      const maxP = [3, 5, 8].includes(Number(raw.maxP)) ? Number(raw.maxP) : 3;
+      const maxS = [4, 6, 8].includes(Number(raw.maxS)) ? Number(raw.maxS) : 4;
+      return {
+        scan_mode,
+        mode,
+        maxP,
+        maxS,
+        addReal: typeof raw.addReal === "boolean" ? raw.addReal : true,
+        addPaper: typeof raw.addPaper === "boolean" ? raw.addPaper : true,
+      };
+    } catch {
+      return { ...DEFAULT_PIPE_FORM };
+    }
+  }
+  function _savePipeForm() {
+    try {
+      localStorage.setItem(PIPE_FORM_KEY, JSON.stringify(pipeForm));
+    } catch {}
+  }
+  let pipeForm = _loadPipeForm();
   let activePipeId = "";
   let activePipeStage = 0;
   let pipePollTimer = null;
@@ -838,12 +865,12 @@
     document.getElementById("pipeGoPlanBtn")?.addEventListener("click", () => switchTab("plan", "execute"));
     document.getElementById("pipeGoPaperBtn")?.addEventListener("click", () => switchTab("holdings", "automation"));
     document.getElementById("pipeGoHoldBtn")?.addEventListener("click", () => switchTab("holdings", "coach"));
-    document.getElementById("v6PipeScanMode")?.addEventListener("change", (e) => { pipeForm.scan_mode = e.target.value; });
-    document.getElementById("v6PipeMode")?.addEventListener("change", (e) => { pipeForm.mode = e.target.value; });
-    document.getElementById("v6PipeMaxP")?.addEventListener("change", (e) => { pipeForm.maxP = Number(e.target.value) || 3; });
-    document.getElementById("v6PipeMaxS")?.addEventListener("change", (e) => { pipeForm.maxS = Number(e.target.value) || 4; });
-    document.getElementById("v6PipeAddReal")?.addEventListener("change", (e) => { pipeForm.addReal = e.target.checked; });
-    document.getElementById("v6PipeAddPaper")?.addEventListener("change", (e) => { pipeForm.addPaper = e.target.checked; });
+    document.getElementById("v6PipeScanMode")?.addEventListener("change", (e) => { pipeForm.scan_mode = e.target.value; _savePipeForm(); });
+    document.getElementById("v6PipeMode")?.addEventListener("change", (e) => { pipeForm.mode = e.target.value; _savePipeForm(); });
+    document.getElementById("v6PipeMaxP")?.addEventListener("change", (e) => { pipeForm.maxP = Number(e.target.value) || 3; _savePipeForm(); });
+    document.getElementById("v6PipeMaxS")?.addEventListener("change", (e) => { pipeForm.maxS = Number(e.target.value) || 4; _savePipeForm(); });
+    document.getElementById("v6PipeAddReal")?.addEventListener("change", (e) => { pipeForm.addReal = e.target.checked; _savePipeForm(); });
+    document.getElementById("v6PipeAddPaper")?.addEventListener("change", (e) => { pipeForm.addPaper = e.target.checked; _savePipeForm(); });
     host.querySelectorAll("[data-sched-int]").forEach((btn) => {
       btn.addEventListener("click", () => {
         pipeSched.interval_minutes = Number(btn.dataset.schedInt) || 30;

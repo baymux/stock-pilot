@@ -316,11 +316,6 @@
       window.scrollTo(0,0);
     }
   };
-  $("accountToggle").onclick=()=>{
-    const shown=$("accountStrip").classList.toggle("expanded");
-    $("accountToggle").setAttribute("aria-expanded",shown);
-    if(shown) window.scrollTo(0,0);
-  };
   $("mvPrev").onclick=()=>refresh(result.previous);
   $("mvNext").onclick=()=>refresh(result.following);
   $("mvDay").onchange=()=>refresh($("mvDay").value);

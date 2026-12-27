@@ -179,7 +179,7 @@ test("卡片网格清晰分离类别与类型，全市场选股点击即跑并�
   assert.equal(modal.hidden,false);
   assert.match(modal.innerHTML,/pk-stepper/);
   assert.match(modal.innerHTML,/<strong>样本结论<\/strong>/);
-  assert.match(modal.innerHTML,/已自动写入「股票推荐记录」/);
+  assert.match(modal.innerHTML,/已自动写入「AI推荐记录」/);
 });
 test("个股分析类提示词先弹出标的输入框，未选定前不会误调模型",async()=>{
   const {sent,modal,trigger}=await promptPage();

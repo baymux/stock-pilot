@@ -566,15 +566,47 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 with ThreadPoolExecutor(max_workers=max(1, min(len(selected_prompts), 3))) as ex:
                     list(ex.map(_exec_pick_prompt, selected_prompts))
 
-        # 合并统一选股池已有高分非拦截标的作为候选补充（保证 Stage 3 有精华可审）
+        # 合并：本轮 AI 选股 + 近期「AI推荐记录」 + 「统一选股池」高分非拦截标的
         merged_map = dict(pick_candidates)
+        pruned_map = selection_pool.get_pruned(db) or {}
+        ai_rec_codes: set[str] = set()
+        ai_rec_rows = []
+        try:
+            ai_rec_rows = [
+                pk for pk in (db.list_prompt_stock_picks(limit=40) or [])
+                if str(pk.get("code") or "").strip() and str(pk.get("code") or "").strip() not in pruned_map
+            ]
+        except Exception:
+            ai_rec_rows = []
+        for pk in ai_rec_rows:
+            c = str(pk.get("code") or "").strip()
+            ai_rec_codes.add(c)
+            p_lbl = str(pk.get("prompt_label") or "AI推荐记录").strip()
+            if c not in merged_map:
+                merged_map[c] = dict(
+                    code=c,
+                    name=str(pk.get("name") or c),
+                    reason=str(pk.get("basis") or "近期 AI 推荐记录")[:100],
+                    prompts=["AI推荐记录", p_lbl] if p_lbl != "AI推荐记录" else ["AI推荐记录"],
+                    votes=1,
+                    score=60.0,
+                )
+            else:
+                if "AI推荐记录" not in merged_map[c]["prompts"]:
+                    merged_map[c]["prompts"].append("AI推荐记录")
+                if p_lbl and p_lbl not in merged_map[c]["prompts"]:
+                    merged_map[c]["prompts"].append(p_lbl)
+                merged_map[c]["votes"] = int(merged_map[c].get("votes", 0)) + 1
+
         pool_rows = [
             r for r in ((db.read_state(selection_pool.LATEST) or {}).get("rows") or [])
-            if str(r.get("code") or "").strip() and not r.get("blocked")
+            if str(r.get("code") or "").strip() and not r.get("blocked") and str(r.get("code") or "").strip() not in pruned_map
         ]
         source_tags: list[str] = []
         if pick_candidates:
             source_tags.append("AI选股")
+        if ai_rec_codes:
+            source_tags.append("AI推荐记录")
         if pool_rows:
             source_tags.append("统一选股池")
         for r in pool_rows:
@@ -582,9 +614,11 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             if c not in merged_map:
                 merged_map[c] = dict(code=c, name=str(r.get("name") or c), reason=str(r.get("reason") or "选股池高分"), prompts=["统一选股池"], votes=0, score=float(r.get("score") or 0))
             else:
+                if "统一选股池" not in merged_map[c]["prompts"]:
+                    merged_map[c]["prompts"].append("统一选股池")
                 merged_map[c]["score"] = float(r.get("score") or 0)
 
-        # 冷启动兜底（0 Token）：选股池为空时自动从自选/观察池与核心 ETF 池补充免费量化候选
+        # 冷启动兜底（0 Token）：选股池与推荐记录均为空时自动从自选/观察池与核心 ETF 池补充免费量化候选
         if not merged_map:
             added_watch = False
             added_etf = False
@@ -659,7 +693,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         stage2_summary = (
             f"极速量化初筛（0 Token · 未调 AI 提示词）· 来源：{source_tag} · 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华"
             if scan_mode == "fast_scan"
-            else f"执行 {len(selected_prompts)} 策略（按时段跳过 {len(skipped_prompts)} 条）· 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华"
+            else f"执行 {len(selected_prompts)} 策略（按时段跳过 {len(skipped_prompts)} 条）· 来源：{source_tag} · 初筛淘汰 {len(stage2_discarded)} 只，输送 {len(stage2_kept)} 只精华"
         )
         _set_stage(
             1,
@@ -672,6 +706,8 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 kept_candidates=stage2_kept,
                 discarded=stage2_discarded,
                 ai_picked_count=len(pick_candidates),
+                ai_record_count=len(ai_rec_codes),
+                pool_count=len(pool_rows),
                 source_tag=source_tag,
             ),
         )

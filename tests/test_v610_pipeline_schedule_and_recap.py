@@ -209,6 +209,68 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
         replaced = prompt_runner._replace_symbol_placeholder("分析 {公司名称}（{股票代码}）与【股票代码/名称】", "招商银行", "600036")
         self.assertEqual(replaced, "分析 招商银行（600036）与招商银行（600036）")
 
+    def test_pipeline_merges_ai_recommend_records_and_selection_pool(self) -> None:
+        from backend import selection_pool
+
+        self.db.save_prompt_stock_picks([
+            dict(
+                job_id="j1",
+                prompt_key="text_47",
+                prompt_label="板块资金与六维选股",
+                prompt_category="板块主线",
+                prompt_style="short",
+                code="002212",
+                name="天融信",
+                recommended_at="2026-12-27 19:33:00",
+                snapshot_at="2026-12-27 19:33:00",
+                rec_price=8.47,
+                basis="龙虎榜资金集中",
+                conclusion="测试",
+                risks=[],
+                model_name="deepseek",
+            )
+        ])
+        self.db.save_state(
+            selection_pool.LATEST,
+            dict(
+                at="2026-12-27 19:34:16",
+                rows=[dict(code="600036", name="招商银行", score=93.2, blocked=False, reason="均线多头")],
+            ),
+        )
+        job = {
+            "id": "merge001",
+            "status": "running",
+            "mode": "smart_time",
+            "scan_mode": "fast_scan",
+            "started_at": "2026-12-27 19:35:00",
+            "stages": [
+                {"id": "market", "step": 1, "title": "行情分析", "status": "pending", "summary": "", "data": None},
+                {"id": "select", "step": 2, "title": "策略选股", "status": "pending", "summary": "", "data": None},
+                {"id": "stock", "step": 3, "title": "个股分析", "status": "pending", "summary": "", "data": None},
+                {"id": "dispatch", "step": 4, "title": "交易计划 / 买卖扫描", "status": "pending", "summary": "", "data": None},
+            ],
+        }
+        opts = dict(mode="smart_time", scan_mode="fast_scan", max_pick_prompts=3, max_stock_analyze=4, max_dispatch=2, add_real_plan=False, add_paper=False)
+        with patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"margin": {"ok": False}, "emotion": {"ok": False}}), \
+             patch("backend.buyer_intel.fetch_stock_buyer_audit", return_value={"ok": False}), \
+             patch("backend.hub.build_hub_summary", return_value={"indices": [], "breadth": {}}):
+            pipeline._run_pipeline_worker(self.ctx, job, opts)
+
+        s2 = pipeline.get_status(self.db, "merge001")["stages"][1]["data"]
+        kept_codes = {x["code"] for x in s2["kept_candidates"]}
+        self.assertIn("002212", kept_codes)
+        self.assertIn("600036", kept_codes)
+        self.assertIn("AI推荐记录", s2["source_tag"])
+        self.assertIn("统一选股池", s2["source_tag"])
+        self.assertEqual(s2["ai_record_count"], 1)
+        self.assertEqual(s2["pool_count"], 1)
+
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        self.assertNotIn('id="accountToggle"', html)
+        self.assertIn("AI推荐记录", html)
+        wb_js = Path("web/workbench_v5.js").read_text(encoding="utf-8")
+        self.assertIn("sp_pipe_form_v1", wb_js)
+
 
 if __name__ == "__main__":
     unittest.main()

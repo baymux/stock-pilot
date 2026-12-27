@@ -240,7 +240,7 @@
       {id:"validate",title:"校验提示词与执行模式",status:"running",detail:p?.requires_symbol?"等待指定分析标的…":p?.kind==="pick"?"准备执行全市场选股…":"准备执行全市场研判…"},
       {id:"collect",title:"采集实时行情与情报数据",status:"pending",detail:"等待开始采集"},
       {id:"llm",title:"调用大模型深度分析",status:"pending",detail:"等待数据就绪"},
-      {id:"archive",title:"解析报告并归档结果",status:"pending",detail:p?.kind==="pick"?"选股结果将自动写入「股票推荐记录」":"完成后展示完整分析报告"}
+      {id:"archive",title:"解析报告并归档结果",status:"pending",detail:p?.kind==="pick"?"选股结果将自动写入「AI推荐记录」":"完成后展示完整分析报告"}
     ];
   }
   function renderSteps(steps){
@@ -333,7 +333,7 @@
       const d=modalState.draft;
       const isEdit=Boolean(d.key);
       host.innerHTML=`<div class="pk-modal" role="dialog" aria-modal="true" aria-label="${isEdit?"编辑提示词":"新建自定义提示词"}">
-        <header class="pk-modal-head"><div><div class="pk-flex">${badge("自定义提示词","custom")}</div><h3>${isEdit?"编辑提示词":"新建自定义提示词"}</h3><small>保存后可随时一键执行；若选股类型，推荐标的将自动归档至「股票推荐记录」。</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
+        <header class="pk-modal-head"><div><div class="pk-flex">${badge("自定义提示词","custom")}</div><h3>${isEdit?"编辑提示词":"新建自定义提示词"}</h3><small>保存后可随时一键执行；若选股类型，推荐标的将自动归档至「AI推荐记录」。</small></div><button type="button" class="pk-modal-x" data-modal-close aria-label="关闭">✕</button></header>
         <div class="pk-modal-body">
           <div class="pk-form-grid">
             <label class="pk-field pk-span2"><span>提示词名称 *</span><input id="pkEdLabel" type="text" maxlength="60" placeholder="例如：高股息低回撤精选" value="${esc(d.label)}"></label>
@@ -440,7 +440,7 @@
         }
         resultHtml+=`${mResults.length>=2?tabsHtml:""}${paneHtml}`;
       }else{
-        const recHtml=job.scope==="market_pick"?(recs.length?`<div class="pk-rec-banner"><b>⭐ 全市场精选 ${recs.length} 只股票${savedN>0?" · 已自动写入「股票推荐记录」":""}</b><div class="pk-rec-chips">${recs.map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>看图体检 ›</small></button>`).join("")}</div></div>`:`<div class="pk-notice">本轮全市场扫描未产出明确推荐标的。</div>`):"";
+        const recHtml=job.scope==="market_pick"?(recs.length?`<div class="pk-rec-banner"><b>⭐ 全市场精选 ${recs.length} 只股票${savedN>0?" · 已自动写入「AI推荐记录」":""}</b><div class="pk-rec-chips">${recs.map(x=>`<button type="button" class="pk-rec-chip" data-pcode="${esc(x.code)}"><b>${esc(x.name)}</b><span>${esc(x.code)}</span><small>看图体检 ›</small></button>`).join("")}</div></div>`:`<div class="pk-notice">本轮全市场扫描未产出明确推荐标的。</div>`):"";
         resultHtml+=`${recHtml}<div class="pk-box pk-report-box">${renderMd(job.report_markdown||"")}</div>`;
       }
     }
@@ -451,7 +451,7 @@
         ${renderSteps(steps)}
         ${resultHtml}
       </div>
-      <footer class="pk-modal-foot">${job?.scope==="market_pick"&&savedN>0?`<button type="button" class="pk-btn pk-primary" data-modal-goto-picks>查看股票推荐记录 →</button><button type="button" class="pk-btn" data-modal-dispatch-now>🚀 汇聚复核并派发计划</button>`:""}${job?.scope!=="market_pick"&&job?.status==="ok"&&job?.analysis_record_id?`<button type="button" class="pk-btn pk-primary" data-modal-goto-analyses>查看分析记录 →</button>`:""}<button type="button" class="pk-btn" data-modal-close>${running?"后台继续运行并关闭":"关闭"}</button></footer>
+      <footer class="pk-modal-foot">${job?.scope==="market_pick"&&savedN>0?`<button type="button" class="pk-btn pk-primary" data-modal-goto-picks>查看AI推荐记录 →</button><button type="button" class="pk-btn" data-modal-dispatch-now>🚀 汇聚复核并派发计划</button>`:""}${job?.scope!=="market_pick"&&job?.status==="ok"&&job?.analysis_record_id?`<button type="button" class="pk-btn pk-primary" data-modal-goto-analyses>查看分析记录 →</button>`:""}<button type="button" class="pk-btn" data-modal-close>${running?"后台继续运行并关闭":"关闭"}</button></footer>
     </div>`;
   }
   function isSlotEligible(p){
@@ -880,7 +880,7 @@
       picksData=r;
       renderPicksView(el,r);
     }catch(e){
-      el.innerHTML=empty("读取股票推荐记录失败："+readable(e),btn("重试","data-picks-reload"));
+      el.innerHTML=empty("读取AI推荐记录失败："+readable(e),btn("重试","data-picks-reload"));
     }
   }
   function renderPicksView(el,data){
@@ -888,7 +888,7 @@
     const items=data?.items||[];
     const pOpts=Object.fromEntries([["","全部来源提示词"],...(data?.prompt_options||[]).map(x=>[x.key,x.label])]);
     const cOpts=Object.fromEntries([["","全部表格分类"],...(data?.category_options||[]).map(x=>[x,x])]);
-    const head=header("股票推荐记录","所有选股提示词执行后推荐的股票均独立归档于此，记录来源提示词、推荐时间与参考涨跌。",
+    const head=header("AI推荐记录","所有选股提示词执行后推荐的股票均独立归档于此，记录来源提示词、推荐时间与参考涨跌。",
       btn("刷新","data-picks-reload")+btn("🚀 复核并派发计划","data-pool-dispatch")+go("分析记录","analyses")+go("去 AI 选股","library"));
     const kpi=`<div class="pk-kpi-grid">${metric("累计推荐条数",sum.total_picks)}${metric("涉及股票数",sum.unique_stocks)}${metric("来源提示词数",sum.unique_prompts)}${metric("最近推荐时间",sum.latest_at?sum.latest_at.slice(5,16):"—")}</div>`;
     const tools=`<div class="pk-tools"><select aria-label="按来源提示词筛选" data-pick-prompt>${options(pOpts,picksFilter.prompt_key)}</select>
@@ -937,7 +937,7 @@
     const pOpts=Object.fromEntries([["","全部来源提示词"],...(data?.prompt_options||[]).map(x=>[x.key,x.label])]);
     const cOpts=Object.fromEntries([["","全部类别"],...(data?.category_options||[]).map(x=>[x,x])]);
     const head=header("分析记录","所有个股与全市场分析提示词的完整报告与多模型交叉验证均自动归档于此。",
-      btn("刷新","data-analyses-reload")+go("股票推荐记录","picks")+go("去 AI 选股","library"));
+      btn("刷新","data-analyses-reload")+go("AI推荐记录","picks")+go("去 AI 选股","library"));
     const kpi=`<div class="pk-kpi-grid">${metric("累计分析条数",sum.total)}${metric("涉及提示词",sum.unique_prompts)}${metric("单股深度分析",sum.single_stock_count)}${metric("最近分析时间",sum.latest_at?sum.latest_at.slice(5,16):"—")}</div>`;
     const tools=`<div class="pk-tools"><select aria-label="按来源提示词筛选" data-ana-prompt>${options(pOpts,analysesFilter.prompt_key)}</select>
       <select aria-label="按类别筛选" data-ana-cat>${options(cOpts,analysesFilter.category)}</select>
@@ -1062,7 +1062,7 @@
     const c=draft||(draft=clone(d.config)),prompts=promptList(d),picks=prompts.filter(p=>p.kind==="pick"),analyses=prompts.filter(p=>p.kind==="analysis");
     const manual=Array.isArray(d.prompt_jobs);
     if(manual){
-      const top=header("AI 选股","",`<button type="button" class="pk-btn pk-primary" data-batch-pick>⚡ 一键AI选股</button><button type="button" class="pk-btn pk-new-btn" data-new-prompt>＋ 新建提示词</button>`+go("股票推荐记录","picks")+go("分析记录","analyses")+go("查看选股池","pool"));
+      const top=header("AI 选股","",`<button type="button" class="pk-btn pk-primary" data-batch-pick>⚡ 一键AI选股</button><button type="button" class="pk-btn pk-new-btn" data-new-prompt>＋ 新建提示词</button>`+go("AI推荐记录","picks")+go("分析记录","analyses")+go("查看选股池","pool"));
       el.innerHTML=top+originalsView(d);
       renderOriginals(el,d);
       return;
@@ -1072,7 +1072,7 @@
     const active=printer==="pick"?picks:analyses;
     const selected=active.find(p=>p.key===selectedPrompt)||active[0];
     const dirty=JSON.stringify(c)!==JSON.stringify(d.config);
-    const top=header("AI 选股",scheduleSummary(d),go("股票推荐记录","picks")+go("查看选股池","pool")+(dirty||["pick","analysis","timer"].includes(printer)?btn(dirty?"保存修改":"保存设置",offline?"disabled":"data-psave",printer==="timer"||dirty):""));
+    const top=header("AI 选股",scheduleSummary(d),go("AI推荐记录","picks")+go("查看选股池","pool")+(dirty||["pick","analysis","timer"].includes(printer)?btn(dirty?"保存修改":"保存设置",offline?"disabled":"data-psave",printer==="timer"||dirty):""));
     const tabs=`<div class="pk-tabs">${Object.entries(pages).map(([k,title])=>choice("page",k,title+(k==="pick"?"　"+picks.length:k==="analysis"?"　"+analyses.length:""),printer===k)).join("")}</div>`;
     let body="";
     const current=k=>(d.run.prompts||[]).find(p=>p.key===k);
@@ -1223,7 +1223,7 @@
     const id=++revision,el=$("rtab-"+k);
     clearTimeout(timer);
     if(k==="picks"){
-      el.innerHTML=empty("正在读取股票推荐记录…");
+      el.innerHTML=empty("正在读取AI推荐记录…");
       await loadPicks(el);
       return;
     }

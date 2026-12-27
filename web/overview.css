@@ -1,9 +1,5 @@
 /* 行情总览 */
 body:has(#tab-desk.active) #accountStrip:not(.expanded) {display:none}
-#marketTabs #accountToggle {color:var(--primary);background:#f8f7ff}
-#marketTabs #accountToggle[aria-expanded=true] {box-shadow:inset 0 0 0 1px var(--primary)}
-#marketTabs #accountToggle:after {content:" ＋"}
-#marketTabs #accountToggle[aria-expanded=true]:after {content:" −"}
 :is(#mtab-overview,#mvDetail) {font-size:14px;color:var(--text);font-variant-numeric:tabular-nums}
 :is(#mtab-overview,#mvDetail) button {background:transparent;color:inherit;border:none;border-radius:8px;padding:6px 8px}
 :is(#mtab-overview,#mvDetail) button:hover:enabled {background-color:#f2f0ff;color:#4f31ca}
@@ -128,7 +124,7 @@ body:has(#mvDetail[open]) {overflow:hidden}
   #mvIndices {grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
   #tab-desk #marketTabs {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px}
   #tab-desk #marketTabs button {text-align:center;font-size:13px;padding:9px 0}
-  #tab-desk #marketTabs button:before,#marketTabs #accountToggle:after {display:none}
+  #tab-desk #marketTabs button:before {display:none}
 }
 @media(max-width:600px) {
   .mv-header {gap:5px 10px;margin:7px 1px 9px}
