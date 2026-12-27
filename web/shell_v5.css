@@ -2353,3 +2353,35 @@ html, body {
 @media (max-width: 720px) {
   .ds-free-grid { grid-template-columns: 1fr; }
 }
+
+/* ==================== 底部免责声明链接与弹窗 ==================== */
+.sp-sb-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sp-sb-link:hover {
+  color: #1d4ed8;
+}
+
+.sp-disclaimer-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #334155;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sp-disclaimer-list strong {
+  color: #0f172a;
+}

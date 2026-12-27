@@ -1462,7 +1462,7 @@
   </main>
   <footer class="sp-statusbar">
     <span><i class="sp-sb-dot"></i>http://127.0.0.1:8765</span>
-    <span>Stock Pilot v6.1 · 本机投研数据与 AI 辅助分析，不构成投资建议</span>
+    <span>Stock Pilot v6.1 · 仅供个人学习与研究，不构成任何投资建议，投资有风险 · <button type="button" id="btnOpenDisclaimer" class="sp-sb-link">免责声明</button></span>
   </footer>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
@@ -1736,6 +1736,30 @@
       <div class="modal-body">
         <div id="aiNewsTitle" style="font-weight:700"></div>
         <div id="aiNewsBody" class="ai-result-box"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 完整免责声明弹窗 -->
+  <div id="disclaimerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="disclaimerModalTitle">
+    <div class="modal-backdrop" data-close-disclaimer></div>
+    <div class="modal-dialog modal-narrow">
+      <div class="modal-head">
+        <h3 id="disclaimerModalTitle">免责声明与风险提示</h3>
+        <button type="button" id="btnCloseDisclaimer" class="btn btn-ghost btn-sm" data-close-disclaimer>关闭 ✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="small" style="margin:0 0 10px;font-weight:600;color:#0f172a">Stock Pilot 仅供个人学习、量化研究与模拟演练使用，不构成任何形式的投资建议。</p>
+        <ul class="sp-disclaimer-list">
+          <li><strong>非投资建议 / 非持牌投顾：</strong>系统输出的红绿灯信号、买方排雷、估值锚、止损/目标参考、策略排名与 AI 报告均属程序统计或模型生成文本，不构成证券推荐、买卖邀约或收益承诺。</li>
+          <li><strong>AI 输出局限与幻觉风险：</strong>大语言模型可能产生事实错误、逻辑偏差、滞后或幻觉，绝不能直接作为实盘决策依据。</li>
+          <li><strong>第三方公开数据误差：</strong>行情、财务、公告、资金流、ETF 份额与情绪数据来自第三方公开接口，可能存在延迟、缺失、口径差异或停服，请以交易所及券商官方行情为准。</li>
+          <li><strong>实盘风险自负：</strong>自动交易与条件单仅作用于本地模拟盘；实盘计划仅作参数核对参考，不会代替用户向券商下单。任何真实交易均由本人独立判断并承担全部盈亏与法律责任。</li>
+          <li><strong>严禁违规商用：</strong>严禁将本项目用于非法荐股、代客理财、违规程序化实盘交易或任何商业收费服务。本软件按 MIT 协议以「现状（AS IS）」提供，不附带任何担保。</li>
+        </ul>
+        <div class="toolbar mt-10" style="justify-content:flex-end">
+          <button type="button" class="btn btn-primary btn-sm" data-close-disclaimer>我已知晓</button>
+        </div>
       </div>
     </div>
   </div>

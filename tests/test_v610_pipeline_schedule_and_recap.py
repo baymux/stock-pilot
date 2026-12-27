@@ -271,6 +271,21 @@ class TestV610PipelineScheduleAndRecap(unittest.TestCase):
         wb_js = Path("web/workbench_v5.js").read_text(encoding="utf-8")
         self.assertIn("sp_pipe_form_v1", wb_js)
 
+    def test_disclaimer_documents_and_ui_present(self) -> None:
+        disc = Path("DISCLAIMER.md").read_text(encoding="utf-8")
+        self.assertIn("仅供个人学习与量化研究", disc)
+        self.assertIn("不构成任何形式的投资建议", disc)
+        self.assertIn("MIT License", disc)
+        readme = Path("README.md").read_text(encoding="utf-8")
+        self.assertIn("DISCLAIMER.md", readme)
+        self.assertIn("免责声明", readme)
+        run_py = Path("run.py").read_text(encoding="utf-8")
+        self.assertIn("不构成任何投资建议", run_py)
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        self.assertIn('id="btnOpenDisclaimer"', html)
+        self.assertIn('id="disclaimerModal"', html)
+        self.assertIn("不构成任何投资建议", html)
+
 
 if __name__ == "__main__":
     unittest.main()

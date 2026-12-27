@@ -1135,8 +1135,24 @@
     renderStockKpi6();
   });
 
+  function bindDisclaimerModal() {
+    const modal = document.getElementById("disclaimerModal");
+    const openBtn = document.getElementById("btnOpenDisclaimer");
+    if (!modal || !openBtn) return;
+    const open = () => modal.classList.remove("hidden");
+    const close = () => modal.classList.add("hidden");
+    openBtn.addEventListener("click", open);
+    modal.querySelectorAll("[data-close-disclaimer]").forEach((el) => {
+      el.addEventListener("click", close);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modal.classList.contains("hidden")) close();
+    });
+  }
+
   document.addEventListener("pilot-ready", () => {
     bindSidebar();
+    bindDisclaimerModal();
     injectHoldingsInlineActions();
     const tab = typeof state !== "undefined" ? state.activeTab : "hub";
     syncPageHeader(tab);

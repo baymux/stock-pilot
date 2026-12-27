@@ -21,6 +21,7 @@ def main() -> None:
     url = f"http://{host}:{args.port}"
     server = create_server(host=host, port=args.port)
     print(f"Stock Pilot 已启动：{url}")
+    print("免责声明：本项目仅供个人学习与量化研究，不构成任何投资建议；股市有风险，实盘请自行独立判断并承担全部风险。")
     print("按 Ctrl+C 停止服务（仅本机回环可访问）")
 
     if not args.no_open:
