@@ -517,6 +517,10 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     from . import pipeline, selection_library
                     self._send_json(dict(ok=True, rows=pipeline.list_history(ctx.db), market_slot=selection_library.current_market_slot()))
                     return
+                if path == "/api/pipeline/schedule":
+                    from . import pipeline
+                    self._send_json(dict(ok=True, schedule=pipeline.get_schedule_config(ctx.db)))
+                    return
                 if re.fullmatch(r"/api/pipeline/status/[0-9a-fA-F]+", path):
                     from . import pipeline
                     pid = path.rsplit("/", 1)[-1]
@@ -1416,6 +1420,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     from . import pipeline
                     job = pipeline.start_pipeline(ctx, body if isinstance(body, dict) else {})
                     self._send_json(dict(ok=True, job=job))
+                    return
+                if path == "/api/pipeline/schedule":
+                    from . import pipeline
+                    sched = pipeline.save_schedule_config(ctx.db, body if isinstance(body, dict) else {})
+                    self._send_json(dict(ok=True, schedule=sched))
                     return
                 if re.fullmatch(r"/api/pipeline/cancel/[0-9a-fA-F]+", path):
                     from . import pipeline

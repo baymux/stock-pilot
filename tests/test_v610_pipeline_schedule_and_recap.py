@@ -1,0 +1,161 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""Stock Pilot v6.1 流水线卡顿修复/自愈 + 极速买卖扫描 + 定时调度 + Markdown/复盘回归测试（全离线）。"""
+
+from datetime import datetime
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from backend import pipeline, server
+from backend.db import Database
+
+
+class TestV610PipelineScheduleAndRecap(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "test.db")
+        with pipeline._ACTIVE_LOCK:
+            pipeline._ACTIVE_RUN_IDS.clear()
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE account SET cash = 20000 WHERE id = 1")
+        self.db.get_real_account()
+
+        def _fake_analyze(code: str, period: str = "1d", force_refresh: bool = False) -> dict:
+            prices = {"512890": 1.10, "600030": 25.0}
+            p = prices.get(code, 10.0)
+            return {
+                "code": code,
+                "name": {"512890": "红利低波ETF", "600030": "中信证券"}.get(code, code),
+                "is_etf": code.startswith(("5", "159")),
+                "quote_freshness": {"state": "fresh"},
+                "decision": {
+                    "action": "WAIT",
+                    "badge": "观望",
+                    "hard_veto": False,
+                    "last_price": p,
+                    "last_pct": -1.2,
+                    "headline": "震荡",
+                },
+                "kline_studio": {"current_state": {"label": "回踩中"}, "consensus": {"verdict": "中性", "bull": 3, "neutral": 3, "bear": 2}},
+            }
+
+        self.ctx = SimpleNamespace(db=self.db, analyze_symbol=_fake_analyze)
+
+    def tearDown(self) -> None:
+        with pipeline._ACTIVE_LOCK:
+            pipeline._ACTIVE_RUN_IDS.clear()
+        self._tmp.cleanup()
+
+    def test_stale_running_job_recovered_automatically(self) -> None:
+        pipeline._save(
+            self.db,
+            {
+                "id": "dead1234",
+                "status": "running",
+                "mode": "all",
+                "started_at": "2026-12-27 00:11:09",
+                "summary": "卡住的运行",
+                "stages": [{"title": "策略选股", "status": "running", "summary": "运行中"}],
+            },
+        )
+        rows = pipeline.list_history(self.db)
+        self.assertEqual(rows[0]["status"], "failed")
+        self.assertEqual(rows[0]["stages"][0]["status"], "failed")
+        self.assertIn("自动回收", rows[0]["summary"])
+
+    def test_fast_scan_completes_with_holdings_buy_sell_scan_and_zero_llm(self) -> None:
+        # 1) 模拟盘持有 512890（现价 1.10 <= 止损 1.15 -> SELL_STOP）
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute(
+                "INSERT INTO positions (code, name, is_etf, qty, locked_qty, avg_cost, remaining_buy_fee, stop_loss, peak_price, bought_date, plan_note, position_id, version, updated_at) "
+                "VALUES ('512890', '红利低波ETF', 1, 1000, 0, 1.20, 0.2, 1.15, 1.22, '2026-12-24', 't', 'p1', 1, '2026-12-24 10:00:00')"
+            )
+        # 2) 实盘持有 600030（无止损 -> ADD_STOP）
+        self.db.create_or_add_holding(code="600030", name="中信证券", is_etf=False, qty=100, price=25.0, stop_loss=0.0, bought_date="2026-12-24", account_type="real")
+
+        job = {
+            "id": "fast0001",
+            "status": "running",
+            "mode": "smart_time",
+            "scan_mode": "fast_scan",
+            "started_at": "2026-12-27 10:00:00",
+            "stages": [
+                {"id": "market", "step": 1, "title": "行情分析", "status": "pending", "summary": "", "data": None},
+                {"id": "select", "step": 2, "title": "策略选股", "status": "pending", "summary": "", "data": None},
+                {"id": "stock", "step": 3, "title": "个股分析", "status": "pending", "summary": "", "data": None},
+                {"id": "dispatch", "step": 4, "title": "交易计划 / 买卖扫描", "status": "pending", "summary": "", "data": None},
+            ],
+        }
+        opts = dict(mode="smart_time", scan_mode="fast_scan", max_pick_prompts=3, max_stock_analyze=2, max_dispatch=2, add_real_plan=False, add_paper=False)
+
+        with patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"margin": {"ok": False}, "emotion": {"ok": False}}), \
+             patch("backend.hub.build_hub_summary", return_value={"indices": [], "breadth": {}}), \
+             patch("backend.llm.call_llm", side_effect=AssertionError("fast_scan must not call LLM")), \
+             patch("backend.llm.ai_analyze_module", side_effect=AssertionError("fast_scan must not call LLM")):
+            pipeline._run_pipeline_worker(self.ctx, job, opts)
+
+        saved = pipeline.get_status(self.db, "fast0001")
+        self.assertEqual(saved["status"], "ok")
+        hs = saved["stages"][3]["data"]["holdings_scan"]
+        self.assertEqual(hs["total"], 2)
+        sigs = {x["code"]: x["signal"] for x in hs["items"]}
+        self.assertEqual(sigs["512890"], "SELL_STOP")
+        self.assertEqual(sigs["600030"], "ADD_STOP")
+
+    def test_pipeline_schedule_config_routes_and_triggers(self) -> None:
+        handler_cls = server.make_handler(self.ctx)
+        req_post = object.__new__(handler_cls)
+        req_post.path = "/api/pipeline/schedule"
+        req_post._read_json_body = Mock(return_value={"enabled": True, "interval_minutes": 15, "scan_mode": "fast_scan"})
+        req_post._send_json = Mock()
+        req_post.do_POST()
+        cfg = req_post._send_json.call_args.args[0]["schedule"]
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["interval_minutes"], 15)
+
+        req_get = object.__new__(handler_cls)
+        req_get.path = "/api/pipeline/schedule"
+        req_get._send_json = Mock()
+        req_get.do_GET()
+        self.assertEqual(req_get._send_json.call_args.args[0]["schedule"]["interval_minutes"], 15)
+
+        # Pre-open trigger fires once
+        with patch("backend.calendar_cn.is_trading_day", return_value=True), \
+             patch("backend.pipeline.start_pipeline", return_value={"id": "p1"}) as mock_start:
+            r1 = pipeline.maybe_run_scheduled(self.ctx, now=datetime(2026, 12, 28, 9, 18))
+            r2 = pipeline.maybe_run_scheduled(self.ctx, now=datetime(2026, 12, 28, 9, 20))
+            self.assertIsNotNone(r1)
+            self.assertIsNone(r2)
+            self.assertEqual(mock_start.call_count, 1)
+
+        # Intraday trigger fires and respects emergency stop
+        with patch("backend.calendar_cn.is_trading_day", return_value=True), \
+             patch("backend.pipeline.start_pipeline", return_value={"id": "p2"}) as mock_start2:
+            r3 = pipeline.maybe_run_scheduled(self.ctx, now=datetime(2026, 12, 28, 10, 5))
+            self.assertIsNotNone(r3)
+            self.assertEqual(mock_start2.call_args.args[1]["trigger"], "scheduled")
+            r4 = pipeline.maybe_run_scheduled(self.ctx, now=datetime(2026, 12, 28, 10, 6))
+            self.assertIsNone(r4)
+
+        self.db.save_risk_config({"emergency_stop": True})
+        with patch("backend.calendar_cn.is_trading_day", return_value=True), \
+             patch("backend.pipeline.start_pipeline") as mock_start3:
+            self.assertIsNone(pipeline.maybe_run_scheduled(self.ctx, now=datetime(2026, 12, 28, 15, 20)))
+            mock_start3.assert_not_called()
+
+    def test_all_mode_prompt_cap_and_coach_markdown_export(self) -> None:
+        sel, _ = pipeline._select_stage2_prompts(self.db, "all", ["pullback"], 0, datetime(2026, 12, 28, 10, 0))
+        self.assertLessEqual(len(sel), 8)
+        coach_js = Path("web/coach.js").read_text(encoding="utf-8")
+        self.assertIn("window.formatAiMarkdown = formatAiMarkdown;", coach_js)
+        readme = Path("README.md").read_text(encoding="utf-8")
+        self.assertTrue(readme.startswith('<div align="center">'))
+        self.assertNotIn("file:///Users/", readme)
+
+
+if __name__ == "__main__":
+    unittest.main()

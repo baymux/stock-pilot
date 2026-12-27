@@ -263,6 +263,11 @@
         closeList();
         continue;
       }
+      if (/^---+$/.test(line)) {
+        closeList();
+        out.push("<hr>");
+        continue;
+      }
       if (/^#{1,4}\s+/.test(line)) {
         closeList();
         const heading = line.replace(/^#{1,4}\s+/, "").trim();
@@ -288,6 +293,7 @@
     closeList();
     return out.join("");
   }
+  window.formatAiMarkdown = formatAiMarkdown;
 
   // 单例居中弹窗
   let activeModuleKey = "";

@@ -1,9 +1,47 @@
 /* Stock Pilot v5.0 — 左侧导航、AI总控台、个股左栏雷达与 AI 对话工作台 */
 (() => {
   const esc = (v) => (typeof escapeHtml === "function" ? escapeHtml(String(v ?? "")) : String(v ?? ""));
+  function _fallbackMarkdown(raw) {
+    const inline = (s) => esc(s)
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+    const lines = String(raw || "").split(/\r?\n/);
+    const out = [];
+    let inUl = false;
+    let inOl = false;
+    const close = () => {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (inOl) { out.push("</ol>"); inOl = false; }
+    };
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) { close(); continue; }
+      if (/^---+$/.test(line)) { close(); out.push("<hr>"); continue; }
+      const mh = line.match(/^(#{1,4})\s+(.+)$/);
+      if (mh) { close(); out.push(`<h4 class="coach-h">${inline(mh[2])}</h4>`); continue; }
+      if (/^[-*•]\s+/.test(line)) {
+        if (inOl) { out.push("</ol>"); inOl = false; }
+        if (!inUl) { out.push("<ul>"); inUl = true; }
+        out.push(`<li>${inline(line.replace(/^[-*•]\s+/, ""))}</li>`);
+        continue;
+      }
+      if (/^\d+[.)、]\s+/.test(line)) {
+        if (inUl) { out.push("</ul>"); inUl = false; }
+        if (!inOl) { out.push("<ol>"); inOl = true; }
+        out.push(`<li>${inline(line.replace(/^\d+[.)、]\s+/, ""))}</li>`);
+        continue;
+      }
+      close();
+      out.push(`<p>${inline(line)}</p>`);
+    }
+    close();
+    return out.join("");
+  }
+
   const md = (txt) => {
-    if (typeof formatAiMarkdown === "function") return formatAiMarkdown(String(txt || ""));
-    return esc(txt || "").replace(/\n/g, "<br>");
+    const s = String(txt || "");
+    if (typeof window.formatAiMarkdown === "function") return window.formatAiMarkdown(s);
+    return _fallbackMarkdown(s);
   };
 
   const PAGE_META = {
@@ -517,6 +555,24 @@
   /* ==================== 独立「一键投研」历史与工作台 (#tab-pipeline) ==================== */
   let pipeRows = [];
   let pipeSlot = { slot: "anytime", label: "全时段" };
+  let pipeSched = {
+    enabled: false,
+    interval_minutes: 30,
+    scan_mode: "fast_scan",
+    mode: "smart_time",
+    pre_open_run: true,
+    post_close_run: true,
+    trading_hours_only: true,
+    status_label: "未开启",
+  };
+  let pipeForm = {
+    scan_mode: "fast_scan",
+    mode: "smart_time",
+    maxP: 3,
+    maxS: 4,
+    addReal: true,
+    addPaper: true,
+  };
   let activePipeId = "";
   let activePipeStage = 0;
   let pipePollTimer = null;
@@ -590,8 +646,31 @@
     const buys = d.added_paper_orders || [];
     const sells = d.added_paper_sells || [];
     const pBlocked = d.portfolio_blocked || [];
+    const hs = d.holdings_scan || null;
+    const hsHtml = hs ? `
+      <div class="v6-hs-box">
+        <div class="v6-hs-head">
+          <b style="font-size:13px;color:#0f172a">持仓实时买卖扫描（${esc(hs.summary || "")}）</b>
+          <button type="button" class="bw-refresh" id="pipeGoHoldBtn">去持仓巡检 →</button>
+        </div>
+        ${(hs.items || []).length
+          ? `<div class="v6-hs-grid">${hs.items.map((it) => {
+              const cls = (it.signal === "SELL_STOP" || it.signal === "SELL_SIGNAL") ? "is-drop" : it.signal === "BUY_ADD" ? "is-keep" : "";
+              const pCls = it.pnl_pct > 0 ? "v5-up" : it.pnl_pct < 0 ? "v5-down" : "";
+              return `<div class="v6-stock-card ${cls}">
+                <div class="v6-stock-card-top">
+                  <b>${esc(it.name)} <small style="color:#64748b">${esc(it.code)} · ${esc(it.book_label)}</small></b>
+                  <button type="button" class="bw-refresh" data-jump-chart="${esc(it.code)}">看图 ›</button>
+                </div>
+                <small><b>${esc(it.signal_label)}</b> · 现价 ¥${esc(it.last_price)} <span class="${pCls}">${it.pnl_pct >= 0 ? "+" : ""}${it.pnl_pct}%</span> · 止损 ${it.stop_loss > 0 ? "¥" + it.stop_loss : "未设"}</small>
+                <small class="muted">${esc(it.reason || "")}</small>
+              </div>`;
+            }).join("")}</div>`
+          : `<div class="small muted">当前实盘与模拟盘均空仓，无需卖出预警。</div>`}
+      </div>` : "";
     return `
-      <h3>④ 交易计划 & 模拟盘条件单</h3>
+      <h3>④ 交易计划 & 持仓买卖扫描</h3>
+      ${hsHtml}
       <div class="v5-pipe-stages" style="margin-bottom:10px">
         <div class="v5-pipe-st"><small>实盘计划新增</small><b>${plans.length} 条</b></div>
         <div class="v5-pipe-st"><small>模拟买单新增</small><b>${buys.length} 单</b></div>
@@ -618,6 +697,8 @@
     const histHtml = pipeRows.length
       ? pipeRows.map((r) => {
           const [lbl, tone] = _pipeStatusLabel(r.status);
+          const trgLbl = r.trigger === "scheduled" ? "定时" : "手动";
+          const smLbl = r.scan_mode === "fast_scan" ? "极速扫描" : "完整AI";
           return `<div class="v6-pipe-run-card ${r.id === activePipeId ? "active" : ""}" data-pipe-id="${esc(r.id)}">
             <div class="v6-pipe-run-top">
               <time>${esc(String(r.started_at || "").slice(5, 16) || "未记录")}</time>
@@ -625,7 +706,7 @@
             </div>
             <div class="v6-pipe-run-sum">${esc(r.summary || "等待执行完成…")}</div>
             <div class="v6-pipe-run-meta">
-              <span>${r.mode === "all" ? "全量策略" : "按时段智能"}</span>
+              <span>${trgLbl} · ${smLbl}</span>
               <button type="button" class="v6-pipe-del" data-pipe-del="${esc(r.id)}" title="删除此条记录">×</button>
             </div>
           </div>`;
@@ -670,28 +751,54 @@
             </div>
           </div>
           <div class="v6-pipe-opts">
+            <label>运行模式
+              <select id="v6PipeScanMode">
+                <option value="fast_scan" ${pipeForm.scan_mode === "fast_scan" ? "selected" : ""}>⚡ 极速买卖扫描（0 Token · 5-10秒）</option>
+                <option value="full_ai" ${pipeForm.scan_mode === "full_ai" ? "selected" : ""}>🤖 完整 AI 四步投研</option>
+              </select>
+            </label>
             <label>策略选择
               <select id="v6PipeMode">
-                <option value="smart_time">按时段智能匹配</option>
-                <option value="all">全量策略执行</option>
+                <option value="smart_time" ${pipeForm.mode === "smart_time" ? "selected" : ""}>按时段智能匹配</option>
+                <option value="all" ${pipeForm.mode === "all" ? "selected" : ""}>全量策略（上限8条）</option>
               </select>
             </label>
             <label>最多选股策略
               <select id="v6PipeMaxP">
-                <option value="3" selected>3 条</option>
-                <option value="5">5 条</option>
-                <option value="0">不限</option>
+                <option value="3" ${pipeForm.maxP === 3 ? "selected" : ""}>3 条</option>
+                <option value="5" ${pipeForm.maxP === 5 ? "selected" : ""}>5 条</option>
+                <option value="8" ${pipeForm.maxP === 8 ? "selected" : ""}>8 条</option>
               </select>
             </label>
             <label>深审个股数
               <select id="v6PipeMaxS">
-                <option value="4" selected>4 只</option>
-                <option value="6">6 只</option>
-                <option value="8">8 只</option>
+                <option value="4" ${pipeForm.maxS === 4 ? "selected" : ""}>4 只</option>
+                <option value="6" ${pipeForm.maxS === 6 ? "selected" : ""}>6 只</option>
+                <option value="8" ${pipeForm.maxS === 8 ? "selected" : ""}>8 只</option>
               </select>
             </label>
-            <label><input type="checkbox" id="v6PipeAddReal" checked> 写入实盘计划</label>
-            <label><input type="checkbox" id="v6PipeAddPaper" checked> 挂模拟盘条件单</label>
+            <label><input type="checkbox" id="v6PipeAddReal" ${pipeForm.addReal ? "checked" : ""}> 写入实盘计划</label>
+            <label><input type="checkbox" id="v6PipeAddPaper" ${pipeForm.addPaper ? "checked" : ""}> 挂模拟盘条件单</label>
+          </div>
+          <div class="v6-sched-panel">
+            <div class="v6-sched-head">
+              <div class="v6-sched-head-left">
+                <label class="v6-sched-toggle"><input type="checkbox" id="v6SchedEnabled" ${pipeSched.enabled ? "checked" : ""}> 定时自动巡检扫描买卖</label>
+                <span class="bw-pill ${pipeSched.enabled ? "is-good" : "is-caution"}">${esc(pipeSched.status_label || "未开启")}</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="v6SchedSaveBtn">保存定时设置</button>
+            </div>
+            <div class="v6-sched-row">
+              <span>盘中频率：</span>
+              ${[15, 30, 60, 120].map((m) => `<button type="button" class="v6-int-chip ${Number(pipeSched.interval_minutes) === m ? "active" : ""}" data-sched-int="${m}">每 ${m} 分</button>`).join("")}
+              <select id="v6SchedScanMode" style="border:1px solid #e5eaf2;border-radius:7px;padding:4px 8px;font-size:12px;background:#f8fafc">
+                <option value="fast_scan" ${pipeSched.scan_mode === "fast_scan" ? "selected" : ""}>定时用：极速买卖扫描（推荐·0 Token）</option>
+                <option value="full_ai" ${pipeSched.scan_mode === "full_ai" ? "selected" : ""}>定时用：完整 AI 四步投研</option>
+              </select>
+              <label><input type="checkbox" id="v6SchedTradingOnly" ${pipeSched.trading_hours_only ? "checked" : ""}> 仅交易日盘中</label>
+              <label><input type="checkbox" id="v6SchedPre" ${pipeSched.pre_open_run ? "checked" : ""}> 盘前 09:15</label>
+              <label><input type="checkbox" id="v6SchedPost" ${pipeSched.post_close_run ? "checked" : ""}> 盘后 15:15</label>
+            </div>
           </div>
         </section>
         <div class="v6-pipe-stepper">${stepperHtml}</div>
@@ -730,6 +837,48 @@
     });
     document.getElementById("pipeGoPlanBtn")?.addEventListener("click", () => switchTab("plan", "execute"));
     document.getElementById("pipeGoPaperBtn")?.addEventListener("click", () => switchTab("holdings", "automation"));
+    document.getElementById("pipeGoHoldBtn")?.addEventListener("click", () => switchTab("holdings", "coach"));
+    document.getElementById("v6PipeScanMode")?.addEventListener("change", (e) => { pipeForm.scan_mode = e.target.value; });
+    document.getElementById("v6PipeMode")?.addEventListener("change", (e) => { pipeForm.mode = e.target.value; });
+    document.getElementById("v6PipeMaxP")?.addEventListener("change", (e) => { pipeForm.maxP = Number(e.target.value) || 3; });
+    document.getElementById("v6PipeMaxS")?.addEventListener("change", (e) => { pipeForm.maxS = Number(e.target.value) || 4; });
+    document.getElementById("v6PipeAddReal")?.addEventListener("change", (e) => { pipeForm.addReal = e.target.checked; });
+    document.getElementById("v6PipeAddPaper")?.addEventListener("change", (e) => { pipeForm.addPaper = e.target.checked; });
+    host.querySelectorAll("[data-sched-int]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        pipeSched.interval_minutes = Number(btn.dataset.schedInt) || 30;
+        renderPipelinePage();
+      });
+    });
+    document.getElementById("v6SchedEnabled")?.addEventListener("change", (e) => { pipeSched.enabled = e.target.checked; });
+    document.getElementById("v6SchedScanMode")?.addEventListener("change", (e) => { pipeSched.scan_mode = e.target.value; });
+    document.getElementById("v6SchedTradingOnly")?.addEventListener("change", (e) => { pipeSched.trading_hours_only = e.target.checked; });
+    document.getElementById("v6SchedPre")?.addEventListener("change", (e) => { pipeSched.pre_open_run = e.target.checked; });
+    document.getElementById("v6SchedPost")?.addEventListener("change", (e) => { pipeSched.post_close_run = e.target.checked; });
+    document.getElementById("v6SchedSaveBtn")?.addEventListener("click", async () => {
+      try {
+        const res = await apiPost("/api/pipeline/schedule", {
+          enabled: pipeSched.enabled,
+          interval_minutes: pipeSched.interval_minutes,
+          scan_mode: pipeSched.scan_mode,
+          mode: pipeForm.mode,
+          trading_hours_only: pipeSched.trading_hours_only,
+          pre_open_run: pipeSched.pre_open_run,
+          post_close_run: pipeSched.post_close_run,
+          max_pick_prompts: pipeForm.maxP,
+          max_stock_analyze: pipeForm.maxS,
+          add_real_plan: pipeForm.addReal,
+          add_paper: pipeForm.addPaper,
+        });
+        if (res && res.ok && res.schedule) {
+          pipeSched = res.schedule;
+          renderPipelinePage();
+          if (typeof showToast === "function") showToast(pipeSched.status_label || "定时设置已保存", "ok");
+        }
+      } catch (err) {
+        if (typeof showToast === "function") showToast(err.message || "保存失败", "error");
+      }
+    });
     document.getElementById("pipeHistRefresh")?.addEventListener("click", () => loadPipelinePage());
     document.getElementById("pipeCancelBtn")?.addEventListener("click", async () => {
       if (!sel) return;
@@ -737,18 +886,14 @@
       loadPipelinePage();
     });
     document.getElementById("pipeStartBtn")?.addEventListener("click", async () => {
-      const modeVal = document.getElementById("v6PipeMode")?.value || "smart_time";
-      const maxP = Number(document.getElementById("v6PipeMaxP")?.value || 3);
-      const maxS = Number(document.getElementById("v6PipeMaxS")?.value || 4);
-      const addReal = Boolean(document.getElementById("v6PipeAddReal")?.checked);
-      const addPaper = Boolean(document.getElementById("v6PipeAddPaper")?.checked);
       try {
         const res = await apiPost("/api/pipeline/run", {
-          mode: modeVal,
-          max_pick_prompts: maxP,
-          max_stock_analyze: maxS,
-          add_real_plan: addReal,
-          add_paper: addPaper,
+          scan_mode: pipeForm.scan_mode,
+          mode: pipeForm.mode,
+          max_pick_prompts: pipeForm.maxP,
+          max_stock_analyze: pipeForm.maxS,
+          add_real_plan: pipeForm.addReal,
+          add_paper: pipeForm.addPaper,
         });
         if (res && res.job) {
           pipeRows = [res.job, ...pipeRows.filter((r) => r.id !== res.job.id)];
@@ -774,11 +919,17 @@
 
   async function loadPipelinePage() {
     try {
-      const r = await apiGet("/api/pipeline/history");
-      if (r && r.ok) {
-        pipeRows = r.rows || [];
-        if (r.market_slot) pipeSlot = r.market_slot;
+      const [hr, sr] = await Promise.all([
+        apiGet("/api/pipeline/history"),
+        apiGet("/api/pipeline/schedule").catch(() => null),
+      ]);
+      if (hr && hr.ok) {
+        pipeRows = hr.rows || [];
+        if (hr.market_slot) pipeSlot = hr.market_slot;
         if (!activePipeId && pipeRows.length) activePipeId = pipeRows[0].id;
+      }
+      if (sr && sr.ok && sr.schedule) {
+        pipeSched = sr.schedule;
       }
     } catch {}
     renderPipelinePage();

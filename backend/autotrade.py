@@ -126,11 +126,21 @@ class AutoTradeEngine:
         return "paper", self.ctx.paper
 
     def _loop(self) -> None:
+        last_pipe_chk = 0.0
         while not self._stop_evt.wait(3):
             try:
                 self.scheduled_tick()
             except Exception as exc:
                 self.ctx.db.add_autotrade_log(event="ERROR", mode="paper", detail=type(exc).__name__)
+            now_mono = time.monotonic()
+            if now_mono - last_pipe_chk >= 30.0:
+                last_pipe_chk = now_mono
+                if getattr(self.ctx, "db", None) is not None:
+                    try:
+                        from . import pipeline
+                        pipeline.maybe_run_scheduled(self.ctx)
+                    except Exception:
+                        pass
 
     def scheduled_tick(self, *, manual=False, strategy=True):
         db = self.ctx.db

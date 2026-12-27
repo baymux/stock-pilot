@@ -28,12 +28,54 @@ from . import (
 from .datasources import fetch_enriched_stock_intel
 
 PIPELINE_JOBS = "selection:pipeline_jobs"
+PIPELINE_SCHED_KEY = "pipeline:schedule_cfg"
 KEEP_PIPELINES = 30
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_RUN_IDS: set[str] = set()
+_SCHED_LOCK = threading.Lock()
+
+DEFAULT_SCHEDULE_CFG: dict[str, Any] = {
+    "enabled": False,
+    "interval_minutes": 30,
+    "scan_mode": "fast_scan",
+    "mode": "smart_time",
+    "pre_open_run": True,
+    "post_close_run": True,
+    "trading_hours_only": True,
+    "max_pick_prompts": 3,
+    "max_stock_analyze": 4,
+    "add_real_plan": True,
+    "add_paper": True,
+    "last_intraday_ts": 0.0,
+    "last_pre_day": "",
+    "last_post_day": "",
+}
 
 
 def _load(db) -> list[dict[str, Any]]:
     rows = (db.read_state(PIPELINE_JOBS) or {}).get("rows", [])
     return rows if isinstance(rows, list) else []
+
+
+def _recover_stale_running(db, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    changed = False
+    now_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    with _ACTIVE_LOCK:
+        active_snapshot = set(_ACTIVE_RUN_IDS)
+    for r in rows:
+        if r.get("status") == "running" and r.get("id") not in active_snapshot:
+            r["status"] = "failed"
+            r["finished_at"] = r.get("finished_at") or now_s
+            r["summary"] = "上次运行因服务重启或中断已自动回收，可重新运行"
+            for st in r.get("stages") or []:
+                if st.get("status") == "running":
+                    st["status"] = "failed"
+                    st["summary"] = "中断已自动回收"
+            changed = True
+    if changed:
+        with db.transaction(immediate=True):
+            db.save_state(PIPELINE_JOBS, dict(rows=rows[:KEEP_PIPELINES]))
+    return rows
 
 
 def _save(db, job: dict[str, Any]) -> None:
@@ -44,12 +86,13 @@ def _save(db, job: dict[str, Any]) -> None:
 
 
 def get_latest(db) -> dict[str, Any] | None:
-    rows = _load(db)
+    rows = _recover_stale_running(db, _load(db))
     return rows[0] if rows else None
 
 
 def list_history(db, limit: int = 30) -> list[dict[str, Any]]:
-    return _load(db)[: max(1, min(100, int(limit or 30)))]
+    rows = _recover_stale_running(db, _load(db))
+    return rows[: max(1, min(100, int(limit or 30)))]
 
 
 def delete_history(db, pid: str) -> bool:
@@ -190,9 +233,129 @@ def _select_stage2_prompts(db, mode: str, prefer_styles: list[str], max_pick_pro
         st_rank = prefer_styles.index(st) if st in prefer_styles else 99
         return (0 if p.get("is_custom") else 1, st_rank, 0 if p.get("key") in ("text_1", "text_2", "text_4", "text_9") else 1)
     selected.sort(key=_rank)
-    if mode != "all" and max_pick_prompts and max_pick_prompts > 0:
+    if max_pick_prompts and max_pick_prompts > 0:
         selected = selected[:max_pick_prompts]
+    elif mode == "all":
+        selected = selected[:8]
     return selected, skipped
+
+
+def _scan_holdings_buy_sell(ctx) -> dict[str, Any]:
+    """实时扫描全部实盘与模拟盘持仓的买卖、止损与缺失保护信号。"""
+    db = ctx.db
+    raw_positions: list[dict[str, Any]] = []
+    try:
+        for h in db.list_holdings(status="open") or []:
+            if str(h.get("account_type") or "real") != "real":
+                continue
+            qty = int(h.get("qty") or 0)
+            if qty <= 0:
+                continue
+            raw_positions.append(dict(
+                book="real",
+                book_label="实盘",
+                code=str(h.get("code") or "").strip(),
+                name=str(h.get("name") or h.get("code") or ""),
+                qty=qty,
+                avg_cost=float(h.get("avg_cost") or 0.0),
+                stop_loss=float(h.get("stop_loss") or 0.0),
+            ))
+    except Exception:
+        pass
+    try:
+        for p in db.list_positions() or []:
+            qty = int(p.get("qty") or 0)
+            if qty <= 0:
+                continue
+            raw_positions.append(dict(
+                book="paper",
+                book_label="模拟盘",
+                code=str(p.get("code") or "").strip(),
+                name=str(p.get("name") or p.get("code") or ""),
+                qty=qty,
+                avg_cost=float(p.get("avg_cost") or 0.0),
+                stop_loss=float(p.get("stop_loss") or 0.0),
+            ))
+    except Exception:
+        pass
+
+    items: list[dict[str, Any]] = []
+    sell_alerts: list[dict[str, Any]] = []
+    missing_stops: list[dict[str, Any]] = []
+    add_candidates: list[dict[str, Any]] = []
+    for pos in raw_positions:
+        code = pos["code"]
+        if not code:
+            continue
+        last_p = pos["avg_cost"]
+        action = "WAIT"
+        headline = ""
+        kstate = ""
+        try:
+            ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
+            dec = (ana or {}).get("decision") or {}
+            last_p = float(dec.get("last_price") or pos["avg_cost"] or 0.0)
+            action = str(dec.get("action") or "WAIT").upper()
+            headline = str(dec.get("headline") or dec.get("badge") or "")
+            kstate = str((((ana or {}).get("kline_studio") or {}).get("current_state") or {}).get("label") or "")
+            pos["name"] = str((ana or {}).get("name") or pos["name"])
+        except Exception:
+            pass
+        cost = pos["avg_cost"]
+        pnl_pct = round((last_p / cost - 1.0) * 100.0, 2) if cost > 0 and last_p > 0 else 0.0
+        sl = pos["stop_loss"]
+        if sl > 0 and last_p > 0 and last_p <= sl:
+            sig_code, sig_label = "SELL_STOP", "触发止损·建议卖出"
+            reason = f"现价 ¥{last_p:.3f} 已跌破止损 ¥{sl:.3f}"
+        elif action == "SELL" or ("高位" in kstate or "卖点" in kstate):
+            sig_code, sig_label = "SELL_SIGNAL", "技术卖点·建议减仓/止盈"
+            reason = headline or kstate or "触发卖出信号"
+        elif sl <= 0:
+            sig_code, sig_label = "ADD_STOP", "缺失止损·立即补齐"
+            reason = "未设置硬止损保护线，建议补设"
+        elif action == "BUY" and pnl_pct >= -2.0:
+            sig_code, sig_label = "BUY_ADD", "趋势回踩·可考虑低吸"
+            reason = headline or "趋势健康出现买入/回踩信号"
+        else:
+            sig_code, sig_label = "HOLD", "持有观察"
+            reason = headline or "暂无急迫买卖动作"
+
+        rec = dict(
+            book=pos["book"],
+            book_label=pos["book_label"],
+            code=code,
+            name=pos["name"],
+            qty=pos["qty"],
+            avg_cost=round(cost, 3),
+            last_price=round(last_p, 3),
+            pnl_pct=pnl_pct,
+            stop_loss=round(sl, 3),
+            signal=sig_code,
+            signal_label=sig_label,
+            reason=reason,
+        )
+        items.append(rec)
+        if sig_code in ("SELL_STOP", "SELL_SIGNAL"):
+            sell_alerts.append(rec)
+        elif sig_code == "ADD_STOP":
+            missing_stops.append(rec)
+        elif sig_code == "BUY_ADD":
+            add_candidates.append(rec)
+
+    summary = (
+        f"扫描持仓 {len(items)} 笔 · 卖出预警 {len(sell_alerts)} · "
+        f"缺失止损 {len(missing_stops)} · 低吸关注 {len(add_candidates)}"
+        if items
+        else "当前空仓，无需持仓卖出处理"
+    )
+    return dict(
+        total=len(items),
+        sell_alerts=sell_alerts,
+        missing_stops=missing_stops,
+        add_candidates=add_candidates,
+        items=items,
+        summary=summary,
+    )
 
 
 def _is_stock_keep(ana: dict[str, Any], ai_md: str, buyer_audit: dict[str, Any] | None = None) -> tuple[bool, str]:
@@ -217,6 +380,7 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
     db = ctx.db
     pid = job["id"]
     mode = opts["mode"]
+    scan_mode = opts.get("scan_mode", "full_ai")
     max_pick_prompts = opts["max_pick_prompts"]
     max_stock_analyze = opts["max_stock_analyze"]
     max_dispatch = opts["max_dispatch"]
@@ -231,61 +395,100 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             st[k] = v
         _save(db, job)
 
+    with _ACTIVE_LOCK:
+        _ACTIVE_RUN_IDS.add(pid)
     try:
         now = cal.now_cn()
         now_s = now.strftime("%Y-%m-%d %H:%M:%S")
         # ==================== Stage 1: 行情分析 ====================
-        _set_stage(0, "running", "正在采集四大指数、资金流、题材与快讯并调用行情专属提示词…", started_at=now_s)
-        dossier, pool_map, data_summary = prompt_runner._collect_market_wide(ctx, {"style": "balanced", "group": "multi"})
-        s1_res = llm.ai_analyze_module(ctx, "overview", dossier)
-        s1_md = str(s1_res.get("content") or "") if s1_res.get("ok") else ""
-        if not s1_res.get("ok"):
-            s1_md = f"行情分析调用降级：{s1_res.get('error') or '未知原因'}；使用客观行情数据继续。"
-        macro_pulse = None
-        try:
-            from . import buyer_intel
-            macro_pulse = buyer_intel.fetch_market_macro_pulse(db, force_refresh=False)
-        except Exception:
+        if scan_mode == "fast_scan":
+            _set_stage(0, "running", "正在极速采集大盘指数、10日情绪、昨日涨停溢价与两融…", started_at=now_s)
             macro_pulse = None
-        sig = _extract_stage1_signals(s1_md, dossier, macro_pulse=macro_pulse)
-        # 归档 Stage 1 至分析记录
-        if s1_res.get("ok"):
+            hub_snap = None
             try:
-                db.save_prompt_analysis_record(dict(
-                    job_id=f"{pid}_stage1",
-                    prompt_key="pipeline_stage1",
-                    prompt_label="流水线·行情总览定调",
-                    prompt_category="大盘与复盘",
-                    scope="market_analysis",
-                    target_code="",
-                    target_name="",
-                    analyzed_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
-                    model_summary=str(s1_res.get("model_alias") or s1_res.get("model") or ""),
-                    consensus_label=sig["regime_label"],
-                    consensus_summary=sig["excerpt"],
-                    stance="观望" if sig["regime"] != "normal" else "偏多",
-                    data_summary=data_summary,
-                    report_markdown=s1_md,
-                    model_results=[],
-                    cross_validation={},
-                ))
+                from . import buyer_intel, hub as hub_mod
+                macro_pulse = buyer_intel.fetch_market_macro_pulse(db, force_refresh=False)
+                hub_snap = hub_mod.build_hub_summary(ctx, force_refresh=False)
             except Exception:
                 pass
+            br = (hub_snap or {}).get("breadth") or {}
+            em = (macro_pulse or {}).get("emotion") or {}
+            mg = (macro_pulse or {}).get("margin") or {}
+            yp = em.get("yesterday_premium") or {}
+            idxs_s = "、".join(
+                f"{x.get('name')} {float(x.get('pct') or 0):+.2f}%"
+                for x in ((hub_snap or {}).get("indices") or [])[:4]
+            ) or "指数待核"
+            yp_line = (
+                f"{float(yp.get('avg_premium_pct') or 0):+.2f}%（红盘率 {float(yp.get('positive_ratio_pct') or 0):.0f}%）"
+                if yp.get("ok")
+                else "待积累"
+            )
+            mg_line = f"{float(mg.get('trend_5d_yi') or 0):+.1f} 亿" if mg.get("ok") else "待核"
+            s1_md = (
+                f"### 极速行情快照（0 Token · {now_s}）\n"
+                f"- **核心指数**：{idxs_s}\n"
+                f"- **短线情绪**：{em.get('emotion_label', '--')}（涨停 {(em.get('latest') or {}).get('limit_up', '--')} 家 · 晋级率 {(em.get('latest') or {}).get('promotion_rate_pct', '--')}%）\n"
+                f"- **昨日涨停反馈**：{yp_line}\n"
+                f"- **两融5日趋势**：{mg_line}\n"
+                f"- **涨跌广度**：涨 {br.get('up', '--')} / 跌 {br.get('down', '--')}\n"
+            )
+            dossier = ""
+            pool_map = {}
+            data_summary = "极速客观行情快照"
+            sig = _extract_stage1_signals("市场震荡，建议仓位上限 40%", "", macro_pulse=macro_pulse)
+        else:
+            _set_stage(0, "running", "正在采集四大指数、资金流、题材与快讯并调用行情专属提示词…", started_at=now_s)
+            dossier, pool_map, data_summary = prompt_runner._collect_market_wide(ctx, {"style": "balanced", "group": "multi"})
+            s1_res = llm.ai_analyze_module(ctx, "overview", dossier)
+            s1_md = str(s1_res.get("content") or "") if s1_res.get("ok") else ""
+            if not s1_res.get("ok"):
+                s1_md = f"行情分析调用降级：{s1_res.get('error') or '未知原因'}；使用客观行情数据继续。"
+            macro_pulse = None
+            try:
+                from . import buyer_intel
+                macro_pulse = buyer_intel.fetch_market_macro_pulse(db, force_refresh=False)
+            except Exception:
+                macro_pulse = None
+            sig = _extract_stage1_signals(s1_md, dossier, macro_pulse=macro_pulse)
+            if s1_res.get("ok"):
+                try:
+                    db.save_prompt_analysis_record(dict(
+                        job_id=f"{pid}_stage1",
+                        prompt_key="pipeline_stage1",
+                        prompt_label="流水线·行情总览定调",
+                        prompt_category="大盘与复盘",
+                        scope="market_analysis",
+                        target_code="",
+                        target_name="",
+                        analyzed_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+                        model_summary=str(s1_res.get("model_alias") or s1_res.get("model") or ""),
+                        consensus_label=sig["regime_label"],
+                        consensus_summary=sig["excerpt"],
+                        stance="观望" if sig["regime"] != "normal" else "偏多",
+                        data_summary=data_summary,
+                        report_markdown=s1_md,
+                        model_results=[],
+                        cross_validation={},
+                    ))
+                except Exception:
+                    pass
         _set_stage(
             0,
             "done",
             f"{sig['regime_label']} · 建议仓位上限 ≤{sig['max_pos_pct']}% · 主线：{'、'.join(sig['focus_sectors'][:3]) or '待核'}",
             finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
-            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, prompt_title=s1_res.get("prompt_title", "")),
+            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, prompt_title="极速客观扫描" if scan_mode == "fast_scan" else ""),
         )
         if _is_cancelled(db, pid):
             return
 
         # ==================== Stage 2: 策略选股 ====================
-        _set_stage(1, "running", "正在承接 Stage 1 行情结论并按时段筛选策略…", started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
-        selected_prompts, skipped_prompts = _select_stage2_prompts(db, mode, sig["prefer_styles"], max_pick_prompts, now)
-        if not selected_prompts:
-            _set_stage(1, "done", "当前时段无可执行选股策略", skipped_prompts=skipped_prompts, selected_prompts=[])
+        _set_stage(1, "running", "正在承接 Stage 1 行情结论并筛选候选标的…", started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+        selected_prompts: list[dict[str, Any]] = []
+        skipped_prompts: list[dict[str, Any]] = []
+        pick_candidates: dict[str, dict[str, Any]] = {}
+        stage2_prompt_logs: list[dict[str, Any]] = []
         stage1_bridge = (
             f"### 【承接第1步·行情分析结论】\n"
             f"- 当前环境：{sig['regime_label']}（建议总仓位上限 ≤{sig['max_pos_pct']}%）\n"
@@ -293,61 +496,74 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             f"- 注意回避流出/退潮方向：{'、'.join(sig['avoid_sectors']) or '无'}\n"
             f"- 摘要：{sig['excerpt']}\n"
         )
-        models = prompt_runner._list_target_models(db)
-        pick_candidates: dict[str, dict[str, Any]] = {}
-        stage2_prompt_logs: list[dict[str, Any]] = []
+        if scan_mode != "fast_scan":
+            selected_prompts, skipped_prompts = _select_stage2_prompts(db, mode, sig["prefer_styles"], max_pick_prompts, now)
+            if not selected_prompts:
+                _set_stage(1, "done", "当前时段无可执行选股策略", skipped_prompts=skipped_prompts, selected_prompts=[])
+            models = prompt_runner._list_target_models(db)
+            prog_lock = threading.Lock()
+            done_cnt = [0]
 
-        def _exec_pick_prompt(p: dict[str, Any]) -> None:
-            user_msg = f"{stage1_bridge}\n\n{dossier}\n\n---\n### 选股策略指令\n{p['guide']}"
-            def _call_m(m):
-                mid_arg = None if m["id"] == "__fallback__" else m["id"]
-                try:
-                    rep = llm.call_llm(db, "studio_cross", user_msg, model_id=mid_arg, system_override=prompt_runner._MARKET_PICK_SYS, max_tokens=6144, timeout_limit=90)
-                except Exception as exc:
-                    return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(exc)[:80], picks=[], report_markdown="")
-                if not rep.get("ok"):
-                    return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(rep.get("error") or "失败"), picks=[], report_markdown="")
-                md, m_picks = prompt_runner._extract_picks(str(rep.get("content") or ""), pool_map)
-                return dict(model_id=m["id"], model_alias=str(rep.get("model_alias") or m["alias"]), status="ok", picks=m_picks, report_markdown=md)
+            def _exec_pick_prompt(p: dict[str, Any]) -> None:
+                if _is_cancelled(db, pid):
+                    return
+                user_msg = f"{stage1_bridge}\n\n{dossier}\n\n---\n### 选股策略指令\n{p['guide']}"
+                def _call_m(m):
+                    mid_arg = None if m["id"] == "__fallback__" else m["id"]
+                    try:
+                        rep = llm.call_llm(db, "studio_cross", user_msg, model_id=mid_arg, system_override=prompt_runner._MARKET_PICK_SYS, max_tokens=6144, timeout_limit=45)
+                    except Exception as exc:
+                        return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(exc)[:80], picks=[], report_markdown="")
+                    if not rep.get("ok"):
+                        return dict(model_id=m["id"], model_alias=m["alias"], status="failed", reason=str(rep.get("error") or "失败"), picks=[], report_markdown="")
+                    md, m_picks = prompt_runner._extract_picks(str(rep.get("content") or ""), pool_map)
+                    return dict(model_id=m["id"], model_alias=str(rep.get("model_alias") or m["alias"]), status="ok", picks=m_picks, report_markdown=md)
 
-            with ThreadPoolExecutor(max_workers=max(1, min(len(models), 4))) as ex:
-                m_res = list(ex.map(_call_m, models))
-            xv = prompt_runner._build_cross_validation("market_pick", m_res, pool_map)
-            fin_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-            if xv["ok_models"] > 0 and xv["consensus_picks"]:
-                first_ok = next(r for r in m_res if r.get("status") == "ok")
-                db.save_prompt_stock_picks([
-                    dict(
-                        job_id=f"{pid}_{p['key']}",
-                        prompt_key=p["key"],
-                        prompt_label=p["label"],
-                        prompt_category=str(p.get("category") or ""),
-                        prompt_style=str(p.get("style") or ""),
-                        code=cp["code"],
-                        name=cp["name"],
-                        recommended_at=fin_s,
-                        snapshot_at=fin_s,
-                        rec_price=float(cp.get("price") or 0.0),
-                        basis=f"[流水线·{cp['consensus_level']} {cp['vote_count']}/{cp['total_ok_models']}] {cp['reason']}",
-                        conclusion=first_ok["report_markdown"][:1000],
-                        risks=[cp["risk"]] if cp.get("risk") else [],
-                        model_name="、".join(cp["supporters"]),
+                with ThreadPoolExecutor(max_workers=max(1, min(len(models), 4))) as ex:
+                    m_res = list(ex.map(_call_m, models))
+                xv = prompt_runner._build_cross_validation("market_pick", m_res, pool_map)
+                fin_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+                if xv["ok_models"] > 0 and xv["consensus_picks"]:
+                    first_ok = next(r for r in m_res if r.get("status") == "ok")
+                    db.save_prompt_stock_picks([
+                        dict(
+                            job_id=f"{pid}_{p['key']}",
+                            prompt_key=p["key"],
+                            prompt_label=p["label"],
+                            prompt_category=str(p.get("category") or ""),
+                            prompt_style=str(p.get("style") or ""),
+                            code=cp["code"],
+                            name=cp["name"],
+                            recommended_at=fin_s,
+                            snapshot_at=fin_s,
+                            rec_price=float(cp.get("price") or 0.0),
+                            basis=f"[流水线·{cp['consensus_level']} {cp['vote_count']}/{cp['total_ok_models']}] {cp['reason']}",
+                            conclusion=first_ok["report_markdown"][:1000],
+                            risks=[cp["risk"]] if cp.get("risk") else [],
+                            model_name="、".join(cp["supporters"]),
+                        )
+                        for cp in xv["consensus_picks"]
+                    ])
+                with prog_lock:
+                    stage2_prompt_logs.append(dict(key=p["key"], label=p["label"], time_slot_label=p.get("time_slot_label", ""), picks_count=len(xv["consensus_picks"]), ok_models=xv["ok_models"], total_models=xv["total_models"]))
+                    for cp in xv["consensus_picks"]:
+                        c = cp["code"]
+                        if c not in pick_candidates:
+                            pick_candidates[c] = dict(code=c, name=cp["name"], reason=cp["reason"], prompts=[p["label"]], votes=int(cp["vote_count"]))
+                        else:
+                            if p["label"] not in pick_candidates[c]["prompts"]:
+                                pick_candidates[c]["prompts"].append(p["label"])
+                            pick_candidates[c]["votes"] += int(cp["vote_count"])
+                    done_cnt[0] += 1
+                    _set_stage(
+                        1,
+                        "running",
+                        f"已完成 {done_cnt[0]}/{len(selected_prompts)} 条策略（最新：{p['label']}，候选 {len(pick_candidates)} 只）",
                     )
-                    for cp in xv["consensus_picks"]
-                ])
-            stage2_prompt_logs.append(dict(key=p["key"], label=p["label"], time_slot_label=p.get("time_slot_label", ""), picks_count=len(xv["consensus_picks"]), ok_models=xv["ok_models"], total_models=xv["total_models"]))
-            for cp in xv["consensus_picks"]:
-                c = cp["code"]
-                if c not in pick_candidates:
-                    pick_candidates[c] = dict(code=c, name=cp["name"], reason=cp["reason"], prompts=[p["label"]], votes=int(cp["vote_count"]))
-                else:
-                    if p["label"] not in pick_candidates[c]["prompts"]:
-                        pick_candidates[c]["prompts"].append(p["label"])
-                    pick_candidates[c]["votes"] += int(cp["vote_count"])
 
-        if selected_prompts:
-            with ThreadPoolExecutor(max_workers=max(1, min(len(selected_prompts), 3))) as ex:
-                list(ex.map(_exec_pick_prompt, selected_prompts))
+            if selected_prompts:
+                with ThreadPoolExecutor(max_workers=max(1, min(len(selected_prompts), 3))) as ex:
+                    list(ex.map(_exec_pick_prompt, selected_prompts))
 
         # 合并统一选股池已有高分非拦截标的作为候选补充（保证 Stage 3 有精华可审）
         merged_map = dict(pick_candidates)
@@ -447,10 +663,18 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     f"8指标共振：{con.get('verdict', '--')}（多{con.get('bull',0)}/中{con.get('neutral',0)}/空{con.get('bear',0)}）\n"
                     f"硬雷命中：{','.join(intel.get('hard_risk_hits') or []) or '无'}{audit_line}"
                 )
-                s3_res = llm.ai_analyze_module(ctx, "chart", s_dossier)
-                s3_md = str(s3_res.get("content") or "") if s3_res.get("ok") else ""
-                is_keep, reason_s = _is_stock_keep(ana, s3_md, buyer_audit=ba)
-                if s3_res.get("ok"):
+                if scan_mode == "fast_scan":
+                    s3_md = ""
+                    is_keep, reason_s = _is_stock_keep(ana, "", buyer_audit=ba)
+                    if is_keep:
+                        reason_s = f"技术+买方排雷+估值锚通过（{((ba or {}).get('valuation') or {}).get('valuation_label') or '已核'}）"
+                    s3_ok = False
+                else:
+                    s3_res = llm.ai_analyze_module(ctx, "chart", s_dossier)
+                    s3_md = str(s3_res.get("content") or "") if s3_res.get("ok") else ""
+                    s3_ok = bool(s3_res.get("ok"))
+                    is_keep, reason_s = _is_stock_keep(ana, s3_md, buyer_audit=ba)
+                if s3_ok:
                     try:
                         db.save_prompt_analysis_record(dict(
                             job_id=f"{pid}_s3_{code}",
@@ -502,8 +726,9 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         if _is_cancelled(db, pid):
             return
 
-        # ==================== Stage 4: 自动加入交易计划 & 模拟盘买卖 ====================
-        _set_stage(3, "running", "正在将精华标的自动写入实盘参考计划与模拟盘条件单…", started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+        # ==================== Stage 4: 自动加入交易计划 & 持仓买卖扫描 ====================
+        _set_stage(3, "running", "正在实时扫描持仓买卖信号并生成计划/模拟条件单…", started_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
+        holdings_scan = _scan_holdings_buy_sell(ctx)
         kept_codes = [x["code"] for x in kept_final]
         if kept_codes or add_paper:
             dispatch_res = pool_dispatch.review_and_dispatch(
@@ -516,12 +741,14 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             )
         else:
             dispatch_res = dict(ok=True, added_plans=[], added_paper_orders=[], added_paper_sells=[], skipped=[], pruned_count=0, summary="无精华标的进入交易计划")
+        dispatch_res = dict(dispatch_res, holdings_scan=holdings_scan)
         total_pruned = len(stage2_discarded) + len(discarded_final) + int(dispatch_res.get("pruned_count") or 0)
         final_sum = (
             f"实盘计划 +{len(dispatch_res.get('added_plans') or [])} · "
             f"模拟买单 +{len(dispatch_res.get('added_paper_orders') or [])} · "
             f"模拟卖单 +{len(dispatch_res.get('added_paper_sells') or [])} · "
-            f"累计丢弃 {total_pruned} 只"
+            f"持仓卖警 {len(holdings_scan.get('sell_alerts') or [])} · "
+            f"丢弃 {total_pruned} 只"
         )
         _set_stage(
             3,
@@ -545,6 +772,102 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 s["summary"] = msg
         job.update(status="failed", summary=msg, finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"))
         _save(db, job)
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_RUN_IDS.discard(pid)
+
+
+def get_schedule_config(db) -> dict[str, Any]:
+    saved = db.read_state(PIPELINE_SCHED_KEY) or {}
+    cfg = dict(DEFAULT_SCHEDULE_CFG)
+    if isinstance(saved, dict):
+        for k in DEFAULT_SCHEDULE_CFG:
+            if k in saved and saved[k] is not None:
+                cfg[k] = saved[k]
+    mode_lbl = "极速买卖扫描" if cfg["scan_mode"] == "fast_scan" else "完整 AI 四步"
+    scope_lbl = "交易日盘中" if cfg["trading_hours_only"] else "全天候"
+    if cfg["enabled"]:
+        cfg["status_label"] = f"已开启 · {scope_lbl}每 {int(cfg['interval_minutes'])} 分钟{mode_lbl}"
+    else:
+        cfg["status_label"] = "未开启（点击开启后自动定时扫描买卖）"
+    return cfg
+
+
+def save_schedule_config(db, updates: dict[str, Any]) -> dict[str, Any]:
+    cur = get_schedule_config(db)
+    b = updates if isinstance(updates, dict) else {}
+    if "enabled" in b:
+        cur["enabled"] = bool(b["enabled"])
+    if "interval_minutes" in b:
+        cur["interval_minutes"] = max(5, min(240, int(b["interval_minutes"] or 30)))
+    if "scan_mode" in b:
+        cur["scan_mode"] = "full_ai" if str(b["scan_mode"]) == "full_ai" else "fast_scan"
+    if "mode" in b:
+        cur["mode"] = "all" if str(b["mode"]) == "all" else "smart_time"
+    for bk in ("pre_open_run", "post_close_run", "trading_hours_only", "add_real_plan", "add_paper"):
+        if bk in b:
+            cur[bk] = bool(b[bk])
+    if "max_pick_prompts" in b:
+        cur["max_pick_prompts"] = max(0, min(8, int(b["max_pick_prompts"] or 0)))
+    if "max_stock_analyze" in b:
+        cur["max_stock_analyze"] = max(1, min(8, int(b["max_stock_analyze"] or 4)))
+    persist = {k: cur[k] for k in DEFAULT_SCHEDULE_CFG}
+    db.save_state(PIPELINE_SCHED_KEY, persist)
+    return get_schedule_config(db)
+
+
+def maybe_run_scheduled(ctx, *, now: Any = None) -> dict[str, Any] | None:
+    if not _SCHED_LOCK.acquire(blocking=False):
+        return None
+    try:
+        db = ctx.db
+        if db.get_risk_config().get("emergency_stop"):
+            return None
+        with _ACTIVE_LOCK:
+            if _ACTIVE_RUN_IDS:
+                return None
+        cfg = get_schedule_config(db)
+        if not cfg.get("enabled"):
+            return None
+        cur_now = now or cal.now_cn()
+        day_s = str(cur_now.date())
+        hm = cur_now.strftime("%H:%M")
+        is_td = cal.is_trading_day(cur_now.date())
+        trigger_label = ""
+        if is_td and cfg.get("pre_open_run") and "09:15" <= hm <= "09:24" and cfg.get("last_pre_day") != day_s:
+            cfg["last_pre_day"] = day_s
+            trigger_label = "定时·盘前扫描"
+        elif is_td and cfg.get("post_close_run") and "15:15" <= hm <= "15:35" and cfg.get("last_post_day") != day_s:
+            cfg["last_post_day"] = day_s
+            trigger_label = "定时·盘后复盘"
+        else:
+            in_intraday = (not cfg.get("trading_hours_only")) or (
+                is_td and ("09:30" <= hm <= "11:30" or "13:00" <= hm <= "15:00")
+            )
+            if in_intraday:
+                now_ts = time.time()
+                interval_sec = max(5, int(cfg.get("interval_minutes") or 30)) * 60
+                if (now_ts - float(cfg.get("last_intraday_ts") or 0.0)) >= interval_sec:
+                    cfg["last_intraday_ts"] = now_ts
+                    trigger_label = f"定时·每{int(cfg['interval_minutes'])}分扫描"
+        if not trigger_label:
+            return None
+        db.save_state(PIPELINE_SCHED_KEY, {k: cfg[k] for k in DEFAULT_SCHEDULE_CFG})
+        return start_pipeline(
+            ctx,
+            dict(
+                scan_mode=cfg["scan_mode"],
+                mode=cfg["mode"],
+                max_pick_prompts=cfg["max_pick_prompts"],
+                max_stock_analyze=cfg["max_stock_analyze"],
+                add_real_plan=cfg["add_real_plan"],
+                add_paper=cfg["add_paper"],
+                trigger="scheduled",
+                trigger_label=trigger_label,
+            ),
+        )
+    finally:
+        _SCHED_LOCK.release()
 
 
 def start_pipeline(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -552,33 +875,41 @@ def start_pipeline(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
     if ctx.db.get_risk_config().get("emergency_stop"):
         raise ValueError("急停已开启，暂停执行全流程自动投研")
     mode = "all" if str(b.get("mode") or "") == "all" else "smart_time"
-    max_pick_prompts = int(b.get("max_pick_prompts") or (0 if mode == "all" else 3))
+    scan_mode = "fast_scan" if str(b.get("scan_mode") or "") == "fast_scan" else "full_ai"
+    trigger = "scheduled" if str(b.get("trigger") or "") == "scheduled" else "manual"
+    trigger_label = str(b.get("trigger_label") or ("定时自动" if trigger == "scheduled" else "手动执行"))
+    max_pick_prompts = int(b.get("max_pick_prompts") if b.get("max_pick_prompts") is not None else (0 if mode == "all" else 3))
     max_stock_analyze = max(1, min(8, int(b.get("max_stock_analyze") or 4)))
     max_dispatch = max(1, min(6, int(b.get("max_dispatch") or 3)))
     add_real_plan = bool(b.get("add_real_plan", True))
     add_paper = bool(b.get("add_paper", True))
     now = cal.now_cn()
     ms = lib.current_market_slot(now)
+    mode_desc = "极速买卖扫描" if scan_mode == "fast_scan" else ("全量AI策略" if mode == "all" else "按时段智能 · " + ms["label"])
     job = dict(
         id=uuid4().hex,
         status="running",
         mode=mode,
+        scan_mode=scan_mode,
+        trigger=trigger,
+        trigger_label=trigger_label,
         market_slot=ms,
         started_at=now.strftime("%Y-%m-%d %H:%M:%S"),
         finished_at="",
-        summary=f"启动全流程投研（{'全量策略' if mode=='all' else '按时段智能 · ' + ms['label']}）…",
+        summary=f"启动{trigger_label}（{mode_desc}）…",
         total_pruned=0,
         cancelled=False,
         stages=[
-            dict(id="market", step=1, title="行情分析", status="pending", summary="待执行：大盘定调与资金主线", data=None),
-            dict(id="select", step=2, title="策略选股", status="pending", summary="待执行：承接行情结论，按时段选策略并初筛", data=None),
-            dict(id="stock", step=3, title="个股分析", status="pending", summary="待执行：K线与 AI 深度复核，留精去芜", data=None),
-            dict(id="dispatch", step=4, title="交易计划 / 模拟买卖", status="pending", summary="待执行：自动加入计划与模拟盘条件单", data=None),
+            dict(id="market", step=1, title="行情分析", status="pending", summary="待执行：大盘定调与宏观闸门", data=None),
+            dict(id="select", step=2, title="策略选股", status="pending", summary="待执行：承接行情结论并初筛", data=None),
+            dict(id="stock", step=3, title="个股分析", status="pending", summary="待执行：K线/买方排雷/估值锚复核", data=None),
+            dict(id="dispatch", step=4, title="交易计划 / 买卖扫描", status="pending", summary="待执行：持仓买卖扫描与条件单", data=None),
         ],
     )
     _save(ctx.db, job)
     opts = dict(
         mode=mode,
+        scan_mode=scan_mode,
         max_pick_prompts=max_pick_prompts,
         max_stock_analyze=max_stock_analyze,
         max_dispatch=max_dispatch,

@@ -517,8 +517,19 @@
       </div>
       <div id="ptab-reference" class="subtab-panel"></div>
       <div id="ptab-recap" class="subtab-panel">
-        <div class="card pad-card"><div class="card-head"><h3>实盘复盘与下一交易日</h3><button id="refreshRecap" class="btn btn-secondary">重新核对</button></div>
-        <select id="recapDay" aria-label="复盘日期"></select><div id="recapResult" role="status"></div></div>
+        <div class="card pad-card">
+          <div class="card-head">
+            <div>
+              <h3>实盘复盘与下一交易日</h3>
+              <span class="muted small">自动核对当日成交、手续费、已实现盈亏与下一交易日计划状态</span>
+            </div>
+            <div class="toolbar">
+              <select id="recapDay" aria-label="复盘日期" class="v6-recap-sel"></select>
+              <button id="refreshRecap" class="btn btn-secondary btn-sm">↻ 重新核对</button>
+            </div>
+          </div>
+          <div id="recapResult" role="status"></div>
+        </div>
       </div>
     </section>
 
@@ -1452,11 +1463,11 @@
   </main>
   <footer class="sp-statusbar">
     <span><i class="sp-sb-dot"></i>http://127.0.0.1:8765</span>
-    <span>Stock Pilot v6.0 · 本机投研数据与 AI 辅助分析，不构成投资建议</span>
+    <span>Stock Pilot v6.1 · 本机投研数据与 AI 辅助分析，不构成投资建议</span>
   </footer>
   <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="desk/overview">今日</button><button data-open="desk/watch">自选</button>
     <button data-open="desk/boards">涨停</button><button data-open="plan/execute">交易</button><button data-open="recommend/pool">选股</button><button data-open="review/overview">复盘</button></nav>
-  <footer class="chart-credit">Stock Pilot v6.0　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
+  <footer class="chart-credit">Stock Pilot v6.1　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 记一笔买入 / 加仓 / 减仓 / 卖出弹窗 -->
   <div id="holdingModal" class="modal hidden" role="dialog" aria-modal="true">

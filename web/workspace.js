@@ -55,23 +55,83 @@ function renderRecap() {
   const report = reports[$("recapDay").selectedIndex];
   if (!report) return;
   const labels = {BUY:"买入",ADD:"加仓",TRIM:"减仓",SELL:"清仓"};
-  $("recapResult").innerHTML = `<div class="money-panel">实盘成交 ${report.fills} 笔　费用 ${fmtMoney(report.fees)}　已实现 ${fmtSignedMoney(report.realized)}
-    ${report.unknown ? "（另有 "+report.unknown+" 笔成本未知）" : ""}　可用现金 ${fmtMoney(report.cash)}</div>
-    <h3>下一交易日 · ${report.next_day || "日历待更新"}</h3>
-    <p class="muted small">据 ${report.created_at} 的账本与行情自动整理。仅供条件复核，计划不会跨日生效。</p>` +
-    (report.observation ? `<details><summary>当时观察 · 拦截 ${report.blocked} 只 · 未成交 ${report.not_filled.length} 只</summary>
-      <button class="quiet" data-ref="${escapeHtml(report.observation)}">查看当时的建议和依据</button>
-      ${report.not_filled.map(x=>`<p>${escapeHtml(x.code)}　${x.score} 分 · ${escapeHtml(x.reason)}</p>`).join("")}</details>`:"")+
-    (report.rows.map(r => `<div class="review-line"><b>${escapeHtml(r.name)}　${r.code}</b>
-      <span>${r.qty} 股 · ${r.price == null ? escapeHtml(r.quote.label) : "¥"+r.price}　${r.plan_id ? "计划 #"+r.plan_id : ""}</span>
-      <div>${escapeHtml(r.next_action||"复核")} · ${escapeHtml(r.advice)}</div>
-      ${r.prior?`<small>${escapeHtml(r.prior.day)} 当时建议 · ${escapeHtml(r.prior.advice)}　当时价格 ${r.prior.price??"待核"}</small>`:""}
-      ${r.advice_id?`<button class="quiet" data-ref="${escapeHtml(r.advice_id)}">查看计划原建议</button>`:""}
-      ${(r.intents||[]).map(i=>`<small>委托 ${escapeHtml(i.order_id)} · ${escapeHtml(i.label)} · 成交 ${i.filled}/${i.qty} 股</small>`).join("")}
-      ${r.fills.map(l => `<small>#${l.id}　${escapeHtml(l.time)}　${labels[l.action]} ${l.qty} 股 × ¥${l.price} · 费 ${fmtMoney(l.fee)}
-        ${l.plan_id ? "计划 #"+l.plan_id+" · 每股价差 "+l.deviation+" 元" : "独立登记"}
-        ${l.source === "deviation" ? "偏差补录" : ""}　${escapeHtml(l.note || "")}</small>`).join("")}</div>`).join("") ||
-       '<p class="muted">暂无实盘成交、持仓或待跟踪计划。</p>');
+  const realized = Number(report.realized || 0);
+  const pnlCls = realized > 0 ? "v5-up" : realized < 0 ? "v5-down" : "";
+  const kpisHtml = `
+    <div class="v6-recap-kpis">
+      <div class="v6-recap-kpi"><small>实盘成交</small><b>${report.fills} 笔</b><span>${report.unknown ? `另有 ${report.unknown} 笔成本未知` : "已自动核对流水"}</span></div>
+      <div class="v6-recap-kpi"><small>累计手续费</small><b>${fmtMoney(report.fees)}</b><span>含印花税与过户费口径</span></div>
+      <div class="v6-recap-kpi"><small>已实现盈亏</small><b class="${pnlCls}">${fmtSignedMoney(report.realized)}</b><span>按已平仓成交统计</span></div>
+      <div class="v6-recap-kpi"><small>当前可用现金</small><b class="v5-blue">${fmtMoney(report.cash)}</b><span>实盘手工记账余额</span></div>
+    </div>`;
+  const obsHtml = report.observation
+    ? `<details class="v6-recap-obs"><summary>当时观察记录 · 拦截 ${report.blocked} 只 · 未成交 ${report.not_filled.length} 只</summary>
+        <div class="v6-recap-obs-body">
+          <button type="button" class="bw-refresh" data-ref="${escapeHtml(report.observation)}">查看当时建议与依据 ›</button>
+          ${report.not_filled.map((x) => `<div class="small muted">${escapeHtml(x.code)} · ${x.score} 分 · ${escapeHtml(x.reason)}</div>`).join("")}
+        </div>
+      </details>`
+    : "";
+  const cardsHtml = (report.rows || []).map((r) => {
+    const adviceTxt = String(r.advice || "");
+    const actTxt = String(r.next_action || "复核");
+    const isInvalid = /失效|停牌|旧行情|暂停判断/.test(adviceTxt + actTxt);
+    const isBuy = /买入|低吸/.test(adviceTxt + actTxt) && !isInvalid;
+    const toneCls = isInvalid ? "is-caution" : isBuy ? "is-good" : "is-soft";
+    const statusLabel = isInvalid ? "已失效·需重核" : isBuy ? "待核对买点" : actTxt;
+    const pxText = r.price == null ? escapeHtml(r.quote?.label || "历史收盘") : "¥" + r.price;
+    const fillsHtml = (r.fills || []).map((l) => `<div class="v6-recap-meta">#${l.id} · ${escapeHtml(l.time)} · ${labels[l.action] || l.action} ${l.qty} 股 × ¥${l.price} · 费 ${fmtMoney(l.fee)}${l.plan_id ? ` · 计划 #${l.plan_id} 价差 ${l.deviation} 元` : " · 独立登记"}${escapeHtml(l.note ? " · " + l.note : "")}</div>`).join("");
+    const intentsHtml = (r.intents || []).map((i) => `<div class="v6-recap-meta">委托 ${escapeHtml(i.order_id)} · ${escapeHtml(i.label)} · 成交 ${i.filled}/${i.qty} 股</div>`).join("");
+    return `<article class="v6-recap-card ${isInvalid ? "is-invalid" : ""}">
+      <div class="v6-recap-card-head">
+        <div class="v6-recap-title">
+          <b>${escapeHtml(r.name)}</b>
+          <span class="v6-code-pill">${escapeHtml(r.code)}</span>
+          ${r.plan_id ? `<span class="bw-pill is-soft">计划 #${r.plan_id}</span>` : ""}
+          <span class="bw-pill ${toneCls}">${escapeHtml(statusLabel)}</span>
+          <span class="small muted">${r.qty} 股 · ${pxText}</span>
+        </div>
+        <div class="v6-recap-btns">
+          <button type="button" class="bw-refresh" data-recap-chart="${escapeHtml(r.code)}">看图体检 ›</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-recap-replan="${escapeHtml(r.code)}">重新核验计划</button>
+        </div>
+      </div>
+      <div class="v6-recap-advice">${escapeHtml(actTxt)} · ${escapeHtml(adviceTxt)}</div>
+      ${r.prior ? `<div class="v6-recap-meta">${escapeHtml(r.prior.day)} 当时建议：${escapeHtml(r.prior.advice)}（参考价 ${r.prior.price ?? "待核"}）</div>` : ""}
+      ${r.advice_id ? `<button type="button" class="bw-refresh" style="margin-top:6px" data-ref="${escapeHtml(r.advice_id)}">查看计划原建议</button>` : ""}
+      ${intentsHtml}${fillsHtml}
+    </article>`;
+  }).join("") || `<div class="v6-recap-empty"><p class="muted">暂无实盘成交、持仓或待跟踪计划。</p><button type="button" class="btn btn-primary btn-sm" id="v6RecapGoPool">去策略选股池生成计划 →</button></div>`;
+
+  const host = $("recapResult");
+  host.innerHTML = `${kpisHtml}
+    <div class="v6-recap-sec-head">
+      <h3>下一交易日 · ${escapeHtml(report.next_day || "日历待更新")}</h3>
+      <span class="muted small">据 ${escapeHtml(report.created_at || "")} 的账本与行情整理 · 计划不跨日生效，开盘前请重新核验</span>
+    </div>
+    ${obsHtml}
+    <div class="v6-recap-list">${cardsHtml}</div>`;
+  host.querySelectorAll("[data-recap-chart]").forEach((btn) => {
+    btn.onclick = () => {
+      state.currentCode = btn.dataset.recapChart;
+      if (typeof switchTab === "function") switchTab("chart");
+    };
+  });
+  host.querySelectorAll("[data-recap-replan]").forEach((btn) => {
+    btn.onclick = () => {
+      const code = btn.dataset.recapReplan;
+      if (typeof switchTab === "function") switchTab("plan", "execute");
+      const inp = document.getElementById("planCode");
+      if (inp) {
+        inp.value = code;
+        inp.dispatchEvent(new Event("input"));
+        document.getElementById("planPreview")?.click();
+      }
+    };
+  });
+  document.getElementById("v6RecapGoPool")?.addEventListener("click", () => {
+    if (typeof switchTab === "function") switchTab("recommend", "pool");
+  });
 }
 
 async function loadRecap() {

@@ -242,6 +242,8 @@ class TestV440PipelineAndPruning(unittest.TestCase):
              patch("backend.llm.ai_analyze_module", side_effect=_fake_ai_mod), \
              patch("backend.llm.call_llm", side_effect=_fake_llm), \
              patch("backend.pipeline.fetch_enriched_stock_intel", return_value={"hard_risk_hits": []}), \
+             patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"margin": {"ok": False}, "emotion": {"ok": False}}), \
+             patch("backend.buyer_intel.fetch_stock_buyer_audit", return_value={"ok": False}), \
              patch("backend.calendar_cn.is_trading_day", return_value=True):
             started = pipeline.start_pipeline(
                 self.ctx,
