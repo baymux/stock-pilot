@@ -341,12 +341,25 @@ def _ai_review_candidates(
             f"来源[{src_txt}] {note}"
         )
 
+    tl_line = "暂无"
+    try:
+        from . import hot_center
+        tl_ctx = hot_center.get_upcoming_timeline_context(days_ahead=7, limit=5) or {}
+        if tl_ctx.get("events"):
+            tl_line = "；".join(
+                f"[{str(e.get('date') or '')[5:]}] {e.get('title', '')}"
+                for e in tl_ctx["events"][:4]
+            )
+    except Exception:
+        tl_line = "暂无"
+
     reg_mode = str((regime or {}).get("mode") or "neutral")
     budget_txt = f"¥{budget_cap:.0f}" if budget_cap > 0 else "不限"
     prompt = (
         f"## 市场与资金上下文\n"
         f"- 大盘环境：{reg_mode}\n"
         f"- 热门主线：{theme_line}\n"
+        f"- 近期重大催化（7日内）：{tl_line}\n"
         f"- 情绪与两融：{macro_line or '以规则信号为准'}\n"
         f"- 单手预算上限：{budget_txt}\n\n"
         f"## 候选清单（{len(review_pool)} 只）\n"

@@ -11,7 +11,7 @@ from __future__ import annotations
 5. 财经日历：财联社日历（重要事件 / 宏观数据前值预期今值 / 全球休市提醒）
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import re
@@ -350,6 +350,24 @@ def fetch_hot_topics(*, size: int = 20, refresh: bool = False) -> dict[str, Any]
 
 # ---- 4. 重大事件时间轴（韭研公社投资日历） ----
 
+_TL_NOISE_PATTERNS = (
+    re.compile(r"更多早报内容可前往[\"“']?AI助手[\"”']?内查看[!！。]?\s*", re.I),
+    re.compile(r"注[：:]\s*以上信息均来自网络[^。！？\n]*[。！？]?\s*"),
+    re.compile(r"以上内容仅供参考[，,]\s*不(?:构成|作为)投资(?:建议|依据)[。！？]?\s*"),
+)
+
+
+def _clean_timeline_content(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    for pat in _TL_NOISE_PATTERNS:
+        txt = pat.sub("", txt)
+    txt = re.sub(r"[ \t\u3000]{2,}", " ", txt)
+    txt = re.sub(r"\n{3,}", "\n\n", txt)
+    return txt.strip()
+
+
 def parse_invest_timeline(raw_days: list[dict[str, Any]]) -> list[dict[str, Any]]:
     days: list[dict[str, Any]] = []
     for d in raw_days or []:
@@ -361,7 +379,7 @@ def parse_invest_timeline(raw_days: list[dict[str, Any]]) -> list[dict[str, Any]
             title = str(ev.get("title") or "").strip()
             if not title:
                 continue
-            content = str(ev.get("content") or "").strip()
+            content = _clean_timeline_content(str(ev.get("content") or ""))
             events.append(
                 {
                     "id": str(ev.get("article_id") or ""),
@@ -380,6 +398,73 @@ def parse_invest_timeline(raw_days: list[dict[str, Any]]) -> list[dict[str, Any]
             )
     days.sort(key=lambda x: x["date"])
     return days
+
+
+def get_upcoming_timeline_context(
+    *,
+    days_ahead: int = 7,
+    limit: int = 10,
+    today_str: str = "",
+) -> dict[str, Any]:
+    """返回今日及未来 N 天重大催化事件摘要与高频关联板块，供 AI 选股/一键投研/自选复核引用。"""
+    try:
+        base_dt = datetime.strptime(str(today_str or "").strip()[:10], "%Y-%m-%d") if today_str else datetime.now()
+        start_s = base_dt.strftime("%Y-%m-%d")
+        end_dt = base_dt + timedelta(days=max(0, int(days_ahead)))
+        end_s = end_dt.strftime("%Y-%m-%d")
+        months = [start_s[:7]]
+        if end_s[:7] != months[0]:
+            months.append(end_s[:7])
+
+        merged_days: list[dict[str, Any]] = []
+        for ym in months:
+            res = fetch_invest_timeline(year_month=ym, refresh=False)
+            if isinstance(res, dict) and res.get("ok"):
+                merged_days.extend(res.get("days") or [])
+
+        events: list[dict[str, Any]] = []
+        sec_counts: dict[str, int] = {}
+        seen: set[tuple[str, str]] = set()
+        for d in sorted(merged_days, key=lambda x: str(x.get("date") or "")):
+            dt = str(d.get("date") or "")[:10]
+            if not dt or dt < start_s or dt > end_s:
+                continue
+            for ev in d.get("events") or []:
+                title = str(ev.get("title") or "").strip()
+                if not title or (dt, title) in seen:
+                    continue
+                seen.add((dt, title))
+                sectors = [str(s) for s in (ev.get("sectors") or []) if str(s).strip()]
+                for s in sectors:
+                    sec_counts[s] = sec_counts.get(s, 0) + 1
+                excerpt = re.sub(r"\s+", " ", str(ev.get("content") or "")).strip()[:120]
+                events.append(
+                    {
+                        "date": dt,
+                        "weekday": str(d.get("weekday") or ""),
+                        "title": title,
+                        "sectors": sectors,
+                        "excerpt": excerpt,
+                    }
+                )
+                if len(events) >= max(1, int(limit)):
+                    break
+            if len(events) >= max(1, int(limit)):
+                break
+
+        focus_sectors = [
+            k for k, _ in sorted(sec_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        ]
+        return {
+            "ok": bool(events),
+            "start_date": start_s,
+            "end_date": end_s,
+            "events": events,
+            "focus_sectors": focus_sectors,
+            "source": "韭研公社",
+        }
+    except Exception:
+        return {"ok": False, "events": [], "focus_sectors": []}
 
 
 def fetch_invest_timeline(*, year_month: str = "", refresh: bool = False) -> dict[str, Any]:

@@ -26,6 +26,7 @@
   let detailData = null;
   let sortBy = "1d";
   let activeTheme = "";
+  let pendingFocusKeyword = "";
   let selectedStock = null;
   let selectedStockBars = [];
   let indexPeriod = "daily";
@@ -527,6 +528,26 @@
     render();
   }
 
+  function _matchThemeByKeyword(list, kw) {
+    const kwLow = String(kw || "").trim().toLowerCase();
+    if (!kwLow || !Array.isArray(list) || !list.length) return null;
+    let hit = list.find((x) => String(x.name || "").toLowerCase() === kwLow);
+    if (!hit) {
+      hit = list.find((x) => {
+        const nm = String(x.name || "").toLowerCase();
+        return nm.includes(kwLow) || kwLow.includes(nm);
+      });
+    }
+    if (!hit) {
+      const aliases = _THEME_ALIAS_MAP[kw] || [];
+      hit = list.find((x) => {
+        const nm = String(x.name || "");
+        return aliases.some((a) => nm.includes(a));
+      });
+    }
+    return hit || null;
+  }
+
   async function load(refresh = false) {
     loadingRadar = true;
     render();
@@ -537,7 +558,22 @@
       if (res && res.ok) {
         radarData = res;
         const list = res.themes || [];
-        if (!activeTheme || !list.some((x) => x.name === activeTheme)) {
+        if (pendingFocusKeyword) {
+          const want = pendingFocusKeyword;
+          pendingFocusKeyword = "";
+          const hit = _matchThemeByKeyword(list, want);
+          if (hit) {
+            activeTheme = hit.name;
+            if (typeof showToast === "function" && hit.name !== want) {
+              showToast(`已关联跳转至趋势主线「${hit.name}」（来自：${want}）`, "ok");
+            }
+          } else {
+            activeTheme = list.length ? list[0].name : "";
+            if (typeof showToast === "function") {
+              showToast(`当前趋势雷达暂未上榜「${want}」，已展示最热主线`, "ok");
+            }
+          }
+        } else if (!activeTheme || !list.some((x) => x.name === activeTheme)) {
           activeTheme = list.length ? list[0].name : "";
         }
       }
@@ -550,5 +586,37 @@
     }
   }
 
-  window.themesRadar = { load };
+  const _THEME_ALIAS_MAP = {
+    "AI算力": ["算力", "AI", "光通信", "CPO", "光纤", "服务器", "半导体", "数字经济", "人工智能"],
+    "新能源锂电": ["锂电池", "固态电池", "锂电", "新能源", "储能", "电池", "光伏"],
+    "机器人": ["机器人", "人形机器人", "具身智能", "工业母机", "自动化"],
+    "生物医药": ["医药", "生物", "医疗", "创新药", "CXO"],
+    "低空经济": ["低空", "无人机", "通用航空", "eVTOL", "飞行汽车"],
+    "航天军工": ["航天", "军工", "卫星", "商业航天", "雷达", "航空"],
+    "半导体芯片": ["半导体", "芯片", "光刻", "存储", "封测", "集成电路"],
+    "消费": ["消费", "白酒", "免税", "食品", "旅游"],
+    "金融": ["银行", "券商", "证券", "保险", "金融"],
+  };
+
+  async function focusTheme(keyword) {
+    const kw = String(keyword || "").trim();
+    if (!kw) return load(false);
+    if (loadingRadar || !radarData || !(radarData.themes || []).length) {
+      pendingFocusKeyword = kw;
+      if (!loadingRadar) await load(false);
+      return;
+    }
+    const hit = _matchThemeByKeyword(radarData.themes, kw);
+    if (hit) {
+      activeTheme = hit.name;
+      await loadDetail(activeTheme, false);
+      if (typeof showToast === "function" && hit.name !== kw) {
+        showToast(`已关联跳转至趋势主线「${hit.name}」（来自：${kw}）`, "ok");
+      }
+    } else if (typeof showToast === "function") {
+      showToast(`当前趋势雷达暂未上榜「${kw}」，已展示最热主线`, "ok");
+    }
+  }
+
+  window.themesRadar = { load, focusTheme };
 })();

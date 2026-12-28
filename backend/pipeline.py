@@ -488,12 +488,30 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                 s1_md = s1_md.rstrip() + "\n- **主线趋势题材**：" + "、".join(fnames[:4]) + "\n"
         except Exception:
             theme_sig = {}
+        upcoming_events: list[dict[str, Any]] = []
+        try:
+            from . import hot_center
+            tl_ctx = hot_center.get_upcoming_timeline_context(days_ahead=5, limit=6)
+            upcoming_events = list(tl_ctx.get("events") or [])
+            if upcoming_events:
+                cur_focus = list(sig.get("focus_sectors") or [])
+                for sn in (tl_ctx.get("focus_sectors") or []):
+                    if sn not in cur_focus and len(cur_focus) < 6:
+                        cur_focus.append(sn)
+                sig["focus_sectors"] = cur_focus
+                ev_brief = "；".join(
+                    f"[{e.get('date', '')[5:]}] {e.get('title', '')}"
+                    for e in upcoming_events[:4]
+                )
+                s1_md = s1_md.rstrip() + f"\n- **近期重大催化（5日内）**：{ev_brief}\n"
+        except Exception:
+            upcoming_events = []
         _set_stage(
             0,
             "done",
             f"{sig['regime_label']} · 建议仓位上限 ≤{sig['max_pos_pct']}% · 主线：{'、'.join(sig['focus_sectors'][:3]) or '待核'}",
             finished_at=cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
-            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, theme_leaders=theme_sig.get("leaders") or [], prompt_title="极速客观扫描" if scan_mode == "fast_scan" else ""),
+            data=dict(sig, data_summary=data_summary, report_markdown=s1_md, theme_leaders=theme_sig.get("leaders") or [], upcoming_events=upcoming_events, prompt_title="极速客观扫描" if scan_mode == "fast_scan" else ""),
         )
         if _is_cancelled(db, pid):
             return
@@ -504,11 +522,19 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         skipped_prompts: list[dict[str, Any]] = []
         pick_candidates: dict[str, dict[str, Any]] = {}
         stage2_prompt_logs: list[dict[str, Any]] = []
+        ev_bridge = ""
+        if upcoming_events:
+            ev_items = "；".join(
+                f"[{str(e.get('date') or '')[5:]}] {e.get('title', '')}"
+                for e in upcoming_events[:4]
+            )
+            ev_bridge = f"- 近期重大催化事件：{ev_items}\n"
         stage1_bridge = (
             f"### 【承接第1步·行情分析结论】\n"
             f"- 当前环境：{sig['regime_label']}（建议总仓位上限 ≤{sig['max_pos_pct']}%）\n"
             f"- 优先关注资金主线：{'、'.join(sig['focus_sectors']) or '无明显集中'}\n"
             f"- 注意回避流出/退潮方向：{'、'.join(sig['avoid_sectors']) or '无'}\n"
+            f"{ev_bridge}"
             f"- 摘要：{sig['excerpt']}\n"
         )
         if scan_mode != "fast_scan":

@@ -21,7 +21,7 @@ from . import calendar_cn as cal, llm, selection_library as lib, selection_pool 
 from .config import normalize_code
 from .datasources import fetch_enriched_stock_intel
 from .fund_flow import get_fund_flow_overview
-from .hot_center import fetch_concept_events, fetch_hot_stocks_cn
+from .hot_center import fetch_concept_events, fetch_hot_stocks_cn, get_upcoming_timeline_context
 from .lhb import fetch_lhb_daily
 from .market import fetch_batch_quotes, search_symbols
 from .news_review import fetch_hot_stocks, fetch_market_news, fetch_market_overview
@@ -264,7 +264,7 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
     style = str(prompt.get("style") or "")
     is_etf_prompt = (style == "etf" or prompt.get("group") == "etf")
 
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=6) as ex:
         f_ov = ex.submit(_safe, lambda: fetch_market_overview(ctx.db, force_refresh=False), {})
         f_ff = ex.submit(_safe, lambda: get_fund_flow_overview(ctx.db, refresh=False), {})
         f_hot_cn = ex.submit(_safe, lambda: fetch_hot_stocks_cn(limit=15, refresh=False), {})
@@ -272,6 +272,7 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
         f_em_amt = ex.submit(_safe, lambda: fetch_hot_stocks(ctx.db, mode="amount", force_refresh=False), {})
         f_lhb = ex.submit(_safe, lambda: fetch_lhb_daily(refresh=False), {})
         f_themes = ex.submit(_safe, lambda: fetch_concept_events(refresh=False), {})
+        f_tl = ex.submit(_safe, lambda: get_upcoming_timeline_context(days_ahead=7, limit=8), {})
         f_news = ex.submit(_safe, lambda: fetch_market_news(ctx.db, limit=10, force_refresh=False), [])
 
         ov = f_ov.result() or {}
@@ -281,6 +282,7 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
         em_amt = f_em_amt.result() or {}
         lhb = f_lhb.result() or {}
         themes = f_themes.result() or {}
+        tl_ctx = f_tl.result() or {}
         news = f_news.result() or []
 
     # 构建覆盖全市场的多源候选池（25-35 只活跃/热股/成交额/龙虎榜/ETF）
@@ -369,6 +371,15 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
             for ev in (td.get("themes") or td.get("events") or [])[:6]:
                 lines.append(f"- {ev.get('theme') or ev.get('name') or ''}：{str(ev.get('title') or ev.get('reason') or '')[:80]}")
 
+    tl_events = (tl_ctx.get("events") or []) if isinstance(tl_ctx, dict) else []
+    if tl_events:
+        lines.append("\n## 今明 7 日重大催化事件（时间轴）")
+        for ev in tl_events[:8]:
+            sec_s = "、".join(ev.get("sectors") or [])
+            sec_part = f"（涉及：{sec_s}）" if sec_s else ""
+            ex_s = f" — {ev['excerpt']}" if ev.get("excerpt") else ""
+            lines.append(f"- [{ev.get('date', '')}] {ev.get('title', '')}{sec_part}{ex_s}")
+
     if pool_items:
         lines.append(f"\n## 全市场活跃候选池（{len(pool_items)} 只，来自热股/成交额/龙虎榜/量化池/ETF）")
         for it in pool_items:
@@ -419,7 +430,8 @@ def _collect_market_wide(ctx, prompt: dict[str, Any]) -> tuple[str, dict[str, di
     except Exception:
         pass
 
-    data_summary = f"全市场 {len(pool_items)} 只候选标的 · {len(indices)} 大指数 · {ff_count} 个资金主线 · {len(news)} 条快讯"
+    tl_part = f" · {len(tl_events)} 条重大催化" if tl_events else ""
+    data_summary = f"全市场 {len(pool_items)} 只候选标的 · {len(indices)} 大指数 · {ff_count} 个资金主线 · {len(news)} 条快讯{tl_part}"
     return "\n".join(lines), pool_map, data_summary
 
 

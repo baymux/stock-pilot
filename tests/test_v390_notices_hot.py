@@ -183,6 +183,71 @@ class V390NoticesHotTests(unittest.TestCase):
                 server.server_close()
                 db.close()
 
+    def test_timeline_clean_context_and_integrations(self) -> None:
+        raw = '1、热点事件 1) 固态电池：丰田全固态电池进入量产筹备。 2、新增重点监控 无。 注：以上信息均来自网络，相关内容仅供参考，不作为投资依据。 更多早报内容可前往"AI助手"内查看！'
+        cleaned = hot_center._clean_timeline_content(raw)
+        self.assertIn("固态电池：丰田全固态电池进入量产筹备。", cleaned)
+        self.assertNotIn("AI助手", cleaned)
+        self.assertNotIn("以上信息均来自网络", cleaned)
+
+        fake_tl = {
+            "ok": True,
+            "days": [
+                {"date": "2026-12-27", "weekday": "星期日", "events": [{"title": "过去事件", "sectors": ["消费"], "content": "旧"}]},
+                {"date": "2026-12-28", "weekday": "星期一", "events": [{"title": "早报", "sectors": ["AI算力", "新能源锂电"], "content": cleaned}]},
+                {"date": "2026-12-29", "weekday": "星期二", "events": [{"title": "摩尔线程MUSA开发者大会", "sectors": ["AI算力", "机器人"], "content": "时间：2026-12-29"}]},
+                {"date": "2027-01-10", "weekday": "星期日", "events": [{"title": "远期事件", "sectors": ["金融"], "content": "超范围"}]},
+            ],
+        }
+        with mock.patch.object(hot_center, "fetch_invest_timeline", return_value=fake_tl):
+            ctx_tl = hot_center.get_upcoming_timeline_context(days_ahead=7, limit=10, today_str="2026-12-28")
+        self.assertTrue(ctx_tl["ok"])
+        self.assertEqual([e["title"] for e in ctx_tl["events"]], ["早报", "摩尔线程MUSA开发者大会"])
+        self.assertEqual(ctx_tl["focus_sectors"][0], "AI算力")
+
+        from backend import auto_watch, prompt_runner
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(Path(td) / "t.db")
+            try:
+                fake_ctx = SimpleNamespace(db=db)
+                with mock.patch("backend.prompt_runner.fetch_market_overview", return_value={}), \
+                     mock.patch("backend.prompt_runner.get_fund_flow_overview", return_value={}), \
+                     mock.patch("backend.prompt_runner.fetch_hot_stocks_cn", return_value={}), \
+                     mock.patch("backend.prompt_runner.fetch_hot_stocks", return_value={}), \
+                     mock.patch("backend.prompt_runner.fetch_lhb_daily", return_value={}), \
+                     mock.patch("backend.prompt_runner.fetch_concept_events", return_value={}), \
+                     mock.patch("backend.prompt_runner.fetch_market_news", return_value=[]), \
+                     mock.patch("backend.prompt_runner.get_upcoming_timeline_context", return_value=ctx_tl):
+                    dossier, _pm, summary = prompt_runner._collect_market_wide(fake_ctx, {"style": "short"})
+                self.assertIn("今明 7 日重大催化事件（时间轴）", dossier)
+                self.assertIn("摩尔线程MUSA开发者大会", dossier)
+                self.assertIn("2 条重大催化", summary)
+
+                db.upsert_llm_model({
+                    "id": "m1", "alias": "Test", "provider": "openai", "model": "gpt",
+                    "api_key": "sk-test", "base_url": "https://example.com", "make_default": True,
+                })
+                with mock.patch("backend.hot_center.get_upcoming_timeline_context", return_value=ctx_tl), \
+                     mock.patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={}), \
+                     mock.patch.object(auto_watch.llm, "call_llm", return_value={"ok": True, "content": '{"market_view":"ok","decisions":[]}'}) as m_llm:
+                    auto_watch._ai_review_candidates(
+                        db,
+                        {"600028": {"code": "600028", "name": "中国石化", "etf": False, "score": 80, "price": 5.9, "lot_cost": 595, "sources": ["核心池"]}},
+                        {},
+                        db.get_risk_config(),
+                        3000.0,
+                        {"mode": "normal"},
+                    )
+                self.assertIn("摩尔线程MUSA开发者大会", m_llm.call_args.args[2])
+            finally:
+                db.close()
+
+        hc_js = Path("web/hotcenter.js").read_text(encoding="utf-8")
+        th_js = Path("web/themes.js").read_text(encoding="utf-8")
+        for needle in ("formatTimelineDetail", "data-hc-theme", "data-hc-ai-tl"):
+            self.assertIn(needle, hc_js)
+        self.assertIn("focusTheme", th_js)
+
 
 if __name__ == "__main__":
     unittest.main()

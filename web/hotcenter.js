@@ -253,6 +253,89 @@
         .join("")}</div>`;
   }
 
+  function cleanTimelineText(raw) {
+    return String(raw || "")
+      .replace(/更多早报内容可前往["“']?AI助手["”']?内查看[!！。]?\s*/gi, "")
+      .replace(/注[：:]\s*以上信息均来自网络[^。！？\n]*[。！？]?\s*/g, "")
+      .replace(/以上内容仅供参考[，,]\s*不(?:构成|作为)投资(?:建议|依据)[。！？]?\s*/g, "")
+      .replace(/[ \t\u3000]{2,}/g, " ")
+      .trim();
+  }
+
+  function boldLeadingLabel(text) {
+    const s = String(text || "").trim();
+    const m = s.match(/^([^：:]{2,14})([：:])\s*(.+)$/);
+    if (m) return `<strong>${esc(m[1])}${esc(m[2])}</strong> ${esc(m[3])}`;
+    return esc(s);
+  }
+
+  function formatTimelineDetail(raw) {
+    const cleaned = cleanTimelineText(raw);
+    if (!cleaned) return "";
+
+    // 模式 A：分节型早报（例如：1、热点事件 1) 网络安全：... 2) 数据要素：... 2、新增重点监控 无。）
+    if (/(?:^|\s)\d+[、]\s*[^\d\s]/.test(cleaned) && (/\d+[)）]\s*/.test(cleaned) || /(?:^|\s)2[、]/.test(cleaned))) {
+      const secRe = /(?:^|\s)(\d+)[、]\s*([^\d\s][^]*?)(?=(?:\s+\d+[、]\s*[^\d\s])|$)/g;
+      const parts = [];
+      let m;
+      while ((m = secRe.exec(cleaned)) !== null) {
+        const body = m[2].trim();
+        const subParts = body.split(/\s*(?=\d+[)）]\s*)/).map((x) => x.trim()).filter(Boolean);
+        if (subParts.length > 1 || /^\d+[)）]/.test(subParts[0] || "")) {
+          const headText = /^\d+[)）]/.test(subParts[0]) ? `第 ${m[1]} 节` : subParts.shift();
+          const items = subParts.map((item) => {
+            const im = item.match(/^(\d+)[)）]\s*(.+)$/);
+            const num = im ? im[1] : "•";
+            const txt = im ? im[2].trim() : item;
+            return `<li><span class="hc-tl-bnum">${esc(num)}</span><div>${boldLeadingLabel(txt)}</div></li>`;
+          }).join("");
+          parts.push(`<div class="hc-tl-sec"><div class="hc-tl-sec-h">${esc(m[1])}、${esc(headText)}</div><ol class="hc-tl-bullets">${items}</ol></div>`);
+        } else {
+          const sm = body.match(/^(\S{2,10})\s+(.+)$/);
+          if (sm && sm[2].length <= 24) {
+            parts.push(`<div class="hc-tl-sec hc-tl-sec-inline"><div class="hc-tl-sec-h">${esc(m[1])}、${esc(sm[1])}</div><span class="hc-tl-muted-val">${esc(sm[2])}</span></div>`);
+          } else {
+            parts.push(`<div class="hc-tl-sec"><p class="hc-tl-para">${esc(m[1])}、${boldLeadingLabel(body)}</p></div>`);
+          }
+        }
+      }
+      if (parts.length) return parts.join("");
+    }
+
+    // 模式 B：会议/活动属性型（例如：定位：... 时间：... 地点：...）
+    const kvKeys = ["时间", "地点", "主办方", "主办", "定位", "背景", "亮点", "影响", "议程", "主题", "规模", "看点"];
+    const kvRe = new RegExp(`(?:^|\\s)(${kvKeys.join("|")})[：:]\\s*`, "g");
+    const matches = [...cleaned.matchAll(kvRe)];
+    if (matches.length >= 2) {
+      const metaChips = [];
+      const bodyRows = [];
+      for (let i = 0; i < matches.length; i++) {
+        const key = matches[i][1];
+        const start = matches[i].index + matches[i][0].length;
+        const end = i + 1 < matches.length ? matches[i + 1].index : cleaned.length;
+        const val = cleaned.slice(start, end).trim();
+        if (!val) continue;
+        if (key === "时间" || key === "地点" || key === "主办" || key === "主办方" || key === "规模") {
+          const ico = key === "时间" ? "📅" : key === "地点" ? "📍" : key === "主办" ? "🏛" : "👥";
+          metaChips.push(`<span class="hc-tl-meta-chip">${ico} <b>${esc(key)}</b>：${esc(val)}</span>`);
+        } else {
+          bodyRows.push(`<div class="hc-tl-kv"><span class="hc-tl-k">${esc(key)}</span><div class="hc-tl-v">${esc(val)}</div></div>`);
+        }
+      }
+      if (metaChips.length || bodyRows.length) {
+        return `${metaChips.length ? `<div class="hc-tl-meta-row">${metaChips.join("")}</div>` : ""}${bodyRows.join("")}`;
+      }
+    }
+
+    // 模式 C：常规分段文本
+    return cleaned
+      .split(/\n+/)
+      .map((ln) => ln.trim())
+      .filter(Boolean)
+      .map((ln) => `<p class="hc-tl-para">${boldLeadingLabel(ln)}</p>`)
+      .join("");
+  }
+
   function renderTimeline(data) {
     const days = Array.isArray(data?.days) ? data.days : [];
     const today = todayIso();
@@ -275,27 +358,46 @@
         <button type="button" class="hc-pill" data-hc-month="1">下月 ›</button>
       </div>
       <button type="button" class="hc-pill${st.onlyUpcoming ? " active" : ""}" data-hc-action="toggle-upcoming">${st.onlyUpcoming ? "✓ 只看今日及未来" : "显示全月事件"}</button>
-      <span class="hc-src-inline">来源：${esc(data?.source || "韭研公社")} · 点击事件可展开背景详情</span>
+      <span class="hc-src-inline">来源：${esc(data?.source || "韭研公社")} · 点击事件展开结构化详情，点击题材联动雷达</span>
     </div>`;
 
     if (!filtered.length) return `${bar}<div class="hc-empty">该时间段暂无重大事件，可关闭「只看今日及未来」或切换月份。</div>`;
 
-    return `${bar}<div class="hc-tl-list">${filtered
+    const tlEvents = [];
+    const html = filtered
       .map((d) => {
         const [, mm, dd] = d.date.split("-");
         const isToday = d.date === today;
         const evHtml = d.events
           .map((ev) => {
+            const idx = tlEvents.length;
+            const cleaned = cleanTimelineText(ev.content);
+            tlEvents.push({ date: d.date, weekday: d.weekday, ev: { ...ev, content: cleaned } });
             const key = `${d.date}:${ev.id || ev.title}`;
             const open = st.expandedTimeline.has(key);
-            const secs = (ev.sectors || []).map((s) => `<span class="hc-sec-tag">⚡ ${esc(s)}</span>`).join("");
+            const secs = (ev.sectors || [])
+              .map(
+                (s) =>
+                  `<button type="button" class="hc-sec-tag" data-hc-theme="${esc(s)}" title="跳转趋势题材雷达查看「${esc(s)}」">⚡ ${esc(s)} ›</button>`
+              )
+              .join("");
+            const detailHtml = open
+              ? `<div class="hc-tl-detail">
+                  ${cleaned ? formatTimelineDetail(cleaned) : `<p class="hc-tl-para hc-tl-muted-val">暂无原文详情，可点击右侧按钮由 AI 拆解该催化事件。</p>`}
+                  <div class="hc-tl-detail-foot">
+                    <span class="hc-tl-date-note">📅 ${esc(d.date)} · ${esc(d.weekday)}</span>
+                    <button type="button" class="hc-btn-ai" data-hc-ai-tl="${idx}">✨ AI 拆解</button>
+                  </div>
+                </div>`
+              : "";
             return `<div class="hc-tl-item${open ? " open" : ""}">
-              <button type="button" class="hc-tl-btn" data-hc-tl="${esc(key)}">
+              <div class="hc-tl-head" data-hc-tl="${esc(key)}" role="button" tabindex="0">
                 <span class="hc-tl-title">${esc(ev.title)}</span>
-                ${secs}
-                ${ev.content ? `<span class="hc-tl-arrow">${open ? "收起 ▴" : "详情 ▾"}</span>` : ""}
-              </button>
-              ${open && ev.content ? `<p class="hc-tl-content">${esc(ev.content)}</p>` : ""}
+                <div class="hc-tl-tags">${secs}</div>
+                ${!open ? `<button type="button" class="hc-tl-ai-mini" data-hc-ai-tl="${idx}" title="AI 拆解该事件">✨ 拆解</button>` : ""}
+                <span class="hc-tl-arrow">${open ? "收起 ▴" : (cleaned ? "详情 ▾" : "展开 ▾")}</span>
+              </div>
+              ${detailHtml}
             </div>`;
           })
           .join("");
@@ -308,7 +410,9 @@
           <div class="hc-tl-events">${evHtml}</div>
         </article>`;
       })
-      .join("")}</div>`;
+      .join("");
+    st._tlEvents = tlEvents;
+    return `${bar}<div class="hc-tl-list">${html}</div>`;
   }
 
   function renderCalendar(data) {
@@ -497,6 +601,37 @@
         st.month = shiftMonth(st.month, Number(mBtn.dataset.hcMonth || 0));
         st.onlyUpcoming = false;
         loadSub("timeline", false);
+        return;
+      }
+      const themeBtn = e.target.closest("[data-hc-theme]");
+      if (themeBtn) {
+        e.stopPropagation();
+        const tName = themeBtn.dataset.hcTheme || "";
+        if (typeof switchTab === "function") switchTab("themes");
+        setTimeout(() => {
+          if (window.themesRadar && typeof window.themesRadar.focusTheme === "function") {
+            window.themesRadar.focusTheme(tName);
+          }
+        }, 60);
+        return;
+      }
+      const aiTlBtn = e.target.closest("[data-hc-ai-tl]");
+      if (aiTlBtn) {
+        e.stopPropagation();
+        if (typeof window.openCoachAiModal === "function") {
+          const entry = (st._tlEvents || [])[Number(aiTlBtn.dataset.hcAiTl)];
+          if (entry) {
+            const ev = entry.ev;
+            const ctx = [
+              `重大事件日期：${entry.date}（${entry.weekday || ""}）`,
+              `事件标题：${ev.title}`,
+              `关联题材：${(ev.sectors || []).join("、") || "待判断"}`,
+              ev.content ? `详情摘录：${ev.content.slice(0, 800)}` : "详情摘录：暂无",
+              "请拆解：1) 核心受益细分环节与逻辑；2) 属于提前潜伏、兑现风险还是持续主线；3) 给普通投资者 2 条风控提醒。",
+            ].join("\n");
+            window.openCoachAiModal("hot", ctx, `事件拆解 · ${String(ev.title || "").slice(0, 14)}`);
+          }
+        }
         return;
       }
       const tlBtn = e.target.closest("[data-hc-tl]");
