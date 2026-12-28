@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from . import buyer_intel, calendar_cn as cal, llm, market, pipeline
+from . import buyer_intel, calendar_cn as cal, fund_flow, llm, market, pipeline, theme_radar
 from .news_review import fetch_market_overview
 
 HUB_BRIEF_KEY = "hub:latest_brief"
@@ -286,6 +286,170 @@ def _build_book_overviews(
     return real_ov, paper_ov
 
 
+def _build_market_temp(
+    breadth: dict[str, Any],
+    indices: list[dict[str, Any]],
+    emotion: dict[str, Any],
+    margin: dict[str, Any],
+) -> dict[str, Any]:
+    em_lat = (emotion or {}).get("latest") or {}
+    yp = (emotion or {}).get("yesterday_premium") or {}
+    idx_pcts: list[float] = []
+    for x in indices or []:
+        raw_p = x.get("pct")
+        if raw_p is None:
+            continue
+        try:
+            idx_pcts.append(float(raw_p))
+        except (TypeError, ValueError):
+            continue
+    idx_up = sum(1 for p in idx_pcts if p > 0)
+    idx_down = sum(1 for p in idx_pcts if p < 0)
+    limit_up = em_lat.get("limit_up")
+    promotion_rate_pct = em_lat.get("promotion_rate_pct")
+    yp_pct = yp.get("avg_premium_pct") if yp.get("ok") else None
+    pos_ratio = yp.get("positive_ratio_pct") if yp.get("ok") else None
+    mg_bal = margin.get("balance_yi") if (margin or {}).get("ok") else None
+    mg_t5 = margin.get("trend_5d_yi") if (margin or {}).get("ok") else None
+    mg_label = str((margin or {}).get("trend_label") or "")
+
+    br_avail = bool((breadth or {}).get("breadth_available"))
+    br_score = (breadth or {}).get("temp_score")
+    if br_avail and br_score is not None:
+        score = int(round(max(0.0, min(100.0, float(br_score)))))
+        basis = "全市场涨跌广度"
+    else:
+        raw_score = 50.0
+        if idx_pcts:
+            avg_idx = sum(idx_pcts) / len(idx_pcts)
+            raw_score += max(-18.0, min(18.0, avg_idx * 9.0))
+        if limit_up is not None:
+            try:
+                raw_score += max(-15.0, min(15.0, (float(limit_up) - 55.0) * 0.35))
+            except (TypeError, ValueError):
+                pass
+        if yp_pct is not None:
+            try:
+                raw_score += max(-15.0, min(15.0, float(yp_pct) * 5.0))
+            except (TypeError, ValueError):
+                pass
+        if mg_t5 is not None:
+            try:
+                raw_score += max(-8.0, min(8.0, float(mg_t5) / 60.0))
+            except (TypeError, ValueError):
+                pass
+        score = int(round(max(0.0, min(100.0, raw_score))))
+        basis = "情绪/指数/两融综合"
+
+    if score >= 75:
+        label, tone = "情绪亢奋", "hot"
+    elif score >= 58:
+        label, tone = "温和偏暖", "warm"
+    elif score >= 42:
+        label, tone = "震荡修复", "neutral"
+    elif score >= 26:
+        label, tone = "偏冷谨慎", "cool"
+    else:
+        label, tone = "冰点防守", "cold"
+
+    return {
+        "score": score,
+        "label": label,
+        "tone": tone,
+        "basis": basis,
+        "breadth_available": br_avail,
+        "up": int((breadth or {}).get("up") or 0),
+        "down": int((breadth or {}).get("down") or 0),
+        "flat": int((breadth or {}).get("flat") or 0),
+        "idx_up": idx_up,
+        "idx_down": idx_down,
+        "limit_up": limit_up,
+        "promotion_rate_pct": promotion_rate_pct,
+        "yesterday_premium_pct": yp_pct,
+        "positive_ratio_pct": pos_ratio,
+        "margin_balance_yi": mg_bal,
+        "margin_trend_5d_yi": mg_t5,
+        "margin_label": mg_label,
+        "emotion_label": str((emotion or {}).get("emotion_label") or "待积累"),
+    }
+
+
+def _build_theme_movers(db: Any, *, force_refresh: bool = False) -> dict[str, Any]:
+    ff = _safe(lambda: fund_flow.get_fund_flow_overview(db, refresh=force_refresh), {}) or {}
+    raw_concepts = ((ff.get("concept") or {}).get("items") or []) if isinstance(ff, dict) else []
+    raw_industries = ((ff.get("industry") or {}).get("items") or []) if isinstance(ff, dict) else []
+
+    seen: set[str] = set()
+    clean: list[dict[str, Any]] = []
+
+    def _ingest(rows: list[dict[str, Any]], kind: str) -> None:
+        for it in rows:
+            if not isinstance(it, dict) or it.get("is_noise"):
+                continue
+            name = str(it.get("name") or "").strip()
+            if not name or name in seen:
+                continue
+            if fund_flow.is_noise_concept(name) or theme_radar._is_noise_theme(name):
+                continue
+            raw_pct = it.get("change_pct")
+            if raw_pct is None or raw_pct == "" or raw_pct == "-":
+                continue
+            try:
+                pct = float(raw_pct)
+            except (TypeError, ValueError):
+                continue
+            try:
+                net_inflow = float(it.get("net_inflow") or 0.0)
+            except (TypeError, ValueError):
+                net_inflow = 0.0
+            seen.add(name)
+            clean.append(
+                {
+                    "code": str(it.get("code") or ""),
+                    "name": name,
+                    "kind": kind,
+                    "change_pct": round(pct, 2),
+                    "net_inflow_yi": round(net_inflow / 1e8, 2),
+                }
+            )
+
+    _ingest(raw_concepts, "概念")
+    if len(clean) < 10:
+        _ingest(raw_industries, "行业")
+
+    up_count = sum(1 for x in clean if x["change_pct"] > 0)
+    down_count = sum(1 for x in clean if x["change_pct"] < 0)
+
+    pos_items = [x for x in clean if x["change_pct"] > 0]
+    neg_items = [x for x in clean if x["change_pct"] < 0]
+
+    gainers = sorted(
+        pos_items if pos_items else clean,
+        key=lambda x: (-x["change_pct"], -x["net_inflow_yi"]),
+    )[:5]
+    gainer_names = {x["name"] for x in gainers}
+    loser_pool = neg_items if neg_items else [x for x in clean if x["name"] not in gainer_names]
+    losers = sorted(
+        loser_pool,
+        key=lambda x: (x["change_pct"], x["net_inflow_yi"]),
+    )[:5]
+
+    updated_at = str(ff.get("updated_at") or "").strip()
+    if not updated_at:
+        updated_at = f"{ff.get('date') or ''} {ff.get('snap_time') or ''}".strip()
+
+    return {
+        "ok": bool(clean),
+        "gainers": gainers,
+        "losers": losers,
+        "up_count": up_count,
+        "down_count": down_count,
+        "total": len(clean),
+        "source": str(ff.get("source") or "东方财富"),
+        "updated_at": updated_at,
+    }
+
+
 def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any]:
     global _HUB_CACHE
     now_ts = time.time()
@@ -297,15 +461,17 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
     now = cal.now_cn()
     today_s = str(now.date())
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=5) as ex:
         f_ov = ex.submit(_safe, lambda: fetch_market_overview(db, force_refresh=force_refresh), {})
         f_mp = ex.submit(_safe, lambda: buyer_intel.fetch_market_macro_pulse(db, force_refresh=force_refresh), {})
         f_rh = ex.submit(_safe, lambda: buyer_intel.build_portfolio_health(ctx, book="real"), {})
         f_ph = ex.submit(_safe, lambda: buyer_intel.build_portfolio_health(ctx, book="paper"), {})
+        f_tm = ex.submit(_safe, lambda: _build_theme_movers(db, force_refresh=force_refresh), {})
         ov = f_ov.result() or {}
         macro = f_mp.result() or {}
         real_health = f_rh.result() or {}
         paper_health = f_ph.result() or {}
+        theme_movers = f_tm.result() or {}
 
     risk_cfg = _safe(lambda: db.get_risk_config(), {}) or {}
     real_acc = _safe(lambda: db.get_real_account(), {}) or {}
@@ -369,6 +535,8 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         "active_models_count": len(models),
     }
 
+    market_temp = _build_market_temp(breadth, indices, emotion, margin)
+
     res = {
         "ok": True,
         "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -377,6 +545,8 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         "kpis": kpis,
         "indices": indices,
         "breadth": breadth,
+        "market_temp": market_temp,
+        "theme_movers": theme_movers,
         "emotion": emotion,
         "margin": margin,
         "todos": todos,
@@ -400,6 +570,8 @@ def generate_hub_brief(ctx: Any) -> dict[str, Any]:
         for x in (snap.get("indices") or [])[:6]
     ) or "暂无指数快照"
     br = snap.get("breadth") or {}
+    mt = snap.get("market_temp") or {}
+    tm = snap.get("theme_movers") or {}
     em = snap.get("emotion") or {}
     yp = em.get("yesterday_premium") or {}
     mg = snap.get("margin") or {}
@@ -414,10 +586,14 @@ def generate_hub_brief(ctx: Any) -> dict[str, Any]:
         if mg.get("ok")
         else "待核"
     )
+    gainer_txt = "、".join(f"{x.get('name')}({float(x.get('change_pct') or 0):+.2f}%)" for x in (tm.get("gainers") or [])[:3]) or "暂无"
+    loser_txt = "、".join(f"{x.get('name')}({float(x.get('change_pct') or 0):+.2f}%)" for x in (tm.get("losers") or [])[:3]) or "暂无"
     prompt_text = (
         f"## 今日总控数据（{snap.get('updated_at')} · {snap.get('phase')}）\n"
         f"- 核心指数：{idx_txt}\n"
+        f"- 市场温度：{mt.get('score', '--')} 分（{mt.get('label', '--')}，口径：{mt.get('basis', '--')}）\n"
         f"- 涨跌广度：涨 {br.get('up', '--')} / 平 {br.get('flat', '--')} / 跌 {br.get('down', '--')}，温度 {br.get('temp_label', '--')}\n"
+        f"- 题材涨跌：领涨 {gainer_txt}｜领跌 {loser_txt}\n"
         f"- 短线情绪：{k.get('emotion_label')}，涨停 {k.get('limit_up', '--')} 家，连板 {k.get('streak', '--')} 家，最高 {k.get('max_height', '--')} 板，晋级率 {k.get('promotion_rate_pct', '--')}%\n"
         f"- 昨日涨停今日反馈：{yp_line}\n"
         f"- 两融资金：{mg_line}\n"

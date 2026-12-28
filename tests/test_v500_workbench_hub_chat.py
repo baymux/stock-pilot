@@ -64,12 +64,31 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
                 "days": [{"date": "2026-12-25", "limit_up": 24, "streak": 7, "max_height": 4, "promotion_rate_pct": 11.3}],
             },
         }
-        fake_real_h = {"ok": True, "score": 68, "metrics": {"holding_count": 1, "stop_coverage_pct": 0.0, "position_pct": 60.0}, "warnings": ["止损未设置"]}
-        fake_paper_h = {"ok": True, "score": 88, "metrics": {"holding_count": 0, "stop_coverage_pct": 100.0, "position_pct": 0.0}, "warnings": []}
+        fake_real_h = {"ok": True, "score": 68, "grade": "caution", "metrics": {"holding_count": 1, "stop_coverage_pct": 0.0, "position_pct": 60.0}, "warnings": ["止损未设置"], "suggestions": ["建议补齐止损线"]}
+        fake_paper_h = {"ok": True, "score": 88, "grade": "empty", "metrics": {"holding_count": 0, "stop_coverage_pct": 100.0, "position_pct": 0.0}, "warnings": [], "suggestions": []}
+        fake_ff = {
+            "ok": True,
+            "date": "2026-12-28",
+            "snap_time": "10:15",
+            "source": "东方财富",
+            "concept": {
+                "items": [
+                    {"code": "BK1", "name": "融资融券", "change_pct": 9.9, "net_inflow": 9e9, "is_noise": True},
+                    {"code": "BK2", "name": "昨日涨停", "change_pct": 8.8, "net_inflow": 8e9, "is_noise": False},
+                    {"code": "BK3", "name": "半导体设备", "change_pct": 3.45, "net_inflow": 12.5e8, "is_noise": False},
+                    {"code": "BK4", "name": "低空经济", "change_pct": 1.82, "net_inflow": 5.2e8, "is_noise": False},
+                    {"code": "BK5", "name": "光刻胶", "change_pct": 4.10, "net_inflow": 18.0e8, "is_noise": False},
+                    {"code": "BK6", "name": "光伏组件", "change_pct": -2.75, "net_inflow": -7.3e8, "is_noise": False},
+                    {"code": "BK7", "name": "白酒", "change_pct": -1.40, "net_inflow": -4.1e8, "is_noise": False},
+                ]
+            },
+            "industry": {"items": []},
+        }
 
         with patch("backend.hub.fetch_market_overview", return_value=fake_ov), \
              patch("backend.buyer_intel.fetch_market_macro_pulse", return_value=fake_macro), \
              patch("backend.buyer_intel.build_portfolio_health", side_effect=[fake_real_h, fake_paper_h]), \
+             patch("backend.fund_flow.get_fund_flow_overview", return_value=fake_ff), \
              patch("backend.market.fetch_tencent_batch_quotes", return_value={}):
             res = hub.build_hub_summary(self.ctx, force_refresh=True)
 
@@ -81,6 +100,21 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertEqual(res["real_overview"]["total_equity"], 8800.0)
         self.assertEqual(res["paper_overview"]["cash"], 20000.0)
         self.assertEqual(res["paper_overview"]["total_equity"], 20000.0)
+        mt = res["market_temp"]
+        self.assertGreaterEqual(mt["score"], 0)
+        self.assertLessEqual(mt["score"], 100)
+        self.assertTrue(mt["label"])
+        self.assertIn(mt["tone"], ("cold", "cool", "neutral", "warm", "hot"))
+        self.assertEqual(mt["basis"], "情绪/指数/两融综合")
+        self.assertEqual(mt["margin_trend_5d_yi"], -194.3)
+        tm = res["theme_movers"]
+        self.assertTrue(tm["ok"])
+        self.assertEqual([x["name"] for x in tm["gainers"]], ["光刻胶", "半导体设备", "低空经济"])
+        self.assertEqual([x["name"] for x in tm["losers"]], ["光伏组件", "白酒"])
+        self.assertEqual(tm["gainers"][0]["net_inflow_yi"], 18.0)
+        self.assertEqual(tm["losers"][0]["net_inflow_yi"], -7.3)
+        self.assertEqual(tm["up_count"], 3)
+        self.assertEqual(tm["down_count"], 2)
         ids = {t["id"] for t in res["todos"]}
         self.assertIn("cold_relay", ids)
         self.assertIn("missing_sl_实盘", ids)
@@ -97,11 +131,27 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertNotIn("需要你处理", wb_js)
         self.assertIn("实盘概览", wb_js)
         self.assertIn("模拟盘概览", wb_js)
+        self.assertIn("市场温度", wb_js)
+        self.assertIn("题材涨跌", wb_js)
+        self.assertIn("持仓健康", wb_js)
+
+    def test_market_temp_uses_breadth_when_available(self) -> None:
+        mt = hub._build_market_temp(
+            {"breadth_available": True, "temp_score": 78.4, "up": 3800, "down": 1100, "flat": 120},
+            [{"name": "上证指数", "pct": 1.2}],
+            {"emotion_label": "偏暖"},
+            {"ok": True, "balance_yi": 22000, "trend_5d_yi": 120.5},
+        )
+        self.assertEqual(mt["score"], 78)
+        self.assertEqual(mt["tone"], "hot")
+        self.assertEqual(mt["label"], "情绪亢奋")
+        self.assertEqual(mt["basis"], "全市场涨跌广度")
 
     def test_hub_brief_calls_llm_and_persists_state(self) -> None:
         with patch("backend.hub.fetch_market_overview", return_value={"indices": [], "breadth": {}}), \
              patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"emotion": {}, "margin": {}}), \
              patch("backend.buyer_intel.build_portfolio_health", return_value={"ok": True, "score": 100, "metrics": {}}), \
+             patch("backend.fund_flow.get_fund_flow_overview", return_value={"concept": {"items": []}, "industry": {"items": []}}), \
              patch("backend.llm.call_llm", return_value={"ok": True, "content": "**定调**：轻仓防守。", "model_alias": "test-model"}):
             rep = hub.generate_hub_brief(self.ctx)
 

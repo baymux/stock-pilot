@@ -60,6 +60,7 @@
   };
 
   let hubData = null;
+  let hubHealthBook = null;
   let railMode = "hot";
   let railList = [];
   let railFilter = "";
@@ -204,6 +205,189 @@
     const realEq = ro.total_equity != null ? ro.total_equity : (k.real_equity ?? k.real_cash ?? 0);
     const paperEq = po.total_equity != null ? po.total_equity : (k.paper_equity ?? k.paper_cash ?? 0);
 
+    // ==================== 1. 市场温度 ====================
+    const mt = d.market_temp || {};
+    const mtScore = Math.max(0, Math.min(100, Number(mt.score ?? 50)));
+    const mtTone = String(mt.tone || "neutral");
+    const mtLabel = String(mt.label || "震荡修复");
+    const mtBasis = String(mt.basis || "情绪/指数/两融综合");
+    const mtBrTxt = mt.breadth_available && (mt.up || mt.down)
+      ? `涨 ${mt.up} / 跌 ${mt.down}`
+      : `${mt.idx_up ?? idxUp} 涨 / ${mt.idx_down ?? idxDown} 跌`;
+    const mtBrSub = mt.breadth_available && (mt.up || mt.down)
+      ? `平 ${mt.flat ?? 0} 家`
+      : "核心指数涨跌比";
+    const mtYpVal = mt.yesterday_premium_pct != null ? Number(mt.yesterday_premium_pct) : null;
+    const mtYpCls = mtYpVal == null ? "" : mtYpVal > 0 ? "v5-up" : mtYpVal < 0 ? "v5-down" : "";
+    const mtMg5 = mt.margin_trend_5d_yi != null ? Number(mt.margin_trend_5d_yi) : null;
+    const mtMgCls = mtMg5 == null ? "" : mtMg5 > 0 ? "v5-up" : mtMg5 < 0 ? "v5-down" : "";
+
+    const marketTempHtml = `<section class="v5-panel v5-temp-card">
+      <div class="v5-panel-head">
+        <div class="v5-insight-title">
+          <h3>市场温度</h3>
+          <span class="v5-temp-pill is-${esc(mtTone)}">${esc(mtLabel)}</span>
+        </div>
+        <span class="v5-basis-tag">${esc(mtBasis)}</span>
+      </div>
+      <div class="v5-temp-hero">
+        <div class="v5-temp-score"><b>${mtScore}</b><small>/ 100</small></div>
+        <div class="v5-temp-gauge">
+          <div class="v5-temp-bar"><i class="v5-temp-dot is-${esc(mtTone)}" style="left:${mtScore}%"></i></div>
+          <div class="v5-temp-scale"><span>冰点 0</span><span>偏冷 26</span><span>震荡 50</span><span>偏暖 75</span><span>亢奋 100</span></div>
+        </div>
+      </div>
+      <div class="v5-temp-grid4">
+        <div class="v5-temp-tile">
+          <small>${mt.breadth_available ? "涨跌广度" : "指数广度"}</small>
+          <b>${esc(mtBrTxt)}</b>
+          <span>${esc(mtBrSub)}</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>涨停 / 晋级率</small>
+          <b>${mt.limit_up ?? k.limit_up ?? "--"} 家</b>
+          <span>晋级 ${mt.promotion_rate_pct != null ? mt.promotion_rate_pct + "%" : (k.promotion_rate_pct != null ? k.promotion_rate_pct + "%" : "--")}</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>昨涨停溢价</small>
+          <b class="${mtYpCls}">${mtYpVal != null ? `${mtYpVal > 0 ? "+" : ""}${mtYpVal.toFixed(2)}%` : "--"}</b>
+          <span>${mt.positive_ratio_pct != null ? `红盘率 ${Number(mt.positive_ratio_pct).toFixed(0)}%` : esc(mt.emotion_label || "")}</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>两融 5日趋势</small>
+          <b class="${mtMgCls}">${mtMg5 != null ? `${mtMg5 > 0 ? "+" : ""}${mtMg5.toFixed(1)} 亿` : "--"}</b>
+          <span>${mt.margin_balance_yi != null ? `余额 ${Number(mt.margin_balance_yi).toFixed(0)} 亿` : esc(mt.margin_label || "待核")}</span>
+        </div>
+      </div>
+    </section>`;
+
+    // ==================== 2. 持仓健康 ====================
+    const rh = d.real_health || {};
+    const ph = d.paper_health || {};
+    const paperHoldCnt = Number((ph.metrics || {}).holding_count ?? po.holding_count ?? 0);
+    const realHoldCnt = Number((rh.metrics || {}).holding_count ?? ro.holding_count ?? 0);
+    if (!hubHealthBook) {
+      hubHealthBook = paperHoldCnt > 0 ? "paper" : (realHoldCnt > 0 ? "real" : "paper");
+    }
+    const activeBook = hubHealthBook === "real" ? "real" : "paper";
+    const hObj = activeBook === "real" ? rh : ph;
+    const hMetrics = hObj.metrics || {};
+    const hScore = hObj.score != null ? Number(hObj.score) : 100;
+    const hGrade = String(hObj.grade || (Number(hMetrics.holding_count || 0) <= 0 ? "empty" : (hScore >= 80 ? "healthy" : hScore >= 60 ? "caution" : "danger")));
+    const hGradeMap = { healthy: "健康", good: "健康", caution: "注意", warn: "注意", warning: "注意", danger: "风险偏高", empty: "空仓" };
+    const hGradeCls = hGrade === "healthy" || hGrade === "good"
+      ? "healthy"
+      : (hGrade === "empty" ? "empty" : (hGrade === "danger" ? "danger" : "caution"));
+    const hGradeLabel = hGradeMap[hGrade] || (hScore >= 80 ? "健康" : hScore >= 60 ? "注意" : "风险偏高");
+    const hWarns = Array.isArray(hObj.warnings) ? hObj.warnings.filter(Boolean).slice(0, 3) : [];
+    const hSugs = Array.isArray(hObj.suggestions) ? hObj.suggestions.filter(Boolean).slice(0, 2) : [];
+
+    const healthWarnsHtml = hWarns.length
+      ? `<div class="v5-health-warns">${hWarns.map((w) => `<div class="v5-health-warn">⚠ ${esc(w)}</div>`).join("")}</div>`
+      : `<div class="v5-health-ok">${hGradeCls === "empty" ? "当前账本空仓，风险敞口为零，可结合选股信号与市场温度择机轻仓试错。" : "✓ 当前仓位、集中度与止损保护均处于健康区间。"}</div>`;
+    const healthTipsHtml = hSugs.length
+      ? `<div class="v5-health-tips">${hSugs.map((s) => `<div class="v5-health-tip">💡 ${esc(s)}</div>`).join("")}</div>`
+      : "";
+
+    const healthCardHtml = `<section class="v5-panel v5-health-card">
+      <div class="v5-panel-head">
+        <div class="v5-insight-title">
+          <h3>持仓健康</h3>
+          <div class="v5-health-tabs">
+            <button type="button" class="${activeBook === "paper" ? "active" : ""}" data-hub-health-book="paper">模拟盘 ${ph.score ?? "--"}分</button>
+            <button type="button" class="${activeBook === "real" ? "active" : ""}" data-hub-health-book="real">实盘 ${rh.score ?? "--"}分</button>
+          </div>
+        </div>
+        <button type="button" class="bw-refresh" data-hub-tab="holdings" data-hub-sub="coach">去体检 →</button>
+      </div>
+      <div class="v5-health-banner">
+        <div class="v5-health-score is-${esc(hGradeCls)}"><b>${hScore}</b><span>${esc(hGradeLabel)}</span></div>
+        <div class="v5-health-summary">
+          <b>${activeBook === "real" ? "实盘账本" : "模拟盘账本"} · ${Number(hMetrics.holding_count || 0)} 只持仓</b>
+          <p>${esc(hObj.summary || (hGradeCls === "empty" ? "暂无持仓风险暴露，等待符合纪律的信号。" : "已完成仓位、集中度与止损覆盖四维体检。"))}</p>
+        </div>
+      </div>
+      <div class="v5-health-grid4">
+        <div class="v5-temp-tile">
+          <small>总仓位</small>
+          <b>${hMetrics.position_pct != null ? `${Number(hMetrics.position_pct).toFixed(1)}%` : "0.0%"}</b>
+          <span>权益占总资产比</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>最大单票</small>
+          <b>${hMetrics.max_single_pct != null ? `${Number(hMetrics.max_single_pct).toFixed(1)}%` : "0.0%"}</b>
+          <span>单只最高权重</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>止损覆盖</small>
+          <b>${hMetrics.stop_coverage_pct != null ? `${Number(hMetrics.stop_coverage_pct).toFixed(0)}%` : "100%"}</b>
+          <span>已设止损比例</span>
+        </div>
+        <div class="v5-temp-tile">
+          <small>集中度 / 极端回撤</small>
+          <b>${hMetrics.top_bucket_pct != null ? `${Number(hMetrics.top_bucket_pct).toFixed(1)}%` : "0.0%"}</b>
+          <span title="${esc(hMetrics.top_bucket || "")}">${hMetrics.top_bucket ? esc(hMetrics.top_bucket) : "行业"} · 止损回撤 ${hMetrics.worst_loss_pct != null ? `${Number(hMetrics.worst_loss_pct).toFixed(2)}%` : "0%"}</span>
+        </div>
+      </div>
+      ${healthWarnsHtml}
+      ${healthTipsHtml}
+    </section>`;
+
+    // ==================== 3. 题材涨跌 ====================
+    const tm = d.theme_movers || {};
+    const tmGainers = Array.isArray(tm.gainers) ? tm.gainers : [];
+    const tmLosers = Array.isArray(tm.losers) ? tm.losers : [];
+    const tmMaxAbs = Math.max(
+      1,
+      ...[...tmGainers, ...tmLosers].map((x) => Math.abs(Number(x.change_pct) || 0)),
+    );
+    const renderMoverList = (rows, dir) => {
+      if (!rows.length) {
+        return `<div class="v5-book-empty">${dir === "up" ? "暂未拉取到领涨题材数据" : "暂未拉取到领跌题材数据"}</div>`;
+      }
+      return rows.map((x) => {
+        const cp = Number(x.change_pct) || 0;
+        const flowYi = Number(x.net_inflow_yi) || 0;
+        const w = Math.max(6, Math.round((Math.abs(cp) / tmMaxAbs) * 100));
+        const isUp = dir === "up";
+        const pctCls = cp > 0 ? "v5-up" : cp < 0 ? "v5-down" : "";
+        const flowCls = flowYi > 0 ? "v5-up" : flowYi < 0 ? "v5-down" : "";
+        return `<button type="button" class="v5-mover-row" data-hub-tab="themes" data-hub-sub="">
+          <div class="v5-mover-info">
+            <b>${esc(x.name)}</b>
+            <small>${esc(x.kind || "概念")} · 净流 <em class="${flowCls}">${flowYi > 0 ? "+" : ""}${flowYi.toFixed(2)}亿</em></small>
+          </div>
+          <div class="v5-mover-bar-wrap">
+            <div class="v5-mover-bar"><i class="${isUp ? "is-up" : "is-down"}" style="width:${w}%"></i></div>
+          </div>
+          <span class="v5-mover-pct ${pctCls}">${cp > 0 ? "+" : ""}${cp.toFixed(2)}%</span>
+        </button>`;
+      }).join("");
+    };
+    const tmCountBadge = (tm.up_count || tm.down_count)
+      ? `<span class="v5-movers-count"><i class="v5-up">涨 ${tm.up_count ?? 0}</i> / <i class="v5-down">跌 ${tm.down_count ?? 0}</i></span>`
+      : "";
+    const themeMoversHtml = `<section class="v5-panel v5-movers-card">
+      <div class="v5-panel-head">
+        <div class="v5-insight-title">
+          <h3>题材涨跌</h3>
+          ${tmCountBadge}
+          ${tm.source ? `<span class="v5-basis-tag">${esc(tm.source)}${tm.updated_at ? ` · ${esc(String(tm.updated_at).slice(5, 16))}` : ""}</span>` : ""}
+        </div>
+        <button type="button" class="bw-refresh" data-hub-tab="themes" data-hub-sub="">趋势题材 →</button>
+      </div>
+      <div class="v5-movers-grid">
+        <div class="v5-movers-col">
+          <div class="v5-movers-sub"><span class="v5-dot-up"></span><b>领涨题材 Top 5</b></div>
+          ${renderMoverList(tmGainers, "up")}
+        </div>
+        <div class="v5-movers-col">
+          <div class="v5-movers-sub"><span class="v5-dot-down"></span><b>领跌题材 Top 5</b></div>
+          ${renderMoverList(tmLosers, "down")}
+        </div>
+      </div>
+    </section>`;
+
     host.innerHTML = `<div class="v5-hub">
       <div class="v5-kpi5">
         <div class="v5-kpi5-item">
@@ -297,6 +481,13 @@
         </section>
       </div>
 
+      <div class="v5-insight-grid">
+        ${marketTempHtml}
+        ${healthCardHtml}
+      </div>
+
+      ${themeMoversHtml}
+
       <div class="v5-hub-grid">
         <div class="v5-hub-col">
           <section class="v5-panel">
@@ -320,6 +511,12 @@
     host.querySelectorAll("[data-hub-tab]").forEach((el) => {
       el.addEventListener("click", () => {
         if (typeof switchTab === "function") switchTab(el.dataset.hubTab, el.dataset.hubSub || "");
+      });
+    });
+    host.querySelectorAll("[data-hub-health-book]").forEach((el) => {
+      el.addEventListener("click", () => {
+        hubHealthBook = el.dataset.hubHealthBook;
+        if (hubData) renderHub(hubData);
       });
     });
     host.querySelectorAll("[data-hub-code]").forEach((el) => {
