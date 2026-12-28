@@ -15,6 +15,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -61,6 +62,13 @@ NOISE_CONCEPT_PREFIXES: tuple[str, ...] = (
     "昨日", "HS300", "MSCI", "上证", "深证", "深成", "中证", "创业板", "科创板", "ST", "含", "预盈", "预亏", "机构",
 )
 
+_NOISE_CONCEPT_RE = re.compile(
+    r"^(?:\d{4}|(?:题材|反转|绩优|亏损|活跃|高价|低价|超跌|强势|蓝筹|成长|价值|周期|白马|微盘|小盘|中盘|大盘|破发|破净)股$)"
+    r"|季报|年报|半年报|中报|扭亏|首亏|预增|预减|预亏|预盈"
+    r"|(?:保险|社保|QFII|私募|基金|券商|险资|外资|证金|养老金|机构)(?:新进|重仓|减仓|增仓)"
+    r"|(?:增持|减持)计划|疑似减持|定增破发|长期破净|破净股|历史新高|历史新低|近期新高|近期新低|百日新高"
+)
+
 _CACHE_LOCK = threading.RLock()
 _OVERVIEW_CACHE: dict[str, Any] = {}
 _OVERVIEW_CACHE_AT = 0.0
@@ -79,6 +87,8 @@ def is_noise_concept(name: str) -> bool:
     for pref in NOISE_CONCEPT_PREFIXES:
         if n.startswith(pref):
             return True
+    if _NOISE_CONCEPT_RE.search(n):
+        return True
     return False
 
 

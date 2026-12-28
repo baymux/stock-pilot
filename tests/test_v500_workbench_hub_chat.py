@@ -75,6 +75,11 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
                 "items": [
                     {"code": "BK1", "name": "融资融券", "change_pct": 9.9, "net_inflow": 9e9, "is_noise": True},
                     {"code": "BK2", "name": "昨日涨停", "change_pct": 8.8, "net_inflow": 8e9, "is_noise": False},
+                    {"code": "BK8", "name": "2026一季报扭亏", "change_pct": 7.7, "net_inflow": 6e9, "is_noise": False},
+                    {"code": "BK9", "name": "保险新进", "change_pct": 6.6, "net_inflow": 5e9, "is_noise": False},
+                    {"code": "BK10", "name": "题材股", "change_pct": -8.8, "net_inflow": -6e9, "is_noise": False},
+                    {"code": "BK11", "name": "反转股", "change_pct": -7.7, "net_inflow": -5e9, "is_noise": False},
+                    {"code": "BK12", "name": "大基金持股", "change_pct": 2.15, "net_inflow": 7.5e8, "is_noise": False},
                     {"code": "BK3", "name": "半导体设备", "change_pct": 3.45, "net_inflow": 12.5e8, "is_noise": False},
                     {"code": "BK4", "name": "低空经济", "change_pct": 1.82, "net_inflow": 5.2e8, "is_noise": False},
                     {"code": "BK5", "name": "光刻胶", "change_pct": 4.10, "net_inflow": 18.0e8, "is_noise": False},
@@ -109,11 +114,11 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertEqual(mt["margin_trend_5d_yi"], -194.3)
         tm = res["theme_movers"]
         self.assertTrue(tm["ok"])
-        self.assertEqual([x["name"] for x in tm["gainers"]], ["光刻胶", "半导体设备", "低空经济"])
+        self.assertEqual([x["name"] for x in tm["gainers"]], ["光刻胶", "半导体设备", "大基金持股", "低空经济"])
         self.assertEqual([x["name"] for x in tm["losers"]], ["光伏组件", "白酒"])
         self.assertEqual(tm["gainers"][0]["net_inflow_yi"], 18.0)
         self.assertEqual(tm["losers"][0]["net_inflow_yi"], -7.3)
-        self.assertEqual(tm["up_count"], 3)
+        self.assertEqual(tm["up_count"], 4)
         self.assertEqual(tm["down_count"], 2)
         ids = {t["id"] for t in res["todos"]}
         self.assertIn("cold_relay", ids)
