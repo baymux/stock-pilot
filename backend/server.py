@@ -591,6 +591,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(dict(ok=True, **schedules.status(ctx.db)))
                     return
 
+                if path == "/api/tasks/logs":
+                    key_q = qs.get("key", [""])[0]
+                    try:
+                        self._send_json(schedules.task_logs(ctx.db, key_q))
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+
                 if path == "/api/settings/summary":
                     self._send_json(dict(ok=True, data=dict(account=ctx.db.get_account(), risk_config=ctx.db.get_risk_config())))
                     return
@@ -1522,6 +1530,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/schedules":
                     schedules.save(ctx.db, body)
                     self._send_json(dict(ok=True, **schedules.status(ctx.db)))
+                    return
+
+                if path == "/api/tasks/run":
+                    key_b = str(body.get("key") or "").strip()
+                    try:
+                        self._send_json(schedules.trigger_task(ctx, key_b))
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return
 
                 if path == "/api/conditions/check":

@@ -40,6 +40,7 @@
       <button class="tab-btn" data-tab="plan" title="实盘计划"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H4v16h16V5h-4M8 3h8v4H8zM8 14l3 3 5-6"/></svg><span>实盘计划</span><b>计划</b></button>
       <button class="tab-btn" data-tab="holdings" title="持仓巡检"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v13H2zM3 7l14-4 1 4M22 12h-7v4h7"/></svg><span>持仓巡检</span><b>持仓</b></button>
       <button class="tab-btn" data-tab="review" title="交易复盘"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg><span>交易复盘</span><b>复盘</b></button>
+      <button class="tab-btn" data-tab="tasks" title="任务执行"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>任务执行</span><b>任务</b></button>
     </nav>
     <div class="sp-sb-foot">
       <button type="button" id="btnSidebarConfig" class="sp-sb-foot-btn" title="系统设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>系统设置</span></button>
@@ -89,6 +90,7 @@
     <section id="tab-pipeline" class="tab-panel" aria-label="一键投研"></section>
     <section id="tab-boards" class="tab-panel" aria-label="短线连板"></section>
     <section id="tab-themes" class="tab-panel" aria-label="趋势题材"></section>
+    <section id="tab-tasks" class="tab-panel" aria-label="任务执行"></section>
     <section id="tab-desk" class="tab-panel">
       <nav id="marketTabs" class="subtab-bar" aria-label="行情分类">
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
@@ -1730,6 +1732,24 @@
     </div>
   </div>
 
+  <!-- 任务详细执行日志弹窗 -->
+  <div id="taskLogModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="taskLogModalTitle">
+    <div class="modal-backdrop" data-close-tasklog></div>
+    <div class="modal-dialog v6-tk-modal-dialog">
+      <div class="modal-head">
+        <div>
+          <h3 id="taskLogModalTitle" style="margin:0">任务执行日志</h3>
+          <div id="taskLogMeta" class="v6-tk-modal-meta"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button type="button" id="btnRefreshTaskLog" class="btn btn-secondary btn-sm">↻ 刷新日志</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-tasklog>关闭 ✕</button>
+        </div>
+      </div>
+      <div class="modal-body" id="taskLogBody"></div>
+    </div>
+  </div>
+
   <!-- 通用 AI 新闻拆解弹窗 -->
   <div id="aiNewsModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-backdrop"></div>
@@ -1869,6 +1889,7 @@
   <script src="/coach.js"></script>
   <script src="/guide.js"></script>
   <script src="/themes.js"></script>
+  <script src="/tasks.js"></script>
   <script src="/workbench_v5.js"></script>
 </body>
 </html>

@@ -258,7 +258,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "pipeline", "boards", "themes", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
+const VALID_TABS = new Set(["hub", "pipeline", "boards", "themes", "tasks", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
   recommend: ["recSubtabs", "rtab"],
@@ -343,6 +343,9 @@ function switchTab(tab, subtab = "") {
     state.returnTo={tab:state.activeTab,scroll:window.scrollY};
   }
   state.activeTab = tab;
+  if (tab !== "tasks" && window.tasksCenter && typeof window.tasksCenter.stopPoll === "function") {
+    window.tasksCenter.stopPoll();
+  }
   window.dispatchEvent(new CustomEvent("pilot-nav",{detail:{tab,subtab}}));
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
@@ -360,6 +363,9 @@ function switchTab(tab, subtab = "") {
   } else if (tab === "themes") {
     persistRoute("themes", "");
     if (window.themesRadar && typeof window.themesRadar.load === "function") window.themesRadar.load(false);
+  } else if (tab === "tasks") {
+    persistRoute("tasks", "");
+    if (window.tasksCenter && typeof window.tasksCenter.load === "function") window.tasksCenter.load(false);
   } else if (tab === "chat") {
     persistRoute("chat", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadChat === "function") window.workbenchV5.loadChat();
