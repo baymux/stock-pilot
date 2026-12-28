@@ -144,3 +144,117 @@ class AutoWatchTests(TestCase):
         self.assertEqual(len(runs), 3)
         self.assertEqual([a['event'] for r in reversed(runs) for a in r.get("actions", [])], ['加入', '移除'])
         self.assertEqual(self.db.list_orders(), [])
+
+    def test_scan_relaxes_partial_core_pool_threshold(self):
+        pool_5 = {c: dict(code=c, name=c, is_etf=False) for c in ('510300', '600036', '601318', '601398', '601288')}
+        def fake_load(_db, code):
+            if code == '601288':
+                return None  # 1/5 missing -> 80% valid should still proceed
+            return dict(code=code, name=code, is_etf=(code == '510300'), bars=[])
+        def fake_score(m, _regime, _cfg, meta=None):
+            return dict(
+                code=m['code'], name=m['code'], etf=m['is_etf'],
+                score=82.0 if m['code'] == '601398' else 55.0,
+                blocked=False, stamp=str(self.now), price=5.5, lot_cost=555.0,
+                sources=(meta or {}).get('sources', ['核心池']),
+            )
+        with patch.object(aw, 'POOL', pool_5), \
+                patch.object(aw, '_load', side_effect=fake_load), \
+                patch.object(aw, 'market_trend', return_value={'mode': 'normal'}), \
+                patch.object(aw.market, 'evaluate_quote_freshness', return_value={'state': 'live'}), \
+                patch.object(aw, '_score', side_effect=fake_score), \
+                patch.object(aw, '_ai_review_candidates', return_value=None):
+            aw.scan(self.db, manual=False)
+        latest = aw.summary(self.db)['latest']
+        self.assertEqual(latest['state'], 'ok')
+        self.assertIn('601398', self.codes())
+        self.assertNotIn('601288', self.codes())
+
+    def test_affordable_filter_skips_expensive_lot(self):
+        self.now += timedelta(minutes=10)
+        rows = {
+            '600519': dict(code='600519', name='贵州茅台', etf=False, score=95.0, blocked=False,
+                           stamp=str(self.now), price=1500.0, lot_cost=150005.0, sources=['核心池']),
+            '601398': dict(code='601398', name='工商银行', etf=False, score=76.0, blocked=False,
+                           stamp=str(self.now), price=6.2, lot_cost=625.0, sources=['核心池']),
+            '512800': dict(code='512800', name='银行ETF', etf=True, score=74.0, blocked=False,
+                           stamp=str(self.now), price=0.92, lot_cost=92.01, sources=['核心池']),
+        }
+        with self.db.transaction(immediate=True):
+            aw._apply(self.db, rows, self.db.get_risk_config(), str(self.now.date()), budget_cap=3000.0)
+        self.assertEqual(self.codes(), {'601398', '512800'})
+        self.assertIn('预算≤¥3000(筛掉1)', aw.summary(self.db)['latest']['note'])
+
+    def test_ai_review_drops_vetoed_and_records_reason(self):
+        self.now += timedelta(minutes=10)
+        rows = {
+            '601398': dict(code='601398', name='工商银行', etf=False, score=85.0, blocked=False,
+                           stamp=str(self.now), price=6.2, lot_cost=625.0, sources=['核心池']),
+            '300059': dict(code='300059', name='东方财富', etf=False, score=66.0, blocked=False,
+                           stamp=str(self.now), price=22.0, lot_cost=2205.0, sources=['统一选股池', 'AI推荐记录']),
+        }
+        self.db.upsert_llm_model({
+            'id': 'm_test', 'alias': 'TestLLM', 'provider': 'openai',
+            'model': 'gpt-test', 'api_key': 'sk-test', 'base_url': 'https://example.com', 'make_default': True,
+        })
+        fake_reply = {
+            'ok': True, 'model_alias': 'TestLLM',
+            'content': '{"market_view":"震荡偏防守","decisions":[{"code":"601398","action":"drop","confidence":82,"reason":"短期高位回调"},{"code":"300059","action":"keep","confidence":88,"reason":"多源共振放量"}]}',
+        }
+        with patch.object(aw.llm, 'call_llm', return_value=fake_reply):
+            ai_res = aw._ai_review_candidates(self.db, rows, {}, self.db.get_risk_config(), 3000.0, {'mode': 'normal'})
+        self.assertIsNotNone(ai_res)
+        with self.db.transaction(immediate=True):
+            aw._apply(self.db, rows, self.db.get_risk_config(), str(self.now.date()), ai_reviews=ai_res, budget_cap=3000.0)
+        self.assertEqual(self.codes(), {'300059'})
+        mgd = aw.summary(self.db)['managed']['300059']
+        self.assertEqual(mgd['ai_reason'], '多源共振放量')
+        self.assertEqual(mgd['ai_confidence'], 88)
+        self.assertEqual(aw.summary(self.db)['last_ai_view'], '震荡偏防守')
+
+    def test_collect_candidates_and_sync_pipeline_picks(self):
+        from backend import pipeline, selection_pool
+        self.db.save_state(selection_pool.LATEST, {'rows': [
+            {'code': '002212', 'name': '天融信', 'is_etf': False, 'blocked': False, 'reason': '资金流入'},
+        ]})
+        self.db.save_prompt_stock_picks([{
+            'job_id': 'j1', 'prompt_key': 'p1', 'prompt_label': '板块主线', 'prompt_category': '板块主线',
+            'prompt_style': 'short', 'code': '002212', 'name': '天融信',
+            'recommended_at': '2026-12-24 10:00:00', 'snapshot_at': '2026-12-24 10:00:00',
+            'rec_price': 8.5, 'basis': '龙头承接', 'conclusion': '', 'risks': [], 'model_name': 'm1',
+        }])
+        self.db.save_state(pipeline.PIPELINE_JOBS, {'rows': [{
+            'id': 'p1', 'status': 'ok', 'stages': [
+                {}, {}, {'data': {'kept': [{'code': '002212', 'name': '天融信', 'price': 8.5, 'reason': '三层共振'}]}}, {}
+            ],
+        }]})
+        cands, _core = aw._collect_candidates(self.db, self.db.get_risk_config())
+        self.assertIn('002212', cands)
+        self.assertIn('统一选股池', cands['002212']['sources'])
+        self.assertIn('AI推荐记录', cands['002212']['sources'])
+        self.assertIn('一键投研留精', cands['002212']['sources'])
+
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE real_account SET cash = 3000 WHERE id = 1")
+            self.db._conn.execute("UPDATE account SET cash = 2000 WHERE id = 1")
+        added = aw.sync_pipeline_picks(self.db, [
+            {'code': '600519', 'name': '贵州茅台', 'price': 1500.0, 'reason': '太贵跳过'},
+            {'code': '002212', 'name': '天融信', 'price': 8.5, 'reason': '预算内留精'},
+        ])
+        self.assertEqual([x['code'] for x in added], ['002212'])
+        self.assertIn('002212', self.codes())
+        self.assertNotIn('600519', self.codes())
+
+    def test_manual_scan_works_when_market_closed(self):
+        with patch.object(aw, 'POOL', {'510300': {'code': '510300', 'name': '沪深300ETF', 'is_etf': True}}), \
+                patch.object(aw, '_load', return_value={'code': '510300', 'name': '沪深300ETF', 'is_etf': True, 'bars': []}), \
+                patch.object(aw, 'market_trend', return_value={'mode': 'normal'}), \
+                patch.object(aw.market, 'evaluate_quote_freshness', return_value={'state': 'closed'}), \
+                patch.object(aw, '_score', return_value=dict(
+                    code='510300', name='沪深300ETF', etf=True, score=78.0,
+                    blocked=False, stamp=str(self.now), price=3.9, lot_cost=390.1, sources=['核心池'],
+                )), \
+                patch.object(aw, '_ai_review_candidates', return_value=None):
+            aw.scan(self.db, manual=True)
+        self.assertEqual(aw.summary(self.db)['latest']['state'], 'ok')
+        self.assertIn('510300', self.codes())

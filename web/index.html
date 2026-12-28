@@ -144,7 +144,10 @@
           </div>
           <div class="watch-auto">
             <label><input id="watchAuto" type="checkbox" role="switch" disabled> 自动增减</label>
-            <button type="button" class="quiet" data-setting="timers" id="watchAutoLog">规则与记录 ↗</button>
+            <div class="watch-auto-acts">
+              <button type="button" class="quiet" id="watchAutoRun" title="立即按选股池/AI推荐/趋势题材/预算执行一次 AI 综合筛选">⚡ 立即筛选</button>
+              <button type="button" class="quiet" data-setting="timers" id="watchAutoLog">规则与记录 ↗</button>
+            </div>
             <small id="watchAutoStatus" role="status"></small>
           </div>
           <div class="watch-choices">

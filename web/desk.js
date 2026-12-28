@@ -33,10 +33,16 @@ function drawWatchAuto(auto) {
   const last = auto.latest;
   const text = {closed:"休市等待",stopped:"急停",calendar:"交易日历未知",waiting:"盘中运行"}[auto.state];
   const interval = auto.interval % 60 ? auto.interval + " 秒" : auto.interval / 60 + " 分钟";
-  $("watchAutoStatus").textContent = !auto.enabled ? "已关闭 · 手动自选始终保留" :
+  const bCap = Number(auto.budget_cap || 0);
+  const bTxt = auto.affordable_only && bCap > 0 ? " · 1手≤¥" + Math.round(bCap) : "";
+  const aiTxt = auto.ai_enabled ? " · AI复核" : "";
+  $("watchAutoStatus").textContent = (!auto.enabled ? "已关闭 · 手动自选始终保留" :
     (last && auto.state==="waiting" ? last.at.slice(11,16) + (last.state==="ok" ? " 已检查" : " 未调整") : text) +
-    " · 每 " + interval + " · 自动 " + Object.keys(auto.managed).length + " 只";
-  $("watchAutoStatus").title = last ? last.at + " " + last.note : "等待首次检查";
+    " · 每 " + interval + " · 自动 " + Object.keys(auto.managed || {}).length + " 只") + bTxt + aiTxt;
+  const tipParts = [];
+  if (last) tipParts.push(last.at + " " + last.note);
+  if (auto.last_ai_view) tipParts.push("AI定调：" + auto.last_ai_view + (auto.last_ai_model ? "（" + auto.last_ai_model + "）" : ""));
+  $("watchAutoStatus").title = tipParts.join("\n") || "等待首次检查";
 }
 
 function watchOrder(a,b) {
@@ -62,11 +68,32 @@ function drawWatch() {
     const q = desk.quotes[w.code], cls = pctClass(q?.pct);
     const warning = q && !["live","closed"].includes(q.freshness.state) ? " · " + escapeHtml(q.freshness.label) : "";
     const managed = desk.auto?.managed[w.code];
-    const tag = managed && !warning ? '<em class="auto-tag">自动 ' + Number(managed.score) + '</em>' : "";
-    const info = (managed ? "自选分 " + managed.score + " · " + managed.stamp + " · " : "") + (q ? [q.freshness.label, q.market_time].join(" ") : "暂无报价");
+    const mSources = Array.isArray(managed?.sources) ? managed.sources : [];
+    const shortSrc = (s) => {
+      if (!s || s === "核心池") return "";
+      if (s === "统一选股池") return "选股池";
+      if (s === "AI推荐记录") return "AI推荐";
+      if (s === "一键投研留精") return "投研";
+      return String(s).replace(/^趋势题材:/, "");
+    };
+    const extSrc = mSources.map(shortSrc).find(Boolean) || "";
+    const tagTxt = managed?.ai_reason
+      ? `AI精选 ${Number(managed.score)}${extSrc ? " · " + extSrc : ""}`
+      : (managed ? `自动 ${Number(managed.score)}${extSrc ? " · " + extSrc : ""}` : "");
+    const tag = managed && !warning ? `<em class="auto-tag">${escapeHtml(tagTxt)}</em>` : "";
+    const infoParts = [];
+    if (managed) {
+      infoParts.push("自选分 " + managed.score);
+      if (managed.lot_cost) infoParts.push("1手约¥" + Math.round(Number(managed.lot_cost)));
+      if (mSources.length) infoParts.push("来源：" + mSources.join("/"));
+      if (managed.ai_reason) infoParts.push("AI：" + managed.ai_reason);
+      if (managed.stamp) infoParts.push(managed.stamp);
+    }
+    infoParts.push(q ? [q.freshness.label, q.market_time].join(" ") : "暂无报价");
+    const info = infoParts.join(" · ");
     return `<div class="symbol-line"><button class="watch-row" data-symbol="${escapeHtml(w.code)}"
       aria-pressed="${w.code === state.currentCode}" title="${escapeHtml(info)}">
-      <span><b>${escapeHtml(w.name)}</b><small>${w.code.startsWith("6")||w.code.startsWith("5")?"沪":"深"} ${escapeHtml(w.code)} ${escapeHtml(localStorage.getItem("group-"+w.code))}${warning}${tag}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small></span>
+      <span><b>${escapeHtml(w.name)}</b><small>${w.code.startsWith("6")||w.code.startsWith("5")?"沪":"深"} ${escapeHtml(w.code)} ${escapeHtml(localStorage.getItem("group-"+w.code))}${warning}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small>${tag}</span>
       <span class="${cls}">${fmtPrice(q?.price, w.is_etf)}</span>
       <span class="${cls}">${fmtPct(q?.pct)}</span></button>
       ${desk.edit && managed ? `<button class="pin-watch" data-pin="${w.code}" aria-label="固定${escapeHtml(w.name)}">固定</button>` : ""}
@@ -256,6 +283,23 @@ document.addEventListener("pilot-ready", () => {
   $("deskHoldings").onclick = () => switchTab("holdings","coach");
   $("deskAlert").onclick = $("deskAll").onclick = $("deskTimeline").onclick = () => switchTab("holdings","events");
   $("deskRefresh").onclick = () => loadDesk(true);
+  $("watchAutoRun").onclick = async () => {
+    const btn = $("watchAutoRun");
+    btn.disabled = true;
+    btn.textContent = "AI 筛选中…";
+    try {
+      const r = await apiPost("/api/watchlist/auto/scan", {});
+      if (!r || !r.ok) throw new Error(r?.error || "筛选失败");
+      const last = r.watch_auto?.latest;
+      showToast(last?.note || "已完成智能自选筛选", last?.state === "failed" ? "error" : "ok");
+      await loadDesk();
+    } catch (err) {
+      showToast(err.message || "筛选失败", "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "⚡ 立即筛选";
+    }
+  };
   $("watchAuto").onchange = async e => {
     const toggle = e.target, enabled = toggle.checked;
     toggle.disabled = true;

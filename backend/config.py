@@ -100,6 +100,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "watch_auto_enabled": False, "watch_auto_interval_sec": 600,
     "watch_auto_ranked": False, "watch_rank_enter": 10, "watch_rank_exit": 20,
     "watch_auto_limit": 8, "watch_auto_enter": 70, "watch_auto_exit": 60,
+    "watch_auto_ai": True, "watch_auto_affordable_only": True, "watch_auto_from_selection": True,
     "watch_enabled": True, "watch_interval_sec": 60,
     "analysis_enabled": False, "analysis_interval_sec": 600,
     "condition_interval_sec": 30,

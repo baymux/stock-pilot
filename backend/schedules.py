@@ -86,7 +86,7 @@ JOB_META = {
     "watch_auto": dict(
         module="watch",
         module_label="自选管理",
-        what="按技术综合分与排名自动补位或移出观察自选（保留手动与持仓股，不下单）",
+        what="融合选股池/AI推荐/趋势题材/核心池，按买得起预算过滤并由 AI 综合复核后自动维护观察自选（保留手动与持仓股，不下单）",
         window="交易日 09:30–11:30、13:00–14:57",
     ),
     "monitor": dict(
@@ -159,6 +159,11 @@ def save(db, fields):
             values[field] = fields[field]
     if "watch_auto_ranked" in fields and type(fields["watch_auto_ranked"]) is bool:
         values["watch_auto_ranked"]=fields["watch_auto_ranked"]
+    for bfield in ("watch_auto_ai", "watch_auto_affordable_only", "watch_auto_from_selection"):
+        if bfield in fields:
+            if type(fields[bfield]) is not bool:
+                raise ValueError("自动自选参数须为开关")
+            values[bfield] = fields[bfield]
     for field, high in (("watch_rank_enter",100),("watch_rank_exit",200),("watch_auto_limit", 20), ("watch_auto_enter", 99), ("watch_auto_exit", 98)):
         if field in fields:
             if type(fields[field]) is not int or not 1 <= fields[field] <= high:
@@ -438,7 +443,17 @@ def status(db):
         selection_schedule=_selection_schedule(db),
         market=cal.get_trading_phase(now),
         strategy=cfg.get("auto_strategy"),
-        watch_rules={k: cfg[k] for k in ("watch_auto_limit", "watch_auto_enter", "watch_auto_exit","watch_auto_ranked","watch_rank_enter","watch_rank_exit")},
+        watch_rules={k: cfg[k] for k in (
+            "watch_auto_limit",
+            "watch_auto_enter",
+            "watch_auto_exit",
+            "watch_auto_ranked",
+            "watch_rank_enter",
+            "watch_rank_exit",
+            "watch_auto_ai",
+            "watch_auto_affordable_only",
+            "watch_auto_from_selection",
+        )},
     )
 
 
@@ -494,7 +509,10 @@ def trigger_task(ctx, key: str) -> dict:
 
     def _run_bg():
         try:
-            if k in ("conditions", "strategy"):
+            if k == "watch_auto":
+                from .auto_watch import scan
+                scan(ctx.db, manual=True)
+            elif k in ("conditions", "strategy"):
                 ctx.autotrade.run_tick(
                     manual=True,
                     check_conditions=(k == "conditions"),

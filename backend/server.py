@@ -1851,6 +1851,15 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "stop_loss": coach["breakeven_price"], "message": f"已将 {h['name']} 止损抬至保本价 ¥{coach['breakeven_price']}"})
                     return
 
+                if path == "/api/watchlist/auto/scan":
+                    auto_watch.scan(ctx.db, manual=True)
+                    self._send_json({
+                        "ok": True,
+                        "watch_auto": auto_watch.summary(ctx.db),
+                        "watch": ctx.db.list_watchlist(),
+                    })
+                    return
+
                 if path == "/api/watchlist":
                     code = normalize_code(body.get("code", ""))
                     if len(code) != 6 or not code.isdigit():

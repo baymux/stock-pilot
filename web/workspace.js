@@ -287,8 +287,11 @@ function renderJobCard(j, watchRules) {
     ? `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><button type="button" class="btn btn-secondary btn-sm" data-hold="automation">管理托管 ↗</button>`
     : `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><label class="tm-toggle"><input type="checkbox" data-timer="${j.switch}" ${j.enabled ? "checked":""}> 启用</label>`;
   const watchRulesHtml = j.key === "watch_auto" && watchRules ? `<details class="tm-rules-box">
-    <summary>⚙️ 自动增减阈值（名额 ${watchRules.watch_auto_limit} 只 · 加入 ≥ ${watchRules.watch_auto_enter} 分 · 移除 &lt; ${watchRules.watch_auto_exit} 分）</summary>
+    <summary>⚙️ 自动增减阈值（名额 ${watchRules.watch_auto_limit} 只 · 加入 ≥ ${watchRules.watch_auto_enter} 分 · 移除 &lt; ${watchRules.watch_auto_exit} 分${watchRules.watch_auto_ai ? " · AI复核" : ""}${watchRules.watch_auto_affordable_only ? " · 买得起" : ""}）</summary>
     <div class="tm-rules-grid">
+      <label><input type="checkbox" data-rule="watch_auto_ai" ${watchRules.watch_auto_ai !== false ? "checked" : ""}> AI 介入综合复核</label>
+      <label><input type="checkbox" data-rule="watch_auto_affordable_only" ${watchRules.watch_auto_affordable_only !== false ? "checked" : ""}> 只加买得起（1手 ≤ 可用预算）</label>
+      <label><input type="checkbox" data-rule="watch_auto_from_selection" ${watchRules.watch_auto_from_selection !== false ? "checked" : ""}> 打通选股池 / AI推荐 / 趋势题材</label>
       <label><input type="checkbox" data-rule="watch_auto_ranked" ${watchRules.watch_auto_ranked?"checked":""}> 按分组排名增减</label>
       <label>连续两批前 <input type="number" min="1" max="100" data-rule="watch_rank_enter" value="${watchRules.watch_rank_enter}" required> 名加入</label>
       <label>连续三批跌出 <input type="number" min="1" max="200" data-rule="watch_rank_exit" value="${watchRules.watch_rank_exit}" required> 名移除</label>

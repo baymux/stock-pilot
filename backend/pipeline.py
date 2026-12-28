@@ -874,7 +874,14 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             )
         else:
             dispatch_res = dict(ok=True, added_plans=[], added_paper_orders=[], added_paper_sells=[], skipped=[], pruned_count=0, summary="无精华标的进入交易计划")
-        dispatch_res = dict(dispatch_res, holdings_scan=holdings_scan)
+        added_watch: list[dict[str, Any]] = []
+        if kept_final:
+            try:
+                from . import auto_watch
+                added_watch = auto_watch.sync_pipeline_picks(db, kept_final, db.get_risk_config())
+            except Exception:
+                added_watch = []
+        dispatch_res = dict(dispatch_res, holdings_scan=holdings_scan, added_watchlist=added_watch)
         total_pruned = len(stage2_discarded) + len(discarded_final) + int(dispatch_res.get("pruned_count") or 0)
         final_sum = (
             f"实盘计划 +{len(dispatch_res.get('added_plans') or [])} · "
@@ -883,6 +890,8 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             f"持仓卖警 {len(holdings_scan.get('sell_alerts') or [])} · "
             f"丢弃 {total_pruned} 只"
         )
+        if added_watch:
+            final_sum += f" · 自选 +{len(added_watch)}"
         _set_stage(
             3,
             "done",
