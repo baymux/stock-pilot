@@ -198,6 +198,34 @@ class TestV630ThemeRadar(unittest.TestCase):
         pipe_py = Path("backend/pipeline.py").read_text(encoding="utf-8")
         self.assertIn("theme_radar.get_pipeline_theme_signals", pipe_py)
 
+    def test_sqlite_locked_connection_concurrent_stress(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import sqlite3
+
+        errors: list[Exception] = []
+
+        def _worker(tid: int) -> None:
+            try:
+                for i in range(40):
+                    ck = f"stress_{tid}_{i % 5}"
+                    self.db.set_kline_cache(ck, {"t": tid, "i": i})
+                    _ = self.db.get_kline_cache(ck)
+                    self.db.save_state(f"st:{tid}:{i % 3}", {"v": i})
+                    _ = self.db.read_state(f"st:{tid}:{i % 3}")
+                    # Deliberately bypass db._lock like legacy callers to verify _LockedConnection serializes it
+                    _ = self.db._conn.execute(
+                        "SELECT key FROM kv_settings WHERE key LIKE 'st:%' LIMIT 10"
+                    ).fetchall()
+            except Exception as exc:
+                errors.append(exc)
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            list(ex.map(_worker, range(8)))
+
+        self.assertEqual(errors, [])
+        check = sqlite3.connect(str(self.db.db_path)).execute("PRAGMA integrity_check").fetchone()[0]
+        self.assertEqual(check, "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1190,9 +1190,10 @@ def _compute_emotion_curve(db: Any, *, backfill: bool = True) -> dict[str, Any]:
             pass
     rows_out: list[dict[str, Any]] = []
     try:
-        sql_rows = db._conn.execute(
-            "SELECT key, value FROM kv_settings WHERE key LIKE 'radar:pool:%' ORDER BY key DESC LIMIT 12"
-        ).fetchall()
+        with db._lock:
+            sql_rows = db._conn.execute(
+                "SELECT key, value FROM kv_settings WHERE key LIKE 'radar:pool:%' ORDER BY key DESC LIMIT 12"
+            ).fetchall()
     except Exception:
         sql_rows = []
 

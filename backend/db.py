@@ -56,6 +56,109 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
+class _LockedCursor:
+    __slots__ = ("_cur", "_lock")
+
+    def __init__(self, cur: sqlite3.Cursor, lock: threading.RLock):
+        object.__setattr__(self, "_cur", cur)
+        object.__setattr__(self, "_lock", lock)
+
+    def fetchone(self):
+        with self._lock:
+            return self._cur.fetchone()
+
+    def fetchall(self):
+        with self._lock:
+            return self._cur.fetchall()
+
+    def fetchmany(self, size: int | None = None):
+        with self._lock:
+            return self._cur.fetchmany(size) if size is not None else self._cur.fetchmany()
+
+    def close(self):
+        with self._lock:
+            return self._cur.close()
+
+    def __iter__(self):
+        with self._lock:
+            rows = self._cur.fetchall()
+        return iter(rows)
+
+    def __getattr__(self, name: str):
+        with self._lock:
+            return getattr(self._cur, name)
+
+
+class _LockedConnection:
+    """Thread-safe proxy around sqlite3.Connection so all direct _conn calls hold db._lock."""
+    __slots__ = ("_raw", "_lock")
+
+    def __init__(self, raw: sqlite3.Connection, lock: threading.RLock):
+        object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_lock", lock)
+
+    def execute(self, sql, parameters=()):
+        with self._lock:
+            return _LockedCursor(self._raw.execute(sql, parameters), self._lock)
+
+    def executemany(self, sql, seq_of_parameters):
+        with self._lock:
+            return _LockedCursor(self._raw.executemany(sql, seq_of_parameters), self._lock)
+
+    def executescript(self, sql_script):
+        with self._lock:
+            return _LockedCursor(self._raw.executescript(sql_script), self._lock)
+
+    def cursor(self, *args, **kwargs):
+        with self._lock:
+            return _LockedCursor(self._raw.cursor(*args, **kwargs), self._lock)
+
+    def commit(self):
+        with self._lock:
+            return self._raw.commit()
+
+    def rollback(self):
+        with self._lock:
+            return self._raw.rollback()
+
+    def close(self):
+        with self._lock:
+            return self._raw.close()
+
+    def backup(self, target, *args, **kwargs):
+        raw_target = target._raw if isinstance(target, _LockedConnection) else target
+        with self._lock:
+            return self._raw.backup(raw_target, *args, **kwargs)
+
+    @property
+    def in_transaction(self) -> bool:
+        with self._lock:
+            return self._raw.in_transaction
+
+    def __enter__(self):
+        self._lock.acquire()
+        try:
+            self._raw.__enter__()
+            return self
+        except BaseException:
+            self._lock.release()
+            raise
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return self._raw.__exit__(exc_type, exc, tb)
+        finally:
+            self._lock.release()
+
+    def __getattr__(self, name: str):
+        with self._lock:
+            return getattr(self._raw, name)
+
+    def __setattr__(self, name: str, value):
+        with self._lock:
+            setattr(self._raw, name, value)
+
+
 class Database:
     def __init__(self, db_path: Path | str = DB_PATH):
         self.db_path = Path(db_path)
@@ -67,8 +170,9 @@ class Database:
         self._lock = threading.RLock()
         self._tx_depth = 0
         try:
-            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
-            self._conn.row_factory = sqlite3.Row
+            raw_conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
+            raw_conn.row_factory = sqlite3.Row
+            self._conn = _LockedConnection(raw_conn, self._lock)
             self._init_schema()
         except BaseException:
             self._unregister_instance()
