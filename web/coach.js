@@ -240,53 +240,138 @@
     return pickText(cfg?.target?.(), 2600);
   }
 
-  // 干净渲染 Markdown（彻底剥离原始 ## / ### / - 符号，改为清爽标题与列表）
+  // 干净渲染 Markdown（彻底剥离原始 ## / ### / - / | 符号，支持表格/引用/代码块/有序与无序列表）
   function inlineFmt(str) {
     return esc(str)
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[^*\w])\*([^\s*](?:[^*]*[^\s*])?)\*(?!\*)/g, "$1<em>$2</em>");
+  }
+
+  function _splitTableCells(row) {
+    let s = String(row || "").trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map((c) => c.trim());
+  }
+
+  function _isTableSep(row) {
+    const s = String(row || "").trim();
+    if (!s.includes("|") || !s.includes("-")) return false;
+    const cols = _splitTableCells(s);
+    if (!cols.length) return false;
+    return cols.every((c) => /^:?-{2,}:?$/.test(c));
+  }
+
+  function _isTableRow(row) {
+    const s = String(row || "").trim();
+    return Boolean(s) && s.includes("|");
   }
 
   function formatAiMarkdown(raw) {
-    const lines = String(raw || "").split(/\r?\n/);
+    const lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
     const out = [];
-    let inList = false;
+    let listTag = "";
     const closeList = () => {
-      if (inList) {
-        out.push("</ul>");
-        inList = false;
+      if (listTag) {
+        out.push(`</${listTag}>`);
+        listTag = "";
       }
     };
-    for (const rawLine of lines) {
+    const openList = (tag, cls) => {
+      if (listTag !== tag) {
+        closeList();
+        out.push(`<${tag} class="${cls}">`);
+        listTag = tag;
+      }
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
       const line = rawLine.trim();
+
+      if (/^```/.test(line)) {
+        closeList();
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        out.push(`<pre class="coach-code"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+
       if (!line) {
         closeList();
         continue;
       }
-      if (/^---+$/.test(line)) {
+
+      if (_isTableRow(line) && i + 1 < lines.length && _isTableSep(lines[i + 1])) {
+        closeList();
+        const headers = _splitTableCells(line);
+        const ths = headers.map((c) => `<th>${inlineFmt(c)}</th>`).join("");
+        i += 2;
+        const trs = [];
+        while (i < lines.length && _isTableRow(lines[i])) {
+          const cols = _splitTableCells(lines[i]);
+          const tds = headers
+            .map((_, idx) => `<td>${inlineFmt(cols[idx] ?? "")}</td>`)
+            .join("");
+          trs.push(`<tr>${tds}</tr>`);
+          i++;
+        }
+        i--;
+        out.push(
+          `<div class="coach-table-wrap"><table class="coach-table"><thead><tr>${ths}</tr></thead><tbody>${trs.join("")}</tbody></table></div>`,
+        );
+        continue;
+      }
+
+      if (/^(?:---+|===+|\*\*\*+)$/.test(line)) {
         closeList();
         out.push("<hr>");
         continue;
       }
+
+      if (line.startsWith(">")) {
+        closeList();
+        const bq = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          bq.push(inlineFmt(lines[i].trim().replace(/^>\s?/, "")));
+          i++;
+        }
+        i--;
+        out.push(`<blockquote class="coach-bq">${bq.join("<br>")}</blockquote>`);
+        continue;
+      }
+
       if (/^#{1,4}\s+/.test(line)) {
         closeList();
         const heading = line.replace(/^#{1,4}\s+/, "").trim();
         out.push(`<h4 class="coach-section-h">${inlineFmt(heading)}</h4>`);
         continue;
       }
+
       if (/^\d+[.、]\s*【[^】]+】/.test(line)) {
         closeList();
         out.push(`<h4 class="coach-section-h">${inlineFmt(line)}</h4>`);
         continue;
       }
+
       if (/^[-*•]\s+/.test(line)) {
-        if (!inList) {
-          out.push('<ul class="coach-list">');
-          inList = true;
-        }
+        openList("ul", "coach-list");
         out.push(`<li>${inlineFmt(line.replace(/^[-*•]\s+/, ""))}</li>`);
         continue;
       }
+
+      const olMatch = line.match(/^\d+[.)、]\s+(.*)$/);
+      if (olMatch) {
+        openList("ol", "coach-ol");
+        out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
+        continue;
+      }
+
       closeList();
       out.push(`<p class="coach-para">${inlineFmt(line)}</p>`);
     }
