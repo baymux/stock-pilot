@@ -3174,3 +3174,181 @@ html, body {
   .v6-tk-run-sum { grid-template-columns: 1fr 16px; }
   .v6-tk-run-note { grid-column: 1 / -1; }
 }
+
+/* ==================== 概览页 · 实盘与模拟盘双概览卡片 ==================== */
+.v5-books-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.v5-book-card {
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 15px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.v5-book-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.v5-book-head h3 {
+  margin: 0 0 2px;
+  font-size: 15px;
+  color: var(--text);
+}
+
+.v5-book-kpis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.v5-book-kpis > div {
+  background: #f8fafc;
+  border: 1px solid #eef2f7;
+  border-radius: 9px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+
+.v5-book-kpis small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.v5-book-kpis b {
+  display: block;
+  font-size: 15.5px;
+  font-weight: 750;
+  color: var(--text);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.v5-book-kpis em {
+  display: block;
+  font-style: normal;
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v5-book-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v5-book-row {
+  width: 100%;
+  border: 1px solid #eef2f7;
+  background: #ffffff;
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  box-sizing: border-box;
+}
+
+.v5-book-row:hover {
+  background: #f8fafc;
+  border-color: #dbeafe;
+}
+
+.v5-br-name {
+  min-width: 0;
+  flex: 1;
+}
+
+.v5-br-name b {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.v5-br-name small {
+  display: block;
+  font-size: 10.5px;
+  color: #64748b;
+  margin-top: 1px;
+}
+
+.v5-br-px {
+  text-align: right;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.v5-br-px b {
+  display: block;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.v5-br-px small {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  margin-top: 1px;
+}
+
+.v5-book-empty {
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 9px;
+  padding: 13px 12px;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+.v5-book-recent {
+  font-size: 11.5px;
+  color: #475569;
+  background: #f8fafc;
+  border-left: 3px solid var(--primary);
+  padding: 6px 10px;
+  border-radius: 0 7px 7px 0;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.v5-book-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@media (max-width: 1020px) {
+  .v5-books-grid { grid-template-columns: 1fr; }
+}

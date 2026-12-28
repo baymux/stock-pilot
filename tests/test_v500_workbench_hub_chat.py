@@ -69,13 +69,18 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
 
         with patch("backend.hub.fetch_market_overview", return_value=fake_ov), \
              patch("backend.buyer_intel.fetch_market_macro_pulse", return_value=fake_macro), \
-             patch("backend.buyer_intel.build_portfolio_health", side_effect=[fake_real_h, fake_paper_h]):
+             patch("backend.buyer_intel.build_portfolio_health", side_effect=[fake_real_h, fake_paper_h]), \
+             patch("backend.market.fetch_tencent_batch_quotes", return_value={}):
             res = hub.build_hub_summary(self.ctx, force_refresh=True)
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["kpis"]["limit_up"], 24)
         self.assertEqual(res["kpis"]["yesterday_premium_pct"], -1.39)
         self.assertEqual(res["kpis"]["real_cash"], 8800.0)
+        self.assertEqual(res["real_overview"]["cash"], 8800.0)
+        self.assertEqual(res["real_overview"]["total_equity"], 8800.0)
+        self.assertEqual(res["paper_overview"]["cash"], 20000.0)
+        self.assertEqual(res["paper_overview"]["total_equity"], 20000.0)
         ids = {t["id"] for t in res["todos"]}
         self.assertIn("cold_relay", ids)
         self.assertIn("missing_sl_实盘", ids)
@@ -83,6 +88,15 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertIn("margin_outflow", ids)
         self.assertIn("idx_drop_创业板指", ids)
         self.assertEqual(res["todos"][0]["priority"], "high")
+
+        html = Path("web/index.html").read_text(encoding="utf-8")
+        self.assertIn("<span>概览</span>", html)
+        self.assertNotIn("<span>AI总控台</span>", html)
+        wb_js = Path("web/workbench_v5.js").read_text(encoding="utf-8")
+        self.assertNotIn("今日待处理", wb_js)
+        self.assertNotIn("需要你处理", wb_js)
+        self.assertIn("实盘概览", wb_js)
+        self.assertIn("模拟盘概览", wb_js)
 
     def test_hub_brief_calls_llm_and_persists_state(self) -> None:
         with patch("backend.hub.fetch_market_overview", return_value={"indices": [], "breadth": {}}), \

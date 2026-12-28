@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from . import buyer_intel, calendar_cn as cal, llm, pipeline
+from . import buyer_intel, calendar_cn as cal, llm, market, pipeline
 from .news_review import fetch_market_overview
 
 HUB_BRIEF_KEY = "hub:latest_brief"
@@ -156,6 +156,136 @@ def _build_todos(
     return todos
 
 
+def _build_book_overviews(
+    db: Any,
+    real_acc: dict[str, Any],
+    paper_acc: dict[str, Any],
+    real_health: dict[str, Any],
+    paper_health: dict[str, Any],
+    today_plans_count: int,
+    auto_enabled: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    real_holdings_raw = [
+        h for h in (_safe(lambda: db.list_holdings(status="open"), []) or [])
+        if str(h.get("account_type") or "real") == "real" and int(h.get("qty") or 0) > 0
+    ]
+    paper_positions_raw = [
+        p for p in (_safe(lambda: db.list_positions(), []) or [])
+        if int(p.get("qty") or 0) > 0
+    ]
+    codes = sorted({
+        str(x.get("code") or "").strip()
+        for x in [*real_holdings_raw, *paper_positions_raw]
+        if str(x.get("code") or "").strip()
+    })
+    quotes: dict[str, dict[str, Any]] = {}
+    if codes:
+        quotes = _safe(lambda: market.fetch_tencent_batch_quotes(codes, timeout=5), {}) or {}
+
+    def _enrich(rows: list[dict[str, Any]], cost_key: str) -> tuple[float, list[dict[str, Any]]]:
+        total_mv = 0.0
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            c = str(r.get("code") or "").strip()
+            qty = int(r.get("qty") or 0)
+            cost = float(r.get(cost_key) or r.get("avg_cost") or r.get("cost_price") or 0.0)
+            q = quotes.get(c) or {}
+            px = float(q.get("price") or 0.0)
+            if px <= 0:
+                px = cost
+            mv = px * qty
+            total_mv += mv
+            cost_val = cost * qty
+            pnl = mv - cost_val if cost > 0 else 0.0
+            pnl_pct = ((px - cost) / cost * 100.0) if cost > 0 else 0.0
+            items.append({
+                "code": c,
+                "name": str(q.get("name") or r.get("name") or c),
+                "qty": qty,
+                "avg_cost": round(cost, 3),
+                "price": round(px, 3),
+                "pct_day": round(float(q.get("pct") or 0.0), 2),
+                "market_value": round(mv, 2),
+                "pnl": round(pnl, 2),
+                "pnl_pct": round(pnl_pct, 2),
+                "stop_loss": round(float(r.get("stop_loss") or 0.0), 3),
+            })
+        items.sort(key=lambda x: -x["market_value"])
+        return round(total_mv, 2), items
+
+    real_mv, real_items = _enrich(real_holdings_raw, "avg_cost")
+    real_cash = round(float(real_acc.get("cash") or 0.0), 2)
+    real_dep = round(float(real_acc.get("deposited_capital") or real_cash), 2)
+    real_eq = round(real_cash + real_mv, 2)
+    real_pnl = round(real_eq - real_dep, 2)
+    real_pnl_pct = round((real_pnl / real_dep * 100.0), 2) if real_dep > 0 else 0.0
+    real_pos_pct = round((real_mv / real_eq * 100.0), 1) if real_eq > 0 else 0.0
+
+    paper_mv, paper_items = _enrich(paper_positions_raw, "avg_cost")
+    paper_cash = round(float(paper_acc.get("cash") or 0.0), 2)
+    paper_init = round(float(paper_acc.get("initial_cash") or 10000.0), 2)
+    paper_eq = round(paper_cash + paper_mv, 2)
+    paper_pnl = round(paper_eq - paper_init, 2)
+    paper_pnl_pct = round((paper_pnl / paper_init * 100.0), 2) if paper_init > 0 else 0.0
+    paper_pos_pct = round((paper_mv / paper_eq * 100.0), 1) if paper_eq > 0 else 0.0
+
+    orders = _safe(lambda: db.list_orders(limit=200), []) or []
+    sells = [o for o in orders if str(o.get("side") or "").upper() == "SELL" and o.get("net_pnl") is not None]
+    closed_trades = len(sells)
+    win_trades = sum(1 for o in sells if float(o.get("net_pnl") or 0.0) > 0)
+    win_rate_pct = round((win_trades / closed_trades * 100.0), 1) if closed_trades > 0 else None
+    realized_pnl = round(sum(float(o.get("net_pnl") or 0.0) for o in sells), 2)
+    recent_orders = [
+        {
+            "at": str(o.get("created_at") or ""),
+            "side": str(o.get("side") or "").upper(),
+            "code": str(o.get("code") or ""),
+            "name": str(o.get("name") or ""),
+            "qty": int(o.get("qty") or 0),
+            "price": round(float(o.get("price") or 0.0), 3),
+            "net_pnl": round(float(o.get("net_pnl")), 2) if o.get("net_pnl") is not None else None,
+            "net_pnl_pct": round(float(o.get("net_pnl_pct")), 2) if o.get("net_pnl_pct") is not None else None,
+        }
+        for o in orders[:3]
+    ]
+    conds = _safe(lambda: db.list_condition_orders(), []) or []
+    active_conds = sum(1 for c in conds if str(c.get("status") or "") == "active")
+
+    real_ov = {
+        "total_equity": real_eq,
+        "deposited_capital": real_dep,
+        "cash": real_cash,
+        "market_value": real_mv,
+        "total_pnl": real_pnl,
+        "total_pnl_pct": real_pnl_pct,
+        "position_pct": real_pos_pct,
+        "holding_count": len(real_items),
+        "active_plans_count": today_plans_count,
+        "health_score": real_health.get("score") if isinstance(real_health, dict) else None,
+        "holdings": real_items[:5],
+    }
+    paper_ov = {
+        "total_equity": paper_eq,
+        "initial_cash": paper_init,
+        "cash": paper_cash,
+        "market_value": paper_mv,
+        "total_pnl": paper_pnl,
+        "total_pnl_pct": paper_pnl_pct,
+        "position_pct": paper_pos_pct,
+        "holding_count": len(paper_items),
+        "active_conditions": active_conds,
+        "closed_trades": closed_trades,
+        "win_trades": win_trades,
+        "win_rate_pct": win_rate_pct,
+        "realized_pnl": realized_pnl,
+        "health_score": paper_health.get("score") if isinstance(paper_health, dict) else None,
+        "auto_enabled": auto_enabled,
+        "holdings": paper_items[:5],
+        "recent_orders": recent_orders,
+    }
+    return real_ov, paper_ov
+
+
 def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any]:
     global _HUB_CACHE
     now_ts = time.time()
@@ -204,6 +334,16 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         today_plans_count=len(today_plans),
     )
 
+    real_ov, paper_ov = _build_book_overviews(
+        db,
+        real_acc,
+        paper_acc,
+        real_health,
+        paper_health,
+        len(today_plans),
+        bool(risk_cfg.get("auto_pilot_enabled", True)) and not emergency_stop,
+    )
+
     sh_idx = next((x for x in indices if "上证" in str(x.get("name") or "") or str(x.get("code") or "") == "000001"), indices[0] if indices else None)
     phase_info = _safe(lambda: cal.get_trading_phase(now), {}) or {}
     phase_label = str(phase_info.get("label") or phase_info.get("phase") or "A股市场")
@@ -219,8 +359,13 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         "emotion_label": str(emotion.get("emotion_label") or "待积累"),
         "yesterday_premium_pct": yp.get("avg_premium_pct") if yp.get("ok") else None,
         "positive_ratio_pct": yp.get("positive_ratio_pct") if yp.get("ok") else None,
-        "real_cash": round(float(real_acc.get("cash") or 0.0), 2),
-        "paper_cash": round(float(paper_acc.get("cash") or 0.0), 2),
+        "real_cash": real_ov["cash"],
+        "real_equity": real_ov["total_equity"],
+        "real_pnl_pct": real_ov["total_pnl_pct"],
+        "paper_cash": paper_ov["cash"],
+        "paper_equity": paper_ov["total_equity"],
+        "paper_pnl_pct": paper_ov["total_pnl_pct"],
+        "paper_win_rate_pct": paper_ov["win_rate_pct"],
         "active_models_count": len(models),
     }
 
@@ -235,6 +380,8 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         "emotion": emotion,
         "margin": margin,
         "todos": todos,
+        "real_overview": real_ov,
+        "paper_overview": paper_ov,
         "latest_pipeline": latest_pipe,
         "latest_brief": latest_brief if isinstance(latest_brief, dict) and latest_brief.get("content") else None,
         "real_health": real_health,
