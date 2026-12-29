@@ -146,12 +146,7 @@ def build(db,data):
             reasons.append("涨停池标的，排队成交无法确认")
         if not score["sufficient"]:
             reasons.append("资料不足 · "+ "、".join(score["missing"]))
-        if market["label"]=="偏弱":
-            reasons.append("市场偏弱")
-        if clock and clock["ratio"]<1:
-            reasons.append(f"同刻量比 {clock['ratio']:.8g} 倍，未到 1 倍")
-        if not reasons and score["score"]<65:
-            reasons.append("观察分未到 65")
+        pass
         measurements=[q.get("analysis",""),*q.get("evidence",[])]
         if group:
             measurements.append(f"{sector} · {len(group)} 只，中位涨跌 {tape.median(group):+.2f}%")
@@ -218,7 +213,7 @@ def automate(ctx,run):
         return
     bench=ctx.analyze_symbol("510300",period="1d")
     regime=market_trend(bench["bars"])
-    if not regime or regime["mode"]=="defense" or bench["quote_freshness"]["state"]!="live":
+    if not regime or bench["quote_freshness"]["state"]!="live":
         return
     plan=review_plan(ctx,row["code"],regime,style="all",profile="steady")
     dc=plan["decision_contract"]

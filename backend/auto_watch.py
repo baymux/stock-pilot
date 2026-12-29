@@ -99,39 +99,8 @@ def _collect_candidates(db, cfg: dict[str, Any]) -> tuple[dict[str, dict[str, An
         if cleaned_note and cleaned_note not in target["intel_notes"]:
             target["intel_notes"].append(cleaned_note)
 
-    try:
-        from . import selection_pool
-        pruned_map = selection_pool.get_pruned(db) or {}
-        pool_rows = ((db.read_state(selection_pool.LATEST) or {}).get("rows") or [])
-        added_pool = 0
-        for r in pool_rows:
-            c = normalize_code(str(r.get("code") or ""))
-            if not c or r.get("blocked") or c in pruned_map:
-                continue
-            reason = str(r.get("reason") or r.get("headline") or "").strip()
-            _add_extra(c, str(r.get("name") or c), "统一选股池", reason, is_etf=bool(r.get("is_etf")))
-            added_pool += 1
-            if added_pool >= 20:
-                break
-    except Exception:
-        pruned_map = {}
+    pruned_map = {}
 
-    try:
-        ai_picks = db.list_prompt_stock_picks(limit=30) or []
-        seen_ai: set[str] = set()
-        for pk in ai_picks:
-            c = normalize_code(str(pk.get("code") or ""))
-            if not c or c in pruned_map or c in seen_ai:
-                continue
-            seen_ai.add(c)
-            p_lbl = str(pk.get("prompt_label") or "").strip()
-            basis = str(pk.get("basis") or "").strip()
-            note = f"{p_lbl}: {basis}" if p_lbl and basis else (basis or p_lbl)
-            _add_extra(c, str(pk.get("name") or c), "AI推荐记录", note)
-            if len(seen_ai) >= 15:
-                break
-    except Exception:
-        pass
 
     try:
         from . import theme_radar
@@ -145,19 +114,6 @@ def _collect_candidates(db, cfg: dict[str, Any]) -> tuple[dict[str, dict[str, An
     except Exception:
         pass
 
-    try:
-        from . import pipeline
-        latest_pipe = pipeline.get_latest(db)
-        stages = (latest_pipe or {}).get("stages") or []
-        if len(stages) >= 3:
-            kept_rows = ((stages[2].get("data") or {}).get("kept") or [])
-            for item in kept_rows:
-                c = normalize_code(str(item.get("code") or ""))
-                if not c or c in pruned_map:
-                    continue
-                _add_extra(c, str(item.get("name") or c), "一键投研留精", str(item.get("reason") or "流水线留精"))
-    except Exception:
-        pass
 
     # 额外扩展最多 30 只，优先多源共振标的
     ranked_extras = sorted(
@@ -206,7 +162,7 @@ def _score(m, regime, cfg, meta: dict[str, Any] | None = None):
     sources = list(item_meta.get("sources") or ["核心池"])
     bonus = min(6.0, max(0, len(sources) - 1) * 2.0)
     score = round(min(99.0, base_score + bonus), 1)
-    blocked = parts[0]["hard_veto"] or dec["action"] in ("SELL", "FORBID")
+    blocked = bool(parts[0]["hard_veto"])
 
     price = round(_safe_float(bars[-1].get("close")), 3)
     prev_close = _safe_float(bars[-2].get("close")) if len(bars) >= 2 else price
@@ -282,7 +238,7 @@ def _ai_review_candidates(
     except Exception:
         return None
 
-    affordable_only = bool(cfg.get("watch_auto_affordable_only", True))
+    affordable_only = bool(cfg.get("watch_auto_affordable_only", False))
     eligible = [
         r for r in rows.values()
         if not r.get("blocked")
@@ -361,10 +317,10 @@ def _ai_review_candidates(
         f"- 热门主线：{theme_line}\n"
         f"- 近期重大催化（7日内）：{tl_line}\n"
         f"- 情绪与两融：{macro_line or '以规则信号为准'}\n"
-        f"- 单手预算上限：{budget_txt}\n\n"
+        
         f"## 候选清单（{len(review_pool)} 只）\n"
         + "\n".join(lines)
-        + "\n\n请综合趋势位置、多源共振、预算适配与短线风险，决定哪些标的适合加入/保留在自选观察名单（action: \"keep\" 或 \"drop\"）。"
+        + "\n\n请综合趋势位置、多源共振与趋势风险，请纯粹依据股票基本面与趋势质量评估是否适合观察（不考虑个人资金上限）。"
     )
     sys_prompt = (
         "你是A股自选池研究总监。只输出一个合法 JSON 对象，不要附加任何解释或多余文字。"
@@ -514,7 +470,7 @@ def _apply(
         if p["plan_date"] >= day
     )
     enter, leave = cfg["watch_auto_enter"], cfg["watch_auto_exit"]
-    affordable_only = bool(cfg.get("watch_auto_affordable_only", True))
+    affordable_only = bool(cfg.get("watch_auto_affordable_only", False))
     ai_decs = (ai_reviews or {}).get("decisions") or {}
 
     actions = []

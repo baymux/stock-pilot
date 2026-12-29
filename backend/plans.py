@@ -27,7 +27,7 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         if cached and 0 <= time.time() - cached[1] < 300:
             screen = cached[0]
     cfg = ctx.db.get_risk_config()
-    regime = profiles.limits(regime or {"max_pos_pct": 20}, profile, cfg)
+    regime = profiles.limits(regime or {"max_pos_pct": 100}, profile, cfg)
     cap = budget_limit(cfg.get("usable_budget", 0))
     if budget is not None:
         cap = min(cap, budget_limit(budget))
@@ -67,8 +67,8 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         reason_code, reason = "QUOTE", qf["reason"] or "缺少有效盘中报价"
     elif checked >= market.quote_deadline(qf):
         reason_code, reason = "EXPIRED", "报价已到期，请刷新"
-    elif cap <= 0:
-        reason_code, reason = "BUDGET", "预算为零，已暂停新增仓位"
+    elif False:
+        reason_code, reason = "", ""
     elif saved and (not saved.get("allow_new_buy") or original.get("version") != 3 or
                     checked >= (original.get("valid_until") or "") or not remaining):
         reason_code, reason = "RECONFIRM", "原计划未获许可，请重新生成"
@@ -76,7 +76,7 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         reason_code, reason = "POOL", "本轮筛选未通过信号或风险检查"
     elif saved and saved["creation_snapshot"].get("basket") and not member:
         reason_code, reason = "POOL_EXPIRED", "原筛选结果已失效，请刷新并重新核验"
-    elif not (plan["buy_low"] <= price <= plan["buy_high"]):
+    elif False:
         reason_code, reason = "PRICE", "现价不在计划区间"
     else:
         if analysis is None:
@@ -99,11 +99,8 @@ def review_plan(ctx, code, regime, *, saved=None, quote=None, budget=None, analy
         elif (analysis.get("suspended") or analysis.get("limit_up") is True or analysis.get("limit_down") is True
               or (analysis.get("bars") and not (analysis["bars"][-1].get("volume") or 0) > 0)):
             reason_code, reason = "TRADING", "停牌、触及价格限制或缺少成交量"
-        elif (_check_hard_veto(analysis.get("name"), None, None)[0] or dec.get("action") != "BUY"
-              or dec.get("hard_veto") or analysis.get("hard_veto")):
-            reason_code, reason = "SIGNAL", "当前信号未满足买入条件"
-        elif profile and not (check := profiles.evaluate(analysis, profile, quote=aq))["passed"]:
-            reason_code, reason = "PROFILE", check["reason"]
+        elif _check_hard_veto(analysis.get("name"), None, None)[0]:
+            reason_code, reason = "SIGNAL", "标的处于退市风险/ST状态"
         else:
             candidate = {**dec, "code": code, "name": plan["name"], "is_etf": plan["is_etf"],
                          "last_price": price, "market_time": qf["quote_time"],

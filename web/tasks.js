@@ -36,9 +36,7 @@
   function _allTasks(d) {
     if (!d) return [];
     const list = [];
-    if (d.pipeline_schedule) list.push(d.pipeline_schedule);
     for (const j of d.jobs || []) list.push(j);
-    if (d.selection_schedule) list.push(d.selection_schedule);
     return list;
   }
 
@@ -106,10 +104,7 @@
             <span>${esc(s.summary || "无摘要")}</span>
           </div>`
           )
-          .join("")}</div>
-          <div style="margin-top:8px;text-align:right">
-            <button type="button" class="v6-th-link" data-tk-goto-pipe>前往一键投研查看完整报告 →</button>
-          </div>`
+          .join("")}</div>`
       : "";
 
     const actionHtml = actions.length
@@ -229,7 +224,7 @@
     bodyEl.querySelectorAll("[data-tk-goto-pipe]").forEach((btn) => {
       btn.addEventListener("click", () => {
         closeLogModal();
-        if (typeof switchTab === "function") switchTab("pipeline");
+        if (typeof switchTab === "function") switchTab("hub");
       });
     });
   }
@@ -313,7 +308,7 @@
         <div class="v6-tk-kpi">
           <small>任务总数</small>
           <b>${totalCnt || "--"}</b>
-          <span>已启用 ${enabledCnt} 项 · 6 大分类</span>
+          <span>已启用 ${enabledCnt} 项 · ${modules.length} 大分类</span>
         </div>
         <div class="v6-tk-kpi">
           <small>运行状态</small>

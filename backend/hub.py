@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from . import buyer_intel, calendar_cn as cal, fund_flow, llm, market, pipeline, theme_radar
+from . import buyer_intel, calendar_cn as cal, fund_flow, llm, market, theme_radar
 from .news_review import fetch_market_overview
 
 HUB_BRIEF_KEY = "hub:latest_brief"
@@ -83,7 +83,7 @@ def _build_todos(
                 "id": "cold_relay",
                 "priority": "high",
                 "title": f"昨日涨停亏钱效应（均溢价 {avg_p:+.2f}%）",
-                "detail": f"昨日涨停今日红盘率仅 {pos_r:.0f}%，短线接力风险高，严禁追高。",
+                "detail": f"昨日涨停今日红盘率仅 {pos_r:.0f}%，昨日涨停反馈偏弱，注意短线波动。",
                 "target_tab": "boards",
                 "target_subtab": "",
                 "action_label": "短线连板",
@@ -478,7 +478,6 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
     paper_acc = _safe(lambda: db.get_account(), {}) or {}
     llm_cfg = _safe(lambda: db.get_llm_config(), {}) or {}
     models = [m for m in (llm_cfg.get("models") or []) if isinstance(m, dict) and str(m.get("model") or "").strip()]
-    latest_pipe = _safe(lambda: pipeline.get_latest(db), None)
     latest_brief = _safe(lambda: db.read_state(HUB_BRIEF_KEY), {}) or {}
     active_plans = _safe(lambda: db.list_operation_plans(status="active", limit=50), []) or []
     today_plans = [p for p in active_plans if str(p.get("plan_date") or "") == today_s]
@@ -552,7 +551,6 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
         "todos": todos,
         "real_overview": real_ov,
         "paper_overview": paper_ov,
-        "latest_pipeline": latest_pipe,
         "latest_brief": latest_brief if isinstance(latest_brief, dict) and latest_brief.get("content") else None,
         "real_health": real_health,
         "paper_health": paper_health,

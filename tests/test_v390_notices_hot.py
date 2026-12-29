@@ -205,24 +205,10 @@ class V390NoticesHotTests(unittest.TestCase):
         self.assertEqual([e["title"] for e in ctx_tl["events"]], ["早报", "摩尔线程MUSA开发者大会"])
         self.assertEqual(ctx_tl["focus_sectors"][0], "AI算力")
 
-        from backend import auto_watch, prompt_runner
+        from backend import auto_watch
         with tempfile.TemporaryDirectory() as td:
             db = Database(Path(td) / "t.db")
             try:
-                fake_ctx = SimpleNamespace(db=db)
-                with mock.patch("backend.prompt_runner.fetch_market_overview", return_value={}), \
-                     mock.patch("backend.prompt_runner.get_fund_flow_overview", return_value={}), \
-                     mock.patch("backend.prompt_runner.fetch_hot_stocks_cn", return_value={}), \
-                     mock.patch("backend.prompt_runner.fetch_hot_stocks", return_value={}), \
-                     mock.patch("backend.prompt_runner.fetch_lhb_daily", return_value={}), \
-                     mock.patch("backend.prompt_runner.fetch_concept_events", return_value={}), \
-                     mock.patch("backend.prompt_runner.fetch_market_news", return_value=[]), \
-                     mock.patch("backend.prompt_runner.get_upcoming_timeline_context", return_value=ctx_tl):
-                    dossier, _pm, summary = prompt_runner._collect_market_wide(fake_ctx, {"style": "short"})
-                self.assertIn("今明 7 日重大催化事件（时间轴）", dossier)
-                self.assertIn("摩尔线程MUSA开发者大会", dossier)
-                self.assertIn("2 条重大催化", summary)
-
                 db.upsert_llm_model({
                     "id": "m1", "alias": "Test", "provider": "openai", "model": "gpt",
                     "api_key": "sk-test", "base_url": "https://example.com", "make_default": True,

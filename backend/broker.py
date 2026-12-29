@@ -62,7 +62,7 @@ class RiskGuard:
             return False, "委托价格必须大于 0。", False
 
         # 保险丝 2：防重复下单冷却（同标的同方向；仅在模拟盘读取模拟 orders 表，避免污染 QMT）
-        cooldown = int(cfg.get("duplicate_cooldown_sec", 60))
+        cooldown = int(cfg.get("duplicate_cooldown_sec", 0) or 0)
         if bmode != "qmt" and cooldown > 0 and source != "manual_override":
             last_order = self.db.get_last_order_for_code(code, side_u)
             if last_order:
@@ -78,11 +78,7 @@ class RiskGuard:
         # 买入专项保险丝（卖出止损/落袋永远优先放行，不受亏损熔断和仓位限制阻碍）
         discipline_ok = True
         if side_u == "BUY":
-            # 红绿灯硬门禁
-            if strategy_action == "FORBID":
-                discipline_ok = False
-                if bool(cfg.get("enforce_gate", True)) and not ignore_gate:
-                    return False, "🔴 纪律拦截：该标的当前处于「禁止买入（不抄底/不追高）」红灯区，已为你拦下这笔单子。", False
+            # v7.0 已彻底移除写死的红绿灯/不抄底/不追高买入拦截门禁
 
             # 保险丝 3：单日最大亏损熔断（G20：QMT 模式与模拟盘损益严格隔离）
             if bmode == "qmt":
@@ -92,7 +88,7 @@ class RiskGuard:
                 acc = self.db.get_account()
                 realized_today = self.db.get_daily_realized_pnl(acc["sim_date"])
                 mode_lbl = "模拟"
-            max_daily_loss_yuan = total_equity * float(cfg.get("max_daily_loss_pct", 0.02))
+            max_daily_loss_yuan = total_equity * float(cfg.get("max_daily_loss_pct", 0.0) or 0.0)
             if max_daily_loss_yuan > 0 and realized_today <= -max_daily_loss_yuan:
                 return (
                     False,
@@ -102,14 +98,14 @@ class RiskGuard:
                 )
 
             # 保险丝 4：单笔金额上限
-            max_order = float(cfg.get("max_single_order_yuan", 20000))
+            max_order = float(cfg.get("max_single_order_yuan", 0) or 0.0)
             if max_order > 0 and amount > max_order:
                 return False, f"风控拦截：单笔委托金额 ¥{amount:.2f} 超过上限 ¥{max_order:.2f}，请拆小分批试探。", False
 
             # 保险丝 5：单只标的仓位上限
-            max_pos_pct = float(cfg.get("max_single_pos_pct", 0.20))
+            max_pos_pct = float(cfg.get("max_single_pos_pct", 1.0) or 1.0)
             max_pos_yuan = total_equity * max_pos_pct
-            if total_equity > 0 and (existing_pos_value + amount) > max_pos_yuan * 1.005:
+            if max_pos_pct < 1.0 and total_equity > 0 and (existing_pos_value + amount) > max_pos_yuan * 1.005:
                 return (
                     False,
                     f"风控拦截：买入后该标的持仓约 ¥{existing_pos_value + amount:.2f}，"
@@ -257,8 +253,8 @@ class PaperBroker(BrokerAdapter):
                         }
                     )
                 else:
-                    default_sl_pct = float(risk_cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-                    sl_final = float(stop_loss) if stop_loss > 0 else round(price * (1.0 - default_sl_pct), 3 if etf_flag else 2)
+                    default_sl_pct = float(risk_cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+                    sl_final = float(stop_loss) if stop_loss > 0 else (round(price * (1.0 - default_sl_pct), 3 if etf_flag else 2) if default_sl_pct > 0 else 0.0)
                     self.db.upsert_position(
                         {
                             "code": code,
@@ -814,7 +810,7 @@ class AutoPilot:
                         "detail": r.get("message") or r.get("error", ""),
                     }
                 )
-            elif dec["action"] == "SELL" and pm["net_pnl"] > 0:
+            elif False:
                 r = self.broker.place_order(
                     code=code,
                     name=pos["name"],
@@ -838,7 +834,7 @@ class AutoPilot:
                         "detail": r.get("message") or r.get("error", ""),
                     }
                 )
-            elif pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 1.0)) and pm["suggest_raise_be"]:
+            elif float(cfg.get("min_take_profit_pct", 0.0) or 0.0) > 0 and pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 0.0) or 0.0) and pm["suggest_raise_be"]:
                 r = self.broker.raise_stop_loss_to_breakeven(
                     code, price, expected_session_id=cur_session, expected_position_id=pid or None
                 )
@@ -883,7 +879,7 @@ class AutoPilot:
             plan = dec.get("plan") or {}
             price = float(dec["last_price"])
             target_yuan = min(
-                float(cfg.get("max_single_order_yuan", 20000)),
+                float(cfg.get("max_single_order_yuan", 0) or 1e12),
                 equity * float(plan.get("suggested_pos_pct", 0.10)),
                 float(acc["cash"]) * 0.98,
             )

@@ -33,8 +33,7 @@ function drawWatchAuto(auto) {
   const last = auto.latest;
   const text = {closed:"休市等待",stopped:"急停",calendar:"交易日历未知",waiting:"盘中运行"}[auto.state];
   const interval = auto.interval % 60 ? auto.interval + " 秒" : auto.interval / 60 + " 分钟";
-  const bCap = Number(auto.budget_cap || 0);
-  const bTxt = auto.affordable_only && bCap > 0 ? " · 1手≤¥" + Math.round(bCap) : "";
+  const bTxt = "";
   const aiTxt = auto.ai_enabled ? " · AI复核" : "";
   $("watchAutoStatus").textContent = (!auto.enabled ? "已关闭 · 手动自选始终保留" :
     (last && auto.state==="waiting" ? last.at.slice(11,16) + (last.state==="ok" ? " 已检查" : " 未调整") : text) +
@@ -71,9 +70,7 @@ function drawWatch() {
     const mSources = Array.isArray(managed?.sources) ? managed.sources : [];
     const shortSrc = (s) => {
       if (!s || s === "核心池") return "";
-      if (s === "统一选股池") return "选股池";
-      if (s === "AI推荐记录") return "AI推荐";
-      if (s === "一键投研留精") return "投研";
+      
       return String(s).replace(/^趋势题材:/, "");
     };
     const extSrc = mSources.map(shortSrc).find(Boolean) || "";
@@ -366,7 +363,7 @@ document.addEventListener("pilot-ready", () => {
     for (const btn of $("deskPeriods").children) btn.classList.toggle("active",btn === e.target);
     selectSymbol(state.currentCode);
   };
-  $("deskDetail").onclick = () => switchTab("chart");
+  if ($("deskDetail")) $("deskDetail").onclick = () => switchTab("desk", "watch");
   $("deskStar").onclick = async () => {
     if (desk.watch.some(w => w.code === state.currentCode)) { $("watchEdit").click(); return; }
     const r = await apiPost("/api/watchlist",{code:state.currentCode,name:desk.data?.name || state.currentCode});
@@ -403,7 +400,7 @@ function chooseProfile(key) {
 }
 document.addEventListener("pilot-ready", () => {
   chooseProfile(state.profile);
-  $("startScreen").onclick = () => switchTab("recommend");
+  if ($("startScreen")) $("startScreen").onclick = () => switchTab("themes");
   if ($("riskProfiles")) $("riskProfiles").onclick = e => {
     const btn = e.target.closest("[data-profile]");
     if (btn) { chooseProfile(btn.dataset.profile); loadScreener(); }

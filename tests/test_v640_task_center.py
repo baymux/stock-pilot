@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from backend import pipeline, schedules, server
+from backend import schedules, server
 from backend.db import Database
 
 
@@ -21,27 +21,6 @@ class TestV640TaskCenter(unittest.TestCase):
             db=self.db,
             autotrade=SimpleNamespace(run_tick=Mock()),
         )
-        pipeline.save_schedule_config(self.db, {"enabled": True, "interval_minutes": 15, "scan_mode": "full_ai"})
-        pipeline._save(
-            self.db,
-            {
-                "id": "pipe0001",
-                "status": "ok",
-                "mode": "smart_time",
-                "scan_mode": "full_ai",
-                "trigger": "scheduled",
-                "trigger_label": "定时巡检",
-                "started_at": "2026-12-28 09:30:00",
-                "finished_at": "2026-12-28 09:31:15",
-                "summary": "留精 2 只 · 模拟挂单 +1",
-                "stages": [
-                    {"step": 1, "title": "行情分析", "status": "done", "summary": "震荡偏弱"},
-                    {"step": 2, "title": "策略选股", "status": "done", "summary": "AI推荐记录 + 统一选股池"},
-                    {"step": 3, "title": "个股分析", "status": "done", "summary": "留精 2 只"},
-                    {"step": 4, "title": "交易计划", "status": "done", "summary": "挂单 +1"},
-                ],
-            },
-        )
         self.db.save_state(
             "runs:breadth",
             {"rows": [{"at": "2026-12-28 10:00:00", "state": "ok", "note": "有效资金记录 50", "duration": 2.3}]},
@@ -51,28 +30,19 @@ class TestV640TaskCenter(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_status_contains_pipeline_selection_and_10_jobs(self) -> None:
+    def test_status_contains_4_modules_and_10_jobs(self) -> None:
         st = schedules.status(self.db)
         mod_keys = [m["key"] for m in st["modules"]]
-        self.assertEqual(mod_keys, ["pipeline", "desk", "selection", "watch", "holdings", "review"])
+        self.assertEqual(mod_keys, ["desk", "watch", "holdings", "review"])
         self.assertEqual(len(st["jobs"]), 10)
-        self.assertIsNotNone(st["pipeline_schedule"])
-        self.assertEqual(st["pipeline_schedule"]["key"], "pipeline_auto")
-        self.assertEqual(st["pipeline_schedule"]["module"], "pipeline")
-        self.assertEqual(len(st["pipeline_schedule"]["runs"]), 1)
-        self.assertIsNotNone(st["selection_schedule"])
-        self.assertEqual(st["selection_schedule"]["key"], "selection_pool")
+        self.assertNotIn("pipeline_schedule", st)
+        self.assertNotIn("selection_schedule", st)
 
     def test_task_logs_all_categories_and_invalid_key(self) -> None:
-        p_logs = schedules.task_logs(self.db, "pipeline_auto")
-        self.assertTrue(p_logs["ok"])
-        self.assertEqual(len(p_logs["runs"]), 1)
-        self.assertEqual(len(p_logs["runs"][0]["stages"]), 4)
-        self.assertEqual(p_logs["runs"][0]["duration"], 75.0)
-
-        s_logs = schedules.task_logs(self.db, "selection_pool")
-        self.assertTrue(s_logs["ok"])
-        self.assertEqual(s_logs["task"]["key"], "selection_pool")
+        with self.assertRaises(ValueError):
+            schedules.task_logs(self.db, "pipeline_auto")
+        with self.assertRaises(ValueError):
+            schedules.task_logs(self.db, "selection_pool")
 
         st_logs = schedules.task_logs(self.db, "strategy")
         self.assertTrue(st_logs["ok"])

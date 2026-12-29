@@ -12,7 +12,7 @@ CONTRACT = dict(version=1,enabled=False,market="沪深现金账户",authorizatio
 OPEN = {"submitted","unknown","partial"}
 LABELS=dict(submitted="已委托",unknown="状态未知",partial="部分成交",filled="全部成交",
             cancelled="已撤余",rejected="已拒绝",skipped="未委托",expired="过期已核对")
-DEFAULT=dict(total=40,single=20,order=20000,daily=20000,reserve=0,risk=1000)
+DEFAULT=dict(total=100,single=100,order=10**9,daily=10**9,reserve=0,risk=10**9)
 BOOKS=("real","paper")
 
 

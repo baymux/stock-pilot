@@ -26,12 +26,10 @@ from .backtest import (
     run_walkforward_for_ctx,
     verify_backtest_evidence_for_ctx,
 )
-from .rules_engine import parse_nl_to_rule_draft, validate_rule_draft
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
 from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, now_cn
 from .chanlun import analyze_chanlun
 from .config import BROKER_FEE_PRESETS, DATA_DIR, WEB_DIR, calc_fee, is_etf_code, normalize_code
-from .intel_eval import evaluate_signal_outcomes, record_signal_audit
 from .reconcile import reconcile_paper_account, reconcile_real_account
 from .datasources import (
     fetch_enriched_stock_intel,
@@ -44,17 +42,8 @@ from .datasources import (
 from .db import Database, today_str
 from .indicators import compute_indicators, compute_kline_signals
 from .kline_patterns import detect_kline_patterns
-from .decision_tree import build_decision_tree
 from .etf_data import calc_etf_basket_overlap, fetch_etf_pcf, fetch_etf_shares_overview
-from .hottrend import fetch_social_hot_trends
 from .market_snapshot import get_layered_market_screener
-from .kol_verifier import (
-    evaluate_kol_ledger,
-    fetch_weibo_user_posts,
-    fetch_x_user_posts,
-    run_kol_audit_and_save,
-    split_pasted_posts,
-)
 from .llm import (
     DEFAULT_PROMPTS,
     ai_analyze_news,
@@ -65,7 +54,6 @@ from .llm import (
     ai_holding_coach,
     ai_pick_recommendations,
     ai_post_close_review,
-    ai_summarize_decision_tree,
     ai_analyze_module,
     evaluate_ai_pick_history, model_performance,
     get_masked_llm_config,
@@ -84,7 +72,6 @@ from .market import (
     search_symbols,
 )
 from .monitor import HoldingMonitor
-from . import selection_pool
 from . import ledger, operations, observation, credentials, recap, rotation, schedules, market_snapshot, auto_watch
 from .plans import budget_limit, review_plan
 from .profiles import effective_budget, manual_limits, volume_pace
@@ -491,116 +478,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(dict(ok=True, **radar.view(ctx.db, focus, qs.get("refresh") == ["1"])))
                     return
 
-                if path == "/api/selection":
-                    view_data = selection_pool.view(ctx.db)
-                    view_data["cash"] = float(ctx.db.get_real_account().get("cash") or 0.0)
-                    view_data["budget"] = float(ctx.db.get_risk_config().get("budget") or 0.0)
-                    self._send_json(dict(ok=True, **view_data))
-                    return
-                if path == "/api/selection/analysis-records":
-                    from . import prompt_runner
-                    self._send_json(
-                        prompt_runner.list_analysis_records(
-                            ctx.db,
-                            prompt_key=qs.get("prompt_key", [""])[0],
-                            category=qs.get("category", [""])[0],
-                            query=qs.get("q", [""])[0],
-                            limit=int(qs.get("limit", ["100"])[0] or 100),
-                        )
-                    )
-                    return
-                if path == "/api/strategy-lab/presets":
-                    from . import strategy_lab
-                    self._send_json(dict(
-                        ok=True,
-                        presets=strategy_lab.PRESET_STRATEGIES,
-                        budget_cap=auto_watch._compute_budget_cap(ctx.db, ctx.db.get_risk_config()),
-                        universe_stats=strategy_lab.get_universe_stats(ctx.db),
-                        runs=strategy_lab.list_funnel_runs(ctx.db),
-                    ))
-                    return
-                if path == "/api/strategy-lab/runs":
-                    from . import strategy_lab
-                    self._send_json(dict(ok=True, rows=strategy_lab.list_funnel_runs(ctx.db)))
-                    return
-                if path == "/api/pipeline/latest":
-                    from . import pipeline, selection_library
-                    self._send_json(dict(ok=True, job=pipeline.get_latest(ctx.db), market_slot=selection_library.current_market_slot()))
-                    return
-                if path == "/api/pipeline/history":
-                    from . import pipeline, selection_library
-                    self._send_json(dict(ok=True, rows=pipeline.list_history(ctx.db), market_slot=selection_library.current_market_slot()))
-                    return
-                if path == "/api/pipeline/schedule":
-                    from . import pipeline
-                    self._send_json(dict(ok=True, schedule=pipeline.get_schedule_config(ctx.db)))
-                    return
-                if re.fullmatch(r"/api/pipeline/status/[0-9a-fA-F]+", path):
-                    from . import pipeline
-                    pid = path.rsplit("/", 1)[-1]
-                    job = pipeline.get_status(ctx.db, pid)
-                    if not job:
-                        self._send_json(dict(ok=False, error="未找到该流水线任务"), status=404)
-                    else:
-                        self._send_json(dict(ok=True, job=job))
-                    return
-                if path == "/api/selection/dispatch":
-                    from . import pool_dispatch
-                    self._send_json(dict(ok=True, last=pool_dispatch.get_last_dispatch(ctx.db)))
-                    return
-                if path in ("/api/selection/studio-batch",) or re.fullmatch(r"/api/selection/studio-batch/[0-9a-fA-F]+", path):
-                    from . import prompt_runner
-                    if path == "/api/selection/studio-batch":
-                        self._send_json(prompt_runner.list_batches(ctx.db))
-                    else:
-                        bid = path.rsplit("/", 1)[-1]
-                        batch = prompt_runner.get_batch(ctx.db, bid)
-                        if not batch:
-                            self._send_json(dict(ok=False, error="未找到该批量任务"), status=404)
-                        else:
-                            self._send_json(dict(ok=True, batch=batch))
-                    return
-                if path in ("/api/selection/studio-jobs",) or re.fullmatch(r"/api/selection/studio-jobs/[0-9a-fA-F]+", path):
-                    from . import prompt_runner
-                    if path == "/api/selection/studio-jobs":
-                        self._send_json(dict(ok=True, **prompt_runner.list_jobs(ctx.db)))
-                    else:
-                        jid = path.rsplit("/", 1)[-1]
-                        job = prompt_runner.get_job(ctx.db, jid)
-                        if not job:
-                            self._send_json(dict(ok=False, error="未找到该任务"), status=404)
-                        else:
-                            self._send_json(dict(ok=True, job=job))
-                    return
-                if path in ("/api/selection/prompt-texts", "/api/selection/prompt-preview", "/api/selection/prompt-jobs", "/api/selection/prompt-picks"):
-                    from . import selection_manual, selection_library
-                    if path.endswith("/prompt-texts"):
-                        result = dict(
-                            original_prompts=selection_manual.originals(),
-                            custom_prompts=selection_manual.custom_prompts(ctx.db),
-                            dedup_summary=selection_library.dedup_summary(),
-                            market_slot=selection_library.current_market_slot(),
-                        )
-                    elif path.endswith("/prompt-jobs"):
-                        result = selection_manual.jobs(ctx.db)
-                    elif path.endswith("/prompt-picks"):
-                        try:
-                            lim = int(qs.get("limit", ["200"])[0])
-                        except ValueError:
-                            lim = 200
-                        result = selection_manual.list_picks(
-                            ctx.db,
-                            prompt_key=qs.get("prompt_key", [""])[0],
-                            category=qs.get("category", [""])[0],
-                            code=qs.get("code", [""])[0],
-                            limit=lim,
-                        )
-                    else:
-                        if len(qs) != 1 or len(next(iter(qs.values()))) != 1 or not set(qs) <= {"key","id"}:
-                            raise ValueError("请指定一个提示词或历史任务")
-                        result = dict(preview=selection_manual.preview(ctx.db, **{k:v[0] for k,v in qs.items()}))
-                    self._send_json(dict(ok=True, **result))
-                    return
                 if path == "/api/schedules":
                     self._send_json(dict(ok=True, **schedules.status(ctx.db)))
                     return
@@ -680,10 +557,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             ),
                         }
                     )
-                    return
-
-                if path == "/api/rules":
-                    self._send_json({"ok": True, "items": ctx.db.list_custom_rules()})
                     return
 
                 if path == "/api/calendar/status":
@@ -768,10 +641,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
                 if path == "/api/autotrade/runs":
                     self._send_json({"ok": True, "items": ctx.db.list_autotrade_runs(limit=30)})
-                    return
-
-                if path == "/api/intel/eval":
-                    self._send_json({"ok": True, "data": evaluate_signal_outcomes(ctx, limit=200)})
                     return
 
                 if path == "/api/monitor/status":
@@ -1185,16 +1054,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "items": items, "models": model_performance(items)})
                     return
 
-                if path == "/api/decision-tree":
-                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
-                    self._send_json({"ok": True, "data": build_decision_tree(ctx, force_refresh=refresh)})
-                    return
-
-                if path == "/api/hottrend":
-                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
-                    self._send_json({"ok": True, "data": fetch_social_hot_trends(ctx.db, force_refresh=refresh)})
-                    return
-
                 m_mem = re.fullmatch(r"/api/memory/([0-9a-zA-Z]{6})", path)
                 if m_mem:
                     code = normalize_code(m_mem.group(1))
@@ -1233,22 +1092,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         it["current_price"] = cur_p or op
                         it["change_pct"] = round((it["current_price"] - op) / op * 100.0, 2) if (op > 0 and it["current_price"] > 0) else 0.0
                     self._send_json({"ok": True, "code": code, "items": items})
-                    return
-
-                if path == "/api/kol/list":
-                    ds_masked = get_masked_datasource_config(ctx.db)
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "kols": ctx.db.list_kols(limit=50),
-                            "ledger": evaluate_kol_ledger(ctx, limit=60),
-                            "x_status": {
-                                "connected": ds_masked.get("x_connected", False),
-                                "mode": ds_masked.get("x_connect_mode", "未连接"),
-                            },
-                            "weibo_connected": bool(ds_masked.get("has_weibo_cookie")),
-                        }
-                    )
                     return
 
                 if path == "/api/holdings":
@@ -1458,79 +1301,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             path = parsed.path
             try:
                 body = self._read_json_body()
-                if path == "/api/pipeline/run":
-                    from . import pipeline
-                    job = pipeline.start_pipeline(ctx, body if isinstance(body, dict) else {})
-                    self._send_json(dict(ok=True, job=job))
-                    return
-                if path == "/api/pipeline/schedule":
-                    from . import pipeline
-                    sched = pipeline.save_schedule_config(ctx.db, body if isinstance(body, dict) else {})
-                    self._send_json(dict(ok=True, schedule=sched))
-                    return
-                if re.fullmatch(r"/api/pipeline/cancel/[0-9a-fA-F]+", path):
-                    from . import pipeline
-                    pid = path.rsplit("/", 1)[-1]
-                    ok = pipeline.cancel_pipeline(ctx.db, pid)
-                    self._send_json(dict(ok=ok))
-                    return
-                if path == "/api/selection/pruned/restore":
-                    n = selection_pool.clear_pruned(ctx.db)
-                    self._send_json(dict(ok=True, restored=n, message=f"已恢复 {n} 只已丢弃标的"))
-                    return
-                if path == "/api/selection/studio-batch-run":
-                    from . import prompt_runner
-                    batch = prompt_runner.start_batch(ctx, body if isinstance(body, dict) else {})
-                    self._send_json(dict(ok=True, batch=batch))
-                    return
-                if path == "/api/selection/dispatch":
-                    from . import pool_dispatch
-                    b = body if isinstance(body, dict) else {}
-                    res = pool_dispatch.review_and_dispatch(
-                        ctx,
-                        max_count=int(b.get("max_count") or 3),
-                        codes=b.get("codes") if isinstance(b.get("codes"), list) else None,
-                        add_paper=bool(b.get("add_paper", True)),
-                        add_real_plan=bool(b.get("add_real_plan", True)),
-                    )
-                    self._send_json(res, status=(200 if res.get("ok") else 400))
-                    return
-                if path == "/api/selection/studio-run":
-                    from . import prompt_runner
-                    if self.headers.get_content_type() != "application/json":
-                        raise ValueError("需要 JSON 对象")
-                    self._send_json(dict(ok=True, job=prompt_runner.start(ctx, body)))
-                    return
-                if path == "/api/selection/prompt-run":
-                    from . import selection_manual
-                    if self.headers.get_content_type() != "application/json":
-                        raise ValueError("需要 JSON 对象")
-                    self._send_json(dict(ok=True, job=selection_manual.start(ctx.db,body)))
-                    return
-                if path == "/api/selection/custom-prompts":
-                    from . import selection_manual
-                    if self.headers.get_content_type() != "application/json":
-                        raise ValueError("需要 JSON 对象")
-                    item = selection_manual.save_custom(ctx.db, body)
-                    self._send_json(dict(ok=True, item=item, message="已添加自定义提示词"))
-                    return
-                m_cp_upd = re.fullmatch(r"/api/selection/custom-prompts/(custom_[0-9a-zA-Z_]+)", path)
-                if m_cp_upd:
-                    from . import selection_manual
-                    if self.headers.get_content_type() != "application/json":
-                        raise ValueError("需要 JSON 对象")
-                    item = selection_manual.save_custom(ctx.db, body, prompt_key=m_cp_upd.group(1))
-                    self._send_json(dict(ok=True, item=item, message="已保存提示词修改"))
-                    return
-                if path in ("/api/selection/run","/api/selection/settings"):
-                    if not isinstance(body,dict) or self.headers.get_content_type()!="application/json":
-                        raise ValueError("需要 JSON 对象")
-                    if path.endswith("/run"):
-                        selection_pool.start(ctx)
-                    else:
-                        selection_pool.configure(ctx.db,body)
-                    self._send_json(dict(ok=True,**selection_pool.view(ctx.db)))
-                    return
                 if path.startswith("/api/studio/") or path in ("/api/receipts/import","/api/plans/preview"):
                     if not isinstance(body,dict) or self.headers.get_content_type()!="application/json":
                         raise ValueError("需要 JSON 对象")
@@ -1865,23 +1635,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "stop_loss": coach["breakeven_price"], "message": f"已将 {h['name']} 止损抬至保本价 ¥{coach['breakeven_price']}"})
                     return
 
-                if path == "/api/strategy-lab/run":
-                    from . import strategy_lab
-                    res = strategy_lab.run_strategy_funnel(ctx, body)
-                    self._send_json(res, status=(200 if res.get("ok") else 400))
-                    return
-
-                if path == "/api/strategy-lab/backtest":
-                    from . import strategy_lab
-                    res = strategy_lab.run_selection_backtest(
-                        ctx,
-                        body.get("codes") or [],
-                        days=int(body.get("days") or 60),
-                        initial_cash=float(body.get("initial_cash") or 10000.0),
-                    )
-                    self._send_json(res, status=(200 if res.get("ok") else 400))
-                    return
-
                 if path == "/api/watchlist/auto/scan":
                     auto_watch.scan(ctx.db, manual=True)
                     self._send_json({
@@ -2006,78 +1759,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     )
                     return
 
-                if path == "/api/kol/watchlist":
-                    handle = str(body.get("handle") or "").strip().lstrip("@")
-                    if not handle:
-                        self._send_json({"ok": False, "error": "请输入大V账号名"}, status=400)
-                        return
-                    saved = ctx.db.upsert_kol(
-                        platform=str(body.get("platform") or "x"),
-                        handle=handle,
-                        display_name=str(body.get("display_name") or handle),
-                        note=str(body.get("note") or ""),
-                    )
-                    self._send_json({"ok": True, "kol": saved, "message": f"已收藏 @{saved['handle']}"})
-                    return
-
-                if path == "/api/kol/fetch-and-audit":
-                    platform = str(body.get("platform") or "x").strip().lower()
-                    handle = str(body.get("handle") or "").strip().lstrip("@")
-                    limit = max(3, min(20, int(body.get("limit") or 12)))
-                    save_wl = bool(body.get("save_watchlist", True))
-                    force_r = bool(body.get("force_refresh", False))
-                    if platform == "weibo":
-                        fetched = fetch_weibo_user_posts(ctx.db, handle, limit=limit, force_refresh=force_r)
-                    else:
-                        platform = "x"
-                        fetched = fetch_x_user_posts(ctx.db, handle, limit=limit, force_refresh=force_r)
-                    if not fetched.get("ok"):
-                        self._send_json(fetched, status=200)
-                        return
-                    posts = fetched.get("posts") or []
-                    if not posts:
-                        self._send_json({"ok": False, "message": f"未在 {handle} 最近内容中找到原创观点。", "posts": []}, status=200)
-                        return
-                    res = run_kol_audit_and_save(
-                        ctx,
-                        handle=fetched.get("handle") or handle,
-                        posts=posts,
-                        platform=platform,
-                        display_name=fetched.get("display_name") or handle,
-                        save_watchlist=save_wl,
-                        source_mode=fetched.get("source") or platform,
-                    )
-                    res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
-                    res["kols"] = ctx.db.list_kols(limit=50)
-                    self._send_json(res)
-                    return
-
-                if path == "/api/kol/audit-text":
-                    handle = str(body.get("handle") or "匿名大V").strip().lstrip("@") or "匿名大V"
-                    platform = str(body.get("platform") or "x").strip().lower()
-                    post_time = str(body.get("post_time") or "").strip()
-                    raw_text = str(body.get("text") or "").strip()
-                    if not raw_text:
-                        self._send_json({"ok": False, "error": "请先粘贴至少 1 条大V推文或操作记录"}, status=400)
-                        return
-                    posts = split_pasted_posts(raw_text, default_date=post_time)
-                    if not posts:
-                        self._send_json({"ok": False, "error": "内容太短，请粘贴完整观点后再鉴谎"}, status=400)
-                        return
-                    res = run_kol_audit_and_save(
-                        ctx,
-                        handle=handle,
-                        posts=posts,
-                        platform=platform,
-                        display_name=handle,
-                        save_watchlist=bool(body.get("save_watchlist", False)),
-                        source_mode="paste",
-                    )
-                    res["ledger"] = evaluate_kol_ledger(ctx, limit=60)
-                    res["kols"] = ctx.db.list_kols(limit=50)
-                    self._send_json(res)
-                    return
-
                 if path == "/api/ai/module-analyze":
                     mod = str(body.get("module") or "").strip()
                     ctx_txt = str(body.get("context") or "")
@@ -2112,118 +1793,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                             "ok": True,
                             "key_departments": saved,
                             "default_key_departments": list(POLICY_DEFAULT_KEY_DEPTS),
-                        }
-                    )
-                    return
-
-                if path == "/api/llm/decision-tree":
-                    tree_data = body.get("tree") or build_decision_tree(ctx, force_refresh=False)
-                    res = ai_summarize_decision_tree(ctx, tree_data, model_id=body.get("model_id") or None)
-                    self._send_json(res, status=200)
-                    return
-
-                if path == "/api/llm/kol-audit":
-                    res = ai_audit_kol(
-                        ctx,
-                        handle=str(body.get("handle") or ""),
-                        posts_text=str(body.get("posts_text") or ""),
-                        audit_summary=str(body.get("audit_summary") or ""),
-                        symbols_summary=str(body.get("symbols_summary") or ""),
-                        model_id=body.get("model_id") or None,
-                    )
-                    self._send_json(res, status=200)
-                    return
-
-                if path == "/api/screener/nl":
-                    keyword = str(body.get("keyword") or "").strip()
-                    engine = str(body.get("engine") or "eastmoney").lower()
-                    only_aff = bool(body.get("only_affordable", True))
-                    run_check = bool(body.get("run_safety_check", True))
-                    limit = max(3, min(20, int(body.get("limit") or 12)))
-                    if not keyword:
-                        self._send_json({"ok": False, "error": "请输入自然语言选股条件"}, status=400)
-                        return
-
-                    query=dict(at=tape.stamp(),keyword=keyword,engine=engine,only_affordable=only_aff,check=run_check,limit=limit)
-                    try:
-                        if keyword in market_snapshot.PRESETS:
-                            scope = market_snapshot.PRESETS[keyword][0]
-                            query.update(engine="东财快筛" if scope == "ashare" else "本机预设", filters=market_snapshot.PRESETS[keyword])
-                            if scope == "ashare":
-                                raw = search_eastmoney_smart_tag(ctx.db, keyword, page_size=max(limit, 18))
-                                if not raw.get("ok"):
-                                    query.update(engine="本机预设")
-                                    raw = market_snapshot.preset_search(ctx.db, keyword)
-                            else:
-                                raw = market_snapshot.preset_search(ctx.db, keyword)
-                        elif engine == "iwencai":
-                            raw = search_iwencai_screener(ctx.db, keyword, page_size=max(limit, 15))
-                        else:
-                            raw = search_eastmoney_smart_tag(ctx.db, keyword, page_size=max(limit, 18))
-                    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
-                        raw=dict(ok=False,message="问句来源中断")
-
-                    if not raw.get("ok"):
-                        failed=dict(query,state="数据源失败，保留条件",covered=0,reason="请求或数据校验失败")
-                        ctx.db.record_review("screen_query",keyword[:50],failed)
-                        raw=dict(raw,retained=failed,local=research.tape_as_presets(ctx.db))
-                        self._send_json(raw, status=200)
-                        return
-
-                    real_acc = ctx.db.get_real_account()
-                    real_cash = float(real_acc.get("cash") or 0.0)
-                    items = list(raw.get("items") or [])
-                    filtered_out = 0
-                    kept: list[dict[str, Any]] = []
-                    for it in items:
-                        lot = float(it.get("min_lot_cost") or 0.0)
-                        aff = 0 < lot <= real_cash
-                        it["affordable"] = aff
-                        it["affordable_lots"] = int(real_cash // lot) if (real_cash > 0 and lot > 0) else None
-                        if only_aff and not aff:
-                            filtered_out += 1
-                            continue
-                        kept.append(it)
-                    selected = kept[:limit]
-
-                    # 对前 6 只执行本机三关红绿灯排雷体检
-                    if run_check and selected:
-                        def _check_one(it: dict[str, Any]) -> None:
-                            try:
-                                ana = ctx.analyze_symbol(it["code"], period="1d", force_refresh=False)
-                                dec = ana["decision"]
-                                plan = dec.get("plan") or {}
-                                it["action"] = dec.get("action", "WAIT")
-                                it["badge"] = dec.get("badge", "🟡 观望")
-                                it["headline"] = dec.get("headline", "")
-                                it["stop_loss"] = float(plan.get("stop_loss") or 0.0)
-                                it["target_price"] = float(plan.get("target_price") or 0.0)
-                                if not it.get("price") or it["price"] <= 0:
-                                    it["price"] = float(dec.get("last_price") or 0.0)
-                                    it["min_lot_cost"] = calc_fee(it["price"] * 100.0, "BUY", it["is_etf"]) + it["price"] * 100.0
-                            except Exception:
-                                it["action"] = "WAIT"
-                                it["badge"] = "⚪ 待体检"
-                                it["headline"] = "暂未拉到日K，请点看图"
-
-                        with ThreadPoolExecutor(max_workers=4) as ex:
-                            list(ex.map(_check_one, selected[:6]))
-
-                    ctx.db.record_review("screen_query",keyword[:50],dict(query,state="完成",covered=len(items),
-                        total=raw.get("total"),filtered=filtered_out,items=[dict(code=i["code"],state=i.get("badge","未体检")) for i in selected]))
-
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "source": raw.get("source"),
-                            "source_label": raw.get("source_label"),
-                            "keyword": keyword,
-                            "total": raw.get("total", len(items)),
-                            "real_cash": round(real_cash, 2),
-                            "filtered_out": filtered_out,
-                            "only_affordable": only_aff,
-                            "items": selected,
-                            "fetched_at": raw.get("fetched_at"),
                         }
                     )
                     return
@@ -2383,83 +1952,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True})
                     return
 
-                if path == "/api/rules/draft":
-                    session = str(body.get("session") or "default")
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", session):
-                        raise ValueError("预览会话无效")
-                    key = "rule_preview:" + session
-                    with ctx.db.transaction(immediate=True):
-                        last = ctx.db.read_state(key).get("rev", 0)
-                        rev = int(body.get("revision", last + 1))
-                        if rev <= last:
-                            raise ValueError("旧预览请求已失效")
-                        ctx.db.save_state(key, {"rev": rev})
-                    if body.get("invalidate"):
-                        self._send_json({"ok": True})
-                        return
-                    res = parse_nl_to_rule_draft(
-                        str(body.get("text") or ""),
-                        name=str(body.get("name") or ""),
-                        raw_draft=body.get("draft") if isinstance(body.get("draft"), dict) else None,
-                    )
-                    if res.get("ok"):
-                        res["draft"]["preview_id"] = uuid.uuid4().hex
-                        res["draft"].update(session=session, revision=rev)
-                        with ctx.db.transaction(immediate=True):
-                            if ctx.db.read_state(key).get("rev") != rev:
-                                raise ValueError("编辑内容有变化，请重新预览")
-                            ctx.db.save_state(key, {"rev": rev, "draft": res["draft"], "expires": time.time()+300})
-                    self._send_json(res, status=200 if res.get("ok") else 400)
-                    return
-
-                if path == "/api/rules":
-                    ok_v, norm, errs = validate_rule_draft(body)
-                    if not ok_v:
-                        self._send_json({"ok": False, "errors": errs, "error": "；".join(errs)}, status=400)
-                        return
-                    with ctx.db.transaction(immediate=True):
-                        key = "rule_preview:" + str(body.get("session") or "default")
-                        preview = ctx.db.read_state(key)
-                        submitted = {**norm, **{k: body.get(k) for k in ("preview_id", "session", "revision")}}
-                        if time.time() >= preview.get("expires", 0) or preview.get("draft") != submitted:
-                            self._send_json({"ok": False, "error": "预览已失效，请重新预览"}, status=409)
-                            return
-                        saved = ctx.db.save_custom_rule(
-                            name=norm["name"], description=norm["description"], raw_prompt=norm["raw_prompt"],
-                            conditions=norm["conditions"], scope=norm["scope"], enabled=True,
-                        )
-                        ctx.db.save_state(key, {"rev": preview["rev"]})
-                    self._send_json({"ok": True, "rule": saved, "message": f"已保存并启用自定义规则「{saved['name']}」"})
-                    return
-
-                if path == "/api/rules/toggle":
-                    rid = int(body.get("id") or 0)
-                    en = bool(body.get("enabled", True))
-                    ok_t = ctx.db.toggle_custom_rule(rid, en)
-                    self._send_json({"ok": ok_t, "message": "已更新规则开关" if ok_t else "未找到规则"})
-                    return
-
-                if path == "/api/intel/record":
-                    code = normalize_code(str(body.get("code") or ""))
-                    if not code or len(code) != 6:
-                        self._send_json({"ok": False, "error": "请输入有效的 6 位代码"}, status=400)
-                        return
-                    sid = record_signal_audit(
-                        ctx.db,
-                        code=code,
-                        name=str(body.get("name") or code),
-                        is_etf=bool(body["is_etf"]) if "is_etf" in body else is_etf_code(code),
-                        direction=str(body.get("direction") or "BULL"),
-                        entry_price=float(body.get("entry_price") or 0.0),
-                        channel_group=str(body.get("channel_group") or "tech_only"),
-                        decision_status=str(body.get("decision_status") or "watch"),
-                        block_reason=str(body.get("block_reason") or ""),
-                        source_url=str(body.get("source_url") or ""),
-                        published_at=str(body.get("published_at") or ""),
-                    )
-                    self._send_json({"ok": True, "id": sid, "message": "已记录信号归因审计"})
-                    return
-
                 if path == "/api/autotrade/toggle":
                     if "enabled" in body and type(body["enabled"]) is not bool:
                         raise ValueError("托管开关须为布尔值")
@@ -2613,16 +2105,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            m_sl_del = re.fullmatch(r"/api/strategy-lab/runs/([0-9a-zA-Z_-]+)", path)
-            if m_sl_del:
-                from . import strategy_lab
-                self._send_json({"ok": True, "removed": strategy_lab.delete_funnel_run(ctx.db, m_sl_del.group(1))})
-                return
-            m_pipe_del = re.fullmatch(r"/api/pipeline/history/([0-9a-fA-F]+)", path)
-            if m_pipe_del:
-                from . import pipeline
-                self._send_json({"ok": True, "removed": pipeline.delete_history(ctx.db, m_pipe_del.group(1))})
-                return
             m_chat_del = re.fullmatch(r"/api/chat/sessions/([0-9a-zA-Z_-]+)", path)
             if m_chat_del:
                 from . import ai_chat
@@ -2632,22 +2114,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
                 self._send_json({"ok": removed, "data": get_masked_llm_config(ctx.db), "message": "已删除模型" if removed else "未找到该模型"})
-                return
-            m_cp_del = re.fullmatch(r"/api/selection/custom-prompts/(custom_[0-9a-zA-Z_]+)", path)
-            if m_cp_del:
-                from . import selection_manual
-                removed = selection_manual.delete_custom(ctx.db, m_cp_del.group(1))
-                self._send_json({"ok": removed, "removed": removed, "message": "已删除自定义提示词" if removed else "未找到该提示词"})
-                return
-            m_pick_del = re.fullmatch(r"/api/selection/prompt-picks/(\d+)", path)
-            if m_pick_del:
-                removed = ctx.db.delete_prompt_stock_pick(int(m_pick_del.group(1)))
-                self._send_json({"ok": removed, "removed": removed, "message": "已删除该条推荐记录" if removed else "未找到该条记录"})
-                return
-            m_ana_del = re.fullmatch(r"/api/selection/analysis-records/(\d+)", path)
-            if m_ana_del:
-                removed = ctx.db.delete_prompt_analysis_record(int(m_ana_del.group(1)))
-                self._send_json({"ok": removed, "removed": removed, "message": "已删除该条分析记录" if removed else "未找到该条记录"})
                 return
             m_aph = re.fullmatch(r"/api/llm/picks/history/(\d+)", path)
             if m_aph:
@@ -2659,16 +2125,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 code = normalize_code(m_mem_del.group(1))
                 cnt = ctx.db.clear_stock_memory(code)
                 self._send_json({"ok": True, "deleted": cnt, "message": f"已清空 {code} 的历史 AI 记忆"})
-                return
-            m_kol_del = re.fullmatch(r"/api/kol/watchlist/(\d+)", path)
-            if m_kol_del:
-                removed = ctx.db.delete_kol(int(m_kol_del.group(1)))
-                self._send_json({"ok": removed, "message": "已取消收藏"})
-                return
-            m_kcall_del = re.fullmatch(r"/api/kol/calls/(\d+)", path)
-            if m_kcall_del:
-                removed = ctx.db.delete_kol_call(int(m_kcall_del.group(1)))
-                self._send_json({"ok": removed, "message": "已删除该条喊单记录"})
                 return
             m_cond_del = re.fullmatch(r"/api/condition-orders/(\d+)", path)
             if m_cond_del:
@@ -2685,11 +2141,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_hdel:
                 removed = ctx.db.delete_holding(int(m_hdel.group(1)))
                 self._send_json({"ok": removed, "message": "已删除该持仓记录"})
-                return
-            m_rule_del = re.fullmatch(r"/api/rules/(\d+)", path)
-            if m_rule_del:
-                removed = ctx.db.delete_custom_rule(int(m_rule_del.group(1)))
-                self._send_json({"ok": removed, "message": "已删除自定义规则" if removed else "未找到该规则"})
                 return
             m_plan = re.fullmatch(r"/api/plans/(\d+)", path)
             if m_plan:

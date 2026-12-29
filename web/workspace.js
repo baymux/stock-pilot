@@ -101,7 +101,7 @@ function renderRecap() {
       ${r.advice_id ? `<button type="button" class="bw-refresh" style="margin-top:6px" data-ref="${escapeHtml(r.advice_id)}">查看计划原建议</button>` : ""}
       ${intentsHtml}${fillsHtml}
     </article>`;
-  }).join("") || `<div class="v6-recap-empty"><p class="muted">暂无实盘成交、持仓或待跟踪计划。</p><button type="button" class="btn btn-primary btn-sm" id="v6RecapGoPool">去策略选股池生成计划 →</button></div>`;
+  }).join("") || `<div class="v6-recap-empty"><p class="muted">暂无实盘成交、持仓或待跟踪计划。</p><button type="button" class="btn btn-primary btn-sm" id="v6RecapGoPool">去实盘计划 →</button></div>`;
 
   const host = $("recapResult");
   host.innerHTML = `${kpisHtml}
@@ -114,7 +114,7 @@ function renderRecap() {
   host.querySelectorAll("[data-recap-chart]").forEach((btn) => {
     btn.onclick = () => {
       state.currentCode = btn.dataset.recapChart;
-      if (typeof switchTab === "function") switchTab("chart");
+      if (typeof switchTab === "function") switchTab("desk", "watch");
     };
   });
   host.querySelectorAll("[data-recap-replan]").forEach((btn) => {
@@ -130,7 +130,7 @@ function renderRecap() {
     };
   });
   document.getElementById("v6RecapGoPool")?.addEventListener("click", () => {
-    if (typeof switchTab === "function") switchTab("recommend", "pool");
+    if (typeof switchTab === "function") switchTab("plan", "execute");
   });
 }
 
@@ -287,11 +287,10 @@ function renderJobCard(j, watchRules) {
     ? `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><button type="button" class="btn btn-secondary btn-sm" data-hold="automation">管理托管 ↗</button>`
     : `<label class="tm-interval">每 <input type="number" min="${j.minimum}" max="86400" aria-label="${escapeHtml(j.title)}周期" data-timer="${j.field}" value="${j.interval}"> 秒</label><label class="tm-toggle"><input type="checkbox" data-timer="${j.switch}" ${j.enabled ? "checked":""}> 启用</label>`;
   const watchRulesHtml = j.key === "watch_auto" && watchRules ? `<details class="tm-rules-box">
-    <summary>⚙️ 自动增减阈值（名额 ${watchRules.watch_auto_limit} 只 · 加入 ≥ ${watchRules.watch_auto_enter} 分 · 移除 &lt; ${watchRules.watch_auto_exit} 分${watchRules.watch_auto_ai ? " · AI复核" : ""}${watchRules.watch_auto_affordable_only ? " · 买得起" : ""}）</summary>
+    <summary>⚙️ 自动增减阈值（名额 ${watchRules.watch_auto_limit} 只 · 加入 ≥ ${watchRules.watch_auto_enter} 分 · 移除 &lt; ${watchRules.watch_auto_exit} 分${watchRules.watch_auto_ai ? " · AI复核" : ""}）</summary>
     <div class="tm-rules-grid">
       <label><input type="checkbox" data-rule="watch_auto_ai" ${watchRules.watch_auto_ai !== false ? "checked" : ""}> AI 介入综合复核</label>
-      <label><input type="checkbox" data-rule="watch_auto_affordable_only" ${watchRules.watch_auto_affordable_only !== false ? "checked" : ""}> 只加买得起（1手 ≤ 可用预算）</label>
-      <label><input type="checkbox" data-rule="watch_auto_from_selection" ${watchRules.watch_auto_from_selection !== false ? "checked" : ""}> 打通选股池 / AI推荐 / 趋势题材</label>
+      <label><input type="checkbox" data-rule="watch_auto_from_selection" ${watchRules.watch_auto_from_selection !== false ? "checked" : ""}> 纳入趋势题材主线标的</label>
       <label><input type="checkbox" data-rule="watch_auto_ranked" ${watchRules.watch_auto_ranked?"checked":""}> 按分组排名增减</label>
       <label>连续两批前 <input type="number" min="1" max="100" data-rule="watch_rank_enter" value="${watchRules.watch_rank_enter}" required> 名加入</label>
       <label>连续三批跌出 <input type="number" min="1" max="200" data-rule="watch_rank_exit" value="${watchRules.watch_rank_exit}" required> 名移除</label>
@@ -324,7 +323,6 @@ function renderTimerModules() {
   if (!host) return;
   const mods = data.modules || [
     {key:"desk", label:"行情看板", desc:""},
-    {key:"selection", label:"策略选股", desc:""},
     {key:"watch", label:"自选管理", desc:""},
     {key:"holdings", label:"持仓与模拟盘", desc:""},
     {key:"review", label:"交易复盘", desc:""},
@@ -490,8 +488,8 @@ async function lookupAnalysis(event) {
 
 document.addEventListener("pilot-ready", () => {
   bindSubtabGroup("planSubtabs","ptab","ptab-",openPlanSection);
-  $("analysisSearch").onsubmit = lookupAnalysis;
-  $("analysisQuery").oninput = () => $("analysisMatches").replaceChildren();
+  if ($("analysisSearch")) $("analysisSearch").onsubmit = lookupAnalysis;
+  if ($("analysisQuery")) $("analysisQuery").oninput = () => $("analysisMatches")?.replaceChildren();
   if ($("scoreSort")) $("scoreSort").onclick = () => {
     if (!state.lastScreen) return;
     state.ascending = !state.ascending;

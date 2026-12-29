@@ -45,14 +45,11 @@
   };
 
   const PAGE_META = {
-    hub: ["概览", "大盘态势、实盘与模拟盘资产盈亏、短线情绪与四步投研进度"],
-    pipeline: ["一键投研", "四步自动投研（行情→选股→个股→计划），每次运行完整留档回看"],
+    hub: ["概览", "大盘态势、实盘与模拟盘资产盈亏、市场温度与持仓健康"],
     chat: ["AI 对话", "附带今日大盘、持仓体检或个股估值锚，与已配置大模型持续研究"],
     desk: ["行情总览", "核心指数、资金流向、龙虎榜、热门题材、公司公告与政策情报"],
     boards: ["短线连板", "10日短线情绪时间轴、昨日涨停反馈、连板梯队与涨停板块排行"],
     themes: ["趋势题材雷达", "炒作主线、趋势热度、主线个股梯队与等权指数 K 线联动工作台"],
-    recommend: ["策略选股", "统一选股池、45条投研提示词、多模型交叉验证与推荐台账"],
-    chart: ["个股分析", "K线买卖点提示、6卡量化雷达、买方排雷与分类型估值锚"],
     plan: ["实盘计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
     holdings: ["持仓巡检", "实盘手记、模拟盘自动交易、组合体检与一键调仓"],
     review: ["交易复盘", "收盘复盘、成交台账、回测可信度与数据能力矩阵"],
@@ -424,7 +421,6 @@
         </div>
         <div class="v5-brief-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="hubRefreshBtn">↻ 刷新数据</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="hubRunPipeBtn">🚀 一键四步投研</button>
           ${brief && brief.content ? `<button type="button" class="btn btn-secondary btn-sm" id="hubViewBriefBtn">📄 查看简报</button>` : ""}
           <button type="button" class="btn btn-primary btn-sm" id="hubGenBriefBtn">✨ 生成 AI 简报</button>
         </div>
@@ -494,10 +490,6 @@
             <div class="v5-panel-head"><h3>核心指数强弱对照</h3><span>${esc(brText)}</span></div>
             ${idxRows}
           </section>
-          <section class="v5-panel">
-            <div class="v5-panel-head"><h3>四步自动投研进度</h3><span>${pipe.finished_at ? `上次 ${esc(pipe.finished_at)}` : "待执行"}</span></div>
-            ${pipeHtml}
-          </section>
         </div>
         <div class="v5-hub-col">
           <section class="v5-panel">
@@ -522,13 +514,10 @@
     host.querySelectorAll("[data-hub-code]").forEach((el) => {
       el.addEventListener("click", () => {
         if (typeof state !== "undefined") state.currentCode = el.dataset.hubCode;
-        if (typeof switchTab === "function") switchTab("chart");
+        if (typeof switchTab === "function") switchTab("desk", "watch");
       });
     });
     document.getElementById("hubRefreshBtn")?.addEventListener("click", () => loadHub(true));
-    document.getElementById("hubRunPipeBtn")?.addEventListener("click", () => {
-      if (typeof switchTab === "function") switchTab("pipeline");
-    });
     document.getElementById("hubViewBriefBtn")?.addEventListener("click", () => {
       if (brief && brief.content) openHubBriefModal({ brief });
     });
@@ -1229,7 +1218,7 @@
     host.querySelectorAll("[data-jump-chart]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.currentCode = btn.dataset.jumpChart;
-        if (typeof switchTab === "function") switchTab("chart");
+        if (typeof switchTab === "function") switchTab("desk", "watch");
       });
     });
     document.getElementById("pipeGoPlanBtn")?.addEventListener("click", () => switchTab("plan", "execute"));
@@ -1447,7 +1436,7 @@
     host.querySelectorAll("[data-b-code]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.currentCode = btn.dataset.bCode;
-        if (typeof switchTab === "function") switchTab("chart");
+        if (typeof switchTab === "function") switchTab("desk", "watch");
       });
     });
   }
@@ -1483,16 +1472,16 @@
   }
 
   /* ==================== 全局联动 ==================== */
-  window.workbenchV5 = { loadHub, loadChat, loadChartRailData, loadPipelinePage, loadBoardsPage };
+  window.workbenchV5 = { loadHub, loadChat, loadBoardsPage };
 
   window.addEventListener("pilot-pipeline-updated", () => {
-    if (typeof state !== "undefined" && state.activeTab === "pipeline") loadPipelinePage();
+    
   });
 
   window.addEventListener("pilot-nav", (e) => {
     const tab = e.detail?.tab || (typeof state !== "undefined" ? state.activeTab : "hub");
     syncPageHeader(tab);
-    if (tab === "chart" && !railList.length) loadChartRailData();
+    
   });
 
   window.addEventListener("pilot-chart-analysis", (e) => {
@@ -1527,15 +1516,9 @@
     const tab = typeof state !== "undefined" ? state.activeTab : "hub";
     syncPageHeader(tab);
     if (tab === "hub") loadHub(false);
-    else if (tab === "pipeline") loadPipelinePage();
     else if (tab === "boards") loadBoardsPage(false);
     else if (tab === "themes" && window.themesRadar) window.themesRadar.load(false);
     else if (tab === "tasks" && window.tasksCenter) window.tasksCenter.load(false);
-    else if (tab === "recommend" && window.strategyLab) {
-      const sub = document.querySelector("#recSubtabs .subtab-btn.active")?.dataset?.rtab || "indicators";
-      if (sub === "indicators" || sub === "funnel") window.strategyLab.open(sub);
-    }
-    else if (tab === "chart") loadChartRailData();
     else if (tab === "chat") loadChat();
   });
 })();

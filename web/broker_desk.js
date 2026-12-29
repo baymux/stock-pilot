@@ -138,10 +138,8 @@
       ` : `
         <div class="bd-empty">
           <b>当前暂无待执行的实盘买入计划或可卖实盘持仓</b>
-          <small>可一键运行四步投研流水线，或从统一选股池复核并派发计划，结果会自动出现在这里供券商直填。</small>
+          <small>在下方「单票计划」输入 6 位代码并保存计划后，结果会自动出现在这里供券商直填。</small>
           <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
-            <button type="button" class="bd-btn is-primary" data-bd-goto-pipeline>🚀 去跑四步投研生成计划</button>
-            <button type="button" class="bd-btn" data-bd-goto-pool>去统一选股池派发计划</button>
           </div>
         </div>
       `}
@@ -386,7 +384,7 @@
         if (typeof switchTab === "function") switchTab("desk");
         setTimeout(() => document.getElementById("plRunBtn")?.focus(), 120);
       } else if ("bdGotoPool" in b.dataset) {
-        if (typeof switchTab === "function") switchTab("recommend", "pool");
+        if (typeof switchTab === "function") switchTab("themes");
       }
     });
   }

@@ -1089,12 +1089,10 @@ def _test_datasource(db: Database, source_id: str) -> dict[str, Any]:
         return {"ok": False, "error": res.get("message") or "同花顺问财连接失败"}
 
     if sid in ("x_auth_token", "x_ct0", "x_bearer_token", "x_rss_base_url"):
-        from .kol_verifier import test_x_connection
-        return test_x_connection(db)
+        return {"ok": False, "error": "观点核验模块已移除"}
 
     if sid == "weibo_cookie":
-        from .kol_verifier import test_weibo_connection
-        return test_weibo_connection(db)
+        return {"ok": False, "error": "观点核验模块已移除"}
 
     if sid == "xueqiu_cookie":
         ck = str(cfg.get("xueqiu_cookie") or "").strip()
@@ -1165,9 +1163,6 @@ def _parse_eastmoney_smart_tag_rows(rows: list[dict[str, Any]]) -> list[dict[str
                 "source": "东财妙想智能选股",
             }
         )
-        if any(k.startswith("PETTM{") for k in row):
-            from .pool_rules import fundamentals
-            out[-1]["value_info"] = fundamentals(row)
     return out
 
 

@@ -157,7 +157,7 @@ async function saveBudgetQuick(val) {
   const res = await apiPost("/api/risk/config", { usable_budget: num });
   if (res.ok) {
     applyEmergencyUI(res.risk_config);
-    showToast(num > 0 ? `已将入场预算设为 ¥${num.toLocaleString("zh-CN")}，自动淘汰买不起的高价股` : "已暂停新增仓位", "ok");
+    showToast(num > 0 ? `已将入场预算设为 ¥${num.toLocaleString("zh-CN")}` : "已暂停新增仓位", "ok");
     if (state.activeTab === "plan") $("btnRefreshPlanHub").click();
     if (state.activeTab === "recommend") loadScreener();
     else if (state.activeTab === "chart" && state.currentAnalysis) renderOrderCard(state.currentAnalysis);
@@ -258,10 +258,9 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "pipeline", "boards", "themes", "tasks", "desk", "recommend", "chart", "plan", "holdings", "review", "chat"]);
+const VALID_TABS = new Set(["hub", "boards", "themes", "tasks", "desk", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
-  recommend: ["recSubtabs", "rtab"],
   plan: ["planSubtabs", "ptab"],
   holdings: ["holdSubtabs", "htab"],
   review: ["revSubtabs", "vtab"],
@@ -322,7 +321,7 @@ window.restoreSavedRoute = function (fromHashChange = false) {
     const exists = document.querySelector(`#${spec[0]} [data-${spec[1]}="${validSub}"]`);
     if (!exists) validSub = "";
   }
-  const defaultSubs = { desk: "overview", recommend: "pool", plan: "execute", holdings: "coach", review: "overview" };
+  const defaultSubs = { desk: "overview", plan: "execute", holdings: "coach", review: "overview" };
   if (fromHashChange && state.activeTab === tab && getActiveSubtabKey(tab) === (validSub || defaultSubs[tab] || "")) {
     return false;
   }
@@ -335,9 +334,12 @@ window.addEventListener("hashchange", () => {
 });
 
 function switchTab(tab, subtab = "") {
-  if (tab === "tree") {
-    tab = "recommend";
-    subtab = "tree";
+  if (tab === "chart") {
+    if (subtab && /^\d{6}$/.test(subtab)) state.currentCode = subtab;
+    return switchTab("desk", "watch");
+  }
+  if (tab === "tree" || tab === "recommend" || tab === "pipeline") {
+    return switchTab("hub");
   }
   if(tab==="chart" && state.activeTab!=="chart") {
     state.returnTo={tab:state.activeTab,scroll:window.scrollY};
@@ -723,6 +725,7 @@ async function loadChartView(code, period = "1d", forceRefresh = false) {
     persistRoute("chart", String(code));
   }
   const chartTabEl = $("tab-chart");
+  if (!chartTabEl) return;
   const isIntra = period === "intraday";
   const klinePeriod = isIntra ? "1d" : period;
   const cacheKey = `${code}:${klinePeriod}`;
@@ -835,7 +838,7 @@ function renderAnalysisHeaderAndSide(data) {
   const clsMap = { BUY: "decision-buy", SELL: "decision-sell", WAIT: "decision-wait", FORBID: "decision-forbid" };
   const verified=["live","closed"].includes(data.quote_freshness?.state);
   const daily=data.period==="1d";
-  $("tab-chart").classList.toggle("period-study",!daily);
+  $("tab-chart")?.classList.toggle("period-study",!daily);
   if(!daily){
     const label={"1mo":"月 K","1w":"周 K"}[data.period]||data.period.replace("m"," 分钟 K");
     $("periodStudy").textContent=label+" · "+data.bars.length+" 根有效 K 线 · 指标按本周期计算，计划和操作请切回日 K 核验。";
@@ -3030,9 +3033,9 @@ async function openConfigCenter(defaultTab = "budget") {
 
     showPositionLimits(state.riskConfig, real);
     $("ccBudget").value = state.usableBudget;
-    $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct || 3.0);
-    $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct || 1.2);
-    $("ccMinTp").value = Number(state.riskConfig.min_take_profit_pct || 1.0);
+    $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct ?? 0);
+    $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct ?? 0);
+    $("ccMinTp").value = Number(state.riskConfig.min_take_profit_pct ?? 0);
 
     const cfg = llmR.data;
     const sel = $("llmProvider");
@@ -3123,7 +3126,7 @@ function bindEvents() {
   });
   $("btnRefreshHot").addEventListener("click", () => loadHotStocks(state.hotMode, true));
 
-  $("btnRefreshChart").addEventListener("click", () => loadChartView(state.currentCode, state.currentPeriod, true));
+  $("btnRefreshChart")?.addEventListener("click", () => loadChartView(state.currentCode, state.currentPeriod, true));
   document.querySelectorAll("#periodGroup .chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       document.querySelectorAll("#periodGroup .chip").forEach((c) => c.classList.remove("active"));
@@ -3137,14 +3140,16 @@ function bindEvents() {
       if (state.currentPeriod !== "intraday" && state.currentAnalysis) renderKlineCharts(state.currentAnalysis);
     });
   });
-  initKlineStudioControls();
-  $("btnKlineHelp").addEventListener("click", () => openGlossary("kline_basic"));
-  $("buyQty").addEventListener("input", updateOrderEstimate);
+  if ($("btnKlineHelp")) {
+    initKlineStudioControls();
+    $("btnKlineHelp").addEventListener("click", () => openGlossary("kline_basic"));
+  }
+  $("buyQty")?.addEventListener("input", updateOrderEstimate);
 
   // 盘前交易计划 + AI 体检 / 多空辩论（支持自选模型）
-  $("btnGenPlan").addEventListener("click", () => generateAndShowPlan(state.currentCode, false));
-  $("btnChartLogBuy").onclick = () => openPlan(state.currentCode);
-  $("btnAiDiagnose").addEventListener("click", async () => {
+  $("btnGenPlan")?.addEventListener("click", () => generateAndShowPlan(state.currentCode, false));
+  if ($("btnChartLogBuy")) $("btnChartLogBuy").onclick = () => openPlan(state.currentCode);
+  $("btnAiDiagnose")?.addEventListener("click", async () => {
     const box = $("aiDiagBox");
     box.classList.remove("hidden");
     box.textContent = "🤖 正在结合多源情报与你的预算进行模拟体检，请稍候…";
@@ -3152,7 +3157,7 @@ function bindEvents() {
     if (res.ok) { renderAiDecisionBox(box, res, res.model_alias || "AI模拟体检"); loadStockMemory(state.currentCode); }
     else { box.textContent = "❌ " + (res.error || "调用失败"); if (res.need_config) openConfigCenter("llm"); }
   });
-  $("btnAiDebate").addEventListener("click", async () => {
+  $("btnAiDebate")?.addEventListener("click", async () => {
     const box = $("aiDiagBox");
     box.classList.remove("hidden");
     box.textContent = "🔴🔵 正在并发召集「正方多头」与「反方毒舌排雷官」双模型背靠背投票…";
@@ -3449,7 +3454,7 @@ function bindEvents() {
     });
   }
 
-  bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
+  if ($("recSubtabs")) bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
     if (["indicators","funnel"].includes(k) && window.strategyLab) window.strategyLab.open(k);
     if (["pool","library","picks","analyses"].includes(k)) window.selectionOpen(k);
     if (k === "tree") loadDecisionTree(false);
@@ -4104,7 +4109,7 @@ function bindEvents() {
       if (state.activeTab === "chart") loadChartView(state.currentCode, state.currentPeriod, false);
     }
   });
-  $("btnBuySubmit").addEventListener("click", async () => {
+  $("btnBuySubmit")?.addEventListener("click", async () => {
     const data = state.currentAnalysis; if (!data) return;
     const res = await apiPost("/api/broker/order", {
       code: data.code, name: data.name, is_etf: data.is_etf, side: "BUY",
@@ -4116,14 +4121,14 @@ function bindEvents() {
     showToast(res.ok ? res.message : (res.error || "下单失败"), res.ok ? "ok" : "error");
     if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
   });
-  $("btnSellAll").addEventListener("click", async () => {
+  $("btnSellAll")?.addEventListener("click", async () => {
     const data = state.currentAnalysis, pm = data && data.paper_position;
     if (!pm || pm.avail_qty <= 0) return;
     const res = await apiPost("/api/broker/order", { code: data.code, name: data.name, is_etf: data.is_etf, side: "SELL", qty: pm.avail_qty, price: data.decision.last_price, reason: pm.net_pnl > 0 ? "一键落袋为安" : "纪律卖出/止损" });
     showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
     if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
   });
-  $("btnSellHalf").addEventListener("click", async () => {
+  $("btnSellHalf")?.addEventListener("click", async () => {
     const data = state.currentAnalysis, pm = data && data.paper_position;
     const half = pm ? Math.floor(pm.avail_qty / 200) * 100 : 0;
     if (half < 100) { showToast("可卖不足 200 股", "error"); return; }
@@ -4131,7 +4136,7 @@ function bindEvents() {
     showToast(res.ok ? res.message : (res.error || "卖出失败"), res.ok ? "ok" : "error");
     if (res.ok) loadChartView(state.currentCode, state.currentPeriod, false);
   });
-  $("btnRaiseBE").addEventListener("click", async () => {
+  $("btnRaiseBE")?.addEventListener("click", async () => {
     const data = state.currentAnalysis; if (!data) return;
     const res = await apiPost("/api/broker/raise-breakeven", { code: data.code, price: data.decision.last_price });
     showToast(res.ok ? res.message : (res.error || "操作失败"), res.ok ? "ok" : "error");
@@ -4182,13 +4187,13 @@ function bindEvents() {
       real_one_lot: $("realOneLot").checked,
       real_position_limits: $("manualLimits").checked ? {single:+$("realSingle").value,total:+$("realTotal").value} : null,
       usable_budget: Math.max(0, Number($("ccBudget").value || 0)),
-      default_stop_loss_pct: Number($("ccStopLoss").value || 3.0),
-      breakeven_trigger_pct: Number($("ccBeTrigger").value || 1.2),
-      min_take_profit_pct: Number($("ccMinTp").value || 1.0),
+      default_stop_loss_pct: Math.max(0, Number($("ccStopLoss").value || 0)),
+      breakeven_trigger_pct: Math.max(0, Number($("ccBeTrigger").value || 0)),
+      min_take_profit_pct: Math.max(0, Number($("ccMinTp").value || 0)),
     });
     if (res.ok) {
       applyEmergencyUI(res.risk_config);
-      showToast("资金与纪律设置已保存", "ok");
+      showToast("资金与风控参数已保存", "ok");
       chooseProfile(state.profile);
       if (state.activeTab === "plan") $("btnRefreshPlanHub").click();
       if (state.activeTab === "recommend") loadScreener();

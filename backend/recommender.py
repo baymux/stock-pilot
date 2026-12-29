@@ -28,7 +28,6 @@ from .indicators import calc_quality_momentum, compute_indicators, detect_sequoi
 from .market import quote_deadline, evaluate_quote_freshness, fetch_batch_quotes, fetch_klines, is_executable_quote, is_stale_quote, record_data_capability
 from .news_analyzer import aggregate_news_opportunities
 from .news_review import fetch_hot_stocks, fetch_market_news
-from .rules_engine import evaluate_custom_rule
 from .strategy import evaluate_holding_coach, generate_operation_plan
 
 STYLE_LABELS: dict[str, str] = {
@@ -57,23 +56,23 @@ def market_trend(hs):
         if ma60 and ma20 and ma20_prev:
             if close < ma60 and ma20 < ma20_prev:
                 return {
-                    "mode": "defense",
-                    "label": "🛡️ 防守模式（大盘偏弱）",
-                    "max_pos_pct": 20,
-                    "detail": f"沪深300ETF（¥{close:.3f}）跌破60日线（¥{ma60:.3f}）且20日线向下，优先黄金/国债/红利ETF或空仓防守，总仓位建议 ≤ 20%。",
+                    "mode": "trend_down",
+                    "label": "指数偏弱（低于60日线）",
+                    "max_pos_pct": 100,
+                    "detail": f"沪深300ETF（¥{close:.3f}）位于60日线（¥{ma60:.3f}）下方且20日线向下，仅作趋势参考，不限制选股与仓位。",
                 }
             if close >= ma60 and ma20 >= ma20_prev:
                 return {
-                    "mode": "normal",
-                    "label": "🟢 正常轮动（大盘稳健）",
-                    "max_pos_pct": 60,
-                    "detail": f"沪深300ETF（¥{close:.3f}）站在60日线（¥{ma60:.3f}）上方且趋势向上，可正常按质量动量轮动，总仓位建议 ≤ 60%。",
+                    "mode": "trend_up",
+                    "label": "指数偏强（高于60日线）",
+                    "max_pos_pct": 100,
+                    "detail": f"沪深300ETF（¥{close:.3f}）位于60日线（¥{ma60:.3f}）上方且趋势向上，仅作趋势参考。",
                 }
             return {
-                "mode": "caution",
-                "label": "🟡 震荡轻仓（结构分化）",
-                "max_pos_pct": 40,
-                "detail": f"沪深300ETF（¥{close:.3f}）在60日线（¥{ma60:.3f}）附近震荡，只选不追高的稳健标的，总仓位建议 ≤ 40%。",
+                "mode": "neutral",
+                "label": "指数震荡（60日线附近）",
+                "max_pos_pct": 100,
+                "detail": f"沪深300ETF（¥{close:.3f}）在60日线（¥{ma60:.3f}）附近震荡，仅作趋势参考。",
             }
 
 
@@ -87,10 +86,10 @@ def _detect_market_regime(db: Database) -> dict[str, Any]:
     except Exception:
         pass
     return {
-        "mode": "caution",
-        "label": "🟡 震荡轻仓（参考）",
-        "max_pos_pct": 40,
-        "detail": "未能拉取沪深300基准均线，默认按震荡轻仓处理（总仓位建议 ≤ 40%）。",
+        "mode": "neutral",
+        "label": "指数状态待更新",
+        "max_pos_pct": 100,
+        "detail": "未能拉取沪深300基准均线，仅作客观参考，不限制选股或仓位。",
     }
 
 
@@ -171,7 +170,7 @@ def _collect_candidates(
                 _add(w["code"], w["name"], False, "我的自选")
         # 叠加东财妙想全市场盈利低价 A 股（免登录直连）
         try:
-            if 0 < max_budget <= 1200:
+            if False:
                 max_p = max(3, int(max_budget // 100))
                 em_q = f"股价小于{max_p}元 且 市盈率大于0小于25"
             else:
@@ -192,7 +191,7 @@ def _collect_candidates(
                 _add(info["code"], info["name"], info["is_etf"], f"利好:{info['sector']}", info["sector"])
 
     # 小资金预算时优先把低门槛 ETF 与低价蓝筹排到最前面，确保筛选不空手
-    if 0 < max_budget <= 3000:
+    if False:
         for item in CORE_ETF_POOL:
             _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
         for item in LOW_PRICE_BLUECHIP_POOL:
@@ -291,7 +290,7 @@ def _score_candidate(
             reasons.append("缩量企稳（VCP），抛压较轻")
         if style == "etf_rotation":
             role = cand_meta.get("role", "offense")
-            if regime.get("mode") == "defense":
+            if False:
                 if role == "defense":
                     score += 22
                     reasons.insert(0, "🛡️ 当前大盘防守模式，防守资产加权优先")
@@ -499,9 +498,6 @@ def apply_budget_and_dedupe(
         )
         it["lot_cost"] = round(lot_cost, 2)
         if budget > 0:
-            if lot_cost > budget:
-                filtered_out.append(f"{it.get('name', it['code'])}(1手约¥{int(round(lot_cost))})")
-                continue
             it["affordable_lots"] = int(budget // lot_cost) if lot_cost > 0 else 0
         else:
             it["affordable_lots"] = 0
@@ -552,7 +548,7 @@ def build_real_asset_trend_advice(
             "title": "先设置你的真实入场资金",
             "detail": "点击「存入/取出/校准资金」填写你真正准备投入的本金，系统就会按真实余额帮你算清每天买几手、留多少。",
         }
-    if total_pnl_pct <= -3.0:
+    if False:
         return {
             "level": "warn",
             "title": "⚠️ 总资金回撤已超 3%，先管住手进入防守！",
@@ -564,7 +560,7 @@ def build_real_asset_trend_advice(
             "title": "🎉 总资金已稳步盈利，记得抬保本锁住利润！",
             "detail": f"当前累计净浮盈 +{total_pnl_pct:.2f}%（仓位 {position_ratio:.1f}%）。赚钱不吐回是第一铁律：优先给盈利持仓点「🛡 抬保本」，跌破保本线就落袋为安。",
         }
-    if position_ratio >= max_pos:
+    if max_pos < 100 and position_ratio >= max_pos:
         return {
             "level": "caution",
             "title": f"✋ 当前仓位 {position_ratio:.1f}% 已达大盘风控上限（{max_pos:.0f}%）",
@@ -766,18 +762,18 @@ def build_daily_capital_plan(
 
     changed = (real_acc.get("account_version") != ctx.db.get_real_account().get("account_version")
                or risk_cfg != ctx.db.get_risk_config())
-    if changed or risk_cfg.get("emergency_stop") or total_pnl_pct <= -3:
+    if changed or risk_cfg.get("emergency_stop"):
         deployable_cash = 0
-    max_single_pos_pct = min(float(risk_cfg.get("max_single_pos_pct", 0.20)), regime.get("single_cap", 1))
+    max_single_pos_pct = min(float(risk_cfg.get("max_single_pos_pct", 1.0)), regime.get("single_cap", 1))
     if regime.get("manual"):
         max_single_pos_pct = regime["single_cap"]
     max_single_pos_pct = min(max_single_pos_pct, regime_max_pos_pct / 100)
-    max_single_order_yuan = float(risk_cfg.get("max_single_order_yuan", 20000))
+    max_single_order_yuan = float(risk_cfg.get("max_single_order_yuan", 0) or 1e12)
 
     # 从筛选结果里挑出绿灯可买候选（H04：已持亏损禁止补仓；H06/H23：拦截过期行情）
     green_cands: list[dict[str, Any]] = []
     for it in (screen_items or []):
-        if str(it.get("action") or "").upper() != "BUY":
+        if False:
             continue
         if it.get("hard_veto"):
             continue
@@ -828,12 +824,12 @@ def build_daily_capital_plan(
             f"⚠️ 有 {valuation_unknown_count} 只现有持仓行情暂不可用，无法核实真实仓位与盈亏，"
             "今日暂停分配新开仓金额，请先核对持仓！"
         )
-    elif position_ratio >= regime_max_pos_pct:
+    elif regime_max_pos_pct < 100 and position_ratio >= regime_max_pos_pct:
         hold_cash_reason = (
             f"✋ 今日不用买新票！当前仓位已达 {position_ratio:.1f}%"
             f"（大盘风控上限 {regime_max_pos_pct:.0f}%），管住手守好现有持仓与止损线。"
         )
-    elif total_pnl_pct <= -3.0:
+    elif False:
         hold_cash_reason = (
             f"🛡 当前总资金回撤 {total_pnl_pct:.2f}%（超 -3% 防守线），今日暂停开新仓，先控风险稳住心态。"
         )
@@ -1365,7 +1361,7 @@ def screen_recommendations(
 
         # 自定义白名单规则求值
         custom_matches: list[dict[str, Any]] = []
-        for rule in enabled_custom_rules:
+        for rule in ():
             try:
                 ev = evaluate_custom_rule(rule, {**it, "indicators": ind})
                 custom_matches.append(ev)

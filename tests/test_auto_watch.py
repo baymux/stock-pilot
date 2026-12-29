@@ -170,7 +170,7 @@ class AutoWatchTests(TestCase):
         self.assertIn('601398', self.codes())
         self.assertNotIn('601288', self.codes())
 
-    def test_affordable_filter_skips_expensive_lot(self):
+    def test_affordable_filter_disabled_by_default_keeps_expensive_lot(self):
         self.now += timedelta(minutes=10)
         rows = {
             '600519': dict(code='600519', name='贵州茅台', etf=False, score=95.0, blocked=False,
@@ -182,8 +182,7 @@ class AutoWatchTests(TestCase):
         }
         with self.db.transaction(immediate=True):
             aw._apply(self.db, rows, self.db.get_risk_config(), str(self.now.date()), budget_cap=3000.0)
-        self.assertEqual(self.codes(), {'601398', '512800'})
-        self.assertIn('预算≤¥3000(筛掉1)', aw.summary(self.db)['latest']['note'])
+        self.assertEqual(self.codes(), {'600519', '601398', '512800'})
 
     def test_ai_review_drops_vetoed_and_records_reason(self):
         self.now += timedelta(minutes=10)
@@ -212,38 +211,10 @@ class AutoWatchTests(TestCase):
         self.assertEqual(mgd['ai_confidence'], 88)
         self.assertEqual(aw.summary(self.db)['last_ai_view'], '震荡偏防守')
 
-    def test_collect_candidates_and_sync_pipeline_picks(self):
-        from backend import pipeline, selection_pool
-        self.db.save_state(selection_pool.LATEST, {'rows': [
-            {'code': '002212', 'name': '天融信', 'is_etf': False, 'blocked': False, 'reason': '资金流入'},
-        ]})
-        self.db.save_prompt_stock_picks([{
-            'job_id': 'j1', 'prompt_key': 'p1', 'prompt_label': '板块主线', 'prompt_category': '板块主线',
-            'prompt_style': 'short', 'code': '002212', 'name': '天融信',
-            'recommended_at': '2026-12-24 10:00:00', 'snapshot_at': '2026-12-24 10:00:00',
-            'rec_price': 8.5, 'basis': '龙头承接', 'conclusion': '', 'risks': [], 'model_name': 'm1',
-        }])
-        self.db.save_state(pipeline.PIPELINE_JOBS, {'rows': [{
-            'id': 'p1', 'status': 'ok', 'stages': [
-                {}, {}, {'data': {'kept': [{'code': '002212', 'name': '天融信', 'price': 8.5, 'reason': '三层共振'}]}}, {}
-            ],
-        }]})
-        cands, _core = aw._collect_candidates(self.db, self.db.get_risk_config())
-        self.assertIn('002212', cands)
-        self.assertIn('统一选股池', cands['002212']['sources'])
-        self.assertIn('AI推荐记录', cands['002212']['sources'])
-        self.assertIn('一键投研留精', cands['002212']['sources'])
-
-        with self.db.transaction(immediate=True):
-            self.db._conn.execute("UPDATE real_account SET cash = 3000 WHERE id = 1")
-            self.db._conn.execute("UPDATE account SET cash = 2000 WHERE id = 1")
-        added = aw.sync_pipeline_picks(self.db, [
-            {'code': '600519', 'name': '贵州茅台', 'price': 1500.0, 'reason': '太贵跳过'},
-            {'code': '002212', 'name': '天融信', 'price': 8.5, 'reason': '预算内留精'},
-        ])
-        self.assertEqual([x['code'] for x in added], ['002212'])
-        self.assertIn('002212', self.codes())
-        self.assertNotIn('600519', self.codes())
+    def test_collect_candidates_keeps_core_pool_without_deleted_sources(self):
+        cands, core_codes = aw._collect_candidates(self.db, self.db.get_risk_config())
+        self.assertTrue(core_codes.issubset(set(cands.keys())))
+        self.assertIn('600519', cands)
 
     def test_manual_scan_works_when_market_closed(self):
         with patch.object(aw, 'POOL', {'510300': {'code': '510300', 'name': '沪深300ETF', 'is_etf': True}}), \

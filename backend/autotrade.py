@@ -126,21 +126,11 @@ class AutoTradeEngine:
         return "paper", self.ctx.paper
 
     def _loop(self) -> None:
-        last_pipe_chk = 0.0
         while not self._stop_evt.wait(3):
             try:
                 self.scheduled_tick()
             except Exception as exc:
                 self.ctx.db.add_autotrade_log(event="ERROR", mode="paper", detail=type(exc).__name__)
-            now_mono = time.monotonic()
-            if now_mono - last_pipe_chk >= 30.0:
-                last_pipe_chk = now_mono
-                if getattr(self.ctx, "db", None) is not None:
-                    try:
-                        from . import pipeline
-                        pipeline.maybe_run_scheduled(self.ctx)
-                    except Exception:
-                        pass
 
     def scheduled_tick(self, *, manual=False, strategy=True):
         db = self.ctx.db
@@ -241,7 +231,7 @@ class AutoTradeEngine:
         session_id: int = 1,
     ) -> None:
         """仅在确认成交后挂载或按最新持仓自动扩容硬止损与回落止盈条件单。"""
-        if qty <= 0 or not bool(cfg.get("auto_attach_conditions", True)):
+        if qty <= 0 or not bool(cfg.get("auto_attach_conditions", False)):
             return
         existing = [
             o for o in self.ctx.db.iter_active_condition_orders(
@@ -287,8 +277,8 @@ class AutoTradeEngine:
                     },
                 )
         else:
-            default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-            sl = float(stop_loss) if stop_loss > 0 else round(entry_price * (1.0 - default_sl_pct), prec)
+            default_sl_pct = float(cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+            sl = float(stop_loss) if stop_loss > 0 else (round(entry_price * (1.0 - default_sl_pct), prec) if default_sl_pct > 0 else 0.0)
             self.ctx.db.add_condition_order(
                 {
                     "code": code,
@@ -942,7 +932,7 @@ class AutoTradeEngine:
                                         f'现价 {price} · 止损 {pm["stop_loss"]} · {dec.get("headline", dec["action"])}'))
                 if pm["avail_qty"] <= 0:
                     continue
-                if pm["hit_stop"] or (dec["action"] == "SELL" and pm["net_pnl"] > 0) or pm.get("hit_trail"):
+                if pm["hit_stop"] or pm.get("hit_trail"):
                     sig = "auto_stop_loss" if pm["hit_stop"] else "auto_take_profit"
                     why = (
                         f"自动托管·跌破止损线 ¥{pm['stop_loss']}"
@@ -972,7 +962,7 @@ class AutoTradeEngine:
                     actions.append({"code": code, "name": pos["name"], "event": ev, "detail": msg})
                     if outcome == "filled":
                         self._notify("Stock Pilot 自动卖出", f"[{mode.upper()}] {msg}")
-                elif pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 1.0)) and pm.get("suggest_raise_be"):
+                elif float(cfg.get("min_take_profit_pct", 0.0) or 0.0) > 0 and pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 0.0) or 0.0) and pm.get("suggest_raise_be"):
                     r = self.ctx.paper.raise_stop_loss_to_breakeven(
                         code, price, expected_session_id=exec_sess, expected_position_id=pos_pid or None
                     )
@@ -1022,9 +1012,6 @@ class AutoTradeEngine:
                 actions.append({"code": "", "name": strategy, "event": "ERROR", "detail": err_msg})
                 return actions
             scr_items = list(scr.get("items") or [])
-            if self._scheduled:
-                from .pool_tracking import record_scan
-                record_scan(self.ctx.db,scr.get("observed",scr_items),now_cn())
             if self._scheduled and not scr_items:
                 actions.append(dict(code="", name=strategy, event="ERROR" if scr.get("failed_count") else "SKIP",
                                     detail="行情不完整" if scr.get("failed_count") else "无符合预算和筛选条件的标的"))
@@ -1154,16 +1141,12 @@ class AutoTradeEngine:
                 reserved_cash = self.ctx.db.get_reserved_buy_amount("qmt", 0)
                 cash_avail = max(0.0, raw_cash - reserved_cash)
             target_yuan = min(
-                float(cfg.get("max_single_order_yuan", 20000)),
-                equity * float(cfg.get("max_single_pos_pct", 0.20)),
+                float(cfg.get("max_single_order_yuan", 0) or 1e12),
+                equity * float(cfg.get("max_single_pos_pct", 1.0) or 1.0),
                 cash_avail * (1.0 if mode == "qmt" else 0.98),
             )
             if strategy in (rotation.AUTO,*rotation.DUAL):
                 cap = float(scr["market_regime"]["max_pos_pct"]) / 100
-                if strategy in rotation.DUAL:
-                    from .pool_tracking import phase
-                    cap *= phase(now_cn().strftime("%H:%M"))
-                    target_yuan = min(target_yuan,equity*.25)
                 invested = max(0, equity - cash_avail)
                 target_yuan = min(target_yuan, max(0, equity * cap - invested))
             lot_fee = calc_fee(price * 100.0, "BUY", is_etf, risk_cfg=cfg)
@@ -1686,20 +1669,20 @@ class AutoTradeEngine:
                 {
                     "id": "gate",
                     "label": "红灯禁买门禁",
-                    "ok": bool(cfg.get("enforce_gate", True)),
-                    "value": "已开启" if cfg.get("enforce_gate", True) else "已关闭",
+                    "ok": True,
+                    "value": "已解除硬拦截",
                 },
                 {
                     "id": "max_pos",
                     "label": "单票仓位上限",
                     "ok": True,
-                    "value": f"{int(float(cfg.get('max_single_pos_pct', 0.20)) * 100)}%",
+                    "value": f"{int(float(cfg.get('max_single_pos_pct', 1.0)) * 100)}%",
                 },
                 {
                     "id": "max_order",
                     "label": "单笔金额上限",
                     "ok": True,
-                    "value": f"¥{int(float(cfg.get('max_single_order_yuan', 20000))):,}",
+                    "value": f"¥{int(float(cfg.get('max_single_order_yuan', 0))):,}",
                 },
                 {
                     "id": "daily_loss",
@@ -1722,8 +1705,8 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True, screen
     cfg = ctx.db.get_risk_config()
     profile_id = str(cfg.get("broker_fee_profile") or "datong_etf_free5")
     preset = BROKER_FEE_PRESETS.get(profile_id, BROKER_FEE_PRESETS["datong_etf_free5"])
-    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-    min_tp_pct = float(cfg.get("min_take_profit_pct", 1.0))
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+    min_tp_pct = float(cfg.get("min_take_profit_pct", 0.0) or 0.0)
     trail_pct = max(0.8, round(min_tp_pct * 0.8, 2))
     cards: list[dict[str, Any]] = []
 

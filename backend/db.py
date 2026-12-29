@@ -954,6 +954,39 @@ class Database:
                     "INSERT INTO kv_settings(key, value) VALUES ('risk_config', ?)",
                     (json.dumps(DEFAULT_RISK_CONFIG, ensure_ascii=False),),
                 )
+            else:
+                # v7.0 一次性幂等迁移：解除旧版写死的买卖纪律与资金硬门槛（保留 API Key/自选/持仓/账务）
+                mig_key = "migration:v700_clear_legacy_rules"
+                mig_done = cur.execute("SELECT value FROM kv_settings WHERE key = ?", (mig_key,)).fetchone()
+                if mig_done is None:
+                    try:
+                        loaded_cfg = json.loads(cfg_row["value"]) if cfg_row["value"] else {}
+                    except Exception:
+                        loaded_cfg = {}
+                    if isinstance(loaded_cfg, dict):
+                        for k_reset in (
+                            "enforce_gate",
+                            "max_single_pos_pct",
+                            "max_single_order_yuan",
+                            "max_daily_loss_pct",
+                            "duplicate_cooldown_sec",
+                            "auto_attach_conditions",
+                            "watch_auto_affordable_only",
+                            "watch_auto_from_selection",
+                            "default_stop_loss_pct",
+                            "min_take_profit_pct",
+                            "trail_drawdown_pct",
+                            "breakeven_trigger_pct",
+                        ):
+                            loaded_cfg[k_reset] = DEFAULT_RISK_CONFIG[k_reset]
+                        cur.execute(
+                            "INSERT INTO kv_settings(key, value) VALUES ('risk_config', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (json.dumps(loaded_cfg, ensure_ascii=False),),
+                        )
+                    cur.execute(
+                        "INSERT INTO kv_settings(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value='1'",
+                        (mig_key,),
+                    )
 
             self._conn.commit()
 

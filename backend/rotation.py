@@ -37,7 +37,7 @@ def choose(mode, pools, prior=None):
         return dict(selected="", pending=lead, last=previous, scores=scores,
                     reason=prefix + LABELS[lead] + "首次领先，等待下轮确认")
     return dict(selected=lead, last=lead, scores=scores,
-                reason=prefix + ("仅允许防守型 ETF" if mode == "defense" else
+                reason=prefix + ("仅作客观趋势参考" if mode == "defense" else
                                   f'同分附近优先{LABELS[STOCK if bias > 0 else ETF]}，选择{LABELS[lead]}'))
 
 
@@ -55,57 +55,7 @@ def _dual_notes(audit):
 
 
 def dual_scan(ctx, cash, session, strategy):
-    """独立于研究页刷新，对两类合格标的重新取价。过期研究结果不能触发成交。"""
-    from . import selection_pool as pool
-    from .pool_tracking import duel
-    db = ctx.db
-    bench = market.fetch_klines(db, "510300", period="1d", limit=120, force_refresh=True)
-    trend = market_trend(bench["bars"])
-    if not trend or market.evaluate_quote_freshness(bench)["state"] != "live":
-        return dict(items=[], failed_count=1, choice="510300 基准样本不足或报价失效 · 批末补采 0 只")
-    data = screen_recommendations(ctx,style="all",paper_only=True,paper_regime=trend,
-                                  research_codes=pool.collect(db),max_budget=cash,dual_pool=True)
-    run = pool.assemble(db,data,pool.settings(db),cal.now_cn())
-    by_code = {r["code"]:r for r in data["items"]}
-    audit = data.get("scan_audit", dict(early={}, retry={}, missing={}))
-    missing = audit["missing"]
-    for code in run["missing"]:
-        missing.setdefault(code, "价格、日期或行情状态缺失")
-    # 横向评分和组合检查也会耗时。最终以同一时刻重新验证，绝不沿用旧 live 标签。
-    now = cal.now_cn()
-    for code, row in by_code.items():
-        q = row["quote_freshness"] = market.evaluate_quote_freshness(row, now_dt=now)
-        if q["state"] != "live":
-            missing[code] = q["reason"]
-    bench_invalid = (market.evaluate_quote_freshness(bench, now_dt=now)["state"] != "live"
-                     or not run["benchmark_live"] or "510300" in missing)
-    if bench_invalid:
-        missing.setdefault("510300", "筛选期间基准失效")
-    recovered = len(audit["retry"].keys() - missing.keys())
-    audit.update(checked_at=now.strftime("%Y-%m-%d %H:%M:%S"), retry_count=len(audit["retry"]),
-                 recovered_count=recovered, early_count=len(audit["early"]),
-                 final_quotes={code: by_code[code]["quote_freshness"]["quote_time"] for code in sorted(
-                     audit["early"].keys() | audit["retry"].keys()) if code in by_code and code not in missing})
-    detail = f' · 临期重取 {len(audit["early"])} 只 · 批末补采 {len(audit["retry"])} 只，恢复 {recovered} 只'
-    if bench_invalid:
-        return dict(items=[], failed_count=len(missing), choice="筛选期间基准失效"+detail,
-                    blocks=_dual_notes(audit), scan_audit=audit)
-    valid = [r for r in run["rows"] if r["state"]=="live" and r["code"] not in missing
-             and not db.get_position(r["code"])]
-    selected = duel(valid,trend["mode"],strategy=="stock_first")
-    accepted = {r["code"] for r in selected}
-    blocks = [dict(code=r["code"],name=r["name"],event="BLOCKED",
-                   detail="、".join(r["risk"]) or "防守阶段只考虑防守型 ETF")
-              for r in valid if r["action"]=="BUY" and r["code"] not in accepted]
-    picks = [dict(by_code[r["code"]],score=r["score"],style_label=LABELS[strategy]) for r in selected]
-    a = sum(not r["is_etf"] for r in picks)
-    reason = f'{LABELS[strategy]} · A 股 {a} 个买点，ETF {len(picks)-a} 个，缺失 {len(missing)} 只'
-    if missing:
-        reason += "，缺数标的不参与"
-    notes={x["code"]:x["detail"] for x in blocks}
-    traced=[dict(by_code[r["code"]],block_note=notes.get(r["code"],"")) for r in valid]
-    return dict(items=picks,failed_count=len(missing),choice=reason+detail,market_regime=trend,
-                blocks=_dual_notes(audit)+blocks,observed=traced,scan_audit=audit)
+    return dict(items=[], failed_count=0, choice="双池模块已精简")
 
 
 def scan(ctx, cash, session):

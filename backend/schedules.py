@@ -44,9 +44,7 @@ def worker_status(now):
 
 
 MODULES = [
-    ("pipeline", "投研决策", "一键投研定时自动巡检与四步流水线"),
     ("desk", "行情看板", "盘中行情、资金流与异动采集"),
-    ("selection", "策略选股", "统一选股池每日定时筛选"),
     ("watch", "自选管理", "自选报价、日线分析与自动增减"),
     ("holdings", "持仓与模拟盘", "持仓风控巡检与模拟盘条件单"),
     ("review", "交易复盘", "盘后汇总与日报冻结"),
@@ -86,7 +84,7 @@ JOB_META = {
     "watch_auto": dict(
         module="watch",
         module_label="自选管理",
-        what="融合选股池/AI推荐/趋势题材/核心池，按买得起预算过滤并由 AI 综合复核后自动维护观察自选（保留手动与持仓股，不下单）",
+        what="融合核心池与趋势题材主线龙头，可选 AI 综合复核，自动维护观察自选（保留手动与持仓股，不下单）",
         window="交易日 09:30–11:30、13:00–14:57",
     ),
     "monitor": dict(
@@ -252,6 +250,8 @@ def finish(db, key, state, note, actions=None, *, close=False, observation=None)
 
 
 def _selection_schedule(db):
+    return None
+def _unused_selection_schedule(db):
     try:
         from . import selection_pool
         sv = selection_pool.view(db)
@@ -342,6 +342,8 @@ def _next_pipeline_time(pcfg, now):
 
 
 def _pipeline_schedule(db, now):
+    return None
+def _unused_pipeline_schedule(db, now):
     try:
         from . import pipeline
         pcfg = pipeline.get_schedule_config(db)
@@ -439,8 +441,6 @@ def status(db):
     return dict(
         jobs=jobs,
         modules=[dict(key=k, label=lbl, desc=desc) for k, lbl, desc in MODULES],
-        pipeline_schedule=_pipeline_schedule(db, now),
-        selection_schedule=_selection_schedule(db),
         market=cal.get_trading_phase(now),
         strategy=cfg.get("auto_strategy"),
         watch_rules={k: cfg[k] for k in (
@@ -460,7 +460,9 @@ def status(db):
 def task_logs(db, key: str) -> dict:
     k = str(key or "").strip()
     now = cal.now_cn()
-    if k == "pipeline_auto":
+    if k in ("pipeline_auto", "selection_pool"):
+        raise ValueError("该模块已精简移除")
+    if False:
         item = _pipeline_schedule(db, now)
         if not item:
             raise ValueError("无法读取一键投研定时配置")
@@ -487,7 +489,9 @@ def task_logs(db, key: str) -> dict:
 
 def trigger_task(ctx, key: str) -> dict:
     k = str(key or "").strip()
-    if k == "pipeline_auto":
+    if k in ("pipeline_auto", "selection_pool"):
+        raise ValueError("该模块已精简移除")
+    if False:
         from . import pipeline
         pcfg = pipeline.get_schedule_config(ctx.db)
         job = pipeline.start_pipeline(ctx, dict(
@@ -621,8 +625,7 @@ def _radar_tick(ctx, *, phase):
 
 def _tick(ctx, key, *, phase="session"):
     if key == "selection":
-        from .selection_pool import tick
-        return tick(ctx)
+        return ""
     now=cal.now_cn()
     close=phase=="close"
     if key=="radar" and not close:

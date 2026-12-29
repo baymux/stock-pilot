@@ -10,8 +10,6 @@
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/radar.css">
   <link rel="stylesheet" href="/overview.css">
-  <link rel="stylesheet" href="/selection.css">
-  <link rel="stylesheet" href="/pipeline.css">
   <link rel="stylesheet" href="/broker_desk.css">
   <link rel="stylesheet" href="/buyer_widgets.css">
   <link rel="stylesheet" href="/desktop.css">
@@ -28,14 +26,11 @@
     <nav class="tabs" aria-label="主导航">
       <div class="sp-nav-group">投研决策</div>
       <button class="tab-btn active" data-tab="hub" title="概览"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg><span>概览</span><b>概览</b></button>
-      <button class="tab-btn" data-tab="pipeline" title="一键投研"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg><span>一键投研</span><b>投研</b></button>
       <button class="tab-btn" data-tab="chat" title="AI 对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>AI 对话</span><b>对话</b></button>
-      <div class="sp-nav-group">市场与选股</div>
+      <div class="sp-nav-group">市场行情</div>
       <button class="tab-btn" data-tab="desk" title="行情总览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>行情总览</span><b>行情</b></button>
       <button class="tab-btn" data-tab="boards" title="短线连板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c.5 3.5-1 5.5-2.5 7A6 6 0 1 0 18 14c0-3.5-2.5-5.5-3.5-7-.2 1.8-.8 2.8-1.5 3.5.3-2.5 0-5.8-1-8.5z"/></svg><span>短线连板</span><b>连板</b></button>
       <button class="tab-btn" data-tab="themes" title="趋势题材"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/></svg><span>趋势题材</span><b>题材</b></button>
-      <button class="tab-btn" data-tab="recommend" title="策略选股"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 17l7-7 4 4 8-9m-7 0h7v7"/></svg><span>策略选股</span><b>选股</b></button>
-      <button class="tab-btn" data-tab="chart" title="个股分析"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M3 8h4v8H3zM12 2v15M10 5h4v6h-4zM19 9v13M17 12h4v6h-4z"/></svg><span>个股分析</span><b>分析</b></button>
       <div class="sp-nav-group">执行与复盘</div>
       <button class="tab-btn" data-tab="plan" title="实盘计划"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H4v16h16V5h-4M8 3h8v4H8zM8 14l3 3 5-6"/></svg><span>实盘计划</span><b>计划</b></button>
       <button class="tab-btn" data-tab="holdings" title="持仓巡检"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v13H2zM3 7l14-4 1 4M22 12h-7v4h7"/></svg><span>持仓巡检</span><b>持仓</b></button>
@@ -51,7 +46,7 @@
   <header class="topbar">
     <div class="sp-page-head">
       <h1 id="spPageTitle">概览</h1>
-      <span id="spPageSub">大盘态势、实盘与模拟盘资产盈亏、短线情绪与四步投研进度</span>
+      <span id="spPageSub">大盘态势、实盘与模拟盘资产盈亏、市场温度与持仓健康</span>
     </div>
     <div class="search-wrap">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
@@ -74,7 +69,6 @@
 
 
   <main class="container">
-    <!-- ==================== 策略选股（选股 & 规则 & 情报） ==================== -->
     <div class="account-line" id="accountStrip">
       <div class="cash-band">
       <div class="session"><span id="phase">沪深市场</span><time id="marketClock">北京时间</time></div>
@@ -87,7 +81,6 @@
     </div>
     <button class="health-warning" id="healthWarning" hidden></button>
     <section id="tab-hub" class="tab-panel active" aria-label="概览"></section>
-    <section id="tab-pipeline" class="tab-panel" aria-label="一键投研"></section>
     <section id="tab-boards" class="tab-panel" aria-label="短线连板"></section>
     <section id="tab-themes" class="tab-panel" aria-label="趋势题材"></section>
     <section id="tab-tasks" class="tab-panel" aria-label="任务执行"></section>
@@ -145,7 +138,7 @@
           <div class="watch-auto">
             <label><input id="watchAuto" type="checkbox" role="switch" disabled> 自动增减</label>
             <div class="watch-auto-acts">
-              <button type="button" class="quiet" id="watchAutoRun" title="立即按选股池/AI推荐/趋势题材/预算执行一次 AI 综合筛选">⚡ 立即筛选</button>
+              <button type="button" class="quiet" id="watchAutoRun" title="立即按核心池与趋势题材执行一次 AI 综合筛选">⚡ 立即筛选</button>
               <button type="button" class="quiet" data-setting="timers" id="watchAutoLog">规则与记录 ↗</button>
             </div>
             <small id="watchAutoStatus" role="status"></small>
@@ -165,7 +158,6 @@
           <div class="desk-heading">
             <h2 id="deskName">行情</h2><span id="deskCode"></span>
             <strong id="deskPrice">--</strong><span id="deskChange">--</span>
-            <button class="btn btn-secondary btn-sm" id="deskDetail">个股分析</button>
           </div>
           <div class="desk-tools">
             <div id="deskPeriods" class="btn-group">
@@ -179,11 +171,6 @@
           <div class="desk-foot"><span id="deskAsOf" role="status"></span><button class="quiet" id="deskStar"></button></div>
         </article>
       </div>
-      <section class="card next-action">
-        <svg viewBox="0 0 40 40" width="38" height="38" fill="none" aria-hidden="true"><path d="M2 25 18 8l5 9L37 5 26 33l-8-8-9 8z" fill="#6246ef"/><path d="M18 25 37 5 22 28" fill="#94ffe0"/><circle cx="7" cy="9" r="3" fill="#ff9759"/></svg>
-        <div><b>从选股开始</b><span>选一个适合自己的节奏，先看理由和风险，再核对能买多少。</span></div>
-        <button class="btn btn-primary" id="startScreen">选择策略 →</button>
-      </section>
       <section class="card desk-events">
         <div class="desk-heading"><h2>近期提醒</h2><button id="deskAll" class="quiet">全部记录 →</button></div>
         <div id="deskTimeline"></div>
@@ -217,255 +204,6 @@
         </div>
         <div id="radarBody"></div>
       </section>
-    </section>
-    <section id="tab-recommend" class="tab-panel">
-      <div class="subtab-bar sl-subtabs-clean" id="recSubtabs">
-        <button class="subtab-btn active" data-rtab="indicators">🔍 全市场选股</button>
-        <button class="subtab-btn" data-rtab="funnel">🔀 多策略漏斗</button>
-        <button class="subtab-btn" data-rtab="library">🤖 AI 选股</button>
-        <button class="subtab-btn" data-rtab="picks">AI推荐记录</button>
-        <button class="subtab-btn" data-rtab="analyses">分析记录</button>
-        <details class="sl-more-menu" id="recMoreMenu">
-          <summary class="subtab-btn sl-more-trigger">更多工具 ▾</summary>
-          <div class="sl-more-pop">
-            <button type="button" class="subtab-btn" data-rtab="pool">定时选股池</button>
-            <button type="button" class="subtab-btn" data-rtab="nl_screen">问句选股</button>
-            <button type="button" class="subtab-btn" data-rtab="tree">情报决策树</button>
-            <button type="button" class="subtab-btn" data-rtab="kol_audit">观点核验</button>
-          </div>
-        </details>
-      </div>
-
-      <div id="rtab-indicators" class="subtab-panel active"></div>
-      <div id="rtab-funnel" class="subtab-panel"></div>
-      <div id="rtab-pool" class="subtab-panel picks"></div>
-      <div id="rtab-library" class="subtab-panel picks"></div>
-      <div id="rtab-picks" class="subtab-panel picks"></div>
-      <div id="rtab-analyses" class="subtab-panel picks"></div>
-
-      <div id="rtab-nl_screen" class="subtab-panel">
-        <div class="card pad-card">
-          <div class="card-head">
-            <h3>问句选股</h3>
-          </div>
-          <div class="nl-chips mt-8" id="nlPresetChips">
-            <button type="button" class="chip" data-q="A股价格低于10元，成交额至少1亿元">10元以下活跃A股</button>
-            <button type="button" class="chip" data-q="A股涨幅0到3%，成交额至少1亿元">温和上涨活跃A股</button>
-            <button type="button" class="chip" data-q="股价小于15元 且 成交额大于2亿 且 市盈率大于0小于20">低估值活跃A股</button>
-            <button type="button" class="chip" data-q="市净率大于0小于2 且 股息率大于3% 且 成交额大于1亿">高股息低PB A股</button>
-            <button type="button" class="chip" data-q="ETF涨跌幅在正负2%内，成交额至少1亿元">稳健活跃ETF</button>
-            <button type="button" class="chip" data-q="ETF价格低于3元，成交额至少1亿元">3元以下活跃ETF</button>
-          </div>
-          <div class="nl-search-row mt-8">
-            <input id="nlQueryInput" type="text" placeholder="输入条件，如：股价小于10元 且 成交额大于1亿 且 市盈率大于0小于25" />
-            <label class="checkbox-row col-nowrap"><input id="nlOnlyAffordable" type="checkbox" checked /><span>只看买得起</span></label>
-            <button id="btnRunNlScreen" class="btn btn-primary">全市场筛选</button>
-          </div>
-          <div id="nlScreenMeta" class="muted small mt-6"></div>
-        </div>
-
-        <div class="card table-card mt-10">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>标的 / 类型</th>
-                <th class="num">现价 / 涨跌</th>
-                <th class="num">1手门槛 / 可买</th>
-                <th class="num">PE / PB</th>
-                <th>三关排雷灯</th>
-                <th>体检摘要</th>
-                <th class="num">参考止损 / 目标</th>
-                <th class="center">操作</th>
-              </tr>
-            </thead>
-            <tbody id="nlScreenBody">
-              <tr><td colspan="8" class="center muted pad-lg">点击上方条件或输入问句筛选全市场</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-
-      <div id="rtab-tree" class="subtab-panel">
-      <div class="card hero-bar">
-        <div>
-          <h2 class="section-title">全渠道情报决策树：展示 汇总 分析 结果</h2>
-          <p id="treeExecSummary" class="muted">正在并行采集 5 大渠道（7×24快讯 / 5平台热搜 / X与微博 / 东财妙想 / 大盘资金）…</p>
-        </div>
-        <div class="toolbar">
-          <span id="treeMeta" class="muted small">--</span>
-          <button id="btnAiTree" class="btn btn-ai btn-sm">AI 决策树总评</button>
-          <button id="btnRefreshTree" class="btn btn-primary btn-sm">↻ 全渠道刷新</button>
-        </div>
-      </div>
-
-      <div id="treeAiBox" class="card ai-result-box hidden mt-8"></div>
-
-      <!-- ① 多渠道原始展示层 -->
-      <div class="tree-stage">
-        <div class="tree-stage-head">
-          <span class="tree-step-num">① 展示</span>
-          <strong>多渠道原始信息采集</strong>
-          <span class="muted small">各渠道实时并行拉取，点击标题可跳转核实原文</span>
-        </div>
-        <div id="treeChannelsGrid" class="tree-channels-grid"></div>
-      </div>
-
-      <div class="tree-connector"><span>▼ 跨渠道去重归并 · 按行业主题形成共振枝干 ▼</span></div>
-
-      <!-- ② 汇总共振枝干层 -->
-      <div class="tree-stage">
-        <div class="tree-stage-head">
-          <span class="tree-step-num">② 汇总</span>
-          <strong>跨渠道共振行业枝干</strong>
-          <span class="muted small">点击任意枝干可联动筛选下方关联标的</span>
-          <button id="btnTreeResetFilter" class="btn btn-ghost btn-sm hidden" style="margin-left:auto">显示全部枝干 ✕</button>
-        </div>
-        <div id="treeBranchesGrid" class="tree-branches-grid"></div>
-      </div>
-
-      <div class="tree-connector"><span>▼ 4 道量化筛子：真实资金 · 三关红绿灯 · 研报龙虎榜排雷 · 共振度 ▼</span></div>
-
-      <!-- ③ 分析漏斗层 -->
-      <div class="tree-stage">
-        <div class="tree-stage-head">
-          <span class="tree-step-num">③ 分析</span>
-          <strong>量化过滤漏斗与逐只体检</strong>
-          <div id="treeFunnelBar" class="tree-funnel-bar"></div>
-        </div>
-        <div class="card table-card">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>标的 / 来源枝干</th>
-                <th class="num">现价 / 涨跌</th>
-                <th class="num">1手门槛</th>
-                <th class="center">资金</th>
-                <th class="center">三关</th>
-                <th class="center">排雷</th>
-                <th class="center">共振</th>
-                <th>分析结论</th>
-                <th class="center">操作</th>
-              </tr>
-            </thead>
-            <tbody id="treeAnalysisBody"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="tree-connector"><span>▼ 最终收敛为可直接执行的 3 类叶子节点 ▼</span></div>
-
-      <!-- ④ 最终决策叶子层 -->
-      <div class="tree-stage">
-        <div class="tree-stage-head">
-          <span class="tree-step-num">④ 结果</span>
-          <strong>最终决策叶子节点（买 / 等 / 避）</strong>
-        </div>
-        <div id="treeLeavesGrid" class="tree-leaves-grid"></div>
-      </div>
-
-      </div>
-
-      <div id="rtab-kol_audit" class="subtab-panel">
-        <div class="card pad-card">
-          <div class="card-head">
-            <div>
-              <h3>X / 大V实盘鉴谎与标的体检（两关防杀猪盘）</h3>
-              <span class="muted small">第一关先验大V是不是马后炮/拉群骗子/P图假单；第二关对提到的 A 股/ETF 跑本机三关红绿灯 + 真实余额防接盘体检。</span>
-            </div>
-            <div class="toolbar">
-              <span id="kolXStatusPill" class="tag tag-neutral">X：未连接</span>
-              <button id="btnOpenXConfig" class="btn btn-secondary btn-sm">配置 X 登录态</button>
-            </div>
-          </div>
-
-          <div class="kol-fetch-row mt-8">
-            <div class="btn-group" id="kolPlatformGroup">
-              <button class="chip active" data-plat="x">X (Twitter)</button>
-              <button class="chip" data-plat="weibo">新浪微博</button>
-            </div>
-            <input id="kolHandleInput" type="text" placeholder="输入 X 账号（如 @handle）或关键词（如 A股 ETF 实盘）" />
-            <button id="btnFetchXKol" class="btn btn-primary btn-sm">自动拉取并鉴谎</button>
-            <button id="btnAddKolWatch" class="btn btn-secondary btn-sm">⭐ 收藏</button>
-            <button id="btnToggleKolAuth" class="btn btn-ghost btn-sm">进阶配置</button>
-          </div>
-          <div class="nl-chips mt-6">
-            <span class="small muted">一键自动搜（免复制粘贴）：</span>
-            <button type="button" class="chip btn-kol-quick-search" data-plat="x" data-q="A股 ETF 实盘 操作">搜 X「A股 ETF 实盘」</button>
-            <button type="button" class="chip btn-kol-quick-search" data-plat="x" data-q="A股 复盘 止损 仓位">搜 X「A股 复盘 止损」</button>
-            <button type="button" class="chip btn-kol-quick-search" data-plat="weibo" data-q="A股 ETF 实盘 操作">搜微博「A股 ETF 实盘」</button>
-          </div>
-          <div id="kolQuickAuthDrawer" class="kol-quick-drawer hidden mt-8">
-            <div class="small muted mb-8">已移除失效的 X auth_token/ct0！现在默认用你已连通的 <strong>Tavily</strong> 自动检索 X 和微博；如想直拉指定 @账号 的完整时间线，只需选填下面可用通道之一：</div>
-            <div class="form-grid">
-              <label><span>X 官方 API v2 Bearer Token（最稳）</span><input id="kaXBearer" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="选填：developer.x.com 获取" /></label>
-              <label><span>RSSHub 自建/镜像地址</span><input id="kaXRss" type="text" autocomplete="off" spellcheck="false" placeholder="选填：https://域名/twitter/user/{handle}" /></label>
-              <label class="full-span"><span>新浪微博 Cookie（仅按单个微博 UID 直拉时选填）</span><input id="kaWeiboCk" type="text" autocomplete="off" spellcheck="false" data-lpignore="true" class="secret-mask" placeholder="选填：weibo.com 请求头 Cookie" /></label>
-            </div>
-            <div class="toolbar mt-8">
-              <button id="btnSaveKolAuth" class="btn btn-primary btn-sm">保存</button>
-              <button id="btnTestKolX" class="btn btn-secondary btn-sm">测试 X 通道</button>
-              <button id="btnTestKolWeibo" class="btn btn-secondary btn-sm">测试微博通道</button>
-              <span id="kolAuthMsg" class="small muted"></span>
-            </div>
-          </div>
-          <div id="kolWatchlistChips" class="kol-watch-chips mt-6"></div>
-
-          <div class="kol-paste-box mt-10">
-            <div class="kol-paste-head">
-              <strong class="small">万能推文粘贴鉴谎（免登录 X 也能立刻用 · 支持 X / 雪球 / 淘股吧 / 群聊）</strong>
-              <div class="toolbar">
-                <input id="kolPasteHandle" type="text" placeholder="大V昵称/账号（如 @xxx）" style="width:170px" />
-                <select id="kolPastePlatform">
-                  <option value="x">X (Twitter)</option>
-                  <option value="xueqiu">雪球</option>
-                  <option value="taoguba">淘股吧</option>
-                  <option value="wechat">微信群/其他</option>
-                </select>
-                <input id="kolPasteDate" type="date" title="发帖日期（可选，用于K线时间戳核验）" />
-              </div>
-            </div>
-            <textarea id="kolPasteText" rows="4" placeholder="把你看到的 1 条或多条大V帖子粘贴到这里（多条之间用空行或 --- 分隔），例如：&#10;轻仓关注 159928 消费ETF，现价 0.733，严格止损 0.711，仓位不超过 20%，等企稳再加。"></textarea>
-            <div class="toolbar mt-6" style="justify-content:space-between">
-              <span class="muted small">提示：X 登录态 Cookie 仅存本机 SQLite，无需输入密码；遇到验证码或限流时请用粘贴模式。</span>
-              <button id="btnAuditKolText" class="btn btn-primary">一键鉴谎 + 标的体检</button>
-            </div>
-          </div>
-        </div>
-
-        <div id="kolResultArea" class="hidden mt-10"></div>
-
-        <div class="card pad-card mt-10">
-          <div class="card-head">
-            <div>
-              <h3>大V历史喊单打假台账 & 实时胜率榜</h3>
-              <span class="muted small">每次鉴谎自动记录当时参考价，后续自动算扣除手续费后的真实涨跌，谁真谁假跑两周就知道！</span>
-            </div>
-            <button id="btnRefreshKolLedger" class="btn btn-secondary btn-sm">↻ 刷新战绩</button>
-          </div>
-          <div id="kolLeaderboard" class="kol-leader-grid mt-8"></div>
-          <div class="table-card mt-10">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>发帖日</th>
-                  <th>大V</th>
-                  <th>标的</th>
-                  <th>立场 / 自称价</th>
-                  <th class="num">记录价 → 现价</th>
-                  <th class="num">净收益</th>
-                  <th>核验 / 建议</th>
-                  <th class="center">操作</th>
-                </tr>
-              </thead>
-              <tbody id="kolCallsBody">
-                <tr><td colspan="8" class="center muted pad-lg">还没有观点核验记录，输入 @账号 或粘贴一段帖子试试！</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-
     </section>
 
     <!-- ==================== ② 交易计划（资金分配 + 参考卡 + 作战计划统一视图） ==================== -->
@@ -520,7 +258,7 @@
           <table class="data-table">
             <thead><tr><th>计划日 / 标的</th><th class="num">现价 / 买价区间</th><th class="num">止损价 / 目标价</th><th class="num">数量 / 费用</th><th>实时状态</th><th class="center">操作</th></tr></thead>
             <tbody id="plansBody">
-              <tr><td colspan="6" class="center muted pad-lg">暂无交易计划。在「个股分析」点「生成计划」即可！</td></tr>
+              <tr><td colspan="6" class="center muted pad-lg">暂无交易计划。可在上方输入 6 位代码核验并保存计划。</td></tr>
             </tbody>
           </table>
         </div>
@@ -914,210 +652,6 @@
       </div>
     </section>
 
-    <!-- ==================== 个股分析（为什么） ==================== -->
-    <section id="tab-chart" class="tab-panel">
-      <div class="v5-chart-split">
-      <aside id="spChartRail" class="v5-chart-rail" aria-label="人气与自选股列表"></aside>
-      <div class="v5-chart-main">
-      <form id="analysisSearch" class="card lookup">
-        <label for="analysisQuery">查个股</label><input id="analysisQuery" type="search" placeholder="输入名称或 6 位代码" autocomplete="off">
-        <button class="btn btn-primary">查看分析</button><div id="analysisMatches" role="status"></div>
-      </form>
-      <details id="radarContext" class="card" hidden></details>
-      <div class="sp-tools"><button id="spReturn">‹ 返回列表</button><button type="button" data-open="desk/overview">行情总览</button>
-        <button type="button" data-open="review/research">快讯与公告研究</button><button type="button" data-open="plan/execute">核对交易计划</button></div>
-      <div id="decisionBanner" class="decision-banner decision-wait">
-        <div class="decision-main">
-          <div class="decision-title-row">
-            <span id="decSymbolTitle" class="symbol-title">沪深300ETF (510300)</span>
-            <span id="decTypeBadge" class="tag tag-etf">ETF</span>
-            <span id="decPriceText" class="price-big">--</span>
-            <span id="decPctText" class="pct-big">--</span>
-            <span id="decBadge" class="signal-badge">观望等待</span>
-          </div>
-          <div id="decHeadline" class="decision-headline">正在分析中…</div>
-          <div id="decSummary" class="decision-summary"></div>
-        </div>
-        <div class="decision-meta">
-          <span id="decFreshnessBadge" class="qf-badge qf-unknown">时间未知</span>
-          <span id="decDataMeta" class="source-pill">来源：东方财富</span>
-          <div class="toolbar">
-            <button id="btnChartLogBuy" class="btn btn-primary btn-sm">核对计划</button>
-            <button id="btnRefreshChart" class="btn btn-secondary btn-sm">↻ 刷新</button>
-          </div>
-        </div>
-      </div>
-      <section id="spStockKpiGrid" class="v5-kpi6-grid" aria-label="量化多维雷达"></section>
-
-              <div class="btn-group" id="periodGroup">
-                <button class="chip" data-period="intraday">分时</button>
-                <button class="chip active" data-period="1d">日K</button>
-                <button class="chip" data-period="1w">周K</button><button class="chip" data-period="1mo">月K</button>
-                <button class="chip" data-period="1m">1分</button><button class="chip" data-period="5m">5分</button><button class="chip" data-period="15m">15分</button>
-                <button class="chip" data-period="60m">60分</button>
-                <button class="chip" data-period="30m">30分</button>
-              </div>
-      <div class="chart-layout">
-        <div class="chart-col">
-          <div class="card chart-card">
-            <div class="chart-controls">
-              <div id="klineStudioBar" class="ks-bar">
-                <div class="ks-preset-row">
-                  <div class="ks-preset-group" id="klinePresetGroup" role="tablist" aria-label="常用K线分析预设">
-                    <button type="button" class="ks-preset-btn active" data-kpreset="steady" title="MA均线 + 买卖状态标 + MACD">🎯 小白稳赚</button>
-                    <button type="button" class="ks-preset-btn" data-kpreset="pullback" title="MA + 布林带 + RSI 找回踩低吸位">📐 回踩低吸</button>
-                    <button type="button" class="ks-preset-btn" data-kpreset="trend" title="SuperTrend红绿趋势线 + VWAP成本 + KDJ">🔥 趋势追踪</button>
-                    <button type="button" class="ks-preset-btn" data-kpreset="volume" title="BOLL + VWAP成本 + OBV能量潮">⚡ 量价异动</button>
-                    <button type="button" class="ks-preset-btn" data-kpreset="chan" title="缠论笔段/中枢 + MACD">🧭 缠论结构</button>
-                  </div>
-                  <button type="button" id="btnKlineAiAdvice" class="ks-ai-btn">🤖 AI 读图给建议</button>
-                </div>
-                <div class="ks-options-row">
-                  <div class="toggle-group" id="klineToggles">
-                    <label class="toggle-chip"><input type="checkbox" id="chkMA" checked /> 均线</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkBOLL" /> BOLL布林</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkSuperTrend" /> SuperTrend</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkVWAP" /> VWAP成本</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkChan" /> 缠论箱体</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkMarkers" checked /> 买卖提示</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkStateMarkers" checked /> 卖点/状态标</label>
-                    <label class="toggle-chip"><input type="checkbox" id="chkPatterns" checked /> K线大白话</label>
-                  </div>
-                  <div class="ks-subchart-seg" id="subchartSeg" role="tablist" aria-label="副图指标">
-                    <button type="button" class="ks-sub-btn active" data-subchart="macd">MACD</button>
-                    <button type="button" class="ks-sub-btn" data-subchart="rsi">RSI</button>
-                    <button type="button" class="ks-sub-btn" data-subchart="kdj">KDJ</button>
-                    <button type="button" class="ks-sub-btn" data-subchart="obv">OBV</button>
-                  </div>
-                </div>
-              </div>
-              <div id="klineStatusStrip" class="ks-status-strip"></div>
-            </div>
-
-            <div id="intradayTipBox" class="intraday-tip hidden">
-              <div class="intraday-tip-top">
-                <span id="intraBadge" class="pill pill-wait">分时观察</span>
-                <strong id="intraHeadline">正在读取分时数据…</strong>
-              </div>
-              <div id="intraDetail" class="small muted mt-4"></div>
-            </div>
-
-            <div id="klineLegend" class="legend-row">
-              <span class="leg-item"><i class="dot" style="background:#f59e0b"></i>5日线</span>
-              <span class="leg-item"><i class="dot" style="background:#2563eb"></i>20日站稳线</span>
-              <span class="leg-item"><i class="dot" style="background:#7c3aed"></i>60日线</span>
-              <span class="leg-item"><i class="dot" style="background:#15803d"></i>买入/偏多</span>
-              <span class="leg-item"><i class="dot" style="background:#c2410c"></i>卖出/警惕</span>
-            </div>
-            <div id="intradayLegend" class="legend-row hidden">
-              <span class="leg-item"><i class="dot" style="background:#2563eb"></i>分时价</span>
-              <span class="leg-item"><i class="dot" style="background:#f59e0b"></i>均价黄线</span>
-              <span class="leg-item"><i class="dash-swatch"></i>昨收线</span>
-            </div>
-
-            <div class="main-chart-wrap">
-              <details class="sp-tech"><summary>六类技术指标 · 查看数值与预热状态</summary><div id="techFacts"></div></details>
-              <div id="mainChart" class="main-chart"></div>
-              <div id="chartHoverFloat" class="chart-hover-float hidden"></div>
-            </div>
-
-            <div id="macdSection">
-              <div id="subchartTitle" class="subchart-title">MACD 动能（红柱变强=涨势有力，新高但红柱变短=涨不动了）</div>
-              <div id="macdChart" class="macd-chart"></div>
-            </div>
-            <div id="markerFeed" class="marker-feed"></div>
-
-            <div id="klineExplainCard" class="kline-explain-card">
-              <div class="kline-explain-head">
-                <span class="kline-explain-title">K 线白话解读</span>
-                <button class="help-dot" id="btnKlineHelp">?</button>
-              </div>
-              <div id="klineLiveBar" class="kline-live-bar"><div class="muted small">正在读取…</div></div>
-              <div class="kline-pat-section">
-                <div id="klinePatternChips" class="kline-pat-chips"></div>
-                <div id="klinePatternDetail" class="kline-pat-detail hidden"></div>
-              </div>
-            </div>
-            <section id="spBuyerAuditCard" class="card bw-audit-card" aria-label="买方基本面排雷与单季拐点"></section>
-          </div>
-        </div>
-
-        <div class="side-col">
-          <div id="periodStudy" class="card side-card"></div>
-          <div class="card side-card plan-card">
-            <div class="card-head">
-              <h3>实盘计划参考</h3>
-              <button id="btnGenPlan" class="btn btn-primary btn-sm">生成计划</button>
-            </div>
-            <div id="opPlanBox" class="op-plan-box"></div>
-          </div>
-
-          <div class="card side-card">
-            <div class="card-head">
-              <h3>日线检查与 AI 复核</h3>
-              <select id="quickModelChart" class="quick-model-select"></select>
-            </div>
-            <div class="toolbar mb-8" style="gap:6px">
-              <button id="btnAiDiagnose" class="btn btn-ai btn-sm" style="flex:1">AI 模拟体检</button>
-              <button id="btnAiDebate" class="btn btn-debate btn-sm" style="flex:1">双模型对抗</button>
-            </div>
-            <div id="aiDiagBox" class="ai-result-box hidden"></div>
-            <div id="stockMemoryBox" class="memory-mini-box hidden"></div>
-            <div id="simpleGatesList" class="gates-list mt-8"></div>
-            <div id="verdictBecause" class="verdict-because"></div>
-            <details class="tech-details">
-              <summary>展开专业技术明细（8项）</summary>
-              <div id="checksList" class="checks-list mt-8"></div>
-            </details>
-          </div>
-
-          <div class="card side-card">
-            <div class="card-head"><h3>模拟盘快捷下单</h3><span id="simDateTag" class="tag tag-neutral">--</span></div>
-            <div id="budgetWarnOnChart" class="risk-alert-box hidden"></div>
-            <div id="posBox" class="pos-box hidden">
-              <div class="pos-box-row"><span>持仓：<strong id="posQtyText">--</strong></span><span>可卖：<strong id="posAvailText">--</strong></span></div>
-              <div class="pos-box-row"><span>成本：<strong id="posCostText">--</strong></span><span>净盈亏：<strong id="posPnlText">--</strong></span></div>
-              <div class="pos-box-row muted small"><span>止损：<strong id="posStopText">--</strong></span><span>保本：<strong id="posBeText">--</strong></span></div>
-              <div class="pos-actions">
-                <button id="btnSellAll" class="btn btn-profit btn-block">一键全部落袋 / 卖出</button>
-                <div class="pos-sub-actions">
-                  <button id="btnSellHalf" class="btn btn-secondary btn-sm">卖一半保本</button>
-                  <button id="btnRaiseBE" class="btn btn-secondary btn-sm">止损抬至保本</button>
-                </div>
-              </div>
-            </div>
-            <div class="order-form">
-              <div class="form-grid">
-                <label><span>实际成交股数</span><input id="buyQty" type="number" step="100" min="100" value="100" /></label>
-                <label><span>止损价</span><input id="buyStopLoss" type="number" step="0.001" /></label>
-              </div>
-              <div id="orderEstInfo" class="order-est muted small">--</div>
-              <button id="btnBuySubmit" class="btn btn-buy btn-block">模拟买入</button>
-              <div id="buyLockHint" class="lock-hint hidden"></div>
-            </div>
-          </div>
-
-          <div class="card side-card">
-            <div class="card-head"><h3>多源情报与排雷</h3><span id="stockRiskBadge" class="tag tag-neutral">扫描中…</span></div>
-            <div id="intelSourcesLine" class="small muted mb-8">来源：东方财富</div>
-            <div id="intelFundamentalsBox" class="funda-strip hidden"></div>
-            <div id="intelFloatWarn" class="risk-alert-box hidden"></div>
-            <div id="stockRiskBanner" class="risk-alert-box hidden"></div>
-            <div id="intelAnnBox" class="ann-mini-box hidden"></div>
-            <div id="intelReportsBox" class="ann-mini-box hidden"></div>
-            <div id="intelLhbBox" class="ann-mini-box hidden"></div>
-            <div id="stockNewsList" class="news-mini-list"></div>
-          </div>
-
-          <details class="card side-card tech-details" id="evidenceDrawer">
-            <summary><strong>规则依据与证据展开（观点 vs 规则 vs 事实）</strong></summary>
-            <div id="evidenceDrawerBody" class="small muted mt-8">打开任意标的后自动展示：行情时点、复权口径、规则版本与 AI 原文边界。</div>
-          </details>
-        </div>
-      </div>
-      </div>
-      </div>
-    </section>
 
 
     <!-- ==================== ⑤ 复盘研究（复盘 / 台账 / 回测可信度 / 市场研究 / 数据能力矩阵） ==================== -->
@@ -1166,8 +700,8 @@
           <div class="card-head"><h3>每日复盘打卡日记</h3><span id="diaryDateTag" class="tag tag-neutral">--</span></div>
           <div class="diary-form">
             <div class="diary-checks">
-              <label class="checkbox-row"><input type="checkbox" id="diaryNoChase" checked /> <span>守住了「不追高」</span></label>
-              <label class="checkbox-row"><input type="checkbox" id="diaryNoDip" checked /> <span>守住了「不抄底」</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="diaryNoChase" /> <span>按计划价格执行</span></label>
+              <label class="checkbox-row"><input type="checkbox" id="diaryNoDip" /> <span>记录了情绪与偏差</span></label>
             </div>
             <label class="diary-field"><span>明天重点盯</span><input id="diaryFocus" type="text" placeholder="例如：510300 沪深300ETF" /></label>
             <label class="diary-field"><span>复盘心得</span><textarea id="diaryNote" rows="2" placeholder="两三句大白话就行…"></textarea></label>
@@ -1602,12 +1136,12 @@
           </fieldset>
           <div class="form-grid mt-10">
             <label><span>可用入场资金（元，0 表示暂停新增）</span><input id="ccBudget" type="number" min="0" step="500" /></label>
-            <label><span>默认止损价幅度（%）</span><input id="ccStopLoss" type="number" min="1" max="10" step="0.5" /></label>
-            <label><span>浮盈保本触发线（%）</span><input id="ccBeTrigger" type="number" min="0.5" max="10" step="0.1" /></label>
-            <label><span>小钱落袋目标（%）</span><input id="ccMinTp" type="number" min="0.3" max="10" step="0.1" /></label>
+            <label><span>默认止损幅度（%，0=不自动设）</span><input id="ccStopLoss" type="number" min="0" max="30" step="0.5" /></label>
+            <label><span>保本提醒线（%，0=关闭）</span><input id="ccBeTrigger" type="number" min="0" max="30" step="0.1" /></label>
+            <label><span>止盈参考幅度（%，0=关闭）</span><input id="ccMinTp" type="number" min="0" max="50" step="0.1" /></label>
           </div>
           <div class="toolbar mt-10" style="justify-content:flex-end">
-            <button id="btnSaveBudgetCenter" class="btn btn-primary">保存资金与纪律设置</button>
+            <button id="btnSaveBudgetCenter" class="btn btn-primary">保存资金与风控参数</button>
           </div>
         </div>
 
@@ -1657,7 +1191,7 @@
             <div class="ds-core-head">
               <div>
                 <strong>已内置免费直连底座 · 零 Key 开箱可用</strong>
-                <div class="small muted mt-4">只需在「大模型」页签配置至少 1 个模型即可使用全部 AI 能力；以下所有增强数据源均为选填，不填不影响选股、排雷、看图、一键投研与定时扫描。</div>
+                <div class="small muted mt-4">只需在「大模型」页签配置至少 1 个模型即可使用全部 AI 能力；以下所有增强数据源均为选填，不填不影响行情、连板、趋势题材、持仓巡检与定时扫描。</div>
               </div>
               <span class="tag pill-buy">已就绪</span>
             </div>
@@ -1857,7 +1391,7 @@
         <!-- Tab 3：每个按钮与列表全解百科 -->
         <div id="gp-handbook" class="guide-modal-panel">
           <div class="guide-search-row">
-            <input id="guideSearchInput" type="text" placeholder="搜索任意按钮、列表或概念（例如：止损、决策树、龙虎榜、佣金、策略…）" />
+            <input id="guideSearchInput" type="text" placeholder="搜索任意按钮、列表或概念（例如：止损、龙虎榜、佣金、资金流…）" />
           </div>
           <div id="guideCatChips" class="nl-chips mt-8"></div>
           <div id="guideHandbookList" class="guide-hb-grid mt-10"></div>
@@ -1877,7 +1411,7 @@
     <div id="mvQuote"></div><div id="mvPlot"></div><div id="mvReadout"></div><div id="mvNotes"></div>
     <footer>
       <div><button id="mvBack">‹ 上一只</button><span id="mvPos"></span><button id="mvForward">下一只 ›</button></div>
-      <button id="mvAdd"></button><button id="mvAnalyse">个股分析</button>
+      <button id="mvAdd"></button><button id="mvAnalyse">查看K线</button>
     </footer>
   </dialog>
   <div id="toast" class="toast hidden"></div>
@@ -1886,9 +1420,6 @@
   <script src="/lab.js"></script>
   <script src="/conditions.js"></script>
   <script src="/workspace.js"></script>
-  <script src="/selection.js"></script>
-  <script src="/strategy_lab.js"></script>
-  <script src="/pipeline.js"></script>
   <script src="/broker_desk.js"></script>
   <script src="/buyer_widgets.js"></script>
   <script src="/radar.js"></script>

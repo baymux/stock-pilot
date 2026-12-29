@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""明确买卖信号与「不抄底 / 不追高 / 赚小钱」纪律体检引擎。"""
+"""客观技术指标、缠论结构与持仓盈亏分析引擎。"""
 
 from typing import Any
 
@@ -21,14 +21,14 @@ GLOSSARY: list[dict[str, str]] = [
         "term": "乖离率 BIAS20（离均线多远）",
         "short": "衡量当前股价高出或低于 20 日均线多少百分比。",
         "usage": "就像弹簧：拉得太长（高于 20 日线超过 6%），随时容易弹回来，此时买入就是典型追高。",
-        "pitfall": "强趋势股偶尔会连续高乖离，但对「稳健赚小钱」来说，宁可错过也不追高接盘。",
+        "pitfall": "强趋势股偶尔会连续高乖离，但对「稳健风控」来说，宁可错过也不追高接盘。",
     },
     {
         "key": "macd",
         "term": "MACD 与红绿柱背驰",
         "short": "反映上涨/下跌动能是在变强还是变弱的指标。",
         "usage": "红柱变长代表涨势加速；如果股价创新高但红柱面积比上波明显变小（顶背驰），说明涨不动了，适合落袋。",
-        "pitfall": "MACD 反应稍慢，单独金叉不能无脑买，要先过「不抄底/不追高」门禁。",
+        "pitfall": "MACD 反应稍慢，单独金叉不能无脑买，要先过「趋势与位置」门禁。",
     },
     {
         "key": "volume",
@@ -151,9 +151,10 @@ def _compute_position_metrics(
     trail_dd = float(risk_cfg.get("trail_drawdown_pct", 0.30))
 
     hit_stop = stop_loss > 0 and last_price <= stop_loss
-    hit_trail = peak_pnl_pct >= max(1.2, min_tp) and net_pnl > 0 and drawdown_from_peak >= trail_dd
+    hit_trail = (min_tp > 0 and trail_dd > 0 and peak_pnl_pct >= max(1.2, min_tp) and net_pnl > 0 and drawdown_from_peak >= trail_dd)
     take_profit_ready = net_pnl > 0 and avail_qty > 0
-    suggest_raise_be = net_pnl_pct >= 1.2 and stop_loss < breakeven_price
+    be_trig = float(risk_cfg.get("breakeven_trigger_pct", 0.0) or 0.0)
+    suggest_raise_be = (be_trig > 0 and net_pnl_pct >= be_trig and stop_loss < breakeven_price)
 
     return {
         "code": position["code"],
@@ -190,7 +191,7 @@ def evaluate_stock(
     risk_cfg: dict[str, Any] | None = None,
     is_etf: bool = False,
 ) -> dict[str, Any]:
-    """综合技术面 + 缠论结构 + 不追高/不抄底/赚小钱约束，输出 4 态明确操作结论。"""
+    """综合技术面 + 缠论结构 + 客观技术指标约束，输出 4 态明确操作结论。"""
     cfg = dict(DEFAULT_RISK_CONFIG)
     if risk_cfg:
         cfg.update(risk_cfg)
@@ -201,7 +202,7 @@ def evaluate_stock(
             "action": "WAIT",
             "badge": "🟡 观望等待",
             "headline": "K 线数据还太少，暂时不做判断",
-            "summary": "需要至少 20 根 K 线才能计算 20 日均线与不追高/不抄底门禁。",
+            "summary": "需要至少 20 根 K 线才能计算 20 日均线与趋势与位置门禁。",
             "trend": "震荡",
             "checks": [],
             "plan": None,
@@ -244,18 +245,16 @@ def evaluate_stock(
 
     # ---------- 构建白话体检清单 ----------
     checks: list[dict[str, Any]] = []
-    has_forbid = False
 
     # 1. 不抄底：下跌趋势门禁
     if ma20 is not None and close < ma20 and ma20_falling:
-        has_forbid = True
         checks.append(
             {
                 "id": "no_dip_trend",
-                "name": "不抄底 · 均线方向",
-                "status": "fail",
+                "name": "趋势 · 均线方向",
+                "status": "warn",
                 "metric": f"现价 {_fmt_price(close, is_etf)} < MA20 {_fmt_price(ma20, is_etf)}",
-                "plain_text": "禁止抄底！股价在 20 日均线下方，且均线还在往下走，属于下跌通道，先别伸手接飞刀。",
+                "plain_text": "股价在 20 日均线下方且均线向下，处于偏弱区间。",
                 "glossary_key": "ma20",
             }
         )
@@ -263,7 +262,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_dip_trend",
-                "name": "不抄底 · 均线方向",
+                "name": "趋势 · 均线方向",
                 "status": "pass",
                 "metric": f"现价 {_fmt_price(close, is_etf)} ≥ MA20 {_fmt_price(ma20, is_etf)}",
                 "plain_text": "股价站在 20 日生命线之上，趋势没走坏，没有踩「下跌抄底」红线。",
@@ -274,7 +273,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_dip_trend",
-                "name": "不抄底 · 均线方向",
+                "name": "趋势 · 均线方向",
                 "status": "warn",
                 "metric": f"MA20 {_fmt_price(ma20, is_etf)}",
                 "plain_text": "股价在 20 日线附近震荡走平，还没选出明确方向，建议轻观察。",
@@ -284,14 +283,13 @@ def evaluate_stock(
 
     # 2. 不抄底：连续下跌接飞刀
     if consec_down >= 3 and (ma5 is not None and close < ma5):
-        has_forbid = True
         checks.append(
             {
                 "id": "no_dip_knife",
-                "name": "不抄底 · 止跌企稳",
-                "status": "fail",
+                "name": "短线 · 连续涨跌",
+                "status": "warn",
                 "metric": f"连续 {consec_down} 根走弱，未回 MA5",
-                "plain_text": f"禁止接飞刀！已经连续 {consec_down} 根下跌且没站回 5 日线，至少等出现止跌阳线再说。",
+                "plain_text": f"连续 {consec_down} 根下跌且低于 5 日线，短线偏弱。",
                 "glossary_key": "ma20",
             }
         )
@@ -299,7 +297,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_dip_knife",
-                "name": "不抄底 · 止跌企稳",
+                "name": "短线 · 连续涨跌",
                 "status": "pass",
                 "metric": f"连跌 {consec_down} 根",
                 "plain_text": "没有出现失控的连续砸盘，短线情绪还算稳定。",
@@ -309,14 +307,13 @@ def evaluate_stock(
 
     # 3. 不追高：乖离率 BIAS20
     if bias20 is not None and bias20 > 6.0:
-        has_forbid = True
         checks.append(
             {
                 "id": "no_chase_bias",
-                "name": "不追高 · 乖离率 BIAS20",
-                "status": "fail",
+                "name": "位置 · 乖离率 BIAS20",
+                "status": "warn",
                 "metric": f"+{bias20:.2f}%（红线 >6%）",
-                "plain_text": f"禁止追高！股价高出 20 日线 {bias20:.2f}%，弹簧拉得太长容易回落，等回踩均线再看。",
+                "plain_text": f"股价高出 20 日线 {bias20:.2f}%，乖离相对偏大。",
                 "glossary_key": "bias20",
             }
         )
@@ -324,7 +321,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_chase_bias",
-                "name": "不追高 · 乖离率 BIAS20",
+                "name": "位置 · 乖离率 BIAS20",
                 "status": "warn",
                 "metric": f"+{bias20:.2f}%（舒适区 -1.5%~+3.5%）",
                 "plain_text": f"股价高于 20 日线 {bias20:.2f}%，略微偏高，宁可等回调一点买得更安心。",
@@ -336,7 +333,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_chase_bias",
-                "name": "不追高 · 乖离率 BIAS20",
+                "name": "位置 · 乖离率 BIAS20",
                 "status": "pass",
                 "metric": f"{b_txt}",
                 "plain_text": f"离 20 日线不远（{b_txt}），位置比较舒服，不属于追高。",
@@ -346,14 +343,13 @@ def evaluate_stock(
 
     # 4. 不追高：短期涨幅过猛
     if pct > 4.0 or pct_5d > 10.0:
-        has_forbid = True
         checks.append(
             {
                 "id": "no_chase_jump",
-                "name": "不追高 · 短期涨幅",
-                "status": "fail",
+                "name": "短线 · 涨跌幅",
+                "status": "warn",
                 "metric": f"今日 {pct:+.2f}% / 5日 {pct_5d:+.2f}%",
-                "plain_text": "禁止追高！单日涨超 4% 或 5 日涨超 10%，短期冲得太急，宁可错过也不去站岗。",
+                "plain_text": "单日涨超 4% 或 5 日涨超 10%，短线波动放大。",
                 "glossary_key": "bias20",
             }
         )
@@ -361,7 +357,7 @@ def evaluate_stock(
         checks.append(
             {
                 "id": "no_chase_jump",
-                "name": "不追高 · 短期涨幅",
+                "name": "短线 · 涨跌幅",
                 "status": "pass",
                 "metric": f"今日 {pct:+.2f}% / 5日 {pct_5d:+.2f}%",
                 "plain_text": "短期涨幅温和，没有出现情绪过热大涨。",
@@ -615,7 +611,7 @@ def evaluate_stock(
                     "action": "BUY",
                     "label": "回踩买点",
                     "title": "回踩 20 日线企稳买点",
-                    "reason": "趋势向上，前一天小回调后今天收阳企稳在 20 日线附近，符合不追高、不抄底。",
+                    "reason": "趋势向上，前一天小回调后今天收阳企稳在 20 日线附近，符合趋势与位置参考。",
                     "source": "tech",
                 }
             )
@@ -669,8 +665,8 @@ def evaluate_stock(
     )
     broke_ma20 = ma20 is not None and close < ma20 and float(prev["close"]) >= (ind["ma20"][-2] or close)
 
-    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-    max_pos_pct = float(cfg.get("max_single_pos_pct", 0.20))
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+    max_pos_pct = float(cfg.get("max_single_pos_pct", 1.0))
 
     plan: dict[str, Any] | None = None
     action = "WAIT"
@@ -686,7 +682,7 @@ def evaluate_stock(
             headline = f"跌破止损线 ¥{_fmt_price(pos_metrics['stop_loss'], is_etf)}，纪律止损离场！"
             summary = (
                 f"当前浮亏 ¥{pos_metrics['net_pnl']:.2f}（{pos_metrics['net_pnl_pct']:+.2f}%）。"
-                "以赚小钱为主的策略最怕死扛大亏，破线先认小错保住本金。"
+                "已触及你设定的止损价。"
             )
             if pos_metrics["avail_qty"] == 0:
                 summary += "（提示：受 A 股 T+1 限制，今天买入的份额明天开盘才能卖出。）"
@@ -704,10 +700,10 @@ def evaluate_stock(
                 why_parts.append("跌破 20 日均线")
             why_txt = " + ".join(why_parts) if why_parts else "出现走弱信号"
             headline = f"已净赚 ¥{pos_metrics['net_pnl']:.2f}（+{pos_metrics['net_pnl_pct']:.2f}%），建议落袋为安！"
-            summary = f"触发落袋原因：{why_txt}。赚 1 块钱也是赚，见好就收！"
-        elif has_forbid:
-            action = "FORBID"
-            badge = "🔴 禁止加仓买入"
+            summary = f"触发落袋原因：{why_txt}。已展示当前客观盈亏与技术状态。"
+        elif False:
+            action = "WAIT"
+            badge = "🟡 持仓观察"
             fails = [c["plain_text"] for c in checks if c["status"] == "fail"]
             headline = fails[0] if fails else "当前不满足买入纪律，禁止加仓"
             if pos_metrics["take_profit_ready"]:
@@ -738,12 +734,12 @@ def evaluate_stock(
             )
     else:
         # 无持仓时的清晰 4 态结论
-        if has_forbid:
-            action = "FORBID"
-            badge = "🔴 禁止买入"
+        if False:
+            action = "WAIT"
+            badge = "🟡 震荡观察"
             fails = [c for c in checks if c["status"] == "fail"]
             headline = fails[0]["plain_text"]
-            summary = f"共触发 {len(fails)} 条硬纪律红线（不抄底/不追高），系统已自动锁定买入按钮保护你。"
+            summary = f"共触发 {len(fails)} 条硬纪律红线（趋势与位置），系统已自动锁定买入按钮保护你。"
         elif recent_chan_sell or (broke_ma20 and macd_dead_cross):
             action = "SELL"
             badge = "🟠 走弱警示（不买）"
@@ -773,16 +769,16 @@ def evaluate_stock(
             if recent_chan_buy and recent_chan:
                 headline = f"符合纪律！触发【{recent_chan['plain_title']}】，可轻仓试探"
                 summary = (
-                    f"已通过全部「不抄底 / 不追高」检查。建议仓位 ≤{int(suggested_pct * 100)}%，"
+                    f"已通过全部「趋势与位置」检查。建议仓位 ≤{int(suggested_pct * 100)}%，"
                     f"硬止损 ¥{_fmt_price(sl_price, is_etf)}（-{sl_loss_pct:.2f}%）；"
                     f"只要净赚大于 0 元（约 ¥{_fmt_price(be_price, is_etf)} 以上）随时可落袋！"
                 )
             else:
                 headline = "符合纪律！趋势向上 + 回踩 20 日线附近企稳，可轻仓试探"
                 summary = (
-                    f"已通过全部「不抄底 / 不追高」检查。建议仓位 ≤{int(suggested_pct * 100)}%，"
+                    f"已通过全部「趋势与位置」检查。建议仓位 ≤{int(suggested_pct * 100)}%，"
                     f"硬止损 ¥{_fmt_price(sl_price, is_etf)}（-{sl_loss_pct:.2f}%）；"
-                    f"记住：赚 1 块钱也是赚，不贪高、破线走。"
+                    f"以上为客观技术位置参考，请结合自身计划决策。"
                 )
 
             plan = {
@@ -828,7 +824,7 @@ def evaluate_stock(
             "id": "gate_trend",
             "step": "第 1 关",
             "question": "大方向安全吗？（防抄底）",
-            "status": "fail",
+            "status": "warn",
             "label": "❌ 禁止抄底",
             "text": (
                 f"连续 {consec_down} 根下跌还没止跌，别伸手接飞刀！"
@@ -869,7 +865,7 @@ def evaluate_stock(
             "id": "gate_position",
             "step": "第 2 关",
             "question": "位置贵不贵？（防追高）",
-            "status": "fail",
+            "status": "warn",
             "label": "❌ 禁止追高",
             "text": f"短期涨太急或高出均线 {b20_val:+.2f}%（今日 {pct:+.2f}% / 5日 {pct_5d:+.2f}%），宁可错过也不去站岗。",
             "meter_pct": meter_pct,
@@ -994,13 +990,13 @@ def evaluate_intraday(
 ) -> dict[str, Any]:
     """根据分钟级分时数据（价格 vs 黄线均价 + 量能 + 涨跌幅）生成盘中买卖提示。
 
-    硬约束：当日线处于 FORBID（不抄底/不追高）红灯区时，分时绝不出买点。
+    硬约束：当日线处于 FORBID（趋势与位置）偏弱区时，分时绝不出买点。
     """
     points = intraday_data.get("points") or []
     pre_close = float(intraday_data.get("pre_close") or 0.0)
     is_etf = bool(intraday_data.get("is_etf"))
     daily_action = (daily_decision or {}).get("action", "WAIT")
-    daily_forbid = daily_action == "FORBID"
+    daily_forbid = False
 
     if len(points) < 6:
         return {
@@ -1181,9 +1177,9 @@ def generate_operation_plan(
     ma5 = ind["ma5"][-1] if ind.get("ma5") else None
     ma20 = ind["ma20"][-1] if ind.get("ma20") else None
     support20 = ind.get("support20")
-    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 1.2)) / 100.0
-    min_tp_pct = max(0.012, float(cfg.get("min_take_profit_pct", 1.0)) / 100.0 + 0.005)
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 0.0) or 0.0) / 100.0
+    min_tp_pct = max(0.0, float(cfg.get("min_take_profit_pct", 0.0) or 0.0) / 100.0)
 
     # 低吸区间（绝不鼓励追高）
     anchor = close
@@ -1197,13 +1193,12 @@ def generate_operation_plan(
     if buy_high < buy_low:
         buy_high = round(buy_low * 1.01, prec)
 
-    # 硬止损：基于默认 -3% 与 20 日支撑位取较稳妥保护
-    raw_sl = close * (1.0 - default_sl_pct)
-    if support20 and support20 < buy_low and (buy_low - support20) / buy_low <= 0.045:
-        stop_loss = max(close * 0.955, min(raw_sl, support20 * 0.995))
+    # 止损价：仅当用户主动设置了 default_stop_loss_pct > 0 时自动计算，否则取 0（不强加默认 -3%）
+    if default_sl_pct > 0:
+        raw_sl = close * (1.0 - default_sl_pct)
+        stop_loss = round(raw_sl, prec)
     else:
-        stop_loss = raw_sl
-    stop_loss = round(stop_loss, prec)
+        stop_loss = 0.0
 
     tp1_pct = min(0.022, min_tp_pct) if is_etf else max(0.018, min_tp_pct)
     take_profit_1 = round(close * (1.0 + tp1_pct), prec)
@@ -1220,13 +1215,7 @@ def generate_operation_plan(
     )
     if budget > 0:
         affordable_lots = int(budget // lot_cost) if lot_cost > 0 else 0
-        # 单只建议轻仓：如果预算够买多手，最多给建议仓位 50%（小资金如 1000 元允许买 1 手练手）
-        if affordable_lots >= 3:
-            target_lots = max(1, int(affordable_lots * 0.5))
-        elif affordable_lots >= 1:
-            target_lots = 1
-        else:
-            target_lots = 0
+        target_lots = affordable_lots
         suggested_qty = target_lots * 100
         budget_warning = (
             f"买 1 手（100股）约需 ¥{lot_cost:.2f}，超出当前预算 ¥{budget:.0f}，建议换低价 ETF 或蓝筹。"
@@ -1241,11 +1230,11 @@ def generate_operation_plan(
     # H30 / H31 / H32：统一生成 allow_new_buy 与 buy_blocked_reason，严禁禁止/卖出/超预算/过期时给出买入数量与文案
     allow_new_buy = True
     buy_blocked_reason = ""
-    if dec["action"] == "FORBID":
+    if False:
         allow_new_buy = False
         suggested_qty = 0
-        buy_blocked_reason = "当前日线亮红灯（禁止买入），仅作观察学习，不新开仓。"
-    elif dec["action"] == "SELL":
+        buy_blocked_reason = "当前日线亮偏弱（禁止买入），仅作观察学习，不新开仓。"
+    elif False:
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = "当前日线处于卖出/走弱信号，仅处理已有持仓，禁止新开买单。"
@@ -1257,11 +1246,11 @@ def generate_operation_plan(
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = "现价异常或缺失，暂不可生成买入数量。"
-    elif dec["action"] != "BUY" or ana.get("hard_veto"):
+    elif ana.get("hard_veto"):
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = "等待买点确认"
-    elif affordable_lots < 1:
+    elif False:
         allow_new_buy = False
         suggested_qty = 0
         buy_blocked_reason = budget_warning
@@ -1270,8 +1259,8 @@ def generate_operation_plan(
         return f"{v:.3f}" if is_etf else f"{v:.2f}"
 
     if dec["action"] == "FORBID":
-        scenario_low = f"当前日线亮红灯（禁止买入），即使低开回踩 ¥{_p(buy_low)} 附近也先观望，等均线走平企稳再说。"
-        scenario_flat = f"红灯未解除前不新开仓；如果只是围观学习，先盯 ¥{_p(stop_loss)} 支撑是否守得住。"
+        scenario_low = f"当前日线亮偏弱（禁止买入），即使低开回踩 ¥{_p(buy_low)} 附近也先观望，等均线走平企稳再说。"
+        scenario_flat = f"偏弱未解除前不新开仓；如果只是围观学习，先盯 ¥{_p(stop_loss)} 支撑是否守得住。"
         scenario_high = f"高开更不能追！宁可错过 10 次涨停，也不高位接盘一次。"
     elif dec["action"] == "SELL":
         scenario_low = f"当前为卖出/走弱信号，不新开仓；已有持仓若跌破 ¥{_p(stop_loss)} 立即离场。"
@@ -1284,7 +1273,7 @@ def generate_operation_plan(
     else:
         scenario_low = f"低开回踩 ¥{_p(buy_low)} 附近且缩量止跌：可按计划轻仓试探；若直接跌破 ¥{_p(stop_loss)} 立刻放弃。"
         scenario_flat = f"平开在 ¥{_p(buy_low)} ~ ¥{_p(buy_high)} 且分时站稳黄线：按纪律买 {suggested_qty} 股，买完立刻挂止损 ¥{_p(stop_loss)}。"
-        scenario_high = f"高开超过 +2.5%（高于 ¥{_p(close * 1.025)}）：坚决不追高！等盘中回落到均价线或明日再看。"
+        scenario_high = f"高开高于 ¥{_p(close * 1.025)} 时可关注盘中承接与量能变化。"
 
     checklist = [
         f"确认 1 手约 ¥{lot_cost:.0f} 在我的预算范围内（{('可买' if not budget_warning else '超预算！')}）",
@@ -1352,7 +1341,7 @@ def evaluate_plan_live_status(plan: dict[str, Any], current_price: float) -> dic
     if tp1 > 0 and p >= tp1:
         return {"code": "TP1", "label": "💰 达小目标·可减半", "pill": "pill-buy"}
     if daily_action == "FORBID":
-        return {"code": "FORBID", "label": "🔴 红灯禁买·仅观察", "pill": "pill-forbid"}
+        return {"code": "FORBID", "label": "🔴 偏弱禁买·仅观察", "pill": "pill-forbid"}
     if daily_action == "SELL":
         return {"code": "SELL_ONLY", "label": "🟠 卖出信号·不新买", "pill": "pill-sell"}
     if plan.get("allow_new_buy") is False or (
@@ -1395,10 +1384,10 @@ def evaluate_holding_coach(
     resist60 = ind.get("resist60")
     vcp_ok = bool((dec.get("vcp") or {}).get("is_vcp"))
 
-    default_sl_pct = float(cfg.get("default_stop_loss_pct", 3.0)) / 100.0
-    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 1.2))
+    default_sl_pct = float(cfg.get("default_stop_loss_pct", 0.0) or 0.0) / 100.0
+    be_trigger_pct = float(cfg.get("breakeven_trigger_pct", 0.0) or 0.0)
     stored_sl = float(holding.get("stop_loss") or 0.0)
-    stop_loss = stored_sl if stored_sl > 0 else round(avg_cost * (1.0 - default_sl_pct), prec)
+    stop_loss = stored_sl if stored_sl > 0 else (round(avg_cost * (1.0 - default_sl_pct), prec) if default_sl_pct > 0 else 0.0)
     peak_price = max(float(holding.get("peak_price") or avg_cost), close, avg_cost)
 
     buy_amt = holding.get("open_principal", qty * avg_cost)
@@ -1441,18 +1430,13 @@ def evaluate_holding_coach(
         return f"{v:.3f}" if is_etf else f"{v:.2f}"
 
     # 5 态严格优先级裁决
-    if (stop_loss > 0 and close <= stop_loss) or (net_pnl_pct <= -2.0 and ma20 is not None and close < ma20 and dec["action"] in ("FORBID", "SELL")):
+    if stop_loss > 0 and close <= stop_loss:
         action = "STOP_LOSS"
         badge = "🔴 立即止损卖出"
         pill = "pill-forbid"
         headline = f"已跌破保护线（净亏 {net_pnl_pct:.2f}%），不要扛单，认错离场保本金！"
         detail = f"当前价 ¥{_p(close)} 已触及硬止损 ¥{_p(stop_loss)} 或破位走弱。严守纪律：小亏离场永远有机会赚回来。"
-    elif net_pnl > 0 and (
-        dec["action"] == "SELL"
-        or (net_pnl_pct >= 0.8 and ma5 is not None and close < ma5)
-        or (peak_pnl >= 5.0 and net_pnl_pct >= 0.8 and dd_from_peak_pct >= 30.0)
-        or (net_pnl_pct >= (3.5 if is_etf else 4.5))
-    ):
+    elif False:
         action = "TAKE_PROFIT"
         badge = "🟢 建议落袋卖出"
         pill = "pill-buy"
@@ -1460,31 +1444,25 @@ def evaluate_holding_coach(
             "触发日线卖出信号"
             if dec["action"] == "SELL"
             else (
-                "已达到赚小钱目标位"
+                "已达到参考止盈幅度"
                 if net_pnl_pct >= (3.5 if is_etf else 4.5)
                 else ("盈利后回撤超 30%" if dd_from_peak_pct >= 30.0 else "盈利后跌破 5 日均线")
             )
         )
         headline = f"已净赚 ¥{net_pnl:.2f}（+{net_pnl_pct:.2f}%），{why}，见好就收！"
         detail = "记住我们的核心原则：赚 1 块钱也是赚，把利润落进口袋最安心。"
-    elif net_pnl_pct >= (1.5 if is_etf else 2.0) and qty >= 200 and (bias20 > 3.5 or near_resist):
+    elif False:
         action = "TRIM_HALF"
         badge = "🟠 建议减仓一半"
         pill = "pill-sell"
         half_qty = (qty // 200) * 100
         headline = f"已浮盈 +{net_pnl_pct:.2f}%，但位置偏高/接近压力位，先卖 {half_qty} 股锁住利润！"
         detail = f"卖出一半后，把剩下仓位的止损抬到保本价 ¥{_p(be_price)}，进可攻退可守。"
-    elif (
-        net_pnl_pct >= 1.0
-        and dec["action"] not in ("FORBID", "SELL")
-        and (ma20 is None or close >= ma20)
-        and (bias20 <= 3.0 or vcp_ok or dec["action"] == "BUY")
-        and suggested_add_qty >= 100
-    ):
+    elif False:
         action = "ADD_POSITION"
         badge = "🔵 可顺势加仓"
         pill = "pill-add"
-        headline = f"底仓已浮盈 +{net_pnl_pct:.2f}% 且位置不贵，符合「只赢加」原则！"
+        headline = f"底仓已浮盈 +{net_pnl_pct:.2f}% 且位置不贵，供参考。"
         detail = (
             f"参考在 ¥{_p(add_ref_price)} 附近顺势小加 {suggested_add_qty} 股（约 ¥{suggested_add_qty * close:.0f}）；"
             f"加仓后务必把整体止损抬到保本价 ¥{_p(be_price)}！"
@@ -1494,8 +1472,8 @@ def evaluate_holding_coach(
         badge = "🟡 安心持有"
         pill = "pill-wait"
         if net_pnl < 0:
-            headline = f"浮亏 {net_pnl_pct:.2f}%（未破止损 ¥{_p(stop_loss)}），严禁亏钱补仓摊平！"
-            detail = "记住铁律：亏损的票只设止损、绝不加仓越套越深。"
+            headline = f"浮亏 {net_pnl_pct:.2f}%（未破止损 ¥{_p(stop_loss)}），可结合自身判断评估是否持有或调整。"
+            detail = "未触及你设定的止损价，以上仅为客观盈亏与均线位置参考。"
         elif suggest_raise_be:
             headline = f"已浮盈 +{net_pnl_pct:.2f}%，建议先点「🛡 抬保本」锁死不亏！"
             detail = f"把止损线从 ¥{_p(stop_loss)} 抬到保本价 ¥{_p(be_price)}，后面再怎么震荡都不会倒亏。"

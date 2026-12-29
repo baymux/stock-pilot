@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from backend import pipeline, server, theme_radar
+from backend import server, theme_radar
 from backend.db import Database
 
 
@@ -195,8 +195,6 @@ class TestV630ThemeRadar(unittest.TestCase):
         self.assertTrue(Path("web/themes.js").exists())
         themes_js = Path("web/themes.js").read_text(encoding="utf-8")
         self.assertIn("/api/ai/module-analyze", themes_js)
-        pipe_py = Path("backend/pipeline.py").read_text(encoding="utf-8")
-        self.assertIn("theme_radar.get_pipeline_theme_signals", pipe_py)
 
     def test_sqlite_locked_connection_concurrent_stress(self) -> None:
         from concurrent.futures import ThreadPoolExecutor

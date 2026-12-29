@@ -346,7 +346,7 @@
   window.addEventListener("pilot-nav", (e) => {
     const tab = e.detail?.tab || (typeof state !== "undefined" ? state.activeTab : "");
     if (tab === "desk") loadMacroPulse(false);
-    else if (tab === "chart" && typeof state !== "undefined" && state.currentCode) loadBuyerAudit(state.currentCode, false);
+    
     else if (tab === "holdings") loadPortfolioHealth();
   });
 
@@ -362,7 +362,7 @@
     }
     const tab = typeof state !== "undefined" ? state.activeTab : "desk";
     if (tab === "desk") loadMacroPulse(false);
-    else if (tab === "chart" && state.currentCode) loadBuyerAudit(state.currentCode, false);
+    
     else if (tab === "holdings") loadPortfolioHealth();
   });
 })();
