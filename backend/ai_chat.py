@@ -134,25 +134,19 @@ def _build_attached_context(ctx: Any, attach_context: str) -> tuple[str, str]:
     return "", ""
 
 
-def send_message(
-    ctx: Any,
-    *,
-    session_id: str = "",
-    message: str = "",
-    model_id: str | None = None,
-    attach_context: str = "none",
-) -> dict[str, Any]:
-    msg = str(message or "").strip()
-    if not msg:
-        return {"ok": False, "error": "请输入问题后再发送"}
-    if len(msg) > MAX_MSG_LEN:
-        msg = msg[:MAX_MSG_LEN]
+_CHAT_SYS_PROMPT = (
+    "你是 Stock Pilot A 股/ETF 客观数据分析助手。仅基于行情、资金流与财务数据做中性分析，不强加写死的买卖纪律；"
+    "回答务实清晰、用中文分点输出；若附带了实时客观数据请直接引用，未提供的数字明确标注待核，绝不编造。"
+)
 
-    db = ctx.db
-    now_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-    ctx_text, ctx_label = _build_attached_context(ctx, attach_context)
 
-    sessions = _load_sessions(db)
+def _prepare_session_and_prompt(
+    sessions: list[dict[str, Any]],
+    session_id: str,
+    msg: str,
+    now_s: str,
+    ctx_text: str,
+) -> tuple[dict[str, Any], str]:
     sid = str(session_id or "").strip()
     target = next((s for s in sessions if s.get("id") == sid), None)
     if target is None:
@@ -177,18 +171,74 @@ def send_message(
             r_lbl = "用户" if turn.get("role") == "user" else "助手"
             parts.append(f"{r_lbl}：{str(turn.get('content') or '')[:800]}")
     parts.append(f"## 当前用户提问\n{msg}")
-    prompt_text = "\n\n".join(parts)
+    return target, "\n\n".join(parts)
 
-    sys_prompt = (
-        "你是 Stock Pilot A 股/ETF 客观数据分析助手。仅基于行情、资金流与财务数据做中性分析，不强加写死的买卖纪律；"
-        "回答务实清晰、用中文分点输出；若附带了实时客观数据请直接引用，未提供的数字明确标注待核，绝不编造。"
-    )
+
+def _persist_turn(
+    db: Any,
+    session_id: str,
+    title: str,
+    created_at: str,
+    msg: str,
+    user_at: str,
+    ctx_label: str,
+    content: str,
+    model_alias: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    user_msg = {"role": "user", "content": msg, "at": user_at, "context_label": ctx_label}
+    assistant_msg = {
+        "role": "assistant",
+        "content": str(content or ""),
+        "at": cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+        "model_alias": str(model_alias or ""),
+    }
+    with db.transaction(immediate=True):
+        sessions = _load_sessions(db)
+        target = next((s for s in sessions if s.get("id") == session_id), None)
+        if target is None:
+            target = {
+                "id": session_id,
+                "title": title,
+                "created_at": created_at,
+                "updated_at": assistant_msg["at"],
+                "messages": [],
+            }
+            sessions.insert(0, target)
+        history = target.get("messages") if isinstance(target.get("messages"), list) else []
+        history.extend([user_msg, assistant_msg])
+        target["messages"] = history[-MAX_MESSAGES:]
+        target["updated_at"] = assistant_msg["at"]
+        _save_sessions(db, sessions)
+    return target, assistant_msg
+
+
+def send_message(
+    ctx: Any,
+    *,
+    session_id: str = "",
+    message: str = "",
+    model_id: str | None = None,
+    attach_context: str = "none",
+) -> dict[str, Any]:
+    msg = str(message or "").strip()
+    if not msg:
+        return {"ok": False, "error": "请输入问题后再发送"}
+    if len(msg) > MAX_MSG_LEN:
+        msg = msg[:MAX_MSG_LEN]
+
+    db = ctx.db
+    now_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    ctx_text, ctx_label = _build_attached_context(ctx, attach_context)
+
+    sessions = _load_sessions(db)
+    target, prompt_text = _prepare_session_and_prompt(sessions, session_id, msg, now_s, ctx_text)
+
     rep = llm.call_llm(
         db,
         "ai_copilot",
         prompt_text,
         model_id=(model_id or None),
-        system_override=sys_prompt,
+        system_override=_CHAT_SYS_PROMPT,
         max_tokens=2400,
     )
     if not rep.get("ok"):
@@ -198,21 +248,82 @@ def send_message(
             "need_config": bool(rep.get("need_config")),
         }
 
-    user_msg = {"role": "user", "content": msg, "at": now_s, "context_label": ctx_label}
-    assistant_msg = {
-        "role": "assistant",
-        "content": str(rep.get("content") or ""),
-        "at": cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
-        "model_alias": str(rep.get("model_alias") or rep.get("model") or ""),
-    }
-    history.extend([user_msg, assistant_msg])
-    target["messages"] = history[-MAX_MESSAGES:]
-    target["updated_at"] = assistant_msg["at"]
+    saved_target, assistant_msg = _persist_turn(
+        db,
+        str(target["id"]),
+        str(target["title"]),
+        str(target["created_at"]),
+        msg,
+        now_s,
+        ctx_label,
+        str(rep.get("content") or ""),
+        str(rep.get("model_alias") or rep.get("model") or ""),
+    )
+    return {"ok": True, "session": saved_target, "reply": assistant_msg}
 
-    with db.transaction(immediate=True):
-        _save_sessions(db, sessions)
 
-    return {"ok": True, "session": target, "reply": assistant_msg}
+def stream_message(
+    ctx: Any,
+    *,
+    session_id: str = "",
+    message: str = "",
+    model_id: str | None = None,
+    attach_context: str = "none",
+):
+    """SSE 流式对话生成器：先推送上下文状态与 meta，再增量推送 thinking/delta，完成后落盘。"""
+    msg = str(message or "").strip()
+    if not msg:
+        yield {"type": "error", "error": "请输入问题后再发送"}
+        return
+    if len(msg) > MAX_MSG_LEN:
+        msg = msg[:MAX_MSG_LEN]
+
+    db = ctx.db
+    now_s = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+    attach_key = str(attach_context or "none").strip()
+    if attach_key and attach_key != "none":
+        yield {"type": "status", "text": "正在整理实时行情上下文…"}
+    ctx_text, ctx_label = _build_attached_context(ctx, attach_key)
+
+    sessions = _load_sessions(db)
+    target, prompt_text = _prepare_session_and_prompt(sessions, session_id, msg, now_s, ctx_text)
+    sid = str(target["id"])
+    yield {"type": "meta", "session_id": sid, "context_label": ctx_label, "at": now_s}
+
+    for ev in llm.call_llm_stream(
+        db,
+        "ai_copilot",
+        prompt_text,
+        model_id=(model_id or None),
+        system_override=_CHAT_SYS_PROMPT,
+        max_tokens=2400,
+    ):
+        etype = ev.get("type")
+        if etype == "thinking":
+            yield {"type": "thinking", "text": "模型深度思考中…"}
+        elif etype == "delta":
+            yield ev
+        elif etype == "error":
+            yield ev
+            return
+        elif etype == "done":
+            full_text = str(ev.get("content") or "").strip()
+            if not full_text:
+                yield {"type": "error", "error": "大模型返回的内容为空"}
+                return
+            saved_target, assistant_msg = _persist_turn(
+                db,
+                sid,
+                str(target["title"]),
+                str(target["created_at"]),
+                msg,
+                now_s,
+                ctx_label,
+                full_text,
+                str(ev.get("model_alias") or ev.get("model") or ""),
+            )
+            yield {"type": "done", "session": saved_target, "reply": assistant_msg}
+            return
 
 
 def delete_session(db: Any, session_id: str) -> dict[str, Any]:

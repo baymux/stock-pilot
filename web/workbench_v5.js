@@ -62,6 +62,19 @@
   let chatModels = [];
   let activeChatId = "";
   let chatSending = false;
+  let chatAbortCtrl = null;
+  let chatTimer = null;
+  let chatStartMs = 0;
+  let chatPendingUser = null;
+  let chatPendingReply = "";
+  let chatPendingMeta = "";
+  let chatPendingError = "";
+  let chatPendingStopped = false;
+  let chatStatusText = "";
+  let chatStreamRaf = 0;
+  let chatSelectedCtx = "market";
+  let chatSelectedModelId = "";
+  let chatSeq = 0;
 
   function syncPageHeader(tab) {
     const meta = PAGE_META[tab] || PAGE_META.hub;
@@ -643,6 +656,116 @@
   }
 
   /* ==================== AI 对话工作台 ==================== */
+  function _stopChatTimer() {
+    if (chatTimer) { clearInterval(chatTimer); chatTimer = null; }
+    if (chatStreamRaf) { cancelAnimationFrame(chatStreamRaf); chatStreamRaf = 0; }
+  }
+
+  function _clearChatPending() {
+    _stopChatTimer();
+    chatSending = false;
+    chatAbortCtrl = null;
+    chatPendingUser = null;
+    chatPendingReply = "";
+    chatPendingMeta = "";
+    chatPendingError = "";
+    chatPendingStopped = false;
+    chatStatusText = "";
+  }
+
+  function _abortChatStream() {
+    if (!chatSending) return;
+    chatPendingStopped = true;
+    chatSeq += 1;
+    if (chatAbortCtrl) {
+      try { chatAbortCtrl.abort(); } catch {}
+      chatAbortCtrl = null;
+    }
+    _stopChatTimer();
+    chatSending = false;
+    renderChat();
+  }
+
+  function _nowHhMm() {
+    const d = new Date();
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+
+  function _elapsedSec() {
+    if (!chatStartMs) return 0;
+    return Math.max(0, Math.floor((Date.now() - chatStartMs) / 1000));
+  }
+
+  function _updatePendingStatusDom() {
+    const el = document.getElementById("chatPendingStatus");
+    if (el) el.textContent = `${chatStatusText || "思考中…"} · ${_elapsedSec()}s`;
+  }
+
+  function _isNearBottom(el) {
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }
+
+  function _flushPendingReplyDom() {
+    chatStreamRaf = 0;
+    const scBox = document.getElementById("chatScrollBox");
+    const stick = _isNearBottom(scBox);
+    const bodyEl = document.getElementById("chatPendingBody");
+    const statusWrap = document.getElementById("chatPendingStatusWrap");
+    if (bodyEl) {
+      if (chatPendingReply) {
+        if (statusWrap) statusWrap.style.display = "none";
+        bodyEl.innerHTML = md(chatPendingReply);
+      } else {
+        if (statusWrap) statusWrap.style.display = "inline-flex";
+        bodyEl.innerHTML = "";
+      }
+    }
+    if (scBox && stick) scBox.scrollTop = scBox.scrollHeight;
+  }
+
+  function _schedulePendingReplyDom() {
+    if (chatStreamRaf) return;
+    chatStreamRaf = requestAnimationFrame(_flushPendingReplyDom);
+  }
+
+  function _renderPendingBubbles() {
+    if (!chatPendingUser) return "";
+    const uMeta = `你${chatPendingUser.context_label ? ` · 附带：${esc(chatPendingUser.context_label)}` : ""} · ${esc(chatPendingUser.at || "")}`;
+    const uHtml = `<div class="v5-msg user">
+      <div class="v5-msg-meta">${uMeta}</div>
+      <div>${esc(chatPendingUser.content).replace(/\n/g, "<br>")}</div>
+    </div>`;
+
+    let aMeta = `AI 助手${chatPendingMeta ? ` · ${esc(chatPendingMeta)}` : ""}`;
+    if (chatPendingStopped) aMeta += " · 已停止生成";
+    else if (chatPendingError) aMeta += " · 调用失败";
+    else if (chatSending) aMeta += " · 实时生成中";
+
+    const showStatus = chatSending && !chatPendingReply;
+    const statusHtml = `<span class="v5-chat-status-line" id="chatPendingStatusWrap" style="display:${showStatus ? "inline-flex" : "none"}">
+      <span class="v5-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span id="chatPendingStatus">${esc(chatStatusText || "思考中…")} · ${_elapsedSec()}s</span>
+    </span>`;
+
+    let bodyContent = "";
+    if (chatPendingReply) {
+      bodyContent = md(chatPendingReply);
+      if (chatPendingStopped) bodyContent += `<p class="muted small" style="margin-top:8px">（已停止生成）</p>`;
+    } else if (chatPendingError) {
+      bodyContent = `<p class="v5-chat-err">${esc(chatPendingError)}</p>`;
+    } else if (chatPendingStopped) {
+      bodyContent = `<p class="muted small">已停止生成。</p>`;
+    }
+
+    const aHtml = `<div class="v5-msg assistant ${chatSending ? "is-streaming" : ""}">
+      <div class="v5-msg-meta">${aMeta}</div>
+      ${statusHtml}
+      <div id="chatPendingBody">${bodyContent}</div>
+    </div>`;
+    return uHtml + aHtml;
+  }
+
   function renderChat() {
     const host = document.getElementById("tab-chat");
     if (!host) return;
@@ -655,27 +778,58 @@
           </div>`).join("")
       : `<div class="muted small" style="padding:10px 6px">暂无历史对话</div>`;
 
-    const msgsHtml = cur && (cur.messages || []).length
+    const existingMsgs = cur && (cur.messages || []).length
       ? cur.messages.map((m) => `
           <div class="v5-msg ${m.role === "user" ? "user" : "assistant"}">
             <div class="v5-msg-meta">${m.role === "user" ? `你${m.context_label ? ` · 附带：${esc(m.context_label)}` : ""}` : `AI 助手${m.model_alias ? ` · ${esc(m.model_alias)}` : ""}`} · ${esc(String(m.at || "").slice(11, 16))}</div>
             <div>${m.role === "user" ? esc(m.content).replace(/\n/g, "<br>") : md(m.content)}</div>
           </div>`).join("")
+      : "";
+
+    const pendingHtml = _renderPendingBubbles();
+    const msgsHtml = (existingMsgs || pendingHtml)
+      ? existingMsgs + pendingHtml
       : `<div class="v5-chat-welcome">
           <h2>今天想一起研究什么？</h2>
           <p>支持一键附带今日大盘情绪、你的实盘/模拟持仓体检，或任意个股 K 线与买方估值锚。</p>
           <div class="v5-chat-prompts">
-            <button type="button" class="v5-chat-prompt" data-chat-q="结合今天的指数、涨停情绪和题材资金流，总结盘面主线与波动风险。">结合今天的大盘与短线情绪，总结盘面主线与波动风险</button>
-            <button type="button" class="v5-chat-prompt" data-chat-q="检查我当前实盘与模拟盘持仓的集中度、止损覆盖率，告诉我最先应该处理哪一只。">体检我当前实盘和模拟盘持仓，先处理哪一只风险最大？</button>
-            <button type="button" class="v5-chat-prompt" data-chat-q="帮我对比高研发成长股（PS/研发/净现金）与高股息银行股（PB/PE/股息率）的核心估值维度与周期特征。">对比高研发成长股与高股息银行股的估值维度与周期特征</button>
-            <button type="button" class="v5-chat-prompt" data-chat-q="给我列一份 5 分钟收盘复盘清单，区分客观事实、明日验证条件和绝对不要做的事。">生成一份 5 分钟收盘复盘清单（事实 / 预期 / 验证条件）</button>
+            <button type="button" class="v5-chat-prompt" data-chat-q="结合今天的指数、涨停情绪和题材资金流，总结盘面主线与波动风险。">
+              <b>总结今日主线与风险</b>
+              <span>指数走势、涨停情绪与资金流向</span>
+            </button>
+            <button type="button" class="v5-chat-prompt" data-chat-q="检查我当前实盘与模拟盘持仓的集中度、止损覆盖率，告诉我最先应该处理哪一只。">
+              <b>体检实盘与模拟持仓</b>
+              <span>集中度、止损覆盖与优先处理建议</span>
+            </button>
+            <button type="button" class="v5-chat-prompt" data-chat-q="帮我对比高研发成长股（PS/研发/净现金）与高股息银行股（PB/PE/股息率）的核心估值维度与周期特征。">
+              <b>成长股 vs 银行股估值</b>
+              <span>研发/PS/净现金与 PB/股息率对比</span>
+            </button>
+            <button type="button" class="v5-chat-prompt" data-chat-q="给我列一份 5 分钟收盘复盘清单，区分客观事实、明日验证条件和绝对不要做的事。">
+              <b>5 分钟收盘复盘清单</b>
+              <span>客观事实、明日验证与风险提示</span>
+            </button>
           </div>
         </div>`;
 
+    const hasSelModel = chatModels.some((m) => m.id === chatSelectedModelId);
     const modelOpts = chatModels.length
-      ? chatModels.map((m) => `<option value="${esc(m.id)}" ${m.is_default ? "selected" : ""}>${esc(m.alias)} · ${esc(m.model)}</option>`).join("")
+      ? chatModels.map((m) => {
+          const isSel = hasSelModel ? m.id === chatSelectedModelId : !!m.is_default;
+          return `<option value="${esc(m.id)}" ${isSel ? "selected" : ""}>${esc(m.alias)} · ${esc(m.model)}</option>`;
+        }).join("")
       : `<option value="">未配置模型（请先前往系统设置）</option>`;
     const curCode = (typeof state !== "undefined" && state.currentCode) || "600030";
+    const ctxOpts = [
+      ["none", "不附带实时数据"],
+      ["market", "附带今日大盘与情绪"],
+      ["portfolio", "附带我的持仓体检"],
+      [`stock:${curCode}`, `附带当前个股 ${curCode}`],
+    ];
+    if (!ctxOpts.some(([v]) => v === chatSelectedCtx)) chatSelectedCtx = "market";
+    const ctxOptsHtml = ctxOpts
+      .map(([v, label]) => `<option value="${esc(v)}" ${chatSelectedCtx === v ? "selected" : ""}>${esc(label)}</option>`)
+      .join("");
 
     host.innerHTML = `<div class="v5-chat-wrap">
       <aside class="v5-chat-aside">
@@ -691,15 +845,10 @@
           <textarea id="chatInput" placeholder="输入问题（Enter 发送，Shift + Enter 换行）…"></textarea>
           <div class="v5-chat-bar">
             <div class="v5-chat-controls">
-              <select id="chatCtxSel" aria-label="附带上下文">
-                <option value="none">不附带实时数据</option>
-                <option value="market" selected>附带今日大盘与情绪</option>
-                <option value="portfolio">附带我的持仓体检</option>
-                <option value="stock:${esc(curCode)}">附带当前个股 ${esc(curCode)}</option>
-              </select>
+              <select id="chatCtxSel" aria-label="附带上下文">${ctxOptsHtml}</select>
               <select id="chatModelSel" aria-label="选择大模型">${modelOpts}</select>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" id="chatSendBtn" ${chatSending ? "disabled" : ""}>${chatSending ? "思考中…" : "发送"}</button>
+            <button type="button" class="btn ${chatSending ? "btn-stop-stream" : "btn-primary"} btn-sm" id="chatSendBtn">${chatSending ? "停止生成" : "发送"}</button>
           </div>
         </div>
       </section>
@@ -708,7 +857,15 @@
     const scBox = document.getElementById("chatScrollBox");
     if (scBox) scBox.scrollTop = scBox.scrollHeight;
 
+    document.getElementById("chatCtxSel")?.addEventListener("change", (e) => {
+      chatSelectedCtx = e.target.value || "none";
+    });
+    document.getElementById("chatModelSel")?.addEventListener("change", (e) => {
+      chatSelectedModelId = e.target.value || "";
+    });
     document.getElementById("chatNewBtn")?.addEventListener("click", () => {
+      if (chatSending) _abortChatStream();
+      _clearChatPending();
       activeChatId = "";
       renderChat();
       document.getElementById("chatInput")?.focus();
@@ -716,6 +873,8 @@
     host.querySelectorAll("[data-chat-id]").forEach((row) => {
       row.addEventListener("click", (e) => {
         if (e.target.closest("[data-chat-del]")) return;
+        if (chatSending) _abortChatStream();
+        _clearChatPending();
         activeChatId = row.dataset.chatId;
         renderChat();
       });
@@ -724,9 +883,13 @@
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
         const sid = btn.dataset.chatDel;
+        if (sid === activeChatId) {
+          if (chatSending) _abortChatStream();
+          _clearChatPending();
+          activeChatId = "";
+        }
         await apiDelete("/api/chat/sessions/" + encodeURIComponent(sid));
         chatSessions = chatSessions.filter((s) => s.id !== sid);
-        if (activeChatId === sid) activeChatId = "";
         renderChat();
       });
     });
@@ -739,13 +902,37 @@
         }
       });
     });
-    document.getElementById("chatSendBtn")?.addEventListener("click", sendChat);
+    document.getElementById("chatSendBtn")?.addEventListener("click", () => {
+      if (chatSending) _abortChatStream();
+      else sendChat();
+    });
     document.getElementById("chatInput")?.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        sendChat();
+        if (!chatSending) sendChat();
       }
     });
+  }
+
+  function _ctxLabelFromKey(key) {
+    if (!key || key === "none") return "";
+    if (key === "market") return "今日大盘与情绪";
+    if (key === "portfolio") return "实盘与模拟持仓";
+    if (key.startsWith("stock:")) return `个股 ${key.split(":")[1] || ""}`;
+    return "";
+  }
+
+  async function _fallbackSendChat(payload, mySeq) {
+    const res = await apiPost("/api/chat/send", payload);
+    if (mySeq !== chatSeq) return;
+    if (res && res.ok && res.session) {
+      activeChatId = res.session.id;
+      chatSessions = [res.session, ...chatSessions.filter((s) => s.id !== res.session.id)];
+      _clearChatPending();
+      renderChat();
+    } else {
+      throw new Error(res?.error || "发送失败");
+    }
   }
 
   async function sendChat() {
@@ -753,30 +940,135 @@
     const inp = document.getElementById("chatInput");
     const msg = (inp?.value || "").trim();
     if (!msg) return;
-    const modelId = document.getElementById("chatModelSel")?.value || "";
-    const attachCtx = document.getElementById("chatCtxSel")?.value || "none";
+    const ctxSel = document.getElementById("chatCtxSel");
+    const modelSel = document.getElementById("chatModelSel");
+    const modelId = modelSel?.value || "";
+    const modelAlias = modelSel?.options?.[modelSel.selectedIndex]?.text || "";
+    const attachCtx = ctxSel?.value || "none";
+    chatSelectedCtx = attachCtx;
+    chatSelectedModelId = modelId;
+
+    // 0 ms 立即清空输入框、隐藏欢迎屏、显示用户气泡与 AI 思考中占位
+    inp.value = "";
+    const mySeq = ++chatSeq;
+    const reqSessionId = activeChatId;
+    _stopChatTimer();
     chatSending = true;
-    const btn = document.getElementById("chatSendBtn");
-    if (btn) { btn.disabled = true; btn.textContent = "思考中…"; }
+    chatStartMs = Date.now();
+    chatPendingUser = { content: msg, context_label: _ctxLabelFromKey(attachCtx), at: _nowHhMm() };
+    chatPendingReply = "";
+    chatPendingMeta = modelAlias;
+    chatPendingError = "";
+    chatPendingStopped = false;
+    chatStatusText = attachCtx !== "none" ? "正在整理实时行情上下文…" : "正在连接模型…";
+    chatAbortCtrl = new AbortController();
+    renderChat();
+
+    chatTimer = setInterval(() => {
+      if (mySeq !== chatSeq || !chatSending) return;
+      _updatePendingStatusDom();
+    }, 500);
+
+    const payload = {
+      session_id: reqSessionId,
+      message: msg,
+      model_id: modelId,
+      attach_context: attachCtx,
+    };
+
     try {
-      const res = await apiPost("/api/chat/send", {
-        session_id: activeChatId,
-        message: msg,
-        model_id: modelId,
-        attach_context: attachCtx,
+      const resp = await fetch("/api/chat/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: chatAbortCtrl.signal,
       });
-      if (res && res.ok && res.session) {
-        activeChatId = res.session.id;
-        chatSessions = [res.session, ...chatSessions.filter((s) => s.id !== res.session.id)];
-        chatSending = false;
-        renderChat();
-      } else {
-        throw new Error(res?.error || "发送失败");
+      if (resp.status === 404 || resp.status === 405 || !resp.body) {
+        await _fallbackSendChat(payload, mySeq);
+        return;
+      }
+      if (!resp.ok) {
+        let errMsg = `请求失败（HTTP ${resp.status}）`;
+        try {
+          const j = await resp.json();
+          if (j && j.error) errMsg = j.error;
+        } catch {}
+        throw new Error(errMsg);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let sseBuf = "";
+      let finished = false;
+
+      const handleEvent = (ev) => {
+        if (!ev || typeof ev !== "object" || mySeq !== chatSeq) return;
+        if (ev.type === "status" || ev.type === "thinking") {
+          chatStatusText = ev.text || "模型深度思考中…";
+          _updatePendingStatusDom();
+        } else if (ev.type === "meta") {
+          if (chatPendingUser && ev.context_label !== undefined) {
+            chatPendingUser.context_label = ev.context_label || "";
+          }
+          if (!chatPendingReply) {
+            chatStatusText = "模型已接入，等待首个字符…";
+            _updatePendingStatusDom();
+          }
+        } else if (ev.type === "delta" && typeof ev.content === "string") {
+          chatPendingReply += ev.content;
+          _schedulePendingReplyDom();
+        } else if (ev.type === "error") {
+          throw new Error(ev.error || "模型调用失败");
+        } else if (ev.type === "done" && ev.session) {
+          finished = true;
+          activeChatId = ev.session.id;
+          chatSessions = [ev.session, ...chatSessions.filter((s) => s.id !== ev.session.id)];
+          _clearChatPending();
+          renderChat();
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let idx;
+        while ((idx = sseBuf.indexOf("\n\n")) >= 0) {
+          const block = sseBuf.slice(0, idx);
+          sseBuf = sseBuf.slice(idx + 2);
+          for (const rawLine of block.split("\n")) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+            const dataStr = line.slice(5).trim();
+            if (!dataStr || dataStr === "[DONE]") continue;
+            let parsed;
+            try { parsed = JSON.parse(dataStr); } catch { continue; }
+            handleEvent(parsed);
+          }
+        }
+      }
+
+      if (mySeq !== chatSeq) return;
+      if (!finished) {
+        if (chatPendingReply) {
+          chatPendingError = "";
+          chatPendingStopped = true;
+          _stopChatTimer();
+          chatSending = false;
+          chatAbortCtrl = null;
+          renderChat();
+        } else {
+          throw new Error("连接提前结束，未收到完整回复");
+        }
       }
     } catch (err) {
-      if (typeof showToast === "function") showToast(err.message || "发送失败", "error");
+      if (mySeq !== chatSeq || (err && err.name === "AbortError")) return;
+      _stopChatTimer();
       chatSending = false;
-      if (btn) { btn.disabled = false; btn.textContent = "发送"; }
+      chatAbortCtrl = null;
+      chatPendingError = err?.message || "发送失败";
+      if (typeof showToast === "function") showToast(chatPendingError, "error");
+      renderChat();
     }
   }
 

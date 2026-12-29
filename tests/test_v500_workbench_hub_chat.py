@@ -208,6 +208,81 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertTrue(deleted["removed"])
         self.assertEqual(len(ai_chat.list_sessions(self.db)["sessions"]), 0)
 
+    def test_ai_chat_stream_sse_and_non_stream_fallback(self) -> None:
+        from io import BytesIO
+        import json
+        from backend import llm
+
+        self.db.upsert_llm_model(
+            {
+                "id": "m_stream",
+                "alias": "流式测试模型",
+                "provider": "openai",
+                "model": "gpt-stream-test",
+                "api_key": "sk-SECRET-STREAM",
+                "base_url": "https://example.com/v1",
+                "make_default": True,
+            }
+        )
+
+        class _FakeResp:
+            def __init__(self, body_bytes: bytes, content_type: str) -> None:
+                self._buf = BytesIO(body_bytes)
+                self.headers = {"Content-Type": content_type}
+
+            def __iter__(self):
+                return iter(self._buf)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1) SSE incremental streaming (including <think> filter)
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"planning..."}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"<thi"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"nk>internal</think>## \xe7\xbb\x93\xe8\xae\xba\\n"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"\xe6\x95\xb0\xe6\x8d\xae\xe6\xad\xa3\xe5\xb8\xb8\xe3\x80\x82"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        with patch("urllib.request.urlopen", return_value=_FakeResp(b"".join(sse_lines), "text/event-stream; charset=utf-8")):
+            events = list(ai_chat.stream_message(self.ctx, message="SSE测试", model_id="m_stream", attach_context="none"))
+
+        etypes = [e["type"] for e in events]
+        self.assertEqual(etypes[0], "meta")
+        self.assertIn("thinking", etypes)
+        self.assertIn("delta", etypes)
+        self.assertEqual(etypes[-1], "done")
+        deltas = "".join(e["content"] for e in events if e["type"] == "delta")
+        self.assertNotIn("<think>", deltas)
+        self.assertNotIn("internal", deltas)
+        self.assertIn("结论", deltas)
+        self.assertIn("数据正常。", deltas)
+        done_ev = events[-1]
+        sid = done_ev["session"]["id"]
+        self.assertEqual(len(done_ev["session"]["messages"]), 2)
+        self.assertEqual(len(ai_chat.list_sessions(self.db)["sessions"]), 1)
+
+        # 2) Plain JSON fallback when upstream ignores stream=True
+        plain_body = json.dumps(
+            {"choices": [{"message": {"content": "非流式回退成功"}}]},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        with patch("urllib.request.urlopen", return_value=_FakeResp(plain_body, "application/json")):
+            fb_events = list(llm.call_llm_stream(self.db, "ai_copilot", "hello", model_id="m_stream"))
+
+        self.assertEqual([e["type"] for e in fb_events], ["delta", "done"])
+        self.assertEqual(fb_events[0]["content"], "非流式回退成功")
+        self.assertEqual(fb_events[1]["content"], "非流式回退成功")
+
+        # Cleanup session check
+        self.assertTrue(ai_chat.delete_session(self.db, sid)["removed"])
+
     def test_v500_shell_html_anchors_preserved(self) -> None:
         html = Path("web/index.html").read_text(encoding="utf-8")
         for needle in (

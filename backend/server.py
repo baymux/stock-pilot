@@ -1359,6 +1359,29 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res, status=200 if res.get("ok") else 400)
                     return
 
+                if path == "/api/chat/stream":
+                    from . import ai_chat
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("Connection", "close")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.end_headers()
+                    try:
+                        for ev in ai_chat.stream_message(
+                            ctx,
+                            session_id=str(body.get("session_id") or ""),
+                            message=str(body.get("message") or ""),
+                            model_id=str(body.get("model_id") or "").strip() or None,
+                            attach_context=str(body.get("attach_context") or "none"),
+                        ):
+                            chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
                 if path == "/api/broker-tickets/dispatch-qmt":
                     from . import broker_export
                     res = broker_export.dispatch_ticket_to_qmt(ctx, body)

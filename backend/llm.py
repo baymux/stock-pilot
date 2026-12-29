@@ -15,6 +15,7 @@ from datetime import datetime
 from . import market, profiles
 from .calendar_cn import next_trading_day
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -445,6 +446,218 @@ def call_llm(
         return report(credentials.classify(detail, exc.code))
     except Exception as exc:
         return report(credentials.classify(exc))
+
+
+def call_llm_stream(
+    db: Database,
+    prompt_key: str,
+    user_content: str,
+    *,
+    model_id: str | None = None,
+    role: str = "deep",
+    system_override: str | None = None,
+    max_tokens: int = 2400,
+    timeout_limit: float | None = None,
+):
+    """流式调用 OpenAI 兼容 /chat/completions 接口（支持 SSE 增量输出与非流式 JSON 自动回退）。"""
+    cfg = db.get_llm_config()
+    eff_mid = resolve_model_for_role(cfg, role, model_id)
+    m = _resolve_model(cfg, eff_mid)
+    base_url = str(m.get("base_url") or "").strip().rstrip("/")
+    api_key = str(m.get("api_key") or "").strip()
+    model = str(m.get("model") or "").strip()
+    provider = str(m.get("provider") or "")
+    alias = str(m.get("alias") or model)
+    timeout = max(45, int(m.get("timeout") or 90))
+    if timeout_limit is not None:
+        timeout = max(30, min(timeout, int(timeout_limit)))
+    temperature = float(m.get("temperature") or 0.3)
+
+    if not base_url or not model:
+        yield {
+            "type": "error",
+            "error": "尚未配置大模型，请先点右上角「⚙ 配置中心 → ② AI 大模型」添加一个模型。",
+            "need_config": True,
+        }
+        return
+    if provider != "ollama" and "127.0.0.1" not in base_url and "localhost" not in base_url and not api_key:
+        yield {
+            "type": "error",
+            "error": "尚未填写 API Key，请先点右上角「⚙ 配置中心 → ② AI 大模型」填入密钥（含免费直达链接）。",
+            "need_config": True,
+        }
+        return
+
+    is_reasoning = any(h in model.lower() for h in _REASONING_MODEL_HINTS)
+    eff_max_tokens = max(max_tokens, 3600) if is_reasoning else max_tokens
+    prompts = get_effective_prompts(db)
+    sys_prompt = system_override if system_override is not None else prompts.get(prompt_key, "")
+
+    url = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": eff_max_tokens,
+        "stream": True,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_content},
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json",
+        "User-Agent": "StockPilot/0.7",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    from . import credentials
+
+    def _record_err(state: str) -> dict[str, Any]:
+        credentials.record(db, "model:" + m.get("id", "default"), credentials.model_key(m), state)
+        return {"type": "error", "error": credentials.LABELS[state]}
+
+    try:
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" in ctype:
+                parts: list[str] = []
+                saw_reasoning = False
+                last_think_emit: float | None = None
+                in_think = False
+                buf = ""
+                open_tag = "<think>"
+                close_tag = "</think>"
+
+                def _emit_visible(chunk: str):
+                    nonlocal in_think, buf, saw_reasoning, last_think_emit
+                    buf += chunk
+                    out_items: list[dict[str, Any]] = []
+                    while buf:
+                        low = buf.lower()
+                        if in_think:
+                            idx = low.find(close_tag)
+                            if idx >= 0:
+                                buf = buf[idx + len(close_tag):]
+                                in_think = False
+                                continue
+                            # 保留尾部可能半截的 </think>
+                            keep = min(len(buf), len(close_tag) - 1)
+                            buf = buf[-keep:] if keep > 0 else ""
+                            break
+                        idx = low.find(open_tag)
+                        if idx >= 0:
+                            before = buf[:idx]
+                            if before:
+                                parts.append(before)
+                                out_items.append({"type": "delta", "content": before})
+                            buf = buf[idx + len(open_tag):]
+                            in_think = True
+                            saw_reasoning = True
+                            now_t = time.monotonic()
+                            if last_think_emit is None or now_t - last_think_emit >= 0.8:
+                                last_think_emit = now_t
+                                out_items.append({"type": "thinking"})
+                            continue
+                        # 检查尾部是否可能是 <think> 前缀
+                        hold = 0
+                        max_check = min(len(buf), len(open_tag) - 1)
+                        for k in range(max_check, 0, -1):
+                            if open_tag.startswith(low[-k:]):
+                                hold = k
+                                break
+                        emit = buf[:-hold] if hold else buf
+                        if emit:
+                            parts.append(emit)
+                            out_items.append({"type": "delta", "content": emit})
+                        buf = buf[-hold:] if hold else ""
+                        break
+                    return out_items
+
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_json = json.loads(data_str)
+                    except Exception:
+                        continue
+                    if chunk_json.get("error"):
+                        yield _record_err(credentials.classify(chunk_json["error"]))
+                        return
+                    choices = chunk_json.get("choices") or []
+                    if not choices:
+                        continue
+                    c0 = choices[0] or {}
+                    delta = c0.get("delta") or c0.get("message") or {}
+                    if delta.get("reasoning_content"):
+                        saw_reasoning = True
+                        now_t = time.monotonic()
+                        if last_think_emit is None or now_t - last_think_emit >= 0.8:
+                            last_think_emit = now_t
+                            yield {"type": "thinking"}
+                    content_piece = delta.get("content")
+                    if isinstance(content_piece, str) and content_piece:
+                        for ev in _emit_visible(content_piece):
+                            yield ev
+
+                if not in_think and buf:
+                    parts.append(buf)
+                    yield {"type": "delta", "content": buf}
+                    buf = ""
+
+                full_text = re.sub(r"<think>.*?</think>", "", "".join(parts), flags=re.DOTALL | re.IGNORECASE).strip()
+                if not full_text:
+                    if saw_reasoning:
+                        yield {"type": "error", "error": "模型仅返回了思考过程，未输出正文，请重试或换用非推理模型。"}
+                    else:
+                        yield {"type": "error", "error": "大模型返回的内容为空"}
+                    return
+                credentials.record(db, "model:" + m.get("id", "default"), credentials.model_key(m), "ok")
+                yield {
+                    "type": "done",
+                    "content": full_text,
+                    "model": model,
+                    "model_alias": alias,
+                    "model_id": m.get("id", ""),
+                    "provider": provider,
+                }
+                return
+
+            # 非流式 JSON 回退（兼容忽略 stream: true 的中转网关）
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("error"):
+                yield _record_err(credentials.classify(data["error"]))
+                return
+            text, truncated_reasoning = _clean_model_output(data)
+            if not text and truncated_reasoning:
+                yield {"type": "error", "error": "模型仅返回了思考过程，未输出正文，请重试或换用非推理模型。"}
+                return
+            credentials.record(db, "model:" + m.get("id", "default"), credentials.model_key(m), "ok")
+            yield {"type": "delta", "content": text}
+            yield {
+                "type": "done",
+                "content": text,
+                "model": model,
+                "model_alias": alias,
+                "model_id": m.get("id", ""),
+                "provider": provider,
+            }
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read(4096).decode("utf-8", errors="replace")
+        except Exception:
+            detail = ""
+        yield _record_err(credentials.classify(detail, exc.code))
+    except Exception as exc:
+        yield _record_err(credentials.classify(exc))
 
 
 def test_llm_connection(db: Database, model_id: str | None = None) -> dict[str, Any]:
