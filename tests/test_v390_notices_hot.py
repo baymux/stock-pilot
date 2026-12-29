@@ -205,29 +205,6 @@ class V390NoticesHotTests(unittest.TestCase):
         self.assertEqual([e["title"] for e in ctx_tl["events"]], ["早报", "摩尔线程MUSA开发者大会"])
         self.assertEqual(ctx_tl["focus_sectors"][0], "AI算力")
 
-        from backend import auto_watch
-        with tempfile.TemporaryDirectory() as td:
-            db = Database(Path(td) / "t.db")
-            try:
-                db.upsert_llm_model({
-                    "id": "m1", "alias": "Test", "provider": "openai", "model": "gpt",
-                    "api_key": "sk-test", "base_url": "https://example.com", "make_default": True,
-                })
-                with mock.patch("backend.hot_center.get_upcoming_timeline_context", return_value=ctx_tl), \
-                     mock.patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={}), \
-                     mock.patch.object(auto_watch.llm, "call_llm", return_value={"ok": True, "content": '{"market_view":"ok","decisions":[]}'}) as m_llm:
-                    auto_watch._ai_review_candidates(
-                        db,
-                        {"600028": {"code": "600028", "name": "中国石化", "etf": False, "score": 80, "price": 5.9, "lot_cost": 595, "sources": ["核心池"]}},
-                        {},
-                        db.get_risk_config(),
-                        3000.0,
-                        {"mode": "normal"},
-                    )
-                self.assertIn("摩尔线程MUSA开发者大会", m_llm.call_args.args[2])
-            finally:
-                db.close()
-
         hc_js = Path("web/hotcenter.js").read_text(encoding="utf-8")
         th_js = Path("web/themes.js").read_text(encoding="utf-8")
         for needle in ("formatTimelineDetail", "data-hc-theme", "data-hc-ai-tl"):

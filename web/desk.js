@@ -25,26 +25,12 @@ function sourceLabel(name) {
   return (name || "来源未知").replaceAll(/tencent_minute/gi,"腾讯分钟线").replaceAll(/tencent_raw/gi,"腾讯未复权").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
 }
 
-function drawWatchAuto(auto) {
-  desk.auto = auto || {};
-  const statusEl = $("watchAutoStatus");
-  if (!statusEl) return;
-  const last = desk.auto.latest;
-  const aiTxt = desk.auto.ai_enabled ? " · AI复核" : "";
-  statusEl.textContent = last
-    ? `${String(last.at || "").slice(11, 16)} ${last.state === "ok" ? "已完成筛选" : "未调整"}${aiTxt}`
-    : "点击「立即筛选」按需分析自选";
-  const tipParts = [];
-  if (last) tipParts.push(`${last.at || ""} ${last.note || ""}`);
-  if (desk.auto.last_ai_view) {
-    tipParts.push("AI定调：" + desk.auto.last_ai_view + (desk.auto.last_ai_model ? "（" + desk.auto.last_ai_model + "）" : ""));
-  }
-  statusEl.title = tipParts.join("\n") || "按需手动筛选";
+function drawWatchAuto(_auto) {
+  // 旧版自动筛选已移除
 }
 
-function watchOrder(a,b) {
-  const auto = desk.auto?.managed || {};
-  return (auto[b.code]?.score ?? 100) - (auto[a.code]?.score ?? 100);
+function watchOrder(_a, _b) {
+  return 0;
 }
 
 function drawWatch() {
@@ -278,23 +264,6 @@ document.addEventListener("pilot-ready", () => {
   $("deskHoldings").onclick = () => switchTab("holdings","coach");
   $("deskAlert").onclick = $("deskAll").onclick = $("deskTimeline").onclick = () => switchTab("holdings","events");
   $("deskRefresh").onclick = () => loadDesk(true);
-  $("watchAutoRun").onclick = async () => {
-    const btn = $("watchAutoRun");
-    btn.disabled = true;
-    btn.textContent = "AI 筛选中…";
-    try {
-      const r = await apiPost("/api/watchlist/auto/scan", {});
-      if (!r || !r.ok) throw new Error(r?.error || "筛选失败");
-      const last = r.watch_auto?.latest;
-      showToast(last?.note || "已完成智能自选筛选", last?.state === "failed" ? "error" : "ok");
-      await loadDesk();
-    } catch (err) {
-      showToast(err.message || "筛选失败", "error");
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "⚡ 立即筛选";
-    }
-  };
   document.querySelector('[data-mtab="watch"]').addEventListener("click", () => {
     const first = [...desk.watch].sort(watchOrder)[0];
     selectSymbol(desk.started ? state.currentCode : first?.code || state.currentCode);
@@ -375,24 +344,10 @@ document.addEventListener("pilot-ready", () => {
 });
 
 function chooseProfile(key) {
-  const profiles = {steady:"20 日均线不下行，价格在均线上方 0～2%，成交量至少为前 5 日均量的 0.8 倍。",
-    normal:"20 日均线不下行，价格在均线上方 0～3.5%，成交量至少达到前 5 日均量。",
-    active:"20 日均线近 5 日至少上升 0.5%，价格在均线上方 0～5%，成交量至少为前 5 日均量的 1.3 倍。"};
-  state.profile = Object.hasOwn(profiles,key) ? key : "steady";
-  localStorage.setItem("pilotProfile",state.profile);
-  $("planProfile").value = state.profile;
-  if ($("riskProfiles")) for (const btn of $("riskProfiles").children) btn.setAttribute("aria-pressed",btn.dataset.profile === state.profile);
-  if ($("profileTip")) $("profileTip").textContent = profiles[state.profile] + " 盘中使用前五个交易日同刻累计量对照，缺样本时估算仅供参考。手动仓位只改变额度，仍受大盘限制。";
-  $("planCode").dispatchEvent(new Event("input"));
+  state.profile = key || "steady";
 }
 document.addEventListener("pilot-ready", () => {
-  chooseProfile(state.profile);
   if ($("startScreen")) $("startScreen").onclick = () => switchTab("themes");
-  if ($("riskProfiles")) $("riskProfiles").onclick = e => {
-    const btn = e.target.closest("[data-profile]");
-    if (btn) { chooseProfile(btn.dataset.profile); }
-  };
-  $("planProfile").onchange = e => {chooseProfile(e.target.value); $("btnRefreshPlanHub").click();};
 });
 
 function registerPlan(p) {
@@ -421,8 +376,7 @@ async function verifyHolding(pick) {
 }
 
 async function loadHistorical() {
-  try {renderBacktest((await apiGet("/api/recommend/backtest?" + screenParams())).data);}
-  catch { $("btSourcePill").textContent = "历史行情不足，请稍后重试"; }
+  // 旧版回测已移除
 }
 
 let journalRequest = 0;

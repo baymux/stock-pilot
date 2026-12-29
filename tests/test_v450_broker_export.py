@@ -111,9 +111,9 @@ class TestV450BrokerExport(unittest.TestCase):
             self.assertTrue(d["ok"])
             self.assertEqual(d["broker"], bid)
             self.assertIn(kw, d["broker_profile"]["buy_path"])
-            # FORBID 的 600519 不应出现在买单里
+            # 已移除 FORBID 红线拦截，所有活跃手工计划均正常生成
             buy_codes = {t["code"] for t in d["buy_tickets"]}
-            self.assertEqual(buy_codes, {"512890", "600030"})
+            self.assertEqual(buy_codes, {"600519", "512890", "600030"})
             etf_t = next(t for t in d["buy_tickets"] if t["code"] == "512890")
             stk_t = next(t for t in d["buy_tickets"] if t["code"] == "600030")
             # ETF 3 位小数，A 股 2 位小数
@@ -139,10 +139,10 @@ class TestV450BrokerExport(unittest.TestCase):
     def test_exports_and_win_helper_compiles(self) -> None:
         data = broker_export.build_broker_tickets(self.ctx, broker="datong")
         ebk = broker_export.export_tdx_ebk(data).decode("ascii")
-        self.assertEqual(ebk.strip().split("\r\n"), ["1600030", "1512890", "0000001"])
+        self.assertEqual(ebk.strip().split("\r\n"), ["1600519", "1600030", "1512890", "0000001"])
 
         txt = broker_export.export_ths_txt(data).decode("gbk")
-        self.assertEqual(txt.strip().split("\r\n"), ["600030", "512890", "000001"])
+        self.assertEqual(txt.strip().split("\r\n"), ["600519", "600030", "512890", "000001"])
 
         csv_text = broker_export.export_basket_csv(data).decode("gbk")
         self.assertTrue(csv_text.startswith("证券代码,市场代码,证券名称,买卖方向,条件类型,触发价,委托价,委托数量,止损价,止盈价,有效期,预计金额,预估费用,备注"))
@@ -151,7 +151,7 @@ class TestV450BrokerExport(unittest.TestCase):
 
         bundle = json.loads(broker_export.export_qmt_json(data).decode("utf-8"))
         self.assertEqual(bundle["schema"], "stock_pilot_broker_orders_v1")
-        self.assertEqual(len(bundle["orders"]), 4)
+        self.assertEqual(len(bundle["orders"]), 5)
 
         helper_src = broker_export.build_windows_helper_script("http://100.64.0.1:8765")
         compile(helper_src, "stock_pilot_win_helper.py", "exec")

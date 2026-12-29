@@ -884,17 +884,17 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
 
     if red_flags:
         grade = "danger"
-        verdict_label = f"高风险 · 触发 {len(red_flags)} 项红灯"
-        plain_summary = f"存在明显基本面/事件雷区（{red_flags[0]}），小白建议优先回避或等风险落地。"
+        verdict_label = f"风险提示 · {len(red_flags)} 项需留意"
+        plain_summary = f"存在明显基本面或事件提示（{red_flags[0]}），请自行核对原始公告。"
     elif len(yellow_flags) >= 2:
         grade = "caution"
-        verdict_label = f"偏谨慎 · {len(yellow_flags)} 项黄灯提示"
-        plain_summary = f"无明显硬伤，但需留意「{yellow_flags[0]}」等提示项。"
+        verdict_label = f"一般留意 · {len(yellow_flags)} 项提示"
+        plain_summary = f"需留意「{yellow_flags[0]}」等披露信息。"
     else:
         grade = "pass"
-        verdict_label = "排雷通过 · 未见明显硬伤"
+        verdict_label = "常规提示 · 未见公开硬风险"
         plain_summary = (
-            f"当前未发现高质押或大额解禁硬雷，财报状态为「{inflection_label}」；仍需配合 K 线买点与止损纪律。"
+            f"当前公开数据未发现高质押或大额解禁提示，财报状态为「{inflection_label}」。"
         )
 
     res = {

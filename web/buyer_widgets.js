@@ -1,4 +1,4 @@
-/* v4.6.0 买方基本面排雷 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
+/* v4.6.0 基本面与风险提示 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
 (() => {
   const esc = (v) => (typeof escapeHtml === "function" ? escapeHtml(String(v ?? "")) : String(v ?? ""));
   const pct = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : (Number(v) > 0 ? "+" : "") + Number(v).toFixed(1) + "%");
@@ -196,7 +196,7 @@
 
     host.innerHTML = `
       <div class="bw-audit-head">
-        <h3>买方基本面排雷 & 财报拐点 <span class="bw-pill ${tone}">${esc(d.verdict_label)}</span><span class="bw-pill is-soft">${esc(d.inflection_label || "")}</span></h3>
+        <h3>基本面与风险提示 <span class="bw-pill ${tone}">${esc(d.verdict_label)}</span><span class="bw-pill is-soft">${esc(d.inflection_label || "")}</span></h3>
         <div style="display:flex;align-items:center;gap:8px">
           <span class="bw-src">${esc((d.sources_used || []).join(" · "))}</span>
           <button type="button" class="bw-refresh" id="bwAuditRefresh">刷新</button>

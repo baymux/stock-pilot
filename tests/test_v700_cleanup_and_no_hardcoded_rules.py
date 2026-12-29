@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from backend import auto_watch, execution_book, profiles, server
+from backend import execution_book, profiles, server
 from backend.autotrade import AutoTradeEngine
 from backend.broker import RiskGuard
 from backend.config import DEFAULT_RISK_CONFIG
@@ -23,7 +23,6 @@ from backend.db import Database
 from backend.indicators import compute_indicators
 from backend.chanlun import analyze_chanlun
 from backend.monitor import HoldingMonitor
-from backend.recommender import apply_budget_and_dedupe, market_trend
 from backend.strategy import evaluate_holding_coach, evaluate_intraday, evaluate_stock, generate_operation_plan
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -174,15 +173,17 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         s_dec = evaluate_stock(surge_bars, s_ind, analyze_chanlun(surge_bars, s_ind), risk_cfg=DEFAULT_RISK_CONFIG)
         self.assertNotEqual(s_dec["action"], "FORBID")
 
-        # Intraday must not be locked by daily FORBID
+        # Intraday must be neutral and not locked by daily FORBID
         intra = evaluate_intraday({"points": [{"time": f"09:{30+i:02d}", "hm": f"09:{30+i:02d}", "price": 10.0 + i*0.01, "avg_price": 10.0, "pct": i*0.1, "volume": 100} for i in range(10)], "pre_close": 10.0, "is_etf": False}, {"action": "FORBID"})
-        self.assertFalse(intra["summary"]["daily_forbid"])
+        self.assertEqual(intra["markers"], [])
+        self.assertEqual(intra["summary"]["action"], "OBSERVE")
 
-        # Operation plan must not enforce default -3% stop loss or budget lock
+        # Operation plan must not enforce default -3% stop loss or hard_veto
         ana = {"code": "600519", "name": "贵州茅台", "is_etf": False, "bars": surge_bars, "indicators": s_ind, "decision": s_dec}
         plan = generate_operation_plan(ana, usable_budget=100.0, risk_cfg=DEFAULT_RISK_CONFIG)
         self.assertEqual(plan["stop_loss"], 0.0)
-        self.assertTrue(plan["allow_new_buy"])
+        self.assertFalse(plan["hard_veto"])
+        self.assertEqual(plan["action"], "OBSERVE")
 
         # Holding coach must not force take-profit/stop-loss without user stop_loss
         coach = evaluate_holding_coach({"code": "600519", "qty": 100, "avg_cost": 15.0, "stop_loss": 0.0, "is_etf": False}, ana, risk_cfg=DEFAULT_RISK_CONFIG)
@@ -201,21 +202,6 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             source="manual",
         )
         self.assertTrue(ok, msg)
-
-        down_bars = _make_bars([10.0 - i * 0.05 for i in range(80)])
-        mt = market_trend(down_bars)
-        self.assertNotEqual(mt["mode"], "defense")
-        self.assertEqual(mt["max_pos_pct"], 100)
-
-        # Budget does not drop expensive stocks
-        kept, meta = apply_budget_and_dedupe(
-            [{"code": "600519", "name": "贵州茅台", "is_etf": False, "last_price": 1500.0, "score": 90, "action": "WAIT"}],
-            max_budget=1000.0,
-            limit=10,
-            risk_cfg=DEFAULT_RISK_CONFIG,
-        )
-        self.assertEqual(len(kept), 1)
-        self.assertEqual(meta["filtered_out_count"], 0)
 
         # execution_book DEFAULT is unlocked
         self.assertEqual(execution_book.DEFAULT["total"], 100)
@@ -239,6 +225,13 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             "/api/kol/list",
             "/api/schedules",
             "/api/tasks/logs",
+            "/api/recommend/screen",
+            "/api/recommend/backtest",
+            "/api/recommend/tracked",
+            "/api/paper/comparison",
+            "/api/strategies/compare",
+            "/api/market/snapshot",
+            "/api/news/deep-scan",
         ):
             req = object.__new__(handler_cls)
             req.path = path
@@ -247,8 +240,21 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             args, kwargs = req._send_json.call_args
             self.assertEqual(kwargs.get("status", 200), 404, f"{path} should be 404")
 
-        # POST /api/schedules & /api/tasks/run return 404
-        for path in ("/api/schedules", "/api/tasks/run", "/api/monitor/config"):
+        # POST deleted endpoints return 404
+        for path in (
+            "/api/schedules",
+            "/api/tasks/run",
+            "/api/monitor/config",
+            "/api/watchlist/auto/scan",
+            "/api/conditions/check",
+            "/api/recommend/track",
+            "/api/llm/dual-debate/600519",
+            "/api/llm/pick",
+            "/api/backtest/portfolio",
+            "/api/backtest/experiments",
+            "/api/backtest/verify-evidence",
+            "/api/backtest/walkforward",
+        ):
             import io
             req = object.__new__(handler_cls)
             req.path = path
@@ -304,10 +310,42 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
                     txt = p.read_text(encoding="utf-8", errors="ignore")
                     self.assertNotIn("schedules", txt, f"Found residual 'schedules' in {p}")
 
-        # 4. backend/auto_watch.py has no sync_pipeline_picks / LOW_PRICE_BLUECHIP_POOL
-        aw_txt = (ROOT / "backend/auto_watch.py").read_text(encoding="utf-8")
-        for bad in ("sync_pipeline_picks", "LOW_PRICE_BLUECHIP_POOL", "_compute_budget_cap"):
-            self.assertNotIn(bad, aw_txt)
+        # 4. Old screening/rules/red-line modules are completely deleted
+        for rel in (
+            "backend/auto_watch.py",
+            "backend/recommender.py",
+            "backend/condition_desk.py",
+            "backend/rotation.py",
+            "backend/backtest.py",
+            "backend/advice.py",
+            "web/conditions.js",
+            "tests/test_auto_watch.py",
+            "tests/test_condition_desk.py",
+            "tests/test_strategy_comparison.py",
+        ):
+            self.assertFalse((ROOT / rel).exists(), f"Should be deleted: {rel}")
+
+        # 4b. strategy.py has zero red-line / 3-gate strings
+        strat_txt = (ROOT / "backend/strategy.py").read_text(encoding="utf-8")
+        for bad in ("三关大白话安检", "下跌抄底红线", "追高红线", "红线 >6%", "触发硬红线", "三关全部放行"):
+            self.assertNotIn(bad, strat_txt)
+
+        # 4c. web/index.html has zero old screening/rules/risk-fuse UI
+        html_txt = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        for bad in (
+            'id="watchAutoRun"',
+            'id="htab-compare"',
+            'id="htab-risk"',
+            'id="vtab-backtest"',
+            'id="ctab-budget"',
+            'id="conditionBoard"',
+            'id="revForbid"',
+            'id="btnDeepScanNews"',
+            "/conditions.js",
+            "5 道风控保险丝",
+            "禁入红线",
+        ):
+            self.assertNotIn(bad, html_txt, f"Should be removed from index.html: {bad}")
 
         # 5. backend/llm.py has no recommend/chart MODULE prompts
         llm_txt = (ROOT / "backend/llm.py").read_text(encoding="utf-8")

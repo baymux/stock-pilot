@@ -166,35 +166,8 @@ async function refreshHealth() {
   } catch { $("keyRows").textContent = "未能读取状态，请刷新。"; }
 }
 
-let comparisonChart;
 async function compareStrategies() {
-  const box = $("compareResult"), days = $("compareDays").value;
-  comparisonChart?.remove();
-  comparisonChart = null;
-  $("compareRun").disabled = $("compareDays").disabled = true;
-  box.textContent = "正在对齐前复权行情，并逐日回放各策略…";
-  try {
-    const {data:d} = await apiGet("/api/paper/comparison?days="+days);
-    const colors = ["#633bf3","#008c7a","#dd5b11","#2678d9","#d52a77","#008dbc","#987214","#6c778a","#2175ab","#b2513c"];
-    box.innerHTML = `<div class="money-panel">${d.start} 至 ${d.end}　起点 ${fmtMoney(d.capital)}　共同样本 ${d.codes.length} 只　沪深 300 ETF 基准 ${fmtPct(d.rows[0].benchmark_return_pct)}</div>
-      <div id="comparePlot"></div>
-      <div class="table-card"><table class="data-table"><thead><tr><th>策略</th><th>A 股 / ETF 买入笔数</th><th>期末资产</th><th>扣费收益</th><th>最大回撤</th><th>胜率</th><th>已平仓</th><th>费用</th><th>换手</th><th>空仓日</th><th>未成交信号</th></tr></thead>
-      <tbody>${d.rows.map((r,i)=>`<tr><td><b style="color:${colors[i]}">● ${r.label}</b></td><td>${r.stock_entries} / ${r.etf_entries}</td><td>${fmtMoney(r.final_equity)}</td><td class="${pctClass(r.total_return_pct)}">${fmtPct(r.total_return_pct)}</td>
-      <td>${r.max_drawdown_pct}%</td><td>${r.win_rate == null ? "待积累" : r.win_rate+"%"}</td><td>${r.trade_count}</td><td>${fmtMoney(r.total_fees)}</td><td>${r.turnover_pct}%</td><td>${r.empty_days}</td><td>${r.unfilled}</td></tr>`).join("")}</tbody></table></div>
-      <p class="small muted">按当前核心池与自选前 20 只回放，有样本选择偏差。采用历史技术信号，统一止盈 2%、止损 3%、最长持有 8 日，双池按日线技术分排序，未还原当时的新闻、分类研究分、分时额度和成交。图中净值以 1 为起点。</p>
-      <p class="small muted">前复权数据不足，已排除 · ${d.excluded.join("、") || "无"}</p>
-      <details><summary>分月费后收益</summary>${d.rows.map(r=>`<p>${r.label} · ${Object.entries(r.monthly).map(([m,n])=>m+" "+fmtPct(n)).join("　")}</p>`).join("")}</details>
-      <details><summary>逐日择策依据</summary>${[...d.decisions].reverse().map(x=>`<p>${x.day} · ${escapeHtml(x.reason)}</p>`).join("")}</details>`;
-    comparisonChart = LightweightCharts.createChart($("comparePlot"), {
-      autoSize:true,layout:{attributionLogo:false,textColor:"#5d5879"},grid:{vertLines:{visible:false},horzLines:{color:"#efedf9"}}});
-    d.rows.forEach((r,i) => {
-      const series = comparisonChart.addLineSeries({color:colors[i],lineWidth:i===0?3:2,
-        priceLineVisible:false,priceFormat:{type:"price",precision:4,minMove:0.0001}});
-      series.setData(r.equity_curve.map(p=>({time:p.date,value:p.equity/d.capital})));
-    });
-    comparisonChart.timeScale().fitContent();
-  } catch(e) {box.textContent="对比暂不可用 · "+e.message;}
-  finally { $("compareRun").disabled = $("compareDays").disabled = false; }
+  // 旧版策略收益对比已移除
 }
 
 async function lookupAnalysis(event) {
@@ -219,6 +192,17 @@ async function lookupAnalysis(event) {
   } catch(e) { out.textContent=e.message; }
 }
 
+function openPlanSection(key) {
+  const k = key === "recap" ? "recap" : "execute";
+  if (typeof persistRoute === "function") persistRoute("plan", k);
+  if (typeof activateSubtab === "function") activateSubtab("planSubtabs", "ptab", "ptab-", k);
+  if (k === "recap") {
+    loadRecap();
+  } else {
+    if (typeof loadOperationPlans === "function") loadOperationPlans();
+  }
+}
+
 document.addEventListener("pilot-ready", () => {
   bindSubtabGroup("planSubtabs","ptab","ptab-",openPlanSection);
   if ($("analysisSearch")) $("analysisSearch").onsubmit = lookupAnalysis;
@@ -233,8 +217,6 @@ document.addEventListener("pilot-ready", () => {
   $("healthWarning").onclick = () => openConfigCenter("health");
   $("refreshRecap").onclick = loadRecap;
   $("recapDay").onchange = renderRecap;
-  $("compareRun").onclick = compareStrategies;
-  $("compareDays").onchange = compareStrategies;
   document.addEventListener("click", e => {
     const b = e.target.closest("[data-hold],[data-setting]");
     if (!b) return;

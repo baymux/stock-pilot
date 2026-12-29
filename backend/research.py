@@ -2,15 +2,10 @@
 from collections import defaultdict
 from datetime import date, datetime
 from urllib.parse import urlencode
-from . import radar, tape, advice, execution_book as book, order_report, llm, market_snapshot
+from . import radar, tape, execution_book as book, order_report, llm, market_snapshot
 from . import datasources, news_review, calendar_cn as cal, profiles
 
-PRESETS={
-    "volume":("今天量比平时大","本日累计股数 / 前五交易日同刻中位数 ≥ 阈值",1.2),
-    "board":("板块中有超过 10 只收盘涨停","日终同一涨停原因去重股数 > 阈值",10),
-    "mean":("回到均线附近，先观察","收盘价偏离前 20 日均线的绝对值 ≤ 阈值 %",2),
-    "breakout":("突破后回落但未破位","前收高于此前 20 日最高，现收不低于突破线且回落幅度 ≥ 阈值 %",1),
-}
+PRESETS = {}
 SITES=[("交易所公告","https://www.sse.com.cn/"),("深交所","https://www.szse.cn/"),
        ("巨潮资讯","https://www.cninfo.com.cn/"),("中金所","https://www.cffex.com.cn/")]
 TEMPLATES={"stock_diagnosis":"先列出证据编号、反证和缺失项。说明不操作条件，不给交易指令。",
@@ -275,7 +270,7 @@ def panel(db,topic,day="",account="real",before=0,code=""):
         result["citations"]=db.reviews("citations:"+account,100)
     if topic in ("R14","R15"):
         result["rows"]=[dict(name="MCP 外部连接" if topic=="R14" else "本地行情研究",source="Stock Pilot",
-            version=advice.VERSION,permission="只读 · 禁止委托、配置和交易模式变更",state="未启用外部连接",
+            version="1.0",permission="只读 · 禁止委托、配置和交易模式变更",state="未启用外部连接",
             history="初版内置，未加载第三方代码")]
     kinds={"R01":"diagnosis","R02":"advice","R09":"quick","R10":"quick","R11":"job","R12":"receipt","R13":"auto_plan"}
     if topic in kinds:
@@ -310,8 +305,6 @@ def get(ctx,path,params):
     if day:
         date.fromisoformat(day)
     code=params.get("code","")
-    if path=="/api/advice/today":
-        return advice.today(db,params.get("id",""))
     if path=="/api/studio":
         return dict(topics=tape.TOPICS,presets=tape_as_presets(db),contract=book.CONTRACT,
                     limits={k:db.read_state("limits:"+k) or None for k in book.BOOKS},defaults=book.DEFAULT,
@@ -358,7 +351,7 @@ def post(ctx,path,b):
         return book.estimate(db,b["account"],b["code"],float(b["price"]),float(b["stop"]) if b.get("stop") else None,
                              book.validate_limits(b["limits"]) if "limits" in b else None)
     if path=="/api/studio/quick":
-        return quick(db,b["key"],b["value"])
+        raise ValueError("预设选股功能已移除")
     if path=="/api/studio/refresh":
         return refresh(db,topic,b.get("code",""))
     if b.get("confirmed") is not True:
@@ -373,7 +366,7 @@ def post(ctx,path,b):
                 db.save_state("feed:"+topic,dict(state="failed",at=tape.stamp()))
             raise
         if topic=="M14" and (data:=db.read_state("radar:last")):
-            advice.publish(db,dict(data,at=tape.stamp()))
+            pass
         return receipt
     if path=="/api/studio/mute":
         code=b["code"]

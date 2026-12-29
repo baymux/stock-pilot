@@ -940,9 +940,8 @@ def analyse(snapshot, quotes, prior, now):
 
 def capture_close(db,day):
     """只归档有完整分时的样本。每日收盘后最多尝试三轮缺失标的。"""
-    from . import tape, auto_watch
-    codes=set(auto_watch.POOL)
-    codes.update(x["code"] for x in db.list_watchlist()+db.list_positions()+db.list_holdings())
+    from . import tape
+    codes = {x["code"] for x in db.list_watchlist() + db.list_positions() + db.list_holdings()}
     state=db.read_state("minutes:closing")
     if state.get("day")!=day:
         state=dict(day=day,attempts=0,complete=[])
@@ -1020,7 +1019,7 @@ def refresh(db, focus=None, *, manual=False):
                                    for x in snapshot["rows"])
         result.update(focus=focus, names={r["code"]:r["name"] for r in snapshot["rows"]}, watch_count=len(watch),covered=sum(q["code"] in watch and not q["error"] for q in quotes),
                       scope=dict(holdings=sorted(set(held)),watch=watch,leaders=leaders))
-        from . import tape, advice
+        from . import tape
         with db.transaction(immediate=True):
             for q in quotes:
                 tape.save_series(db,q)
@@ -1053,7 +1052,6 @@ def refresh(db, focus=None, *, manual=False):
                 captured=result["at"],new_alerts=len(new),valid=len(times),total=len(quotes),
                 daily_day=expected,daily_count=sum(bool(q.get("daily")) for q in quotes))
             db.save_state("radar:last", result)
-            advice.publish(db,result)
         return result
 
 

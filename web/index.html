@@ -73,7 +73,6 @@
       <div class="session"><span id="phase">沪深市场</span><time id="marketClock">北京时间</time></div>
       <button id="cashSettings"><span title="实盘手工记账 · 现金">实盘现金 <small>手工记账</small> ↗</span><strong id="deskCash">--</strong></button>
       </div>
-      <button id="btnBudgetPill" title="修改入场预算"><span>入场预算 ↗</span><strong id="deskBudget">--</strong></button>
       <button id="deskHoldings"><span>持仓市值 ↗</span><strong id="deskValue">--</strong></button>
       <div><span>当前仓位</span><strong id="deskRatio">--</strong></div>
       <button id="deskAlert"><span>提醒记录 ↗</span><strong id="deskAlertCount">--</strong></button>
@@ -133,14 +132,8 @@
             <button type="button" id="watchEdit" class="quiet">管理</button>
             <button id="watchAdd" class="quiet" aria-label="搜索并添加自选">＋ 添加</button>
           </div>
-          <div class="watch-auto">
-            <div class="watch-auto-acts">
-              <button type="button" class="quiet" id="watchAutoRun" title="立即按核心池与趋势题材执行一次 AI 综合筛选">⚡ 立即筛选</button>
-            </div>
-            <small id="watchAutoStatus" role="status"></small>
-          </div>
           <div class="watch-choices">
-            <select id="watchScope" aria-label="筛选自选"><option value="">全部关注</option><option value="auto">系统观察</option><option value="held">持仓</option><option value="manual">手动固定</option></select>
+            <select id="watchScope" aria-label="筛选自选"><option value="">全部关注</option><option value="held">持仓</option><option value="manual">手动固定</option></select>
             <input id="watchKeyword" type="search" placeholder="搜代码/分组/概念" aria-label="搜索自选、组名或概念">
             <button id="undoWatch" hidden>撤销移除</button>
             <button id="groupWatch">分组</button>
@@ -206,39 +199,18 @@
     <section id="tab-plan" class="tab-panel">
       <nav class="subtab-bar" id="planSubtabs">
         <button class="subtab-btn active" data-ptab="execute">实盘半自动</button>
-        <button class="subtab-btn" data-ptab="capital">资金与持仓</button>
-        <button class="subtab-btn" data-ptab="reference">条件单参考</button>
         <button class="subtab-btn" data-ptab="recap">复盘与下一交易日</button>
       </nav>
       <div id="ptab-execute" class="subtab-panel active">
       <div id="spBrokerDesk" class="bd-root"></div>
-      <div class="sp-tools"><button type="button" data-open="holdings/coach">持仓与成交登记</button><button type="button" data-setting="budget">预算与限额</button>
+      <div class="sp-tools"><button type="button" data-open="holdings/coach">持仓与成交登记</button>
         <span>复制不等于委托。急停后仍需核对原有委托。</span></div>
-      <div id="conditionHome">
-        <section class="card pad-card" id="conditionBoard">
-          <div class="condition-head">
-            <h3>实盘条件单</h3><span id="conditionStamp" class="muted small"></span>
-            <button class="quiet" data-setting="budget">调整仓位 →</button>
-            <button class="btn btn-secondary btn-sm" id="btnRefreshPlanHub">刷新</button>
-          </div>
-          <div class="small muted">自动生成 · 你在券商确认 · 成交后按回单登记。核验买入时自动保存计划，保留同日已有计划。</div>
-          <div id="conditionLimits"></div>
-          <div id="conditionWindows" aria-label="条件单时段"></div>
-          <p id="conditionHint"></p>
-          <div id="atThsCards" class="at-ths-grid" aria-live="polite">正在核验行情和资金…</div>
-          <div id="conditionDrafts"></div>
-          <div class="condition-head condition-footer">
-            <details id="conditionHistory"><summary>近期核验记录</summary><div></div></details>
-            <button class="quiet" id="conditionFill">持仓与成交登记 →</button>
-          </div>
-        </section>
-      </div>
       <div class="card plan-entry">
         <label for="planCode">单票计划</label>
-        <select id="planProfile" aria-label="风险偏好"><option value="steady">稳健</option><option value="normal">正常</option><option value="active">激进</option></select><input id="planCode" maxlength="6" inputmode="numeric" placeholder="6 位代码">
-        <button id="planPreview" class="btn btn-secondary">重新核验</button>
+        <input id="planCode" maxlength="6" inputmode="numeric" placeholder="6 位代码">
+        <button id="planPreview" class="btn btn-secondary">核验</button>
         <button id="planSave" class="btn btn-primary">确认并保存</button>
-        <span id="planResult" role="status">输入代码查看许可、数量和费用</span>
+        <span id="planResult" role="status">输入代码按可用现金计算可买整手数与手续费</span>
       </div>
 
 
@@ -261,10 +233,6 @@
 
       </div>
       </div>
-      <div id="ptab-capital" class="subtab-panel">
-        <div id="capitalPlanCard" class="card capital-plan-card"><div class="muted small pad-lg">正在加载资金与持仓分配方案…</div></div>
-      </div>
-      <div id="ptab-reference" class="subtab-panel"></div>
       <div id="ptab-recap" class="subtab-panel">
         <div class="card pad-card">
           <div class="card-head">
@@ -290,7 +258,6 @@
           <p class="muted">自记持仓与模拟账户分开统计，登记成交仅更新本地账本。</p>
         </div>
         <div class="toolbar">
-          <span id="monitorStatusPill" class="tag tag-etf" title="交易时段每3分钟纯规则静默巡检（0 Token）">静默盯盘</span>
           <button id="btnRunCheckup" class="btn btn-secondary btn-sm">检查持仓</button>
           <button id="btnOpenNewHolding" class="btn btn-primary">登记成交</button>
           <button id="btnRefreshHoldings" class="btn btn-secondary btn-sm">↻ 刷新</button>
@@ -304,9 +271,7 @@
         <button class="subtab-btn active" data-htab="coach">持仓明细</button>
         <button class="subtab-btn" data-htab="events">提醒记录</button>
         <button class="subtab-btn" data-htab="paper">模拟账户与流水</button>
-        <button class="subtab-btn" data-htab="automation">模拟自动交易</button>
-        <button class="subtab-btn" data-htab="compare">策略收益对比</button>
-        <button class="subtab-btn" data-htab="risk">风控设置</button>
+        <button class="subtab-btn" data-htab="automation">模拟条件单与本金</button>
       </div>
 
       <div id="htab-coach" class="subtab-panel active">
@@ -327,7 +292,6 @@
           <div class="card kpi-card"><div class="kpi-label">真实剩余现金</div><div id="raCash" class="kpi-val">--</div><div class="kpi-sub">买完自动扣减 · 卖完自动回流</div></div>
           <div class="card kpi-card"><div class="kpi-label">累计投入本金</div><div id="raDeposited" class="kpi-val">--</div><div class="kpi-sub">支持随时存入/取出/校准</div></div>
         </div>
-        <div id="realAssetAdvice" class="ra-advice-bar mt-8">正在计算资金趋势建议…</div>
         <details class="tech-details mt-8"><summary>查看总资产趋势</summary>
         <div class="ra-chart-wrap mt-8">
           <div class="ra-chart-head">
@@ -381,20 +345,16 @@
               <select id="evDelivery" aria-label="送达状态"><option value="">全部投递</option><option value="1">已送达</option><option value="0">未送达</option></select>
               <select id="evTypeFilter" class="btn-secondary btn-sm">
                 <option value="ALL">全部事件类型</option>
-                <option value="BUY_SIGNAL">买入信号 (BUY_SIGNAL)</option>
-                <option value="SELL_SIGNAL">卖出信号 (SELL_SIGNAL)</option>
-                <option value="POOL_ENTER">进入候选池 (POOL_ENTER)</option>
-                <option value="POOL_EXIT">离开候选池 (POOL_EXIT)</option>
+                <option value="BUY_SIGNAL">买入记录 (BUY_SIGNAL)</option>
+                <option value="SELL_SIGNAL">卖出/止损提醒 (SELL_SIGNAL)</option>
                 <option value="DATA_ERROR">数据异常 (DATA_ERROR)</option>
                 <option value="RECOVERED">已恢复</option>
-                <option value="RE_TRIGGER">恢复后再触发 (RE_TRIGGER)</option>
                 <option value="RISK_ALERT">风险提醒 (RISK_ALERT)</option>
               </select>
               <select id="evSourceFilter" class="btn-secondary btn-sm">
                 <option value="all">全部来源</option>
                 <option value="real">实盘</option>
                 <option value="paper">模拟盘</option>
-                <option value="screener">选股扫描</option>
               </select>
               <button type="button" id="btnRefreshEvents" class="btn btn-secondary btn-sm">↻ 刷新事件</button>
             </div>
@@ -423,7 +383,6 @@
           <div class="card kpi-card"><div class="kpi-label">累计总盈亏</div><div id="kpiTotalPnl" class="kpi-val">--</div><div id="kpiDailyPnl" class="kpi-sub">今日已实现：--</div></div>
           <div class="card kpi-card"><div class="kpi-label">已平仓胜率</div><div id="kpiWinRate" class="kpi-val">--</div><div id="kpiTradeCount" class="kpi-sub">共 0 笔平仓</div></div>
           <div class="card kpi-card"><div class="kpi-label">平均赚 vs 平均亏</div><div id="kpiAvgCompare" class="kpi-val small-val">--</div><div id="kpiPlRatio" class="kpi-sub">盈亏比：--</div></div>
-          <div class="card kpi-card"><div class="kpi-label">遵守纪律率</div><div id="kpiDiscipline" class="kpi-val">--</div><div class="kpi-sub">不违规追高/抄底占比</div></div>
         </div>
 
         <div class="card table-card">
@@ -470,37 +429,16 @@
         </div>
 
       </div>
-      <div id="htab-risk" class="subtab-panel">          <div class="card pad-card">
-            <div class="card-head"><h3>5 道风控保险丝</h3><button id="btnSaveRisk" class="btn btn-secondary btn-sm">保存</button></div>
-            <div class="risk-form">
-              <label><span>① 通用单只仓位上限（%，实盘手动时除外）</span><input id="cfgMaxPosPct" type="number" min="5" max="100" step="5" /></label>
-              <label><span>② 单笔最大金额（元）</span><input id="cfgMaxOrderYuan" type="number" min="1000" step="1000" /></label>
-              <label><span>③ 当日亏损熔断（%）</span><input id="cfgMaxDailyLoss" type="number" min="0.5" max="10" step="0.5" /></label>
-              <label><span>④ 防重复冷却（秒）</span><input id="cfgCooldown" type="number" min="0" max="600" step="10" /></label>
-              <label><span>⑤ 默认止损价（%）</span><input id="cfgDefaultSL" type="number" min="1" max="10" step="0.5" /></label>
-              <label><span>盈利保护线（%）</span><input id="cfgMinTP" type="number" min="0.3" max="10" step="0.1" /></label>
-              <label class="checkbox-row full-span"><input id="cfgEnforceGate" type="checkbox" /><span>强制开启红灯拦截（禁止买入时锁死按钮）</span></label>
-            </div>
-          </div>
-</div>
-      <div id="htab-compare" class="subtab-panel">
-        <div class="card pad-card"><div class="card-head"><h3>策略收益对比 · 统一历史回放</h3>
-          <div class="toolbar"><select id="compareDays" aria-label="对比区间"><option value="20">近 20 个交易日</option><option value="60" selected>近 60 个交易日</option><option value="120">近 120 个交易日</option></select><button class="btn btn-primary" id="compareRun">开始对比</button></div></div>
-          <p class="muted small">同一起点本金、交易日和费率，收盘产生信号，次日开盘模拟成交，单边滑点 0.05%。各策略独立记账。主模拟账户成交请看「模拟账户与流水」。</p>
-          <div id="compareResult" role="status">点击开始对比，查看净值与扣费收益。</div>
-        </div>
-      </div>
       <div id="htab-automation" class="subtab-panel">
         <div class="mt-10">
         <div class="card pad-card at-hero">
           <div class="at-head">
             <div>
-              <h3 style="margin:0 0 4px">模拟自动交易 · 本地运行</h3>
-              <div id="atStatusLine" class="muted small">正在读取托管状态…</div>
+              <h3 style="margin:0 0 4px">模拟条件单与本金管理</h3>
+              <div id="atStatusLine" class="muted small">正在读取模拟账户状态…</div>
             </div>
             <div class="toolbar">
-              <button id="btnAtToggle" class="btn btn-primary btn-sm">▶ 开启自动托管</button>
-              <button id="btnAtRunNow" class="btn btn-secondary btn-sm">立即巡检并执行一轮</button>
+              <button id="btnAtRunNow" class="btn btn-secondary btn-sm">检查一次模拟条件单</button>
               <button id="btnAtRefresh" class="btn btn-secondary btn-sm">↻ 刷新</button>
             </div>
           </div>
@@ -514,23 +452,6 @@
                 <option value="custom">自定义费率</option>
               </select>
             </label>
-            <label>
-              <span>自动选股策略</span>
-              <select id="atStrategy"><option value="paired">双池综合 · A 股与 ETF 同排</option><option value="stock_first">双池先看 A 股</option><option value="adaptive">自动择策（A 股 + ETF）</option>
-                <option value="etf_rotation">ETF 轮动（推荐·免印花税）</option>
-                <option value="ashare_steady">A 股精选（低价蓝筹）</option>
-                <option value="watchlist">⭐ 仅自选池绿灯</option>
-              </select>
-            </label>
-            <label>
-              <span>策略扫描间隔</span>
-              <select id="atInterval">
-                <option value="60">每 1 分钟</option>
-                <option value="300">每 5 分钟（推荐）</option>
-                <option value="900">每 15 分钟</option>
-              </select>
-            </label>
-            <div><span id="openingHint">每日模拟开仓上限</span><button class="btn btn-secondary btn-sm" data-setting="paper">全局设置 ↗</button></div>
           </div>
 
           <div class="at-bottom-bar">
@@ -541,10 +462,10 @@
               <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="10000">¥10,000</button>
               <button class="btn btn-secondary btn-xs at-cap-btn" data-cap="100000">¥100,000</button>
             </div>
-            <button id="btnAtSaveCfg" class="btn btn-primary btn-sm">保存托管设置</button>
+            <button id="btnAtSaveCfg" class="btn btn-primary btn-sm">保存费率设置</button>
           </div>
 
-          <p class="muted small">仅使用模拟资金。托管时无需打开网页。自动择策同时看沪深 300 ETF 趋势与两组买入信号，切换方向通常需要连续两轮确认，转入防守会立即收紧。无有效行情时不新开仓。</p>
+          <p class="muted small">仅作用于本地模拟盘。可按需手动添加条件单或点击「检查一次模拟条件单」执行验证。</p>
           <div id="atFuseStrip" class="at-fuse-strip"></div>
         </div>
 
@@ -654,8 +575,7 @@
       <div class="subtab-bar" id="revSubtabs">
         <button class="subtab-btn active" data-vtab="overview">收盘复盘与日记</button>
         <button class="subtab-btn" data-vtab="report">订单流日报</button>
-        <button class="subtab-btn" data-vtab="ledger">成交与推荐台账</button>
-        <button class="subtab-btn" data-vtab="backtest">回测与可信度验证</button>
+        <button class="subtab-btn" data-vtab="ledger">成交对账台账</button>
         <button class="subtab-btn" data-vtab="research">市场研究与热搜快讯</button>
         <button class="subtab-btn" data-vtab="capabilities">数据能力矩阵</button>
       </div>
@@ -664,7 +584,7 @@
       <div id="vtab-overview" class="subtab-panel active">
         <div class="card hero-bar">
           <div>
-            <h2 class="section-title">休市后复盘：3 分钟看清冷暖与明日纪律</h2>
+            <h2 class="section-title">休市后复盘：大盘指数、温度与板块涨跌</h2>
             <span id="reviewSourcePill" class="source-pill">来源：东方财富指数 / 涨跌家数 / 行业板块</span>
           </div>
           <div class="toolbar">
@@ -685,11 +605,6 @@
         <div class="split-2">
           <div class="card table-card"><div class="card-head pad-card-head"><h3>领涨板块 Top 5</h3></div><table class="data-table"><thead><tr><th>板块</th><th class="num">涨跌幅</th><th>领涨股</th></tr></thead><tbody id="topSectorsBody"></tbody></table></div>
           <div class="card table-card"><div class="card-head pad-card-head"><h3>领跌板块 Top 5</h3></div><table class="data-table"><thead><tr><th>板块</th><th class="num">涨跌幅</th><th>代表股</th></tr></thead><tbody id="worstSectorsBody"></tbody></table></div>
-        </div>
-        <div class="review-cols">
-          <div class="card pad-card review-col-buy"><h3 class="mini-h3">明日重点盯</h3><div id="revFocusBuy" class="rev-list"></div></div>
-          <div class="card pad-card review-col-hold"><h3 class="mini-h3">持仓提醒</h3><div id="revHoldings" class="rev-list"></div></div>
-          <div class="card pad-card review-col-forbid"><h3 class="mini-h3">禁入红线</h3><div id="revForbid" class="rev-list"></div></div>
         </div>
         <div class="card pad-card">
           <div class="card-head"><h3>每日复盘打卡日记</h3><span id="diaryDateTag" class="tag tag-neutral">--</span></div>
@@ -728,144 +643,16 @@
           <div class="card-head"><h3>实际登记 · 计划对账</h3><button id="refreshJournal" class="btn btn-secondary btn-sm">刷新流水</button></div>
           <div id="fillJournal" aria-live="polite">正在核对…</div>
         </section>
-      <div class="mt-0">
-        <div class="card pad-card">
-          <div class="card-head">
-            <div>
-              <h3>模型复核记录</h3>
-              <span class="muted small">观察、弃权和量化回退单独标识，仅明确入选的标的跟踪涨跌。</span>
-            </div>
-            <button id="btnRefreshAiHist" class="btn btn-secondary btn-sm">↻ 刷新实时涨跌</button>
-          </div>
-          <div id="modelStats" class="small muted mt-8"></div>
-          <div id="aiHistoryList" class="ai-hist-list mt-8">
-            <div class="muted small center pad-lg">还没有 AI 精选记录，点击上方「AI 复核」即可生成第 1 条！</div>
-          </div>
-        </div>
-      </div>
-
-        <div class="mt-10">
-        <div class="card table-card">
-          <div class="card-head pad-card-head">
-            <div>
-              <h3>按策略回看跟踪结果</h3>
-              <span id="trackedMeta" class="source-pill">本机 SQLite 台账对比沪深300ETF</span>
-            </div>
-            <button id="btnRefreshTracked" class="btn btn-secondary btn-sm">↻ 刷新</button>
-          </div>
-          <div id="trackedSummaryBar" class="tracked-summary-bar"></div>
-          <table class="data-table">
-            <thead>
-              <tr><th>记录日</th><th>标的</th><th>来源</th><th class="num">记录价 → 现价</th><th class="num">净收益</th><th class="num">vs沪深300</th><th>状态</th><th>推荐理由</th><th class="center">操作</th></tr>
-            </thead>
-            <tbody id="trackedBody"></tbody>
-          </table>
-        </div>
-
-        </div>
-      </div>
-
-      <div id="vtab-backtest" class="subtab-panel">
-        <div class="card pad-card">
-          <div class="card-head card-head-stack">
-            <div>
-              <h3>组合回测与样本外验证</h3>
-              <span class="source-pill">共享单一资金池 · 收盘信号次日开盘成交 · 严格 T+1 · 确定性排序 · 样本内/外拆分</span>
-            </div>
-            <div class="toolbar lab-toolbar">
-              <select id="labPool" class="btn-secondary btn-sm">
-                <option value="etf">ETF 固定样本池（8只）</option>
-                <option value="stock">低价蓝筹样本池（8只）</option>
-              </select>
-              <select id="labProfile" class="btn-secondary btn-sm" aria-label="组合策略偏好">
-                <option value="">基础策略</option><option value="steady">稳健</option>
-                <option value="normal">正常</option><option value="active">激进</option>
-              </select>
-              <select id="labStyle" class="btn-secondary btn-sm">
-                <option value="short">短线（止盈2% / 止损3%）</option>
-                <option value="trend">趋势与成本过滤（短线对照）</option>
-                <option value="mid">中线（止盈6% / 止损5%）</option>
-                <option value="long">长线（止盈12% / 止损7%）</option>
-              </select>
-              <select id="labCash" class="btn-secondary btn-sm">
-                <option value="20000">¥20,000</option>
-                <option value="1000">¥1,000</option>
-                <option value="5000">¥5,000</option>
-                <option value="10000" selected>¥10,000</option>
-                <option value="100000">¥100,000</option>
-              </select>
-              <select id="labBench" class="btn-secondary btn-sm" title="基准对照">
-                <option value="000300" selected>基准：沪深300指数(000300)</option>
-                <option value="000905">基准：中证500指数(000905)</option>
-                <option value="510300">基准：沪深300ETF(510300)</option>
-              </select>
-              <input id="labSlip" type="number" min="0" max="50" step="5" value="0" style="width:76px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" title="单边滑点 bps" />
-              <button id="btnRunPortfolioBt" class="btn btn-primary btn-sm">▶ 跑组合回测</button>
-              <button id="btnRunCapExp" class="btn btn-secondary btn-sm">小资金对照矩阵</button>
-              <button id="btnVerifyBacktest" class="btn btn-secondary btn-sm">防未来数据自检</button>
-              <button id="btnRunWalkforward" class="btn btn-secondary btn-sm">滚动样本外</button>
-            </div>
-          </div>
-          <div id="labBtSummary" class="mt-8 muted small">点击「跑组合回测」查看逐日净值、最大回撤持续天数、样本内外（OOS）表现与资金拒单统计。</div>
-          <div id="labVerifyWrap" class="mt-8"></div>
-          <div id="labWfWrap" class="mt-8"></div>
-          <div id="labExpWrap" class="mt-8"></div>
-        </div>
-
-        <div class="card pad-card mt-10">
-          <div class="card-head">
-            <div>
-              <h3>历史策略回归检验（近 120 个交易日 · 无未来数据）</h3>
-              <span id="btSourcePill" class="source-pill">严格 T+1 + 真实费率（ETF 免印花税）</span>
-            </div>
-          </div>
-          <div class="kpi-grid mt-8">
-            <div class="card kpi-card"><div class="kpi-label">调仓/交易次数</div><div id="btTrades" class="kpi-val">--</div><div id="btSample" class="kpi-sub">--</div></div>
-            <div class="card kpi-card"><div class="kpi-label">历史胜率</div><div id="btWinRate" class="kpi-val">--</div><div class="kpi-sub">扣除真实手续费后</div></div>
-            <div class="card kpi-card"><div class="kpi-label">平均单笔收益</div><div id="btAvgRet" class="kpi-val">--</div><div class="kpi-sub">每笔独立净收益</div></div>
-            <div class="card kpi-card"><div class="kpi-label">累计回测 vs 沪深300</div><div id="btTotalRet" class="kpi-val small-val">--</div><div id="btExcess" class="kpi-sub">超额收益：--</div></div>
-            <div class="card kpi-card"><div class="kpi-label">最大回撤</div><div id="btMaxDD" class="kpi-val">--</div><div class="kpi-sub">观察历史最大跌幅</div></div>
-          </div>
-          <details class="tech-details">
-            <summary>展开最近 15 笔回测成交 / 轮动明细</summary>
-            <div class="table-card mt-8">
-              <table class="data-table">
-                <thead><tr><th>标的</th><th>买入日期</th><th>卖出日期</th><th class="num">买价 → 卖价</th><th class="num">净收益</th><th>原因</th></tr></thead>
-                <tbody id="btTradesBody"></tbody>
-              </table>
-            </div>
-          </details>
-        </div>
-
       </div>
 
       <div id="vtab-research" class="subtab-panel">
         <div class="subtab-bar" id="researchInnerTabs">
-          <button class="subtab-btn active" data-restab="snap">全市场快筛 &amp; ETF份额</button>
+          <button class="subtab-btn active" data-restab="snap">ETF 份额与 PCF</button>
           <button class="subtab-btn" data-restab="hot">自选与东财热议</button>
           <button class="subtab-btn" data-restab="hottrend">🔥 5平台热搜</button>
-          <button class="subtab-btn" data-restab="news">📡 7×24 快讯深挖</button>
+          <button class="subtab-btn" data-restab="news">📡 7×24 快讯</button>
         </div>
         <div id="restab-snap" class="subtab-panel active">
-        <div class="card pad-card mt-10">
-          <div class="card-head">
-            <div>
-              <h3>全市场分层快筛</h3>
-              <span class="source-pill">东财分页或沪深交易所名单与腾讯报价 · 仅供研究 · 不完整批次不会替换历史快照</span>
-            </div>
-            <div class="toolbar">
-              <select id="snapScope" class="btn-secondary btn-sm">
-                <option value="ashare" selected>沪深 A 股</option>
-                <option value="etf">场内 ETF</option>
-              </select>
-              <input id="snapBudget" type="number" min="0" step="500" placeholder="默认预算" title="留空使用配置预算，零预算只看研究结果" style="width:110px;padding:4px 6px;border:1px solid #cbd5e1;border-radius:6px" />
-              <button id="btnRunSnapshot" class="btn btn-primary btn-sm">查看分层快筛</button>
-              <button id="btnForceSnapshot" class="btn btn-secondary btn-sm">重新拉取</button>
-            </div>
-          </div>
-          <div id="labSnapshotWrap" class="mt-8 muted small" aria-live="polite">查看最近完整快照或发起新采集。重新拉取需要分批核验全市场报价，可能耗时数十秒。</div>
-        </div>
-
         <div class="card pad-card mt-10">
           <div class="card-head">
             <div>
@@ -884,22 +671,11 @@
           <div id="labPcfOverlapWrap" class="mt-8"></div>
         </div>
 
-        <div class="card pad-card mt-10">
-          <div class="card-head">
-            <div>
-              <h3>A/B/C 情报来源归因与拦截效果审计（v1.5）</h3>
-              <span class="source-pill">对比纯技术 / +公告新闻 / +X社交 的 5 日后真实收益与最大不利变动（含被拦截标的）</span>
-            </div>
-            <button id="btnRefreshIntelEval" class="btn btn-secondary btn-sm">↻ 刷新归因统计</button>
-          </div>
-          <div id="labIntelEvalWrap" class="mt-8 muted small">点击「刷新归因统计」或切换至本页签自动加载。</div>
-        </div>
-
         </div>
         <div id="restab-hot" class="subtab-panel">
       <div class="mt-0">
         <div class="card hero-bar">
-          <div><h3 style="margin:0">自选池 · 红绿灯盯盘</h3><span class="source-pill">默认 6 只核心指数权重股，可搜索添加任意 A 股/ETF</span></div>
+          <div><h3 style="margin:0">自选池行情快照</h3><span class="source-pill">可搜索添加任意 A 股 / ETF</span></div>
           <div class="toolbar">
             <button id="btnResetDefaults" class="btn btn-ghost btn-sm">恢复默认</button>
             <button id="btnRefreshWatchlist" class="btn btn-secondary btn-sm">↻ 刷新</button>
@@ -965,18 +741,15 @@
       <div class="mt-0">
         <div class="card pad-card">
           <div class="card-head">
-            <h3>📡 7×24 财经实时快讯（自动拆解利好行业 & 标的）</h3>
+            <h3>📡 7×24 财经实时快讯</h3>
             <div class="toolbar">
-              <button id="btnDeepScanNews" class="btn btn-primary btn-sm">自动深挖快讯真机会</button>
               <div class="btn-group" id="newsFilterGroup">
                 <button class="chip active" data-filter="all">全部</button>
-                <button class="chip" data-filter="has_impact">有选股线索</button>
                 <button class="chip" data-filter="positive">利好</button>
                 <button class="chip" data-filter="negative">利空</button>
               </div>
             </div>
           </div>
-          <div id="newsDeepScanBox" class="deep-scan-box hidden mt-8"></div>
           <div id="marketNewsList" class="fastnews-list mt-8"></div>
         </div>
       </div>
@@ -1075,7 +848,6 @@
         <div class="cfg-subtabs" id="cfgSubtabs">
           <button class="cfg-subtab active" data-ctab="accounts">实盘手工记账</button>
           <button class="cfg-subtab" data-ctab="paper">模拟账户</button>
-          <button class="cfg-subtab" data-ctab="budget">预算与风控</button>
           <button class="cfg-subtab" data-ctab="health">密钥可用性</button>
           <button class="cfg-subtab" data-ctab="llm">AI 模型</button>
           <button class="cfg-subtab" data-ctab="sources">数据源</button>
@@ -1088,43 +860,13 @@
           <button class="btn btn-secondary" data-hold="coach">持仓与成交登记</button>
         </div>
         <div id="ctab-paper" class="cfg-panel">
-          <h3>模拟账户</h3><p>资金与实盘账本分开。重置会归档当前模拟周期，调整策略不需要重置。</p>
+          <h3>模拟账户</h3><p>资金与实盘账本分开。重置会归档当前模拟周期。</p>
           <div id="paperInfo" class="money-panel"></div>
-          <div class="open-rule">
-            <label for="atMaxDailyBuys">每日最多自动新开仓（模拟全局）</label>
-            <input id="atMaxDailyBuys" type="number" min="0" max="100" step="1" required>
-            <button class="btn btn-primary" id="saveOpenLimit">保存上限</button>
-            <p>0 表示不限笔数，1–100 表示每天最多买入几笔。各模拟账户独立计数，仍检查仓位、现金、成交量和交易时段。</p>
-          </div>
-          <button class="btn btn-primary" data-hold="automation">自动交易与本金设置</button>
+          <button class="btn btn-primary" data-hold="automation">条件单与本金设置</button>
           <button class="btn btn-secondary" data-hold="paper">持仓与模拟流水</button>
-          <button class="btn btn-secondary" data-hold="compare">策略收益对比</button>
         </div>
         <div id="ctab-health" class="cfg-panel"><h3>密钥可用性</h3>
           <p class="muted">根据最近实际调用或手动测试自动更新。修改凭据后重新验证。查看本页不会调用模型或发送消息。</p><div id="keyRows"></div></div>
-        <div id="ctab-budget" class="cfg-panel active">
-          <div class="guide-box">入场预算用于实盘研究，不会修改账户余额。 <button class="quiet" data-hold="risk">通用上限、冷却与熔断 →</button></div>
-          <fieldset id="realLimits">
-            <legend>实盘仓位</legend>
-            <label><input type="checkbox" id="manualLimits"> 手动设置单只和总仓上限</label>
-            <div class="form-grid mt-10">
-              <label><span>单只上限（%）</span><input id="realSingle" type="number" min="1" max="100" step="1"></label>
-              <label><span>总仓上限（%）</span><input id="realTotal" type="number" min="1" max="100" step="1"></label>
-            </div>
-            <p id="realPreview" role="status"></p>
-            <label><input type="checkbox" id="realOneLot"> 小额试探 · 每只每次最多一手，额度不足时不买</label><br>
-            <small>手动值替代实盘的预设仓位和通用单只比例，可能增加集中风险。大盘上限、现金、单笔限额与买入条件仍生效。取消勾选并保存即可恢复预设，模拟盘不变。</small>
-          </fieldset>
-          <div class="form-grid mt-10">
-            <label><span>可用入场资金（元，0 表示暂停新增）</span><input id="ccBudget" type="number" min="0" step="500" /></label>
-            <label><span>默认止损幅度（%，0=不自动设）</span><input id="ccStopLoss" type="number" min="0" max="30" step="0.5" /></label>
-            <label><span>保本提醒线（%，0=关闭）</span><input id="ccBeTrigger" type="number" min="0" max="30" step="0.1" /></label>
-            <label><span>止盈参考幅度（%，0=关闭）</span><input id="ccMinTp" type="number" min="0" max="50" step="0.1" /></label>
-          </div>
-          <div class="toolbar mt-10" style="justify-content:flex-end">
-            <button id="btnSaveBudgetCenter" class="btn btn-primary">保存资金与风控参数</button>
-          </div>
-        </div>
 
         <div id="ctab-llm" class="cfg-panel">
           <div class="guide-box mb-10">
@@ -1140,9 +882,8 @@
               <button id="btnSaveRoles" class="btn btn-secondary btn-sm">保存分工</button>
             </div>
             <div class="role-grid mt-8">
-              <label><span class="small muted">快选 / 快讯 / 复盘</span><select id="roleFastSelect"></select></label>
-              <label><span class="small muted">深度体检 / 持仓 / 正方</span><select id="roleDeepSelect"></select></label>
-              <label><span class="small muted">红蓝对抗 · 反方排雷官</span><select id="roleBearSelect"></select></label>
+              <label><span class="small muted">快讯 / 复盘</span><select id="roleFastSelect"></select></label>
+              <label><span class="small muted">深度解读 / 持仓</span><select id="roleDeepSelect"></select></label>
             </div>
           </div>
 
@@ -1282,7 +1023,7 @@
       <div class="modal-body">
         <p class="small" style="margin:0 0 10px;font-weight:600;color:#0f172a">Stock Pilot 仅供个人学习、量化研究与模拟演练使用，不构成任何形式的投资建议。</p>
         <ul class="sp-disclaimer-list">
-          <li><strong>非投资建议 / 非持牌投顾：</strong>系统输出的红绿灯信号、买方排雷、估值锚、止损/目标参考、策略排名与 AI 报告均属程序统计或模型生成文本，不构成证券推荐、买卖邀约或收益承诺。</li>
+          <li><strong>非投资建议 / 非持牌投顾：</strong>系统展示的公开行情、财务指标、估值统计与 AI 报告均属客观数据汇总或模型生成文本，不构成证券推荐、买卖邀约或收益承诺。</li>
           <li><strong>AI 输出局限与幻觉风险：</strong>大语言模型可能产生事实错误、逻辑偏差、滞后或幻觉，绝不能直接作为实盘决策依据。</li>
           <li><strong>第三方公开数据误差：</strong>行情、财务、公告、资金流、ETF 份额与情绪数据来自第三方公开接口，可能存在延迟、缺失、口径差异或停服，请以交易所及券商官方行情为准。</li>
           <li><strong>实盘风险自负：</strong>自动交易与条件单仅作用于本地模拟盘；实盘计划仅作参数核对参考，不会代替用户向券商下单。任何真实交易均由本人独立判断并承担全部盈亏与法律责任。</li>
@@ -1381,7 +1122,6 @@
   <script src="/app.js"></script>
   <script src="/desk.js"></script>
   <script src="/lab.js"></script>
-  <script src="/conditions.js"></script>
   <script src="/workspace.js"></script>
   <script src="/broker_desk.js"></script>
   <script src="/buyer_widgets.js"></script>

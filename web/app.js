@@ -138,7 +138,7 @@ function applyEmergencyUI(cfg) {
 
 function updateBudgetUI() {
   const b = Number(state.usableBudget || 0);
-  $("deskBudget").textContent = b > 0 ? fmtMoney(b) : "暂停新增";
+  if ($("deskBudget")) $("deskBudget").textContent = b > 0 ? fmtMoney(b) : "暂停新增";
   const inp = $("budgetCustomInput");
   if (inp && document.activeElement !== inp) inp.value = b;
   const ovB = $("ovBudgetText");
@@ -1228,6 +1228,7 @@ function renderDailyReview(d) {
   const lists = d.lists || {};
   const renderRevItems = (id, arr, emptyTxt) => {
     const el = $(id);
+    if (!el) return;
     el.innerHTML = (arr && arr.length)
       ? arr.map((it) => `<div class="rev-item" data-code="${escapeHtml(it.code)}"><div><strong>${escapeHtml(it.name)}</strong> <span class="muted small">${escapeHtml(it.code)}</span> <span class="${pctClass(it.last_pct)} small">${fmtPct(it.last_pct)}</span></div><div class="muted small">${escapeHtml(it.headline)}</div></div>`).join("")
       : `<div class="muted small">${emptyTxt}</div>`;
@@ -1434,7 +1435,7 @@ function renderBrokerState(bs) {
   $("kpiTradeCount").textContent = `共 ${st.total_trades} 笔平仓（胜 ${st.win_count} / 负 ${st.loss_count}）`;
   $("kpiAvgCompare").textContent = st.total_trades ? `+¥${st.avg_win.toFixed(0)} / -¥${st.avg_loss.toFixed(0)}` : "--";
   $("kpiPlRatio").textContent = `盈亏比：${st.total_trades ? st.pl_ratio.toFixed(2) : "--"}`;
-  $("kpiDiscipline").textContent = `${st.discipline_rate.toFixed(1)}%`;
+  if ($("kpiDiscipline")) $("kpiDiscipline").textContent = `${st.discipline_rate.toFixed(1)}%`;
 
   const positions = bs.positions || [];
   $("positionsBody").innerHTML = positions.length
@@ -1764,7 +1765,8 @@ function renderLlmModelsList(cfg) {
   }));
 }
 
-async function openConfigCenter(defaultTab = "budget") {
+async function openConfigCenter(defaultTab = "accounts") {
+  if (defaultTab === "budget" || defaultTab === "timers") defaultTab = "accounts";
   try {
     const [llmR, dsR, bsR, real] = await Promise.all([
       apiGet("/api/llm/config"),
@@ -1774,18 +1776,17 @@ async function openConfigCenter(defaultTab = "budget") {
     state.llmConfig = llmR.data;
     state.dsConfig = dsR.data;
     state.riskConfig = bsR.data.risk_config || {};
-    $("atMaxDailyBuys").value = state.riskConfig.auto_max_daily_buys ?? 0;
+    if ($("atMaxDailyBuys")) $("atMaxDailyBuys").value = state.riskConfig.auto_max_daily_buys ?? 0;
     state.realAccount = real.account;
     $("cashInfo").textContent = "实盘可用 " + fmtMoney(real.account.cash) + "　累计净存入 " + fmtMoney(real.account.deposited_capital);
     $("paperInfo").textContent = "模拟可用 " + fmtMoney(bsR.data.account.cash) + "　模拟本金 " + fmtMoney(bsR.data.account.initial_cash);
     state.usableBudget = Number(state.riskConfig.usable_budget || 0);
     updateBudgetUI();
 
-    showPositionLimits(state.riskConfig, real);
-    $("ccBudget").value = state.usableBudget;
-    $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct ?? 0);
-    $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct ?? 0);
-    $("ccMinTp").value = Number(state.riskConfig.min_take_profit_pct ?? 0);
+    if ($("ccBudget")) $("ccBudget").value = state.usableBudget;
+    if ($("ccStopLoss")) $("ccStopLoss").value = Number(state.riskConfig.default_stop_loss_pct ?? 0);
+    if ($("ccBeTrigger")) $("ccBeTrigger").value = Number(state.riskConfig.breakeven_trigger_pct ?? 0);
+    if ($("ccMinTp")) $("ccMinTp").value = Number(state.riskConfig.min_take_profit_pct ?? 0);
 
     const cfg = llmR.data;
     const sel = $("llmProvider");
@@ -1819,11 +1820,12 @@ async function openConfigCenter(defaultTab = "budget") {
     const metas = cfg.prompt_meta || [];
     pTabs.innerHTML = metas.map((m) => `<button class="chip ${m.key === state.activePromptKey ? "active" : ""}" data-pkey="${escapeHtml(m.key)}">${escapeHtml(m.title)}</button>`).join("");
     const loadPromptTab = (key) => {
-      state.activePromptKey = key;
-      pTabs.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.pkey === key));
-      const meta = metas.find((m) => m.key === key);
+      const safeKey = metas.some((m) => m.key === key) ? key : (metas[0]?.key || "");
+      state.activePromptKey = safeKey;
+      pTabs.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.pkey === safeKey));
+      const meta = metas.find((m) => m.key === safeKey);
       $("promptDesc").textContent = meta ? meta.desc : "";
-      $("promptEditor").value = (cfg.prompts || {})[key] || "";
+      $("promptEditor").value = (cfg.prompts || {})[safeKey] || "";
     };
     pTabs.querySelectorAll(".chip").forEach((c) => {
       c.addEventListener("click", () => {
@@ -2026,9 +2028,9 @@ function bindEvents() {
   if (btnRoles) {
     btnRoles.addEventListener("click", async () => {
       const r = await apiPost("/api/llm/roles", {
-        fast_model_id: $("roleFastSelect").value,
-        deep_model_id: $("roleDeepSelect").value,
-        bear_model_id: $("roleBearSelect").value,
+        fast_model_id: $("roleFastSelect")?.value || "",
+        deep_model_id: $("roleDeepSelect")?.value || "",
+        bear_model_id: $("roleBearSelect")?.value || "",
       });
       if (r.ok) { state.llmConfig = r.data; showToast(r.message, "ok"); }
     });
@@ -2037,9 +2039,9 @@ function bindEvents() {
   // 预算预设与自定义输入 + 子标签绑定
   document.querySelectorAll("#budgetPresetGroup .chip").forEach((c) => c.addEventListener("click", () => saveBudgetQuick(c.dataset.budget)));
   $("btnApplyBudget")?.addEventListener("click", () => saveBudgetQuick($("budgetCustomInput")?.value));
-  $("btnBudgetPill").addEventListener("click", () => openConfigCenter("budget"));
-  $("btnRefreshPlans").addEventListener("click", () => loadOperationPlans());
-  $("btnRefreshAiHist").addEventListener("click", () => loadAiPickHistory());
+  $("btnBudgetPill")?.addEventListener("click", () => openConfigCenter("accounts"));
+  $("btnRefreshPlans")?.addEventListener("click", () => loadOperationPlans());
+  $("btnRefreshAiHist")?.addEventListener("click", () => loadAiPickHistory());
   $("btnRefreshHoldings").addEventListener("click", () => loadHoldingsCoach());
   $("btnOpenNewHolding").addEventListener("click", () => openHoldingModal("BUY", {}));
   $("btnCloseHoldingModal").addEventListener("click", () => $("holdingModal").classList.add("hidden"));
@@ -2905,7 +2907,7 @@ function bindEvents() {
     showToast(res.message, res.ok ? "ok" : "error");
     loadBrokerState();
   });
-  $("btnSaveRisk").addEventListener("click", async () => {
+  $("btnSaveRisk")?.addEventListener("click", async () => {
     const res = await apiPost("/api/risk/config", {
       max_single_pos_pct: Number($("cfgMaxPosPct").value || 20) / 100,
       max_single_order_yuan: Number($("cfgMaxOrderYuan").value || 20000),
@@ -2926,13 +2928,13 @@ function bindEvents() {
   });
 
   // 一站式配置中心弹窗事件
-  $("btnConfigCenter").addEventListener("click", () => openConfigCenter(state.activeCfgTab || "budget"));
+  $("btnConfigCenter").addEventListener("click", () => openConfigCenter(state.activeCfgTab && !["budget", "timers"].includes(state.activeCfgTab) ? state.activeCfgTab : "accounts"));
   $("btnCloseConfig").addEventListener("click", () => $("configModal").classList.add("hidden"));
   $("configModal").querySelector(".modal-backdrop").addEventListener("click", () => $("configModal").classList.add("hidden"));
   document.querySelectorAll("#cfgSubtabs .cfg-subtab").forEach((b) => b.addEventListener("click", () => switchConfigSubtab(b.dataset.ctab)));
   document.querySelectorAll(".cfg-ov-card").forEach((c) => c.addEventListener("click", () => switchConfigSubtab(c.dataset.jump)));
 
-  $("btnSaveBudgetCenter").addEventListener("click", async () => {
+  $("btnSaveBudgetCenter")?.addEventListener("click", async () => {
     const res = await apiPost("/api/risk/config", {
       real_one_lot: $("realOneLot").checked,
       real_position_limits: $("manualLimits").checked ? {single:+$("realSingle").value,total:+$("realTotal").value} : null,
@@ -3076,8 +3078,8 @@ function renderAutoTradePanel(d) {
   const engLabel = d.active_engine === "qmt" ? "🪟 QMT桥接实盘" : "🧪 模拟盘托管";
   const tradingTxt = d.in_trading_time ? "🟢 盘中交易时段" : "⚪ 非交易时段（仅可演练/预设条件单）";
   const onTxt = d.emergency_stop ? "已急停" : !d.enabled ? "已暂停" : d.in_trading_time ? "运行中" : "已启用 · 休市等待";
-  $("btnAtToggle").dataset.enabled = String(d.enabled);
-  $("paperSummary").textContent = onTxt + " · " + strategyName(d.auto_strategy) + " · 每 " + d.auto_interval_sec + " 秒扫描 · 本金 " + fmtMoney(d.account.initial_cash);
+  if ($("btnAtToggle")) $("btnAtToggle").dataset.enabled = String(d.enabled);
+  if ($("paperSummary")) $("paperSummary").textContent = "模拟本金 " + fmtMoney(d.account.initial_cash) + " · 可用 " + fmtMoney(d.account.cash);
   const lastTxt = d.last_run_at ? `｜上次执行：${d.last_run_at}` : "";
   $("atStatusLine").innerHTML = `状态：<strong>${onTxt}</strong> ｜ 引擎：<strong>${engLabel}</strong> ｜ ${tradingTxt} ｜ 模拟可用现金：<strong>¥${Number(d.account?.cash || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>（总资产 ¥${Number(d.paper_equity || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}）${escapeHtml(lastTxt)}`;
   if (typeof window.refreshAutoTradeExtras === "function") window.refreshAutoTradeExtras(d);
@@ -3089,9 +3091,11 @@ function renderAutoTradePanel(d) {
   }
   if ($("atFeeProfile")) $("atFeeProfile").value = d.broker_fee_profile || "datong_etf_free5";
   if ($("atStrategy")) $("atStrategy").value = d.auto_strategy || "etf_rotation";
-  if (![...$("atInterval").options].some(o=>Number(o.value)===d.auto_interval_sec)) $("atInterval").add(new Option("每 "+d.auto_interval_sec+" 秒",d.auto_interval_sec));
-  $("atInterval").value = String(d.auto_interval_sec || 300);
-  $("openingHint").textContent = "每日模拟开仓 · " + (d.auto_max_daily_buys ? d.auto_max_daily_buys+" 笔" : "不限");
+  if ($("atInterval")) {
+    if (![...$("atInterval").options].some(o=>Number(o.value)===d.auto_interval_sec)) $("atInterval").add(new Option("每 "+d.auto_interval_sec+" 秒",d.auto_interval_sec));
+    $("atInterval").value = String(d.auto_interval_sec || 300);
+  }
+  if ($("openingHint")) $("openingHint").textContent = "每日模拟开仓 · " + (d.auto_max_daily_buys ? d.auto_max_daily_buys+" 笔" : "不限");
   if ($("atBrokerMode")) $("atBrokerMode").value = d.broker_mode || "paper";
   if ($("atQmtUrl")) $("atQmtUrl").value = d.qmt_bridge_url || "";
   if ($("atFeeBadge")) $("atFeeBadge").textContent = d.broker_fee_label || "大同证券（ETF免5）";
@@ -3172,7 +3176,7 @@ function renderAutoTradePanel(d) {
 function bindAutoTradeEvents() {
   if (!$("btnAtRefresh")) return;
   $("btnAtRefresh").addEventListener("click", () => loadAutoTradeStatus());
-  $("btnAtToggle").addEventListener("click", async () => {
+  $("btnAtToggle")?.addEventListener("click", async () => {
     const r = await apiPost("/api/autotrade/toggle", {enabled:$("btnAtToggle").dataset.enabled !== "true"});
     showToast(r.message || (r.ok ? "已切换" : r.error), r.ok ? "ok" : "err");
     loadAutoTradeStatus();
@@ -3180,25 +3184,23 @@ function bindAutoTradeEvents() {
   $("btnAtRunNow").addEventListener("click", async () => {
     const btn = $("btnAtRunNow");
     btn.disabled = true;
-    btn.textContent = "巡检执行中…";
+    btn.textContent = "检查条件单中…";
     try {
-      const r = await apiPost("/api/autotrade/run-now", { include_strategy: true });
+      const r = await apiPost("/api/autotrade/run-now", { include_strategy: false });
       showToast(r.message || r.error || "执行完成", r.ok ? "ok" : "err");
       if (r.status) renderAutoTradePanel(r.status);
       else loadAutoTradeStatus();
     } finally {
       btn.disabled = false;
-      btn.textContent = "⚡ 立即巡检并执行一轮";
+      btn.textContent = "检查一次模拟条件单";
     }
   });
   $("btnAtSaveCfg").addEventListener("click", async () => {
-    const r = await apiPost("/api/risk/config", {
-      broker_fee_profile: $("atFeeProfile").value,
-      auto_strategy: $("atStrategy").value,
-      auto_interval_sec: Number($("atInterval").value),
-
-    });
-    showToast(r.ok ? "托管设置与券商费率已保存（立即生效）" : (r.error || "保存失败"), r.ok ? "ok" : "err");
+    const payload = { broker_fee_profile: $("atFeeProfile").value };
+    if ($("atStrategy")) payload.auto_strategy = $("atStrategy").value;
+    if ($("atInterval")) payload.auto_interval_sec = Number($("atInterval").value);
+    const r = await apiPost("/api/risk/config", payload);
+    showToast(r.ok ? "券商费率设置已保存" : (r.error || "保存失败"), r.ok ? "ok" : "err");
     loadAutoTradeStatus();
     if (state.activeTab === "holdings") loadHoldingsCoach();
   });
@@ -3265,53 +3267,8 @@ function invalidatePreview(event) {
   if ($("ruleDraftMsg")) $("ruleDraftMsg").textContent = "请重新预览";
 }
 
-async function loadCapitalPlanHub(quiet=false) {
-  const rev = ++state.planRev;
-  clearTimeout(conditionUI.timer);
-  const cpCard = $("capitalPlanCard");
-  if (!quiet) {
-    if (cpCard) {
-      cpCard.classList.remove("hidden");
-      cpCard.innerHTML = '<div class="muted small pad-lg">正在核验行情与资金，生成资金与持仓分配方案…</div>';
-    }
-    $("atThsCards").textContent = "正在核验行情与仓位…";
-    $("conditionDrafts").replaceChildren();
-    $("conditionWindows").replaceChildren();
-    $("conditionLimits").textContent = $("conditionStamp").textContent = $("conditionHint").textContent = "";
-  }
-  if (!quiet) $("conditionStamp").textContent = "正在扫描候选和实盘持仓…";
-  try {
-    const res = await apiGet("/api/capital-plan?" + screenParams());
-    if (rev !== state.planRev) return;
-    if (res.ok) {
-      $("deskCash").textContent = fmtMoney(res.capital_plan.real_cash);
-      $("deskValue").textContent = fmtMoney(res.capital_plan.holdings_mv);
-      $("deskRatio").textContent = res.capital_plan.position_ratio == null ? "--" : res.capital_plan.position_ratio + "%";
-      expireQuotes("capital", [...(res.capital_plan?.suggested_buys || []), ...(res.ths_cards || [])], () => {
-        if (cpCard) {
-          cpCard.classList.remove("hidden");
-          cpCard.innerHTML = '<div class="pad-lg small muted">报价已过期，等待重新核验。<button type="button" class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="loadCapitalPlanHub()">↻ 重新核验</button></div>';
-        }
-        $("conditionWindows").replaceChildren();
-        $("conditionDrafts").replaceChildren();
-        $("atThsCards").textContent = "报价已过期，等待重新核验";
-      });
-      renderReferenceCards(res);
-      scheduleConditions(res.calendar);
-      renderCapitalPlan(res.capital_plan);
-    }
-  } catch (err) {
-    if (rev !== state.planRev) return;
-    $("conditionWindows").replaceChildren();
-    $("conditionDrafts").replaceChildren();
-    $("conditionLimits").textContent = $("conditionStamp").textContent = $("conditionHint").textContent = "";
-    if (cpCard) {
-      cpCard.classList.remove("hidden");
-      cpCard.innerHTML = `<div class="pad-lg small price-up">核验失败：${escapeHtml(err.message)} <button type="button" class="btn btn-secondary btn-sm" style="margin-left:8px" onclick="loadCapitalPlanHub()">↻ 重试</button></div>`;
-    }
-    $("atThsCards").textContent = "核验失败，未生成参数 · " + err.message;
-    scheduleConditions();
-  }
+async function loadCapitalPlanHub(_quiet=false) {
+  // 旧版自动资金分配与条件单参考卡已移除
 }
 
 

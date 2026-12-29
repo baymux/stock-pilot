@@ -505,18 +505,6 @@
     if ($("btnRunReconcile")) $("btnRunReconcile").addEventListener("click", runReconcileNow);
     if ($("btnDbBackup")) $("btnDbBackup").addEventListener("click", backupDbNow);
     if ($("btnDbCleanup")) $("btnDbCleanup").addEventListener("click", cleanupDbBloat);
-    if ($("btnRunPortfolioBt")) $("btnRunPortfolioBt").addEventListener("click", runPortfolioBt);
-    if ($("btnRunCapExp")) $("btnRunCapExp").addEventListener("click", runCapExperiments);
-    if ($("btnVerifyBacktest")) $("btnVerifyBacktest").addEventListener("click", runVerifyBacktest);
-    if ($("btnRunWalkforward")) $("btnRunWalkforward").addEventListener("click", runWalkforward);
-    if ($("btnRefreshIntelEval")) $("btnRefreshIntelEval").addEventListener("click", loadIntelEval);
-    $("btnRunSnapshot")?.addEventListener("click", () => runMarketSnapshot(false));
-    $("btnForceSnapshot")?.addEventListener("click", () => runMarketSnapshot(true));
-    for (const id of ["snapScope", "snapBudget"]) {
-      $(id)?.addEventListener("input", () => {
-        $("labSnapshotWrap").textContent = "范围或预算已变化，请重新查看快筛。";
-      });
-    }
     if ($("btnLoadEtfShares")) $("btnLoadEtfShares").addEventListener("click", loadEtfShares);
     if ($("btnCalcPcfOverlap")) $("btnCalcPcfOverlap").addEventListener("click", calcPcfOverlap);
   }

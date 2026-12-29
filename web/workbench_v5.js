@@ -474,7 +474,7 @@
             <div><small>可用现金</small><b>${_fmtMoney(po.cash ?? k.paper_cash ?? 0)}</b></div>
             <div><small>胜率 / 已平仓</small><b>${po.win_rate_pct != null ? `${po.win_rate_pct}%` : "--"}</b><em>${po.closed_trades ? `${po.win_trades}/${po.closed_trades} 笔 · 已实现 ${_fmtSignedMoney(po.realized_pnl)}` : "待平仓统计"}</em></div>
           </div>
-          ${renderHoldList(pHoldings, `当前空仓 · 可用现金 ${_fmtMoney(po.cash ?? k.paper_cash ?? 0)}，自动巡检扫描买点中。`)}
+          ${renderHoldList(pHoldings, `当前空仓 · 可用现金 ${_fmtMoney(po.cash ?? k.paper_cash ?? 0)}，可按需手动记录或挂模拟条件单。`)}
           ${recentOrderHtml}
           <div class="v5-book-foot">
             <span class="small muted">初始本金 ${_fmtMoney(po.initial_cash ?? 10000)} · 健康 ${po.health_score ?? "--"} 分</span>

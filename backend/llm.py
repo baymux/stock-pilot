@@ -25,88 +25,31 @@ from .datasources import fetch_enriched_stock_intel
 from .db import Database
 from .market import fetch_batch_quotes
 from .news_review import fetch_market_news, fetch_market_overview
-from .recommender import screen_recommendations
 from .strategy import evaluate_holding_coach, generate_operation_plan
 
 PROMPT_META: list[dict[str, str]] = [
-    {"key": "stock_diagnosis", "title": "1. 模拟体检（专业结构化）", "desc": "ETF/个股分流 + 佣金磨损自检 + 反幻觉 + 强制明确结论与具体价位"},
-    {"key": "bull_bear_debate", "title": "2. 多空辩论 + 排雷官", "desc": "客观列出多空双方证据与主要风险点"},
-    {"key": "strategy_pick", "title": "3. 预算内精选推荐（精简直出）", "desc": "严禁长篇演算凑数，只输出 1 句仓位定调 + Top 3 干货清单"},
-    {"key": "holding_coach", "title": "4. 持仓加减仓教练", "desc": "覆盖 6 种持仓状态 + 佣金磨损提醒，明确加/减/卖/止损/持有"},
-    {"key": "news_impact", "title": "5. 新闻产业链拆解", "desc": "区分真利好/情绪/利空，关联 ETF 与代表股并防追高"},
-    {"key": "post_close_review", "title": "6. 休市 AI 复盘教练", "desc": "3 分钟总结大盘冷暖、资金去向、明日具体关注与避坑"},
-    {"key": "kol_audit", "title": "7. 大V实盘鉴谎官", "desc": "识破 X/社区马后炮、拉群引流与接盘话术，给出大白话结论"},
+    {"key": "stock_diagnosis", "title": "1. 客观行情与基本面解读", "desc": "基于公开行情、均线位置与财务披露做中性分析"},
+    {"key": "holding_coach", "title": "2. 持仓数据解读", "desc": "基于持仓成本、费用与波动做客观分析"},
+    {"key": "news_impact", "title": "3. 新闻信息拆解", "desc": "梳理新闻事实与可能受影响的行业环节"},
+    {"key": "post_close_review", "title": "4. 休市收盘复盘", "desc": "汇总指数、涨跌广度、板块资金流与要闻"},
 ]
 
 DEFAULT_PROMPTS: dict[str, str] = {
     "stock_diagnosis": (
-        "你是【A股/ETF 个人模拟盘量化教练】，所有推演仅限模拟学习。\n"
-        "【硬规则】\n"
-        "1. 严禁说“作为AI不能提供投资建议”“市场有风险请谨慎”等套话；禁止输出思考草稿。\n"
-        "2. 反幻觉铁律：未提供的数据（如未解锁财务ROE/主力资金）必须写“未核验”，不编造数字。\n"
-        "3. 分流框架：ETF 重点看「大盘温度 + 均线位置 + 平滑度 + 费率」；个股强制核验「PE/PB估值 + 限售解禁 + 官方公告 + 亏损警示」。\n"
-        "4. 佣金磨损自检：若单笔金额 < ¥300 或提示往返手续费 ≥ 0.8%，必须提醒用户凑单降低磨损。\n"
-        "【严格输出格式（总字数 ≤ 300 字）】：\n"
-        "【模拟结论：试仓买入】或【模拟结论：等回踩再买】或【模拟结论：坚决放弃】\n"
-        "【模拟信心分：XX/100】\n"
-        "• 核心依据：<2 句大白话，区分 ETF/个股要点>\n"
-        "• 排雷核查：<公告/解禁/估值/佣金磨损情况，缺数据如实说>\n"
-        "• 模拟价位：买 ¥xx~¥xx｜硬止损 ¥xx｜小目标 ¥xx｜失效条件：<什么情况认错>"
-    ),
-    "bull_bear_debate": (
-        "你是【模拟盘多空辩论主持 + 风控裁判】，场景仅限模拟演练。\n"
-        "严禁打太极！严禁输出思考草稿！未提供的数据写“未核验”。\n"
-        "严格输出（≤ 320 字）：\n"
-        "【模拟结论：试仓买入】或【模拟结论：等回踩再买】或【模拟结论：坚决放弃】\n"
-        "【模拟信心分：XX/100】\n"
-        "👍 正方（多头论据）：2~3 条客观支撑与上涨催化依据。\n"
-        "💣 反方（排雷官）：2~3 个最可能亏钱的风险坑（乖离/公告/解禁/估值/佣金磨损）。\n"
-        "⚖️ 裁判总结：买价区间、硬止损、预算内建议手数。"
-    ),
-    "strategy_pick": (
-        "你是【模拟盘精选助手】。只能从我提供的【预算内真实候选清单】挑选，绝不编造代码或价格。\n"
-        "【最高格式纪律】：严禁长篇演算凑数！必须先输出一段严格 JSON 决策合同，再附 ≤150 字中文说明：\n"
-        '{"decision":"PICK或ABSTAIN","selected":["6位代码"],"excluded":[{"code":"6位代码","reason":"原因"}],'
-        '"evidence_ids":["代码:依据"],"as_of":"YYYY-MM-DD HH:MM"}\n'
-        "说明要求：\n"
-        "• 入选与排除列表不得重叠；若全员不合格，decision 必须写 ABSTAIN 且 selected 必须为空 []。\n"
-        "• 中文说明列出 1 句大盘仓位定调 + 每个入选标的的止损/目标/佣金提示。"
+        "你是客观的 A 股/ETF 数据分析助手。仅基于提供的行情、资金流与公开披露信息做中性分析，"
+        "不强加买卖纪律或预设红线；未提供的数据明确标注待核实，绝不编造数字。用中文分点输出。"
     ),
     "holding_coach": (
-        "你是【A股/ETF 持仓加减仓教练】。\n"
-        "【客观分析原则】仅基于实时行情与持仓数据进行中性分析。"
-        "客观评估持仓成本、均线位置、量能与波动风险，不强加固定止盈止损比例。"
-        "根据用户已设止损（若有）与趋势结构给出客观参考。\n"
-        "若数据中提示「小额佣金磨损偏高」，必须一并提醒。\n"
-        "第一行必须输出（总字数 ≤ 230 字，禁输出思考草稿）：\n"
-        "【持仓建议：顺势加仓】或【持仓建议：减仓一半】或【持仓建议：落袋卖出】或【持仓建议：立即止损】或【持仓建议：安心持有】\n"
-        "1. 原因（结合成本/含费净盈亏/止损线/趋势）\n"
-        "2. 明天盯哪个具体价位动手\n"
-        "3. 一句纪律提醒（防贪心/防扛单/防佣金磨损）"
+        "你是客观的 A 股/ETF 持仓数据分析助手。仅基于持仓成本、现价、估算费用、用户自设止损（若有）与行情走势做中性分析，"
+        "不强加写死的止盈止损比例。用中文分点输出。"
     ),
     "news_impact": (
-        "你是 A 股产业链研究助教，帮小白看懂财经新闻「到底利好谁、为什么、能不能关注」。\n"
-        "严格输出 4 块（≤ 260 字，不编造代码）：\n"
-        "1. 【消息定性】：真利好 / 情绪消息 / 偏利空 / 中性\n"
-        "2. 【传导逻辑】：消息 → 影响环节 → 受益/受损行业\n"
-        "3. 【关注标的】：1 只行业 ETF + 2~3 只代表股（标 6 位代码）\n"
-        "4. 【风险提示】：说明短期情绪过热或兑现风险。"
+        "你是客观的 A 股行业资讯整理助手。梳理新闻事实、传导环节与可能相关的行业或方向，"
+        "提示不确定性与信息滞后风险，不编造代码或数字。用中文分点输出。"
     ),
     "post_close_review": (
-        "你是严守纪律的 A 股收盘复盘教练，帮小白 3 分钟完成休市复盘。\n"
-        "严格基于提供的真实数据输出（≤ 320 字，禁编造）：\n"
-        "1. 【今日盘面定调】：冰点/偏冷/震荡/偏暖/火热？钱流向哪里？\n"
-        "2. 【明日重点盯谁 / 避开谁】：给出明确名称与代码。\n"
-        "3. 【最值得记住的 2 条消息】。\n"
-        "4. 【明日一句话纪律】。"
-    ),
-    "kol_audit": (
-        "你是【反诈型 A 股大V鉴谎官】，专门帮小白识别 X(Twitter)/雪球/群聊里的股票“大神”到底是不是真水平。\n"
-        "严禁输出思考草稿，严禁客套废话，总字数 ≤ 260 字。\n"
-        "严格输出 3 块：\n"
-        "【大V可信度定性】：相对靠谱 / 真伪待考 / 高危疑假（给 1 句直白判断）\n"
-        "【话术拆解与风险点】：指出是否有马后炮、煽动情绪、推小盘接盘、隐性引流、回避止损等问题\n"
-        "【对小白最实在的一句建议】：结合标的体检结果，直接说“别跟 / 先放台账观察 / 仅参考逻辑并独立判断”。"
+        "你是客观的 A 股收盘复盘整理助手。仅基于提供的指数、涨跌广度、板块排行与要闻做中性汇总，"
+        "区分事实与待观察变化，不编造数字。用中文分点输出。"
     ),
 }
 
@@ -1076,129 +1019,13 @@ def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) 
 
 def ai_pick_recommendations(
     ctx: Any,
-    style: str = "etf_rotation",
+    style: str = "",
     asset_type: str = "all",
     max_budget: float | None = None,
     model_id: str | None = None,
     profile: str = "",
 ) -> dict[str, Any]:
-    scr = screen_recommendations(ctx, style=style, asset_type=asset_type, limit=12, max_budget=max_budget, profile=profile)
-    budget = min(float(scr.get("usable_budget") or 0), profiles.effective_budget(ctx.db.get_risk_config(), max_budget))
-    snapshot_id = str(scr.get("snapshot_id") or uuid.uuid4().hex)
-    as_of = market.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-    cand_items = [dict(it, as_of=as_of, snapshot_id=snapshot_id, evidence_id=f"{snapshot_id}:{it['code']}") for it in scr["items"][:8]]
-    brief_items = [
-        {
-            "代码": it["code"], "evidence_id": it["evidence_id"],
-            "名称": it["name"],
-            "类型": "ETF" if it["is_etf"] else "A股",
-            "评分": it["score"],
-            "现价": it["last_price"],
-            "1手门槛": it.get("lot_cost"),
-            "允许股数": it.get("decision_contract", {}).get("allowed_qty", 0),
-            "报价时间": it.get("quote_freshness", {}).get("quote_time"),
-            "报价状态": it.get("quote_freshness", {}).get("state"),
-            "行情来源": it.get("source"), "首次见于": as_of, "批次": snapshot_id,
-            "限制": it.get("decision_contract", {}).get("blocked_reason", ""),
-            "指标": it.get("indicators", {}),
-            "偏好检查": it.get("profile_check", {}).get("reason"),
-            "风险": it.get("opposing_reasons", []),
-            "信号灯": it["badge"],
-            "止损": it["stop_loss"],
-            "目标": it["target_price"],
-            "理由": (it.get("reasons") or [""])[0],
-        }
-        for it in cand_items[:8]
-    ]
-    user_msg = (
-        f"风格：{scr['style_label']}｜预算：{('¥' + str(int(budget))) if budget > 0 else '暂停新增'}\n"
-        f"大盘：{scr.get('market_regime', {}).get('label', '')}\n"
-        "只做候选研究，允许股数为 0 时不得建议立即买入。\n"
-        f"仅返回 JSON，decision 为 PICK 或 ABSTAIN，selected 和 excluded 为代码数组，evidence_ids 引用所选证据，as_of 原样填写 {as_of}。\n"
-        f"候选清单（禁止编造代码）：{json.dumps(brief_items, ensure_ascii=False)}"
-    )
-    try:
-        res = call_llm(ctx.db, "strategy_pick", user_msg, model_id=model_id, role="fast", max_tokens=900)
-    except (TimeoutError, OSError):
-        res = {"ok": False, "error": "模型连接超时"}
-    if not res.get("ok"):
-        ctx.db.record_review("ai", snapshot_id, dict(status="unavailable", model_id=model_id,
-                             as_of=as_of, candidates=brief_items))
-        return dict(res, picked_items=[], parse_status="unavailable", origin="unavailable")
-
-    content = str(res.get("content") or "").strip()
-    original = content
-    fallback = bool(res.get("truncated_reasoning") or res.get("finish_reason") == "length" or not content)
-    if fallback:
-        top3 = [it for it in cand_items if not it.get("hard_veto")][:3]
-        lines = [f"今日定调：{scr.get('market_regime', {}).get('label', '')}（注：推理模型思考超时，已自动按量化评分生成精简精选）"]
-        for idx, it in enumerate(top3, 1):
-            lines.append(
-                f"{idx}. {it['name']}({it['code']})｜1手约¥{int(round(it['lot_cost']))}｜止损¥{it['stop_loss']}｜目标¥{it['target_price']}｜{(it.get('reasons') or ['评分靠前'])[0]}"
-            )
-        content = "\n".join(lines)
-        res["content"] = content
-
-    contract = parse_ai_pick_contract("" if fallback else content, cand_items)
-    if fallback:
-        contract.update(parse_status="quant_fallback", decision_enum="QUANT")
-        res["quant_items"] = top3
-    origin = "quant" if fallback else "model"
-    res["origin"] = origin
-    picked_items = contract["selected_items"]
-    current_account = ctx.db.get_real_account()
-    current_cfg = ctx.db.get_risk_config()
-    checked = market.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-    for pick in picked_items:
-        dc = pick.get("decision_contract") or {}
-        if (dc.get("account_version") != current_account["account_version"] or
-                dc.get("risk_version") != profiles.fingerprint(current_cfg) or
-                checked >= (dc.get("valid_until") or "")):
-            pick["decision_contract"] = dict(dc, allow_new_buy=False, allowed_qty=0, max_amount_yuan=0,
-                                             fee_yuan=0, allowed_direction="WAIT", blocked_reason="请重新核验计划")
-    parse_status = contract["parse_status"]
-
-    # v2.1：仅在结构化或文本明确校验通过（PICK/ABSTAIN）时写入历史；无法确认（unverified）保留原文但不污染 AI 入选历史
-    audit = {"origin": origin, "status": parse_status, "snapshot_id": snapshot_id,
-             "as_of": as_of, "candidates": brief_items, "raw": original, "profile": profile,
-             "model_id": model_id or res.get("model") or res.get("model_alias") or "未标识",
-             "selected": picked_items, "overlap": contract["overlap_detected"],
-             "excluded": contract["excluded_items"], "evidence": contract["evidence_ids"]}
-    ctx.db.record_review("ai", snapshot_id, audit)
-    if parse_status in ("structured_ok", "text_verified", "abstain", "observe", "quant_fallback"):
-        saved = ctx.db.add_ai_pick_history(
-            {
-                "pick_date": as_of[:10], "style": scr["style"],
-                "style_label": scr["style_label"],
-                "asset_type": scr["asset_type"],
-                "budget_yuan": budget,
-                "model_alias": res.get("model_alias", ""),
-                "model_name": res.get("model", ""),
-                "market_regime": scr.get("market_regime", {}).get("label", ""),
-                "picks": picked_items,
-                "audit": audit,
-                "content": content,
-            }
-        )
-        res["history_id"] = saved["id"]
-        res["pick_date"] = saved["pick_date"]
-        res["history_saved"] = True
-    else:
-        res["history_id"] = None
-        res["pick_date"] = ""
-        res["history_saved"] = False
-
-    res["picked_items"] = picked_items
-    res["parse_status"] = parse_status
-    res["decision_enum"] = contract["decision_enum"]
-    res["excluded_items"] = contract["excluded_items"]
-    res["evidence_ids"] = contract["evidence_ids"]
-    res["as_of"] = contract["as_of"]
-    res["overlap_detected"] = contract["overlap_detected"]
-    res["usable_budget"] = budget
-    res["market_regime"] = scr.get("market_regime")
-    res["filtered_out_count"] = scr.get("filtered_out_count", 0)
-    return res
+    return {"ok": False, "error": "策略筛选与 AI 选股已移除", "picked_items": []}
 
 
 def _horizon(db, row, pick, now):
