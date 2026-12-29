@@ -219,17 +219,26 @@
       </section>
     </section>
     <section id="tab-recommend" class="tab-panel">
-      <div class="subtab-bar" id="recSubtabs">
-        <button class="subtab-btn active" data-rtab="pool">统一选股池</button>
-        <button class="subtab-btn" data-rtab="library">AI 选股</button>
+      <div class="subtab-bar sl-subtabs-clean" id="recSubtabs">
+        <button class="subtab-btn active" data-rtab="indicators">🔍 全市场选股</button>
+        <button class="subtab-btn" data-rtab="funnel">🔀 多策略漏斗</button>
+        <button class="subtab-btn" data-rtab="library">🤖 AI 选股</button>
         <button class="subtab-btn" data-rtab="picks">AI推荐记录</button>
         <button class="subtab-btn" data-rtab="analyses">分析记录</button>
-        <button class="subtab-btn" data-rtab="nl_screen">问句选股</button>
-        <button class="subtab-btn" data-rtab="tree">情报决策树</button>
-        <button class="subtab-btn" data-rtab="kol_audit">观点核验</button>
+        <details class="sl-more-menu" id="recMoreMenu">
+          <summary class="subtab-btn sl-more-trigger">更多工具 ▾</summary>
+          <div class="sl-more-pop">
+            <button type="button" class="subtab-btn" data-rtab="pool">定时选股池</button>
+            <button type="button" class="subtab-btn" data-rtab="nl_screen">问句选股</button>
+            <button type="button" class="subtab-btn" data-rtab="tree">情报决策树</button>
+            <button type="button" class="subtab-btn" data-rtab="kol_audit">观点核验</button>
+          </div>
+        </details>
       </div>
 
-      <div id="rtab-pool" class="subtab-panel active picks"></div>
+      <div id="rtab-indicators" class="subtab-panel active"></div>
+      <div id="rtab-funnel" class="subtab-panel"></div>
+      <div id="rtab-pool" class="subtab-panel picks"></div>
       <div id="rtab-library" class="subtab-panel picks"></div>
       <div id="rtab-picks" class="subtab-panel picks"></div>
       <div id="rtab-analyses" class="subtab-panel picks"></div>
@@ -1878,6 +1887,7 @@
   <script src="/conditions.js"></script>
   <script src="/workspace.js"></script>
   <script src="/selection.js"></script>
+  <script src="/strategy_lab.js"></script>
   <script src="/pipeline.js"></script>
   <script src="/broker_desk.js"></script>
   <script src="/buyer_widgets.js"></script>

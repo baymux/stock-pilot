@@ -387,6 +387,8 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
     max_dispatch = opts["max_dispatch"]
     add_real_plan = opts["add_real_plan"]
     add_paper = opts["add_paper"]
+    custom_codes = list(opts.get("custom_codes") or [])
+    custom_source_label = str(opts.get("custom_source_label") or "策略选股").strip()
 
     def _set_stage(idx: int, status: str, summary: str, **extra):
         st = job["stages"][idx]
@@ -537,7 +539,17 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
             f"{ev_bridge}"
             f"- 摘要：{sig['excerpt']}\n"
         )
-        if scan_mode != "fast_scan":
+        if custom_codes:
+            for cc in custom_codes:
+                pick_candidates[cc] = dict(
+                    code=cc,
+                    name=cc,
+                    reason=f"指定导入（{custom_source_label}）",
+                    prompts=[custom_source_label],
+                    votes=10,
+                    score=95.0,
+                )
+        elif scan_mode != "fast_scan":
             selected_prompts, skipped_prompts = _select_stage2_prompts(db, mode, sig["prefer_styles"], max_pick_prompts, now)
             if not selected_prompts:
                 _set_stage(1, "done", "当前时段无可执行选股策略", skipped_prompts=skipped_prompts, selected_prompts=[])
@@ -611,13 +623,14 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
         pruned_map = selection_pool.get_pruned(db) or {}
         ai_rec_codes: set[str] = set()
         ai_rec_rows = []
-        try:
-            ai_rec_rows = [
-                pk for pk in (db.list_prompt_stock_picks(limit=40) or [])
-                if str(pk.get("code") or "").strip() and str(pk.get("code") or "").strip() not in pruned_map
-            ]
-        except Exception:
-            ai_rec_rows = []
+        if not custom_codes:
+            try:
+                ai_rec_rows = [
+                    pk for pk in (db.list_prompt_stock_picks(limit=40) or [])
+                    if str(pk.get("code") or "").strip() and str(pk.get("code") or "").strip() not in pruned_map
+                ]
+            except Exception:
+                ai_rec_rows = []
         for pk in ai_rec_rows:
             c = str(pk.get("code") or "").strip()
             ai_rec_codes.add(c)
@@ -638,12 +651,14 @@ def _run_pipeline_worker(ctx, job: dict[str, Any], opts: dict[str, Any]) -> None
                     merged_map[c]["prompts"].append(p_lbl)
                 merged_map[c]["votes"] = int(merged_map[c].get("votes", 0)) + 1
 
-        pool_rows = [
+        pool_rows = [] if custom_codes else [
             r for r in ((db.read_state(selection_pool.LATEST) or {}).get("rows") or [])
             if str(r.get("code") or "").strip() and not r.get("blocked") and str(r.get("code") or "").strip() not in pruned_map
         ]
         source_tags: list[str] = []
-        if pick_candidates:
+        if custom_codes:
+            source_tags.append(custom_source_label)
+        elif pick_candidates:
             source_tags.append("AI选股")
         if ai_rec_codes:
             source_tags.append("AI推荐记录")
@@ -1051,9 +1066,29 @@ def start_pipeline(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
     max_dispatch = max(1, min(6, int(b.get("max_dispatch") or 3)))
     add_real_plan = bool(b.get("add_real_plan", True))
     add_paper = bool(b.get("add_paper", True))
+    raw_custom = b.get("custom_codes") or []
+    custom_codes: list[str] = []
+    if isinstance(raw_custom, list):
+        seen_cc: set[str] = set()
+        for item in raw_custom:
+            cc = str(item or "").strip()
+            if re.fullmatch(r"\d{6}", cc) and cc not in seen_cc:
+                seen_cc.add(cc)
+                custom_codes.append(cc)
+            if len(custom_codes) >= 12:
+                break
+    custom_source_label = str(b.get("custom_source_label") or ("策略选股导入" if custom_codes else "")).strip()[:40]
+    if custom_codes:
+        trigger_label = custom_source_label or "策略选股导入"
+        max_stock_analyze = min(8, max(max_stock_analyze, len(custom_codes)))
+        max_dispatch = min(6, max(max_dispatch, min(len(custom_codes), 6)))
     now = cal.now_cn()
     ms = lib.current_market_slot(now)
-    mode_desc = "极速买卖扫描" if scan_mode == "fast_scan" else ("全量AI策略" if mode == "all" else "按时段智能 · " + ms["label"])
+    mode_desc = (
+        f"指定候选 {len(custom_codes)} 只 · {custom_source_label}"
+        if custom_codes
+        else ("极速买卖扫描" if scan_mode == "fast_scan" else ("全量AI策略" if mode == "all" else "按时段智能 · " + ms["label"]))
+    )
     job = dict(
         id=uuid4().hex,
         status="running",
@@ -1061,6 +1096,8 @@ def start_pipeline(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
         scan_mode=scan_mode,
         trigger=trigger,
         trigger_label=trigger_label,
+        custom_codes=custom_codes,
+        custom_source_label=custom_source_label,
         market_slot=ms,
         started_at=now.strftime("%Y-%m-%d %H:%M:%S"),
         finished_at="",
@@ -1083,6 +1120,8 @@ def start_pipeline(ctx, body: dict[str, Any] | None = None) -> dict[str, Any]:
         max_dispatch=max_dispatch,
         add_real_plan=add_real_plan,
         add_paper=add_paper,
+        custom_codes=custom_codes,
+        custom_source_label=custom_source_label,
     )
     threading.Thread(target=_run_pipeline_worker, args=(ctx, job, opts), daemon=True, name="ResearchPipeline").start()
     return job

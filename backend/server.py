@@ -509,6 +509,20 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         )
                     )
                     return
+                if path == "/api/strategy-lab/presets":
+                    from . import strategy_lab
+                    self._send_json(dict(
+                        ok=True,
+                        presets=strategy_lab.PRESET_STRATEGIES,
+                        budget_cap=auto_watch._compute_budget_cap(ctx.db, ctx.db.get_risk_config()),
+                        universe_stats=strategy_lab.get_universe_stats(ctx.db),
+                        runs=strategy_lab.list_funnel_runs(ctx.db),
+                    ))
+                    return
+                if path == "/api/strategy-lab/runs":
+                    from . import strategy_lab
+                    self._send_json(dict(ok=True, rows=strategy_lab.list_funnel_runs(ctx.db)))
+                    return
                 if path == "/api/pipeline/latest":
                     from . import pipeline, selection_library
                     self._send_json(dict(ok=True, job=pipeline.get_latest(ctx.db), market_slot=selection_library.current_market_slot()))
@@ -1851,6 +1865,23 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "stop_loss": coach["breakeven_price"], "message": f"已将 {h['name']} 止损抬至保本价 ¥{coach['breakeven_price']}"})
                     return
 
+                if path == "/api/strategy-lab/run":
+                    from . import strategy_lab
+                    res = strategy_lab.run_strategy_funnel(ctx, body)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/strategy-lab/backtest":
+                    from . import strategy_lab
+                    res = strategy_lab.run_selection_backtest(
+                        ctx,
+                        body.get("codes") or [],
+                        days=int(body.get("days") or 60),
+                        initial_cash=float(body.get("initial_cash") or 10000.0),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
                 if path == "/api/watchlist/auto/scan":
                     auto_watch.scan(ctx.db, manual=True)
                     self._send_json({
@@ -2582,6 +2613,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
         def do_DELETE(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            m_sl_del = re.fullmatch(r"/api/strategy-lab/runs/([0-9a-zA-Z_-]+)", path)
+            if m_sl_del:
+                from . import strategy_lab
+                self._send_json({"ok": True, "removed": strategy_lab.delete_funnel_run(ctx.db, m_sl_del.group(1))})
+                return
             m_pipe_del = re.fullmatch(r"/api/pipeline/history/([0-9a-fA-F]+)", path)
             if m_pipe_del:
                 from . import pipeline

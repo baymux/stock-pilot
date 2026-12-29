@@ -376,7 +376,7 @@ function switchTab(tab, subtab = "") {
     btn?.click();
     loadDesk(false, state.currentCode);
   } else if (tab === "recommend") {
-    const key = subtab || "pool";
+    const key = subtab || "indicators";
     persistRoute("recommend", key);
     document.querySelector(`#recSubtabs [data-rtab="${key}"]`)?.click();
   } else if (tab === "plan") {
@@ -3450,6 +3450,7 @@ function bindEvents() {
   }
 
   bindSubtabGroup("recSubtabs", "rtab", "rtab-", (k) => {
+    if (["indicators","funnel"].includes(k) && window.strategyLab) window.strategyLab.open(k);
     if (["pool","library","picks","analyses"].includes(k)) window.selectionOpen(k);
     if (k === "tree") loadDecisionTree(false);
     if (k === "kol_audit") loadKolCenter();

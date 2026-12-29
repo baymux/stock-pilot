@@ -58,7 +58,7 @@
     const stale=!!r.at&&r.at.slice(0,10)!==d.day;
     const info=r.at?`${r.at} 快照　·　${mode[r.mode]||"环境待核"}　·　下次 ${d.next}`:"下次筛选 "+d.next;
     const message=[d.stopped?"急停已开启，筛选已暂停。":"",last&&last.status!=="已完成"?`最近一轮 ${last.at}　${last.status}　${last.failed?.join("、")||""}`:"",stale?"历史快照，仅用于复盘。":""].filter(Boolean).join("　");
-    const toolbar=btn("刷新列表","data-reload")+go("AI 选股","library")+go("问句选股","nl_screen")+btn("🚀 复核并派发计划","data-pool-dispatch")+btn(d.running?"正在筛选…":"立即筛选",d.running||d.stopped||offline?"disabled":"data-prun",true);
+    const toolbar=btn("刷新列表","data-reload")+go("AI 选股","library")+go("问句选股","nl_screen")+btn("📈 组合回测","data-pool-backtest")+btn("🚀 送入一键投研","data-pool-pipeline")+btn("🚀 复核并派发计划","data-pool-dispatch")+btn(d.running?"正在筛选…":"立即筛选",d.running||d.stopped||offline?"disabled":"data-prun",true);
     el.innerHTML=header("统一选股池",info,toolbar)+(message?`<div class="pk-notice">${esc(message)}</div>`:"")+'<div id="pickBoard"></div>';
     const board=$("pickBoard");
     const prunedChip=Number(d.pruned_count||0)>0?`<span class="pk-pruned-chip" title="已从选股池与推荐记录移除">🗑 已丢弃 ${d.pruned_count} 只 <button type="button" class="pk-link" data-restore-pruned>恢复</button></span>`:"";
@@ -75,7 +75,7 @@
     const reason=(s?.status==="disabled"&&d.config.synthesis_enabled&&d.config.ai?"该批次未启用，等待新一轮筛选。":s?.reason)||(d.config.synthesis_enabled&&d.config.ai?"该批次尚无逐只评分，等待下一轮筛选。":"开启 AI 综合研判后，模型会对各类有效候选逐只评分。");
     const summary=`<div class="pk-notice pk-between"><span><b>AI 已评 ${opinions.size} / ${s?.total??candidates.length} 只　·　AI 判断有买点 ${opinions.size?countBuy:"—"}</b>　${esc(reason)}</span><div class="pk-flex">${Array.isArray(d.prompt_jobs)?btn("查看并执行提示词",'data-run-tab="synthesis"',true):""}${btn("研判设置",'data-to-timer')}</div></div>`;
     const cap=Number(d.cash||d.budget||0);
-    board.innerHTML=`<div class="pk-tabs" aria-label="按策略风格查看">${Object.entries({all:"全部",...defaults,ai:"AI 综合研判"}).map(([k,t])=>choice("style",k,`${t} <span>${scope(k).length}</span>`,filter.style===k)).join("")}</div>
+    board.innerHTML=`<div class="pk-tabs" aria-label="按策略风格查看">${Object.entries({all:"全部",...defaults,ai:"AI 综合研判"}).filter(([k])=>k==="all"||k==="ai"||filter.style===k||scope(k).length>0).map(([k,t])=>choice("style",k,`${t} <span>${scope(k).length}</span>`,filter.style===k)).join("")}</div>
       ${ai?summary+scoringGuide(s?.prompt||d.synthesis_prompt,!!s?.batches):""}
       <div class="pk-tools"><div class="pk-switch">${Object.entries({all:"全部",stock:"A 股",etf:"ETF"}).map(([k,t])=>choice("asset",k,t,filter.asset===k)).join("")}</div>
       <select id="pickGroup" aria-label="按来源策略筛选">${options({"":"全部来源策略",...names},filter.source)}</select>
@@ -1306,6 +1306,16 @@
       if("analysesClear" in z){analysesFilter={prompt_key:"",category:"",q:""};return loadAnalyses(el)}
       if("batchPick" in z)return openBatchPickModal();
       if("poolDispatch" in z)return triggerPoolDispatch();
+      if("poolBacktest" in z){
+        const vis=[...el.querySelectorAll("[data-pcode]")].map(x=>x.dataset.pcode).filter(Boolean).slice(0,15);
+        if(window.strategyLab?.openBacktest)return window.strategyLab.openBacktest(vis,"统一选股池");
+        return;
+      }
+      if("poolPipeline" in z){
+        const vis=[...el.querySelectorAll("[data-pcode]")].map(x=>x.dataset.pcode).filter(Boolean).slice(0,12);
+        if(window.strategyLab?.sendToPipeline)return window.strategyLab.sendToPipeline(vis,"统一选股池");
+        return;
+      }
       if("restorePruned" in z){
         b.disabled=true;
         try{

@@ -1531,6 +1531,10 @@
     else if (tab === "boards") loadBoardsPage(false);
     else if (tab === "themes" && window.themesRadar) window.themesRadar.load(false);
     else if (tab === "tasks" && window.tasksCenter) window.tasksCenter.load(false);
+    else if (tab === "recommend" && window.strategyLab) {
+      const sub = document.querySelector("#recSubtabs .subtab-btn.active")?.dataset?.rtab || "indicators";
+      if (sub === "indicators" || sub === "funnel") window.strategyLab.open(sub);
+    }
     else if (tab === "chart") loadChartRailData();
     else if (tab === "chat") loadChat();
   });
