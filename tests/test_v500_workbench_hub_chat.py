@@ -139,6 +139,9 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertIn("市场温度", wb_js)
         self.assertIn("题材涨跌", wb_js)
         self.assertIn("持仓健康", wb_js)
+        self.assertIn("hubBriefModal", wb_js)
+        self.assertIn("查看简报", wb_js)
+        self.assertNotIn('id="hubBriefBox"', wb_js)
 
     def test_market_temp_uses_breadth_when_available(self) -> None:
         mt = hub._build_market_temp(

@@ -425,10 +425,10 @@
         <div class="v5-brief-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="hubRefreshBtn">↻ 刷新数据</button>
           <button type="button" class="btn btn-secondary btn-sm" id="hubRunPipeBtn">🚀 一键四步投研</button>
+          ${brief && brief.content ? `<button type="button" class="btn btn-secondary btn-sm" id="hubViewBriefBtn">📄 查看简报</button>` : ""}
           <button type="button" class="btn btn-primary btn-sm" id="hubGenBriefBtn">✨ 生成 AI 简报</button>
         </div>
       </div>
-      ${brief && brief.content ? `<div class="v5-brief-out" id="hubBriefBox">${md(brief.content)}</div>` : `<div class="v5-brief-out hidden" id="hubBriefBox"></div>`}
 
       <div class="v5-books-grid">
         <section class="v5-book-card">
@@ -529,29 +529,122 @@
     document.getElementById("hubRunPipeBtn")?.addEventListener("click", () => {
       if (typeof switchTab === "function") switchTab("pipeline");
     });
-    document.getElementById("hubGenBriefBtn")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = "生成中…";
-      try {
-        const res = await apiPost("/api/hub/brief", {});
-        const box = document.getElementById("hubBriefBox");
-        if (res && res.ok) {
-          if (box) {
-            box.classList.remove("hidden");
-            box.innerHTML = md(res.content);
-          }
-          if (typeof showToast === "function") showToast("今日 AI 总控简报已生成", "ok");
-        } else {
-          if (typeof showToast === "function") showToast(res?.error || "生成失败，请先配置大模型", "error");
-        }
-      } catch (err) {
-        if (typeof showToast === "function") showToast(err.message || "生成失败", "error");
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "✨ 生成 AI 简报";
+    document.getElementById("hubViewBriefBtn")?.addEventListener("click", () => {
+      if (brief && brief.content) openHubBriefModal({ brief });
+    });
+    document.getElementById("hubGenBriefBtn")?.addEventListener("click", () => generateAndShowHubBrief());
+  }
+
+  let _hubBriefModal = null;
+  let _hubBriefGenerating = false;
+
+  function closeHubBriefModal() {
+    if (_hubBriefModal) _hubBriefModal.classList.add("hidden");
+  }
+
+  function ensureHubBriefModal() {
+    if (_hubBriefModal) return _hubBriefModal;
+    const modal = document.createElement("div");
+    modal.id = "hubBriefModal";
+    modal.className = "v5-brief-modal hidden";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-labelledby", "hubBriefModalTitle");
+    modal.innerHTML = `
+      <div class="v5-brief-backdrop" data-brief-close="1"></div>
+      <div class="v5-brief-dialog">
+        <div class="v5-brief-mhead">
+          <div>
+            <h3 id="hubBriefModalTitle">✨ AI 市场简报</h3>
+            <small id="hubBriefModalMeta">读取指数、短线情绪、两融与持仓体检生成今日行动定调</small>
+          </div>
+          <button type="button" class="v5-brief-close" data-brief-close="1" aria-label="关闭弹窗">×</button>
+        </div>
+        <div class="v5-brief-mbody v5-brief-out" id="hubBriefModalBody"></div>
+        <div class="v5-brief-mfoot">
+          <span class="small muted">仅供投研参考，不构成投资建议</span>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="btn btn-secondary btn-sm" id="hubBriefRegenBtn">↻ 重新生成</button>
+            <button type="button" class="btn btn-primary btn-sm" data-brief-close="1">关闭</button>
+          </div>
+        </div>
+      </div>`;
+    document.body.appendChild(modal);
+    modal.addEventListener("click", (e) => {
+      if (e.target.closest("[data-brief-close]")) closeHubBriefModal();
+    });
+    modal.querySelector("#hubBriefRegenBtn")?.addEventListener("click", () => {
+      generateAndShowHubBrief();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && _hubBriefModal && !_hubBriefModal.classList.contains("hidden")) {
+        closeHubBriefModal();
       }
     });
+    _hubBriefModal = modal;
+    return modal;
+  }
+
+  function openHubBriefModal({ brief = null, loading = false, error = "" } = {}) {
+    const modal = ensureHubBriefModal();
+    const metaEl = modal.querySelector("#hubBriefModalMeta");
+    const bodyEl = modal.querySelector("#hubBriefModalBody");
+    const regenBtn = modal.querySelector("#hubBriefRegenBtn");
+    modal.classList.remove("hidden");
+    if (loading) {
+      if (metaEl) metaEl.textContent = "正在汇总最新行情、情绪、两融与持仓体检…";
+      if (bodyEl) bodyEl.innerHTML = `<div class="v5-brief-loading">🤖 正在调用大模型生成今日市场简报，请稍候…</div>`;
+      if (regenBtn) { regenBtn.disabled = true; regenBtn.textContent = "生成中…"; }
+      return;
+    }
+    if (regenBtn) { regenBtn.disabled = false; regenBtn.textContent = "↻ 重新生成"; }
+    if (error) {
+      if (metaEl) metaEl.textContent = "生成未完成";
+      if (bodyEl) bodyEl.innerHTML = `<div class="v5-brief-error">⚠ ${esc(error)}</div>`;
+      return;
+    }
+    if (brief && brief.content) {
+      if (metaEl) {
+        metaEl.textContent = `最近生成 ${brief.at || ""}${brief.model_alias ? ` · ${brief.model_alias}` : ""}`;
+      }
+      if (bodyEl) bodyEl.innerHTML = md(brief.content);
+    }
+  }
+
+  async function generateAndShowHubBrief() {
+    if (_hubBriefGenerating) return;
+    _hubBriefGenerating = true;
+    const barBtn = document.getElementById("hubGenBriefBtn");
+    if (barBtn) { barBtn.disabled = true; barBtn.textContent = "生成中…"; }
+    openHubBriefModal({ loading: true });
+    try {
+      const res = await apiPost("/api/hub/brief", {});
+      if (res && res.ok) {
+        const nextBrief = {
+          at: res.at || "",
+          model_alias: res.model_alias || "",
+          content: res.content || "",
+        };
+        if (hubData) {
+          hubData.latest_brief = nextBrief;
+          renderHub(hubData);
+        }
+        openHubBriefModal({ brief: nextBrief });
+        if (typeof showToast === "function") showToast("今日 AI 市场简报已生成", "ok");
+      } else {
+        const msg = res?.error || "生成失败，请先配置大模型或检查额度";
+        openHubBriefModal({ error: msg });
+        if (typeof showToast === "function") showToast(msg, "error");
+      }
+    } catch (err) {
+      const msg = err?.message || "生成失败";
+      openHubBriefModal({ error: msg });
+      if (typeof showToast === "function") showToast(msg, "error");
+    } finally {
+      _hubBriefGenerating = false;
+      const btnNow = document.getElementById("hubGenBriefBtn");
+      if (btnNow) { btnNow.disabled = false; btnNow.textContent = "✨ 生成 AI 简报"; }
+    }
   }
 
   async function loadHub(force = false) {

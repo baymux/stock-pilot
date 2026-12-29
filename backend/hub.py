@@ -512,7 +512,7 @@ def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any
 
     sh_idx = next((x for x in indices if "上证" in str(x.get("name") or "") or str(x.get("code") or "") == "000001"), indices[0] if indices else None)
     phase_info = _safe(lambda: cal.get_trading_phase(now), {}) or {}
-    phase_label = str(phase_info.get("label") or phase_info.get("phase") or "A股市场")
+    phase_label = str(phase_info.get("phase_label") or phase_info.get("label") or phase_info.get("phase") or "A股市场").split("（")[0]
 
     kpis = {
         "todo_count": len(todos),
