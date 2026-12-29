@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""买方基本面排雷、两融情绪与交易所 ETF 份额、持仓组合体检引擎（v4.6.0，纯 Python 3.9 标准库）。
+"""基本面与风险提示、两融情绪与交易所 ETF 份额、持仓组合体检引擎（v4.6.0，纯 Python 3.9 标准库）。
 
 全部数据来源均已实测直连 HTTP 200（零 API Key、不绕反爬）：
   - 东财 F10 财报主指标（RPT_F10_FINANCE_MAINFINADATA）
@@ -719,7 +719,7 @@ def _fetch_holder_and_forecast(code: str) -> tuple[dict[str, Any], str]:
 
 
 def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) -> dict[str, Any]:
-    """买方基本面排雷与单季财报拐点体检（程序先算客观事实，杜绝模型编数字）。"""
+    """基本面风险提示与单季财报拐点统计（程序先算客观事实，杜绝模型编数字）。"""
     _ = db
     c = normalize_code(code)
     if not c:

@@ -1,4 +1,4 @@
-/* v4.6.0 买方基本面排雷 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
+/* v4.6.0 基本面与风险提示 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
 .bw-macro{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:12px 0}
 .bw-card{background:#fff;border:1px solid #e3e2f4;border-radius:14px;padding:13px 15px;box-shadow:0 2px 8px rgba(42,26,110,.04);min-width:0;color:#232145;font-size:13px;font-variant-numeric:tabular-nums}
 .bw-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
@@ -32,7 +32,7 @@
 .bw-refresh{border:1px solid #dad8ee;background:#fff;color:#4f35c4;border-radius:7px;padding:2px 8px;font-size:11.5px;font-weight:600;cursor:pointer}
 .bw-refresh:hover{background:#f4f1ff}
 
-/* 个股买方排雷与单季拐点卡 */
+/* 个股基本面与单季拐点卡 */
 .bw-audit-card{margin-top:12px;padding:15px 17px;border:1px solid #e1def4;border-radius:14px;background:#fff;color:#232145}
 .bw-audit-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px}
 .bw-audit-head h3{margin:0;font-size:15.5px;color:#201b48;display:flex;align-items:center;gap:8px;flex-wrap:wrap}

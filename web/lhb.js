@@ -137,7 +137,7 @@
           </div>
           <div class="lhb-modal-actions">
             <button type="button" class="lhb-btn-ai" data-lhb-action="ai-seat">✨ AI 拆解席位</button>
-            <button type="button" class="lhb-btn-go" data-lhb-stock="${esc(it.code)}">看图体检 ›</button>
+            <button type="button" class="lhb-btn-go" data-lhb-stock="${esc(it.code)}">查看行情 ›</button>
             <button type="button" class="lhb-btn" data-lhb-action="close-modal">关闭 ✕</button>
           </div>
         </header>
@@ -217,7 +217,7 @@
 
             <div class="lhb-ops">
               <button type="button" class="lhb-btn-seat" data-lhb-open="${esc(it.code)}">查席位</button>
-              <button type="button" class="lhb-btn-go" data-lhb-stock="${esc(it.code)}">看图体检 ›</button>
+              <button type="button" class="lhb-btn-go" data-lhb-stock="${esc(it.code)}">查看行情 ›</button>
             </div>
           </article>`;
         })

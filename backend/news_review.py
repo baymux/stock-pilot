@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""热门讨论股、大盘温度计、行业板块排行、7×24 财经快讯、个股新闻排雷与休市复盘。"""
+"""热门讨论股、大盘温度计、行业板块排行、7×24 财经快讯、个股新闻风险扫描与休市复盘。"""
 
 import json
 import time
@@ -382,7 +382,7 @@ def fetch_stock_news(
     limit: int = 6,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """拉取个股新闻并执行风险关键词排雷扫描。"""
+    """拉取个股新闻并执行风险关键词扫描。"""
     norm_code = normalize_code(code)
     cache_key = f"stock_news:v2:{norm_code}"
     hit = _get_cached(db, cache_key, 300, force_refresh)

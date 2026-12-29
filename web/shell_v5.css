@@ -391,7 +391,7 @@ body.sidebar-collapsed .sp-sb-foot-btn {
   border-color: var(--primary-hover);
 }
 
-/* 流水线横条与买方排雷卡片配色统一海洋蓝 */
+/* 通用卡片配色统一海洋蓝 */
 .pl-strip {
   border: 1px solid var(--border) !important;
   background: #ffffff !important;

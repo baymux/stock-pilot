@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""公司公告雷达（东方财富公告 API + 利好/排雷信号分类 + 自选股筛选）。"""
+"""公司公告雷达（东方财富公告 API + 利好/风险信号分类 + 自选股筛选）。"""
 
 import json
 import re
@@ -35,11 +35,11 @@ NOTICE_CACHE_TTL = 120.0
 
 
 def classify_notice(title: str, category: str = "") -> dict[str, str]:
-    """将公司公告按风险优先原则分为 risk（排雷警示）/ positive（偏利好）/ routine（常规）。"""
+    """将公司公告按风险优先原则分为 risk（风险警示）/ positive（偏利好）/ routine（常规）。"""
     text = f"{title or ''} {category or ''}"
     for kw in _RISK_KEYWORDS:
         if kw in text:
-            return {"signal": "risk", "label": "排雷警示", "hit": kw}
+            return {"signal": "risk", "label": "风险警示", "hit": kw}
     for kw in _POSITIVE_KEYWORDS:
         if kw in text:
             return {"signal": "positive", "label": "偏利好", "hit": kw}

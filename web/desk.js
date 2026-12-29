@@ -25,10 +25,6 @@ function sourceLabel(name) {
   return (name || "来源未知").replaceAll(/tencent_minute/gi,"腾讯分钟线").replaceAll(/tencent_raw/gi,"腾讯未复权").replaceAll(/tencent(_quote)?/gi,"腾讯行情").replaceAll(/eastmoney/gi,"东方财富").replaceAll(/\bths\b/gi,"同花顺");
 }
 
-function drawWatchAuto(_auto) {
-  // 旧版自动筛选已移除
-}
-
 function watchOrder(_a, _b) {
   return 0;
 }
@@ -161,7 +157,6 @@ async function loadDesk(refresh=false, focusCode="") {
     const d = await apiGet("/api/desk");
     if (rev !== desk.revision) return;
     desk.watch = d.watch;
-    drawWatchAuto(d.watch_auto);
     drawWatch();
     state.realAccount = d.account;
     desk.holdings = d.holdings;
@@ -343,9 +338,6 @@ document.addEventListener("pilot-ready", () => {
   loadDesk();
 });
 
-function chooseProfile(key) {
-  state.profile = key || "steady";
-}
 document.addEventListener("pilot-ready", () => {
   if ($("startScreen")) $("startScreen").onclick = () => switchTab("themes");
 });
@@ -361,22 +353,6 @@ function registerPlan(p) {
       $("hmContext").textContent = "报价已到期，请关闭后重新核验计划。";
     }
   });
-}
-
-async function verifyHolding(pick) {
-  const r = await apiPost("/api/plans/generate", {code:pick.code,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,budget:state.usableBudget,save:true,expected_id:pick.decision_contract.decision_id});
-  const dc = r.plan?.decision_contract;
-  if (!r.ok || dc?.allow_new_buy !== true || dc.allowed_qty !== pick.suggested_qty || dc.price !== pick.price || dc.max_amount_yuan !== pick.est_cost || dc.fee_yuan !== pick.buy_fee) {
-    showToast(r.error || dc?.blocked_reason || "额度或价格已变化，请重新核对","error");
-    $("btnRefreshPlanHub").click();
-    return;
-  }
-  loadOperationPlans();
-  registerPlan(r.plan);
-}
-
-async function loadHistorical() {
-  // 旧版回测已移除
 }
 
 let journalRequest = 0;
@@ -430,6 +406,5 @@ document.addEventListener("visibilitychange", resumeReview);
 window.addEventListener("pageshow", event => { if (event.persisted) resumeReview(); });
 window.addEventListener("online", resumeReview);
 window.addEventListener("storage", event => {
-  if (event.key === "pilotProfile") chooseProfile(event.newValue);
-  if (event.key === "pilotProfile" || event.key === "accountUpdated") resumeReview();
+  if (event.key === "accountUpdated") resumeReview();
 });

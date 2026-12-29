@@ -364,5 +364,34 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         for old_t in ("test_selection_library.py", "test_selection_manual.py", "test_selection_pool.py", "test_selection_prompts.py", "test_selection_synthesis.py"):
             self.assertFalse((ROOT / "tests" / old_t).exists())
 
+    def test_zero_legacy_residue_in_backend_and_web(self) -> None:
+        forbidden_tokens = (
+            "三关",
+            "红绿灯",
+            "硬排雷",
+            "排雷",
+            "反方排雷",
+            "自动巡检",
+            "AutoPilot",
+            "内置 7 套",
+            "ai_dual_model_debate",
+            "ai_pick_recommendations",
+            "ai_audit_kol",
+            "_legacy_removed_strategy_scan",
+            "loadAiPickHistory",
+            "loadTrackedRecommendations",
+            "runPortfolioBt",
+            "runMarketSnapshot",
+            "dual-debate",
+        )
+        for folder in ("backend", "web"):
+            for fp in sorted((ROOT / folder).iterdir()):
+                if not fp.is_file() or fp.suffix not in (".py", ".js", ".html", ".css"):
+                    continue
+                txt = fp.read_text(encoding="utf-8")
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, txt, f"Legacy residue '{tok}' found in {folder}/{fp.name}")
+
+
 if __name__ == "__main__":
     unittest.main()

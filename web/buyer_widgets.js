@@ -222,7 +222,7 @@
     if (!force && code === lastAuditCode && host.dataset.loaded === "1") return;
     lastAuditCode = code;
     host.dataset.loaded = "0";
-    host.innerHTML = `<div class="bw-sub">正在并发拉取 F10 财报、主营构成、质押与解禁排雷数据…</div>`;
+    host.innerHTML = `<div class="bw-sub">正在并发拉取 F10 财报、主营构成、质押与解禁数据…</div>`;
     try {
       const r = await apiGet("/api/stock/buyer-audit?code=" + encodeURIComponent(code) + (force ? "&refresh=1" : ""));
       if (r && r.ok) {
@@ -230,7 +230,7 @@
         renderBuyerAudit(r);
       }
     } catch {
-      host.innerHTML = `<div class="bw-sub">买方排雷数据暂时不可用，请稍后点击刷新。</div>`;
+      host.innerHTML = `<div class="bw-sub">基本面与风险提示数据暂时不可用，请稍后点击刷新。</div>`;
     }
   }
 

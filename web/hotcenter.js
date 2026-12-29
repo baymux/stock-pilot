@@ -115,7 +115,7 @@
               <div class="hc-pod-tags">${(it.concept_tags || []).map((c) => `<span>${esc(c)}</span>`).join("")}</div>
               <div class="hc-pod-foot">
                 <span class="hc-heat-txt">热度 <b>${esc(fmtHeat(it.heat))}</b></span>
-                <button type="button" class="hc-btn-go" data-hc-stock="${esc(it.code)}">看图体检 ›</button>
+                <button type="button" class="hc-btn-go" data-hc-stock="${esc(it.code)}">查看行情 ›</button>
               </div>
             </article>`;
           })

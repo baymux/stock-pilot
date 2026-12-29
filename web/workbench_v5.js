@@ -1166,7 +1166,7 @@
 
       <div class="v6-boards-grid">
         <section class="v5-panel">
-          <div class="v5-panel-head"><h3>今日连板梯队</h3><span>点击任意标的看图体检</span></div>
+          <div class="v5-panel-head"><h3>今日连板梯队</h3><span>点击任意标的查看走势</span></div>
           ${ladderHtml}
         </section>
         <section class="v5-panel">

@@ -49,7 +49,7 @@ class V350UxAiTests(unittest.TestCase):
         self.assertNotIn("universeForm", desktop_js)
 
     def test_ai_analyze_module_all_keys_and_invalid(self) -> None:
-        self.assertEqual(len(llm.MODULE_COACH_META), 15)
+        self.assertEqual(len(llm.MODULE_COACH_META), 13)
         self.assertIn("hot", llm.MODULE_COACH_META)
         self.assertIn("notices", llm.MODULE_COACH_META)
         self.assertIn("lhb", llm.MODULE_COACH_META)
@@ -65,7 +65,7 @@ class V350UxAiTests(unittest.TestCase):
                 res = llm.ai_analyze_module(self.ctx, key, f"{key} 样本数据")
                 self.assertTrue(res["ok"], key)
                 self.assertEqual(res["module"], key)
-            self.assertEqual(mocked.call_count, 15)
+            self.assertEqual(mocked.call_count, 13)
 
 
 if __name__ == "__main__":

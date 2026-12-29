@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""OpenAI 兼容多模型客户端 v0.6：
-  - 支持多模型角色分工（fast 快选/快讯 · deep 深度体检/持仓 · bear 红蓝对抗反方排雷）
-  - 新增「红蓝双模型对抗投票」ai_dual_model_debate
-  - 6 套专业级结构化提示词（ETF/个股分流、小额佣金磨损自检、反幻觉铁律、禁止思考草稿泄露）
-  - 每日 AI 精选历史归档与实时涨跌追踪
+"""OpenAI 兼容多模型客户端：
+  - 支持多模型角色分工（fast 快讯/复盘 · deep 深度解读/持仓）
+  - 4 套中性客观结构化提示词
+  - 全模块 AI 一键解读（MODULE_COACH_META / MODULE_SYSTEM_PROMPTS）
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -52,24 +51,6 @@ DEFAULT_PROMPTS: dict[str, str] = {
         "区分事实与待观察变化，不编造数字。用中文分点输出。"
     ),
 }
-
-_BULL_ROLE_PROMPT = (
-    "你现在扮演【红蓝对抗 · 正方多头分析师】（模拟盘演练）。\n"
-    "你的任务：客观寻找这只标的的上涨逻辑与催化证据（趋势/量能/消息/估值）。"
-    "绝不瞎编未提供的数据；严禁输出思考草稿。总字数 ≤ 180 字。\n"
-    "第一行必须输出：【正方表态：看多】或【正方表态：谨慎】\n"
-    "第二行：【正方信心：XX/100】\n"
-    "列出 2 条最强看多依据 + 建议小目标价。"
-)
-
-_BEAR_ROLE_PROMPT = (
-    "你现在扮演【红蓝对抗 · 反方毒舌排雷官】（模拟盘演练）。\n"
-    "你的任务：专门唱反调挑刺！从官方公告、限售解禁、亏损估值、追高乖离、下跌趋势、大盘弱势、小额佣金磨损等角度，"
-    "找出所有可能让小白亏钱被套的坑。未提供的数据如实说“未核验”。严禁输出思考草稿。总字数 ≤ 180 字。\n"
-    "第一行必须输出：【反方表态：否决】或【反方表态：放行】\n"
-    "第二行：【风险评分：XX/100】（越高越危险）\n"
-    "列出 2~3 个最致命风险点。"
-)
 
 _REFUSAL_PATTERNS = ("无法提供投资建议", "不能提供投资建议", "不构成投资建议", "无法推荐", "不能推荐具体", "请咨询专业投资顾问")
 _REASONING_MODEL_HINTS = ("reasoner", "r1", "qwq", "thinking", "z1", "o1-", "o3-")
@@ -226,12 +207,12 @@ def _postprocess_ai_decision(
 
     override_badge = ""
     if hard_veto:
-        reasons_txt = "、".join(veto_reasons or ["命中红线或重大利空"])
+        reasons_txt = "、".join(veto_reasons or ["存在重大风险提示"])
         if confidence is None or confidence > 35:
             confidence = 35
         if verdict == "试仓买入":
             verdict = "坚决放弃"
-        override_badge = f"⛔ 代码硬排雷护栏已生效（信心封顶 ≤ 35 分）：{reasons_txt}"
+        override_badge = f"⚠️ 风险提示已触发：{reasons_txt}"
 
     verdict_pill = "pill-wait"
     if verdict == "试仓买入":
@@ -246,63 +227,6 @@ def _postprocess_ai_decision(
         "hard_veto": hard_veto,
         "override_badge": override_badge,
         "fallback_notice": fallback_notice,
-    }
-
-
-def _has_affirmative_term(text: str, terms: tuple[str, ...], neg_prefixes: tuple[str, ...]) -> bool:
-    """检查正面词是否未被前序否定词修饰（防止「不看多」「不予放行」误判为赞成：H15）。"""
-    s = str(text or "")
-    for term in terms:
-        for m in re.finditer(re.escape(term), s):
-            prefix = s[max(0, m.start() - 6) : m.start()]
-            if any(neg in prefix for neg in neg_prefixes):
-                continue
-            return True
-    return False
-
-
-def synthesize_dual_consensus(
-    bull_text: str,
-    bear_text: str,
-    *,
-    hard_veto: bool = False,
-    veto_reasons: list[str] | None = None,
-) -> dict[str, Any]:
-    """根据红蓝双方表态与代码硬排雷结果合成共识结论（严格识别否定语境：H15/H16）。"""
-    b_txt = str(bull_text or "")
-    r_txt = str(bear_text or "")
-    bull_neg = ("不", "非", "无", "未", "勿", "别", "暂", "难", "慎", "反对")
-    bear_neg = ("不", "未", "禁", "拒", "暂", "无", "勿", "难", "反对")
-    bull_block = any(k in b_txt for k in ("不看多", "看空", "坚决放弃", "建议等待", "建议观望", "空仓"))
-    bull_yes = (not bull_block) and _has_affirmative_term(b_txt, ("看多", "偏多", "建议买入", "可试仓"), bull_neg)
-    bear_block = any(k in r_txt for k in ("否决", "不予放行", "拒绝放行", "不放行", "未通过", "禁止", "反对放行"))
-    bear_pass = (not bear_block) and _has_affirmative_term(r_txt, ("放行", "通过", "无致命风险"), bear_neg)
-    if hard_veto:
-        return {
-            "consensus_action": "REJECT",
-            "consensus_badge": "⛔ 硬排雷一票否决（坚决放弃）",
-            "consensus_pill": "pill-forbid",
-            "consensus_note": f"命中：{'、'.join(veto_reasons or ['技术红线/高危公告'])}",
-        }
-    if bull_yes and bear_pass:
-        return {
-            "consensus_action": "BUY",
-            "consensus_badge": "🟢 双模型高共识（可轻仓试探）",
-            "consensus_pill": "pill-buy",
-            "consensus_note": "多头模型看多，且反方排雷官未发现致命风险。",
-        }
-    if bear_block:
-        return {
-            "consensus_action": "AVOID",
-            "consensus_badge": "🔴 反方排雷否决（暂放弃/等回踩）",
-            "consensus_pill": "pill-forbid",
-            "consensus_note": "反方排雷官发现明显风险坑，宁可错过也不冒险。",
-        }
-    return {
-        "consensus_action": "WAIT",
-        "consensus_badge": "🟡 意见分歧（观望等待）",
-        "consensus_pill": "pill-wait",
-        "consensus_note": "正反模型尚未达成一致，保持空仓或轻观察最稳。",
     }
 
 
@@ -682,11 +606,11 @@ def _build_stock_context_message(ctx: Any, code: str) -> tuple[str, dict[str, An
         f"标的：{ana['name']}（{ana['code']}），类型：{'场内ETF（免印花税）' if ana['is_etf'] else 'A股（有印花税）'}\n"
         f"可用预算：{budget_txt}\n"
         f"现价：{dec['last_price']}，今日：{dec['last_pct']}%，5日：{dec['pct_5d']}%，BIAS20：{dec['bias20']}%\n"
-        f"三关结论：{dec['badge']} — {dec['headline']}\n"
+        f"走势状态：{dec['badge']} — {dec['headline']}\n"
         f"参考价位：买 ¥{op_plan['buy_low']}~¥{op_plan['buy_high']}，止损 ¥{op_plan['stop_loss']}，小目标 ¥{op_plan['take_profit_1']}\n"
         f"最新K线：{latest_k.get('plain_sentence', '')}｜近期形态：{', '.join(recent_pats) or '无'}\n"
         f"基本面：{funda_txt}｜财务：{fina_txt}｜主力资金流：{mf_txt}\n"
-        f"限售解禁：{float_txt}｜硬排雷：{hard_hits or '无'}\n"
+        f"限售解禁：{float_txt}｜风险提示：{hard_hits or '无'}\n"
         f"官方公告：{'；'.join(anns) or '暂无/ETF无公告'}\n"
         f"券商研报：{'；'.join(reps) or '暂无/ETF无个股研报'}\n"
         f"龙虎榜：{'；'.join(lhbs) or '近期未上榜'}\n"
@@ -758,387 +682,6 @@ def ai_debate_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[st
     return res
 
 
-def ai_dual_model_debate(
-    ctx: Any,
-    code: str,
-    bull_model_id: str | None = None,
-    bear_model_id: str | None = None,
-) -> dict[str, Any]:
-    """红蓝双模型背靠背对抗投票：正方找赚钱依据，反方毒舌排雷，再由规则裁判合成共识。"""
-    user_msg, op_plan, hard_veto, veto_reasons, sources_used = _build_stock_context_message(ctx, code)
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        f_bull = ex.submit(
-            call_llm,
-            ctx.db,
-            "bull_bear_debate",
-            user_msg,
-            model_id=bull_model_id,
-            role="deep",
-            system_override=_BULL_ROLE_PROMPT,
-            max_tokens=700,
-        )
-        f_bear = ex.submit(
-            call_llm,
-            ctx.db,
-            "bull_bear_debate",
-            user_msg,
-            model_id=bear_model_id,
-            role="bear",
-            system_override=_BEAR_ROLE_PROMPT,
-            max_tokens=700,
-        )
-        bull_res = f_bull.result()
-        bear_res = f_bear.result()
-
-    if not bull_res.get("ok") and not bear_res.get("ok"):
-        return {"ok": False, "error": bull_res.get("error") or bear_res.get("error"), "need_config": bull_res.get("need_config")}
-
-    bull_txt = bull_res.get("content") or "【正方表态：谨慎】模型思考超时或未返回正文。"
-    bear_txt = bear_res.get("content") or "【反方表态：否决】模型思考超时或未返回正文，保守按否决处理。"
-    consensus = synthesize_dual_consensus(bull_txt, bear_txt, hard_veto=hard_veto, veto_reasons=veto_reasons)
-    try:
-        ctx.db.add_stock_memory(
-            code=op_plan["code"], name=op_plan["name"], mode="dual_debate",
-            verdict=str(consensus.get("consensus_badge") or consensus.get("consensus_action") or ""),
-            confidence=0, price_at_time=float(op_plan.get("current_price") or 0.0),
-            stop_loss=float(op_plan.get("stop_loss") or 0.0),
-            summary=re.sub(r"\s+", " ", f"{consensus.get('consensus_summary', '')}｜反方：{bear_txt[:60]}")[:160],
-        )
-    except Exception:
-        pass
-    return {
-        "ok": True,
-        **consensus,
-        "bull": {"model_alias": bull_res.get("model_alias", "正方"), "content": bull_txt, "ok": bool(bull_res.get("ok"))},
-        "bear": {"model_alias": bear_res.get("model_alias", "反方"), "content": bear_txt, "ok": bool(bear_res.get("ok"))},
-        "sources_used": sources_used,
-        "plan": op_plan,
-    }
-
-
-def parse_ai_pick_contract(content: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
-    """解析并校验 AI 精选结构化决策合同（TSP 借鉴：分离入选/排除/弃权/无法确认）。"""
-    cmap = {it["code"]: it for it in candidates}
-    txt = str(content or "").strip()
-    if not txt:
-        return {
-            "parse_status": "unverified",
-            "decision_enum": "UNVERIFIED",
-            "selected_items": [],
-            "excluded_items": [],
-            "evidence_ids": [],
-            "as_of": "",
-            "overlap_detected": False,
-        }
-
-    selected_codes: list[str] = []
-    excluded_items: list[dict[str, str]] = []
-    excluded_codes: set[str] = set()
-    evidence_ids: list[str] = []
-    as_of = ""
-    overlap_detected = False
-
-    # 1. 尝试解析严格 JSON 合同（支持 nested excluded 对象）
-    parsed_json = None
-    decoder = json.JSONDecoder()
-    for m_open in re.finditer(r"\{", txt):
-        try:
-            obj, _ = decoder.raw_decode(txt[m_open.start():])
-            if isinstance(obj, dict) and "decision" in obj:
-                parsed_json = obj
-                break
-        except Exception:
-            continue
-
-    if parsed_json is None and "{" in txt:
-        return parse_ai_pick_contract("", candidates)
-    if parsed_json is not None:
-        dec_val = str(parsed_json.get("decision") or "").upper().strip()
-        as_of = str(parsed_json.get("as_of") or "").strip()
-        ev_raw = parsed_json.get("evidence_ids")
-        if isinstance(ev_raw, list):
-            evidence_ids = [str(e) for e in ev_raw if e]
-        for field in ("selected", "excluded"):
-            if not isinstance(parsed_json.get(field, []), list):
-                parsed_json["decision"] = dec_val = "INVALID"
-                parsed_json[field] = []
-        if dec_val in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY") and parsed_json.get("selected"):
-            dec_val = "INVALID"
-        for ex in parsed_json.get("excluded") or []:
-            ex_c = normalize_code(str(ex.get("code") if isinstance(ex, dict) else ex))
-            ex_r = str(ex.get("reason") if isinstance(ex, dict) else "未通过AI复核")
-            if ex_c and ex_c in cmap and ex_c not in excluded_codes:
-                excluded_codes.add(ex_c)
-                excluded_items.append({"code": ex_c, "name": cmap[ex_c]["name"], "reason": ex_r})
-        if dec_val in ("ABSTAIN", "HOLD_CASH", "REJECT", "EMPTY"):
-            return {
-                "parse_status": "abstain",
-                "decision_enum": "ABSTAIN",
-                "selected_items": [],
-                "excluded_items": excluded_items,
-                "evidence_ids": evidence_ids,
-                "as_of": as_of,
-                "overlap_detected": False,
-            }
-        if dec_val in ("OBSERVE", "WATCH") and not parsed_json.get("selected"):
-            return dict(parse_status="observe", decision_enum="OBSERVE", selected_items=[],
-                        excluded_items=excluded_items, evidence_ids=[], as_of=as_of, overlap_detected=False)
-        if dec_val not in ("PICK", "BUY", "SELECT"):
-            return {
-                "parse_status": "unverified",
-                "decision_enum": "UNVERIFIED",
-                "selected_items": [],
-                "excluded_items": excluded_items,
-                "evidence_ids": evidence_ids,
-                "as_of": as_of,
-                "overlap_detected": False,
-            }
-        for sel in parsed_json.get("selected") or []:
-            sel_c = normalize_code(str(sel.get("code") if isinstance(sel, dict) else sel))
-            if not sel_c or sel_c not in cmap:
-                continue
-            if sel_c in excluded_codes:
-                overlap_detected = True
-                continue
-            if sel_c not in selected_codes and not cmap[sel_c].get("hard_veto"):
-                selected_codes.append(sel_c)
-        valid_ids = [it.get("evidence_id") for it in candidates]
-        expected = {cmap[c].get("evidence_id") for c in selected_codes}
-        invalid = (not selected_codes or len(selected_codes) != len(parsed_json.get("selected", []))
-                   or not all(isinstance(x, str) and x for x in valid_ids)
-                   or len(set(valid_ids)) != len(valid_ids) or set(evidence_ids) != expected
-                   or len({it.get("snapshot_id") for it in candidates}) != 1
-                   or any(normalize_code(str(x.get("code") if isinstance(x, dict) else x)) not in cmap
-                          for x in parsed_json.get("excluded", [])))
-        try:
-            stamp = datetime.fromisoformat(as_of)
-            invalid |= any(it.get("as_of") != as_of or (it.get("snapshot_id") and
-                           it.get("evidence_id") != f"{it['snapshot_id']}:{it['code']}") for it in candidates)
-            invalid |= not 0 <= (market.now_cn().replace(tzinfo=None) - stamp).total_seconds() < 300
-        except (TypeError, ValueError):
-            invalid = True
-        if overlap_detected or invalid:
-            return {
-                "parse_status": "unverified",
-                "decision_enum": "UNVERIFIED",
-                "selected_items": [],
-                "excluded_items": excluded_items,
-                "evidence_ids": evidence_ids,
-                "as_of": as_of,
-                "overlap_detected": overlap_detected,
-            }
-        selected_codes = selected_codes[:3]
-        parse_status = "structured_ok"
-        decision_enum = "PICK" if selected_codes else "ABSTAIN"
-    else:
-        # 2. 非 JSON 文本：按子句识别排除/否定/空仓语境
-        abstain_terms = ("空仓", "无合格", "没有合适", "今日无", "建议观望", "暂不买", "不建议买入", "放弃本次")
-        exclude_terms = ("排除", "剔除", "放弃", "不选", "不建议", "规避", "否决", "淘汰", "禁止", "空仓", "无合格", "不考虑", "不推荐")
-        has_abstain_only = any(t in txt for t in abstain_terms)
-        for clause in re.split(r"[。，,；;！!?？\n]+", txt):
-            cl = clause.strip()
-            if not cl:
-                continue
-            codes_in_clause = [m.group(1) for m in re.finditer(r"(?<!\d)(\d{6})(?!\d)", cl)]
-            if not codes_in_clause:
-                continue
-            if any(t in cl for t in exclude_terms):
-                for c in codes_in_clause:
-                    if c in cmap and c not in excluded_codes:
-                        excluded_codes.add(c)
-                        excluded_items.append({"code": c, "name": cmap[c]["name"], "reason": "正文子句明确排除"})
-                continue
-            if has_abstain_only or re.search(r"相比|对比|相较|优于|没有|未曾|未选|非选|不予|不应|不会|不宜|不入|不作|并未|未推荐|仅供观察|等待确认|观察|假设|如果|若|不入选|未入选|并非|暂缓|备选", cl):
-                continue
-            if not re.search(r"入选|选中|首选|明确推荐|推荐买入|选择", cl):
-                continue
-            if len(codes_in_clause) != 1 or re.search("如果|假设|若|一旦|才会", txt):
-                continue
-            for c in codes_in_clause:
-                if c in cmap and c not in selected_codes and not cmap[c].get("hard_veto"):
-                    selected_codes.append(c)
-                if len(selected_codes) >= 3:
-                    break
-        overlap_detected = bool(set(selected_codes) & excluded_codes)
-        selected_codes = [] if overlap_detected else selected_codes[:3]
-        if any(it.get("as_of") for it in candidates):
-            try:
-                times = {it.get("as_of") for it in candidates}
-                as_of = candidates[0]["as_of"]
-                age = (market.now_cn().replace(tzinfo=None)-datetime.fromisoformat(as_of)).total_seconds()
-                if len(times) != 1 or not 0 <= age < 300:
-                    selected_codes = []
-            except (KeyError, TypeError, ValueError):
-                selected_codes = []
-        if selected_codes:
-            parse_status = "text_verified"
-            decision_enum = "PICK"
-        elif re.search(r"观察|等待确认", txt):
-            parse_status, decision_enum = "observe", "OBSERVE"
-        elif has_abstain_only:
-            parse_status = "abstain"
-            decision_enum = "ABSTAIN"
-        else:
-            parse_status = "unverified"
-            decision_enum = "UNVERIFIED"
-
-    selected_items: list[dict[str, Any]] = []
-    for c in selected_codes:
-        it = cmap[c]
-        selected_items.append(
-            {
-                "code": c,
-                "name": it["name"],
-                "is_etf": bool(it["is_etf"]),
-                "entry_price": it["last_price"], "decision_contract": it.get("decision_contract", {}),
-                "evidence_id": it.get("evidence_id"), "quote_time": it.get("market_time"),
-                "stop_loss": it["stop_loss"],
-                "target_price": it["target_price"],
-                "lot_cost": it.get("lot_cost"),
-                "affordable_lots": it.get("affordable_lots"),
-                "score": it["score"],
-                "badge": it["badge"],
-                "reason": (it.get("reasons") or [it.get("headline", "")])[0],
-            }
-        )
-    return {
-        "parse_status": parse_status,
-        "decision_enum": decision_enum,
-        "selected_items": selected_items,
-        "excluded_items": excluded_items,
-        "evidence_ids": evidence_ids,
-        "as_of": as_of,
-        "overlap_detected": overlap_detected,
-    }
-
-
-def _extract_picks_from_content(content: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """兼容旧调用签名，返回经严格合同校验的入选列表。"""
-    return list(parse_ai_pick_contract(content, candidates)["selected_items"])
-
-
-def ai_pick_recommendations(
-    ctx: Any,
-    style: str = "",
-    asset_type: str = "all",
-    max_budget: float | None = None,
-    model_id: str | None = None,
-    profile: str = "",
-) -> dict[str, Any]:
-    return {"ok": False, "error": "策略筛选与 AI 选股已移除", "picked_items": []}
-
-
-def _horizon(db, row, pick, now):
-    """第 5 个后续交易日收盘表现，使用本地已获取的完整同口径日线。"""
-    if row.get("origin") != "model":
-        return {"state": "excluded"}
-    try:
-        day = datetime.fromisoformat(row["pick_date"]).date()
-        for _ in range(5):
-            day = next_trading_day(day)
-            if day is None:
-                return {"state": "unknown"}
-    except (ValueError, TypeError, KeyError):
-        return {"state": "unknown"}
-    result = {"end": day.isoformat(), "state": "pending"}
-    if day > now.date() or (day == now.date() and now.hour < 15):
-        return result
-    key = f"model_day5:{row['id']}:{pick['code']}"
-    settled = db.read_state(key)
-    if settled:
-        return settled
-    result["state"] = "missing"
-    dc = pick.get("decision_contract") or {}
-    for n in (240, 200, 120):
-        cached = db.get_kline_cache(f"{pick['code']}:1d:{n}")
-        if not cached:
-            continue
-        series = cached[0]
-        bars = series.get("bars") or []
-        if not profiles.valid_window(bars) or series.get("adjust") != dc.get("adjust") or dc.get("adjust") not in ("qfq","none"):
-            continue
-        if bars[-1]["time"][:10] == result["end"] and (series.get("market_time") or "") < result["end"]+" 15:00:00":
-            continue
-        closing = next((b.get("close") for b in bars if b["time"][:10] == result["end"]), None)
-        if closing and closing > 0 and pick.get("entry_price", 0) > 0:
-            result.update(state="valued", close=closing, source=series.get("source"),
-                          change_pct=round((closing/pick["entry_price"]-1)*100, 2))
-            db.save_state(key, result)
-            break
-    return result
-
-
-def evaluate_ai_pick_history(ctx: Any, limit: int = 20) -> list[dict[str, Any]]:
-    rows = ctx.db.list_ai_pick_history(limit=limit)
-    secids: list[str] = []
-    for r in rows:
-        for p in r.get("picks") or []:
-            c = normalize_code(p.get("code", ""))
-            if len(c) == 6 and c.isdigit():
-                sid = f"{'1' if c.startswith(('5', '6', '9')) else '0'}.{c}"
-                if sid not in secids:
-                    secids.append(sid)
-    quotes: dict[str, dict[str, Any]] = {}
-    if secids:
-        for i in range(0, len(secids), 40):
-            try:
-                batch_q = fetch_batch_quotes(secids[i : i + 40], timeout=8)
-                if isinstance(batch_q, dict):
-                    quotes.update(batch_q)
-            except Exception:
-                continue
-    for r in rows:
-        for p in r.get("picks") or []:
-            p["day5"] = _horizon(ctx.db, r, p, market.now_cn())
-            ep = float(p.get("entry_price") or 0.0)
-            q_obj = quotes.get(p.get("code", "")) or {}
-            raw_cur = q_obj.get("price")
-            try:
-                cur_val = float(raw_cur) if raw_cur not in (None, "", "-") else None
-            except Exception:
-                cur_val = None
-            # H17：报价缺失时严禁用 entry_price 回填伪造 0% 收益
-            qf = market.evaluate_quote_freshness(q_obj)
-            p.update(quote_freshness=qf, market_time=qf["quote_time"], price_date=qf["price_date"],
-                     source=qf["source"], valuation_state=qf["state"])
-            if cur_val is None or cur_val <= 0 or not qf["quote_time"] or qf["state"] not in ("live", "closed"):
-                p["historical_price"] = cur_val if qf["state"] == "historical" else None
-                p["current_price"] = None
-                p["change_pct"] = None
-                p["quote_missing"] = True
-            else:
-                p["current_price"] = round(cur_val, 3 if p.get("is_etf") else 2)
-                p["change_pct"] = round((cur_val - ep) / ep * 100.0, 2) if ep > 0 else None
-                p["quote_missing"] = False
-    return rows
-
-
-def model_performance(rows):
-    groups = {}
-    for row in rows:
-        audit = row.get("audit", {})
-        if row.get("origin") != "model":
-            continue
-        model = audit.get("model_id", "未标识")
-        group = groups.setdefault(model, dict(model=model, picked=0, valued=0, positive=0, abstain=0, pending=0, day5_count=0, day5_up=0, missing=0))
-        group["abstain"] += int(audit.get("status") == "abstain")
-        for pick in row["picks"]:
-            group["picked"] += 1
-            horizon = pick.get("day5", {})
-            if horizon.get("state") == "valued":
-                group["day5_count"] += 1
-                group["day5_up"] += int(horizon["change_pct"] > 0)
-            elif horizon.get("state") == "pending":
-                group["pending"] += 1
-            else:
-                group["missing"] += 1
-            if pick.get("change_pct") is not None:
-                group["valued"] += 1
-                group["positive"] += int(pick["change_pct"] > 0)
-    return [dict(g, positive_pct=round(100*g["positive"]/g["valued"], 1) if g["valued"] else None)
-            for g in groups.values()]
-
-
 def ai_holding_coach(
     ctx: Any,
     holding: dict[str, Any],
@@ -1201,27 +744,6 @@ def ai_post_close_review(ctx: Any, model_id: str | None = None) -> dict[str, Any
     return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="fast")
 
 
-def ai_audit_kol(
-    ctx: Any,
-    handle: str,
-    posts_text: str,
-    audit_summary: str,
-    symbols_summary: str,
-    model_id: str | None = None,
-) -> dict[str, Any]:
-    if not str(posts_text or "").strip():
-        return {"ok": False, "error": "缺少推文内容，无法执行 AI 鉴谎"}
-    user_msg = (
-        f"大V账号：@{handle}\n"
-        f"本机规则初筛报告：{audit_summary}\n"
-        f"提及标的体检结果：{symbols_summary or '（未提取到具体 6 位 A 股/ETF 代码）'}\n"
-        f"原始推文摘录：\n{str(posts_text)[:1200]}"
-    )
-    return call_llm(ctx.db, "kol_audit", user_msg, model_id=model_id, role="bear", max_tokens=700)
-
-
-
-
 # ==================== v3.5 全模块小白教练「AI 一键解读」 ====================
 MODULE_COACH_META: dict[str, tuple[str, str]] = {
     "overview": ("行情总览", "判断今日市场整体温度、指数强弱与最热涨停题材"),
@@ -1268,7 +790,7 @@ MODULE_SYSTEM_PROMPTS: dict[str, tuple[str, str]] = {
     "boards": (
         "涨停连板与情绪周期复核提示词",
         (
-            "你是 Stock Pilot 的【涨停与板块 · 情绪周期与接力排雷官】。\n"
+            "你是 Stock Pilot 的【涨停与板块 · 情绪周期与连板分析助手】。\n"
             "【分析框架】专门审视连板梯队、封板质量（炸板/回封）、涨停家数与板块聚集度：\n"
             "1. **空间与梯队完整度**：最高板几板？3板/2板/首板之间是否断层？判断是否退潮风险。\n"
             "2. **主线识别**：哪些板块涨停家数最集中、具备梯队效应（区分真主线 vs 孤立消息一日游）。\n"
@@ -1296,7 +818,7 @@ MODULE_SYSTEM_PROMPTS: dict[str, tuple[str, str]] = {
             "【分析框架】专门拆解上榜标的净买/净卖与买卖席位结构：\n"
             "1. **真机构/北向锁仓**：识别机构专用与陆股通共振净买方向，判断持续性。\n"
             "2. **游资接力与情绪博弈**：区分知名游资合力主升 vs 独食拉板次日砸盘风险。\n"
-            "3. **散户接盘排雷**：重点标记买榜「拉萨系」席位扎堆或大额净卖出标的，直接提示回避。\n"
+            "3. **席位结构风险提示**：重点标记买榜「拉萨系」席位扎堆或大额净卖出标的，提示波动风险。\n"
             "4. **次日应对纪律**：说明哪些仅限观察回踩、哪些注意短线情绪与流动性风险。\n"
             "【铁律】未展示具体席位明细的标的不得臆测席位身份，必须标「待核席位」，总字数 ≤ 420 字，不承诺收益。"
         ),
@@ -1314,9 +836,9 @@ MODULE_SYSTEM_PROMPTS: dict[str, tuple[str, str]] = {
         ),
     ),
     "notices": (
-        "公司公告含金量与排雷分级提示词",
+        "公司公告含金量与风险分级提示词",
         (
-            "你是 Stock Pilot 的【公司公告 · 价值鉴真与排雷审核官】。\n"
+            "你是 Stock Pilot 的【公司公告 · 公告解读与风险提示助手】。\n"
             "【分析框架】严格将页面公告分成三级：\n"
             "1. **真利好（有增量业绩/资金锚）**：业绩大幅预增、真金白银回购、大额中标、重要订单突破（点名代码与核心事实）。\n"
             "2. **真地雷（务必规避/自选速查）**：大股东减持、立案调查、监管问询函、业绩预亏/下修、担保/债务违约风险。\n"

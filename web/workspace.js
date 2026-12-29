@@ -92,7 +92,7 @@ function renderRecap() {
           <span class="small muted">${r.qty} 股 · ${pxText}</span>
         </div>
         <div class="v6-recap-btns">
-          <button type="button" class="bw-refresh" data-recap-chart="${escapeHtml(r.code)}">看图体检 ›</button>
+          <button type="button" class="bw-refresh" data-recap-chart="${escapeHtml(r.code)}">查看行情 ›</button>
           <button type="button" class="btn btn-secondary btn-sm" data-recap-replan="${escapeHtml(r.code)}">重新核验计划</button>
         </div>
       </div>
@@ -164,10 +164,6 @@ async function refreshHealth() {
       <small>${x.at || "等待下次调用"}</small><button class="quiet" data-setting="${x.id.startsWith("model:") ? "llm" : x.id === "notify" ? "notify":"sources"}">管理 ↗</button></div>`).join("") ||
       '<p>暂无已配置凭据。使用公开行情无需密钥。</p>';
   } catch { $("keyRows").textContent = "未能读取状态，请刷新。"; }
-}
-
-async function compareStrategies() {
-  // 旧版策略收益对比已移除
 }
 
 async function lookupAnalysis(event) {

@@ -106,7 +106,7 @@
     const etfHtml = etfs
       .map(
         (e) =>
-          `<button type="button" class="pol-etf-pill" data-pol-etf="${esc(e.code)}" title="打开 ${esc(e.name)} 红绿灯体检">${esc(e.name)} <span>${esc(e.code)}</span> ›</button>`
+          `<button type="button" class="pol-etf-pill" data-pol-etf="${esc(e.code)}" title="打开 ${esc(e.name)} 行情走势">${esc(e.name)} <span>${esc(e.code)}</span> ›</button>`
       )
       .join("");
 

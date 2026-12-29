@@ -230,7 +230,7 @@
             </div>
             <span class="fl-track"><span class="fl-fill ${tone}" style="width:${pct.toFixed(1)}%"></span></span>
             <span class="fl-val ${tone}">${esc(fmtMoney(rn))}</span>
-            <button type="button" class="fl-go-stock" data-fl-stock="${esc(r.code)}">看图体检 ›</button>
+            <button type="button" class="fl-go-stock" data-fl-stock="${esc(r.code)}">查看行情 ›</button>
           </div>`;
         })
         .join("")}</div>`;
@@ -437,7 +437,7 @@
       `当前主力净流入：${fmtMoney(it.net_inflow)}，涨跌幅：${fmtPct(it.change_pct)}`,
       `成分股净流入前排：${topIn || "暂无"}`,
       `成分股净流出前排：${topOut || "暂无"}`,
-      "请帮小白判断：这是真资金持续进攻还是短线一日游？能不能追高？应该盯哪只龙头核对红绿灯？",
+      "请帮小白判断：这是真资金持续进攻还是短线一日游？能不能追高？应该盯哪只龙头核对趋势与成交量？",
     ].join("\n");
     window.openCoachAiModal("fundflow", ctxText, `资金拆解 · ${it.name}`);
   }

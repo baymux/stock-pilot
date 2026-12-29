@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""手工交易计划创建与客观试算（无筛选池依赖、无风险偏好仓位锁、无红线拦截）。"""
+"""手工交易计划创建与客观试算。"""
 
 import math
 from typing import Any

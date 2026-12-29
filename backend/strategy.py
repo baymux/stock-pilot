@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""客观技术指标统计与持仓盈亏计算（无硬性红线、无三关拦截、无写死买卖纪律）。"""
+"""客观技术指标统计与持仓盈亏计算。"""
 
 from typing import Any
 
@@ -133,7 +133,7 @@ def evaluate_stock(
     risk_cfg: dict[str, Any] | None = None,
     is_etf: bool = False,
 ) -> dict[str, Any]:
-    """仅返回客观行情统计与均线位置，不做红线拦截、三关打分或自动买卖判定。"""
+    """仅返回客观行情统计与均线位置，不做自动买卖判定。"""
     cfg = {**DEFAULT_RISK_CONFIG, **(risk_cfg or {})}
     if not bars:
         return {
@@ -259,7 +259,7 @@ def generate_operation_plan(
     usable_budget: float = 0.0,
     risk_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """生成纯手工参考计划（不强加默认止损、止盈或红线拦截）。"""
+    """生成纯手工参考计划（不强加默认止损或止盈）。"""
     dec = analysis.get("decision") or {}
     is_etf = bool(analysis.get("is_etf"))
     prec = 3 if is_etf else 2

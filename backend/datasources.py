@@ -269,7 +269,7 @@ def fetch_tushare_basic(db: Database, code: str) -> dict[str, Any] | None:
 
 
 def fetch_tushare_float(db: Database, code: str) -> dict[str, Any] | None:
-    """Tushare Pro 未来 60 天限售解禁排雷预警（避开解禁砸盘坑）。"""
+    """Tushare Pro 未来 60 天限售解禁预警。"""
     c = normalize_code(code)
     if is_etf_code(c):
         return None
@@ -528,7 +528,7 @@ def fetch_cninfo_announcements(
     limit: int = 5,
     raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
-    """巨潮资讯（CNINFO）官方 A 股公告独立适配器，补充东财公告排雷。"""
+    """巨潮资讯（CNINFO）官方 A 股公告独立适配器，补充东财公告。"""
     c = normalize_code(code)
     if is_etf_code(c):
         return []
@@ -993,7 +993,7 @@ def _test_datasource(db: Database, source_id: str) -> dict[str, Any]:
         probes = [
             ("daily_basic", "估值(PE/PB/股息率)", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,pe_ttm"),
             ("daily", "A股备用日K", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,close"),
-            ("share_float", "限售解禁排雷", {"ts_code": "600519.SH", "start_date": start_d, "end_date": fut_d}, "ts_code,float_date"),
+            ("share_float", "限售解禁预警", {"ts_code": "600519.SH", "start_date": start_d, "end_date": fut_d}, "ts_code,float_date"),
             ("fina_indicator", "财务ROE/净利增速", {"ts_code": "600519.SH", "limit": 1}, "ts_code,end_date,roe"),
             ("moneyflow", "主力资金流", {"ts_code": "600519.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,net_mf_amount"),
             ("fund_daily", "ETF备用日K", {"ts_code": "510300.SH", "start_date": start_d, "end_date": end_d}, "ts_code,trade_date,close"),

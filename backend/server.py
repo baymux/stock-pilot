@@ -20,7 +20,7 @@ from typing import Any
 
 from .autotrade import AutoTradeEngine
 from . import radar, research, tape
-from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
+from .broker import PaperBroker, QMTBridgeBroker
 from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, market_open, now_cn
 from .chanlun import analyze_chanlun
 from .config import BROKER_FEE_PRESETS, DATA_DIR, WEB_DIR, calc_fee, is_etf_code, normalize_code
@@ -40,13 +40,11 @@ from .etf_data import calc_etf_basket_overlap, fetch_etf_pcf, fetch_etf_shares_o
 from .llm import (
     DEFAULT_PROMPTS,
     ai_analyze_news,
-    ai_audit_kol,
     ai_debate_stock,
     ai_diagnose_stock,
     ai_holding_coach,
     ai_post_close_review,
     ai_analyze_module,
-    evaluate_ai_pick_history, model_performance,
     get_masked_llm_config,
     test_llm_connection,
 )
@@ -112,7 +110,6 @@ class AppContext:
         self.paper_only = True
         self.paper = PaperBroker(db)
         self.qmt = QMTBridgeBroker(db)
-        self.autopilot = AutoPilot(db, self.paper)
         self.monitor = HoldingMonitor(self)
         paper_ctx = SimpleNamespace(db=db, paper=self.paper, paper_only=True,
                                     analyze_symbol=partial(self.analyze_symbol, paper=True))
@@ -957,11 +954,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "data": get_masked_llm_config(ctx.db)})
                     return
 
-                if path == "/api/llm/picks/history":
-                    items = evaluate_ai_pick_history(ctx, limit=30)
-                    self._send_json({"ok": True, "items": items, "models": model_performance(items)})
-                    return
-
                 m_mem = re.fullmatch(r"/api/memory/([0-9a-zA-Z]{6})", path)
                 if m_mem:
                     code = normalize_code(m_mem.group(1))
@@ -1466,7 +1458,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         self._send_json({"ok": False, "error": "无效的股票/ETF代码"}, status=400)
                         return
 
-                    # 尝试获取最新策略判断用于红绿灯校验与价格参考
+                    # 尝试获取最新行情用于价格参考
                     ana = None
                     try:
                         ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
@@ -1832,13 +1824,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     cur = bool(ctx.db.get_risk_config().get("emergency_stop"))
                     new_val = bool(body["enabled"]) if "enabled" in body else (not cur)
                     cfg = ctx.db.save_risk_config({"emergency_stop": new_val})
-                    msg = "🛑 已开启一键急停：所有委托与自动巡检已暂停！" if new_val else "✅ 已解除急停，恢复正常模拟交易。"
+                    msg = "🛑 已开启一键急停：所有模拟委托与条件单触发已暂停！" if new_val else "✅ 已解除急停，恢复正常模拟交易。"
                     self._send_json({"ok": True, "risk_config": cfg, "message": msg})
-                    return
-
-                if path == "/api/autopilot/run":
-                    res = ctx.autotrade.run_tick(enforce_trading_hours=True)
-                    self._send_json(res)
                     return
 
                 if path == "/api/broker/qmt-test":
@@ -1865,11 +1852,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
                 self._send_json({"ok": removed, "data": get_masked_llm_config(ctx.db), "message": "已删除模型" if removed else "未找到该模型"})
-                return
-            m_aph = re.fullmatch(r"/api/llm/picks/history/(\d+)", path)
-            if m_aph:
-                removed = ctx.db.delete_ai_pick_history(int(m_aph.group(1)))
-                self._send_json({"ok": removed, "message": "已删除该条 AI 精选记录"})
                 return
             m_mem_del = re.fullmatch(r"/api/memory/([0-9a-zA-Z]{6})", path)
             if m_mem_del:

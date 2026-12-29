@@ -77,7 +77,7 @@ CACHE_TTL_BY_PERIOD: dict[str, int] = {
 # 默认模拟账户本金
 DEFAULT_INITIAL_CASH = 100000.0
 
-# 默认风控保险丝配置
+# 默认账户交易限额配置
 DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "emergency_stop": False,         # 一键急停开关
     "real_one_lot": False,           # 每只每次实盘参考最多一手
@@ -105,7 +105,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "analysis_enabled": False, "analysis_interval_sec": 600,
     "condition_interval_sec": 30,
     "recap_enabled": False, "recap_interval_sec": 1800,
-    "monitor_enabled": False,         # 交易时段后台静默自动巡检（0 Token）
+    "monitor_enabled": False,         # 已移除后台定时巡检（仅手动触发）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
     "broker_fee_profile": "datong_etf_free5",  # datong_etf_free5 / guosen_default / custom

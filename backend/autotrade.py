@@ -921,9 +921,6 @@ class AutoTradeEngine:
                     actions.append({"code": code, "name": pos["name"], "event": ev, "detail": msg})
         return actions
 
-    def _legacy_removed_strategy_scan(self) -> list[dict[str, Any]]:
-        return []
-
     def run_tick(
         self,
         *,

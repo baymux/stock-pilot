@@ -696,7 +696,7 @@ def compute_kline_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None
             "label": last_marker["label"],
             "tone": "buy",
             "reason": last_marker["reason"],
-            "action_hint": "仍需核对大盘温度与三关红绿灯，轻仓试错并设好止损。",
+            "action_hint": "以上为纯技术指标统计，仅供参考，不构成买卖建议。",
         }
     elif (lb20 is not None and lb20 >= 6.5) or (l_rsi is not None and l_rsi >= 72):
         cur_state = {

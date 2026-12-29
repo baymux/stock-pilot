@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""可插拔交易执行层、5 道风控保险丝、A 股模拟盘与自动策略巡检。
+"""可插拔交易执行层与 A 股模拟盘。
 
 架构设计：
-  - BrokerAdapter：统一抽象接口，策略大脑不直接耦合任何券商客户端。
-  - PaperBroker：默认内置的 A 股模拟撮合引擎（10 万本金、T+1、100 股、真实费率）。
-  - QMTBridgeBroker：预留对接券商 MiniQMT / PTrade HTTP 桥接网关的实盘适配器。
-  - RiskGuard：5 道硬风控保险丝（急停、单票仓位、单笔金额、单日亏损熔断、防重复下单）。
-  - AutoPilot：一键执行一轮模拟自动巡检，直观演示自动买卖与风控拦截。
+  - BrokerAdapter：统一抽象接口，上层逻辑不直接耦合具体券商客户端。
+  - PaperBroker：内置 A 股模拟撮合引擎（10 万本金、T+1、100 股、真实费率）。
+  - QMTBridgeBroker：预留对接券商 MiniQMT / PTrade HTTP 桥接网关的适配器。
+  - RiskGuard：账户级下单校验（急停、单票仓位、单笔金额、单日亏损、防重复下单）。
 """
 
 import json
@@ -26,7 +25,7 @@ from .market import is_executable_quote, is_stale_quote
 
 
 class RiskGuard:
-    """5 道硬风控保险丝 + 红绿灯买入纪律门禁。"""
+    """账户级下单限额校验（急停、单票仓位、单笔金额、单日亏损、防重复下单）。"""
 
     def __init__(self, db: Database):
         self.db = db
@@ -712,217 +711,3 @@ class QMTBridgeBroker(BrokerAdapter):
             return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"调用 QMT 桥接网关失败：{exc}"}
         except Exception as exc:
             return {"ok": False, "status": "uncertain", "uncertain": True, "error": f"调用 QMT 桥接网关失败：{exc}"}
-
-
-class AutoPilot:
-    """模拟自动巡检托管器（仅执行用户配置的规则）。"""
-
-    def __init__(self, db: Database, broker: PaperBroker):
-        self.db = db
-        self.broker = broker
-
-    def run_once(self, analyze_fn: Callable[[str], dict[str, Any]]) -> dict[str, Any]:
-        cfg = self.db.get_risk_config()
-        if bool(cfg.get("emergency_stop")):
-            return {
-                "ok": False,
-                "ran_at": now_str(),
-                "message": "🛑 「一键急停」已开启，自动巡检已中止，不会产生任何委托。",
-                "actions": [],
-            }
-
-        results: list[dict[str, Any]] = []
-        acc = self.db.get_account()
-        cur_session = int(acc.get("session_id") or 1)
-        watchlist = self.db.list_watchlist()
-        positions = {p["code"]: p for p in self.db.list_positions()}
-
-        # 1. 先检查已有持仓（止损 / 盈利落袋优先）
-        price_map: dict[str, float] = {}
-        analyses: dict[str, dict[str, Any]] = {}
-        codes = list({*positions.keys(), *[w["code"] for w in watchlist]})
-        for code in codes:
-            try:
-                ana = analyze_fn(code)
-                exec_ok, exec_reason = is_executable_quote(ana)
-                if not exec_ok:
-                    results.append(
-                        {
-                            "code": code,
-                            "name": str(ana.get("name") or code),
-                            "event": "STALE",
-                            "detail": exec_reason or "行情为旧缓存/过期数据，拒绝执行自动委托。",
-                        }
-                    )
-                    continue
-                analyses[code] = ana
-                price_map[code] = float(ana["decision"]["last_price"])
-            except Exception as exc:
-                results.append({"code": code, "name": code, "event": "ERROR", "detail": f"拉取分析失败：{exc}"})
-
-        equity = self.broker._estimate_total_equity(price_map)
-        for code, pos in list(positions.items()):
-            ana = analyses.get(code)
-            if not ana:
-                continue
-            dec = ana["decision"]
-            pm = dec.get("position_metrics")
-            if not pm:
-                continue
-            price = float(dec["last_price"])
-            pid = str(pos.get("position_id") or "")
-            # 顺便更新持仓最高价峰值（严格校验模拟周期与持仓代次，绝不跨周期/跨仓位写回）
-            if price > float(pos.get("peak_price") or 0):
-                self.db.update_position_peak_if_session(code, price, cur_session, expected_position_id=pid or None)
-
-            if pm["avail_qty"] <= 0:
-                results.append(
-                    {
-                        "code": code,
-                        "name": pos["name"],
-                        "event": "SKIP",
-                        "detail": f"T+1 锁仓中（明日可卖），当前浮盈 {pm['net_pnl']:+.2f} 元。",
-                    }
-                )
-                continue
-
-            if pm["hit_stop"]:
-                r = self.broker.place_order(
-                    code=code,
-                    name=pos["name"],
-                    is_etf=pos["is_etf"],
-                    side="SELL",
-                    qty=pm["avail_qty"],
-                    price=price,
-                    reason=f"自动巡检·跌破止损线 ¥{pm['stop_loss']}",
-                    signal_type="auto_stop_loss",
-                    strategy_action="SELL",
-                    source="autopilot",
-                    price_map=price_map,
-                    expected_session_id=cur_session,
-                    expected_position_id=pid or None,
-                )
-                results.append(
-                    {
-                        "code": code,
-                        "name": pos["name"],
-                        "event": "SELL" if r["ok"] else "BLOCKED",
-                        "detail": r.get("message") or r.get("error", ""),
-                    }
-                )
-            elif False:
-                r = self.broker.place_order(
-                    code=code,
-                    name=pos["name"],
-                    is_etf=pos["is_etf"],
-                    side="SELL",
-                    qty=pm["avail_qty"],
-                    price=price,
-                    reason="自动巡检·盈利达标且出现卖点/回撤，落袋为安",
-                    signal_type="auto_take_profit",
-                    strategy_action="SELL",
-                    source="autopilot",
-                    price_map=price_map,
-                    expected_session_id=cur_session,
-                    expected_position_id=pid or None,
-                )
-                results.append(
-                    {
-                        "code": code,
-                        "name": pos["name"],
-                        "event": "SELL" if r["ok"] else "BLOCKED",
-                        "detail": r.get("message") or r.get("error", ""),
-                    }
-                )
-            elif float(cfg.get("min_take_profit_pct", 0.0) or 0.0) > 0 and pm["net_pnl_pct"] >= float(cfg.get("min_take_profit_pct", 0.0) or 0.0) and pm["suggest_raise_be"]:
-                r = self.broker.raise_stop_loss_to_breakeven(
-                    code, price, expected_session_id=cur_session, expected_position_id=pid or None
-                )
-                results.append(
-                    {
-                        "code": code,
-                        "name": pos["name"],
-                        "event": "PROTECT",
-                        "detail": r.get("message", "已抬升保本止损线"),
-                    }
-                )
-            else:
-                results.append(
-                    {
-                        "code": code,
-                        "name": pos["name"],
-                        "event": "HOLD",
-                        "detail": f"继续持有观察（净盈亏 {pm['net_pnl']:+.2f} 元 / {pm['net_pnl_pct']:+.2f}%）。",
-                    }
-                )
-
-        # 2. 再检查空仓自选标的（严格只买绿灯 BUY）
-        for w in watchlist:
-            code = w["code"]
-            if code in positions:
-                continue
-            ana = analyses.get(code)
-            if not ana:
-                continue
-            dec = ana["decision"]
-            if dec["action"] != "BUY":
-                results.append(
-                    {
-                        "code": code,
-                        "name": w["name"],
-                        "event": "SKIP",
-                        "detail": f"{dec['badge']}：{dec['headline']}",
-                    }
-                )
-                continue
-
-            plan = dec.get("plan") or {}
-            price = float(dec["last_price"])
-            target_yuan = min(
-                float(cfg.get("max_single_order_yuan", 0) or 1e12),
-                equity * float(plan.get("suggested_pos_pct", 0.10)),
-                float(acc["cash"]) * 0.98,
-            )
-            qty = int(target_yuan // (price * 100)) * 100
-            if qty < 100:
-                results.append(
-                    {
-                        "code": code,
-                        "name": w["name"],
-                        "event": "SKIP",
-                        "detail": f"绿灯买点出现，但可用资金或单笔上限不足以买 1 手（100 股，约 ¥{price * 100:.2f}）。",
-                    }
-                )
-                continue
-
-            r = self.broker.place_order(
-                code=code,
-                name=ana["name"],
-                is_etf=ana["is_etf"],
-                side="BUY",
-                qty=qty,
-                price=price,
-                reason=f"自动巡检·{dec['headline']}",
-                signal_type=str(plan.get("signal_type") or "auto_buy"),
-                stop_loss=float(plan.get("stop_loss") or 0),
-                strategy_action="BUY",
-                source="autopilot",
-                price_map=price_map,
-            )
-            results.append(
-                {
-                    "code": code,
-                    "name": ana["name"],
-                    "event": "BUY" if r["ok"] else "BLOCKED",
-                    "detail": r.get("message") or r.get("error", ""),
-                }
-            )
-            # 刷新现金
-            acc = self.db.get_account()
-
-        return {
-            "ok": True,
-            "ran_at": now_str(),
-            "message": f"已完成一轮模拟自动巡检（共扫描 {len(codes)} 只标的）。",
-            "actions": results,
-        }

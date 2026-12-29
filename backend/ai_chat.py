@@ -4,7 +4,7 @@ from __future__ import annotations
 """AI 对话投研助手引擎（v5.0，纯 Python 3.9 标准库）。
 
 支持多会话持久化、可切换已配置大模型（绝不向前端泄露 API Key）、
-一键附带实时客观上下文（大盘/持仓/指定个股 K 线与买方排雷估值锚）。
+一键附带实时客观上下文（大盘/持仓/指定个股 K 线与基本面估值参考）。
 """
 
 import re
@@ -124,7 +124,7 @@ def _build_attached_context(ctx: Any, attach_context: str) -> tuple[str, str]:
             txt = (
                 f"【附带个股快照 · {ana.get('name') or code}({code})】\n"
                 f"- 现价：¥{dec.get('last_price', '--')}（{dec.get('last_pct', '--')}%）｜信号：{dec.get('badge', '--')} — {dec.get('headline', '')}\n"
-                f"- 买方排雷：{ba.get('verdict_label', '--')}｜拐点：{ba.get('inflection_label', '--')}｜风险提示：{rf_txt}\n"
+                f"- 基本面评估：{ba.get('verdict_label', '--')}｜拐点：{ba.get('inflection_label', '--')}｜风险提示：{rf_txt}\n"
                 f"- 估值锚（{val.get('framework_label', '')}）：{val.get('valuation_label', '--')}｜{m_txt}\n"
             )
             return txt, f"个股 {code}"

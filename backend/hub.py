@@ -45,7 +45,7 @@ def _build_todos(
                 "id": "emergency_stop",
                 "priority": "high",
                 "title": "一键急停已开启",
-                "detail": "所有模拟下单与自动巡检已暂停，确认安全后再解除。",
+                "detail": "所有模拟下单与条件单触发已暂停，确认安全后再解除。",
                 "target_tab": "holdings",
                 "target_subtab": "automation",
                 "action_label": "去查看",

@@ -593,31 +593,6 @@ body {
 }
 .full-span { grid-column: 1 / -1; }
 
-.autopilot-log {
-  background: #f8fafc;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  max-height: 210px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.ap-row { font-size: 12px; display: flex; gap: 8px; align-items: baseline; }
-.ap-tag {
-  font-size: 11px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 4px;
-  white-space: nowrap;
-}
-.ap-BUY { background: #dcfce7; color: #15803d; }
-.ap-SELL { background: #ffedd5; color: #c2410c; }
-.ap-PROTECT { background: #dbeafe; color: #1d4ed8; }
-.ap-HOLD, .ap-SKIP { background: #f1f5f9; color: #475569; }
-.ap-BLOCKED, .ap-ERROR { background: #fee2e2; color: #b91c1c; }
-
 .divider { height: 1px; background: var(--border); margin: 14px 0; }
 .sub-h4 { margin: 0 0 6px; font-size: 14px; }
 
@@ -678,7 +653,7 @@ body {
 .toast.error { background: #b91c1c; }
 .toast.ok { background: #15803d; }
 
-/* v0.2 新增：三关安检 + 位置标尺 + 分时提示 + 新闻 + 复盘 */
+/* v0.2 新增：状态卡片 + 位置标尺 + 分时提示 + 新闻 + 复盘 */
 .mt-4 { margin-top: 4px; }
 .dash-swatch {
   width: 14px;
@@ -798,7 +773,7 @@ body {
 }
 .tech-details summary:hover { color: var(--primary); }
 
-/* 个股新闻排雷 */
+/* 个股新闻与风险提示 */
 .risk-alert-box {
   background: #fef2f2;
   border: 1px solid #fca5a5;
@@ -1782,22 +1757,6 @@ body {
   font-family: inherit;
   color: #0f172a;
 }
-
-.dual-debate-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 8px;
-  margin-top: 8px;
-}
-.debate-side {
-  border-radius: 8px;
-  padding: 8px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-}
-.debate-bull { background: #f0fdf4; border: 1px solid #86efac; color: #14532d; }
-.debate-bear { background: #fef2f2; border: 1px solid #fca5a5; color: #7f1d1d; }
 
 .ann-mini-box {
   margin-bottom: 8px;

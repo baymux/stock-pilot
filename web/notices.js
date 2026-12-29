@@ -29,7 +29,7 @@
     const sigChips = [
       ["all", "全部信号", sum.total],
       ["positive", "✨ 偏利好", sum.positive_count],
-      ["risk", "⚠️ 排雷警示", sum.risk_count],
+      ["risk", "⚠️ 风险警示", sum.risk_count],
       ["routine", "常规公告", sum.routine_count],
     ];
 
@@ -62,7 +62,7 @@
             </div>
             <div class="nt-actions">
               <button type="button" class="nt-btn-ai" data-nt-ai="${idx}">✨ AI 拆解</button>
-              ${isValidStock ? `<button type="button" class="nt-btn-go" data-nt-stock="${esc(it.code)}">看图体检 ›</button>` : ""}
+              ${isValidStock ? `<button type="button" class="nt-btn-go" data-nt-stock="${esc(it.code)}">查看行情 ›</button>` : ""}
               <a class="nt-btn-link" href="${esc(it.url)}" target="_blank" rel="noopener noreferrer">原文 ↗</a>
             </div>
           </article>`;
@@ -80,7 +80,7 @@
                 <button type="button" class="nt-seg-btn${st.scope === "all" ? " active" : ""}" data-nt-scope="all">全市场最新</button>
                 <button type="button" class="nt-seg-btn${st.scope === "watch" ? " active" : ""}" data-nt-scope="watch">⭐ 仅看我的自选</button>
               </div>
-              <span class="nt-src">${esc(d?.source || "东方财富")} · 已自动标出利好与排雷</span>
+              <span class="nt-src">${esc(d?.source || "东方财富")} · 已自动标出利好与风险提示</span>
             </div>
             <form class="nt-toolbar" id="ntSearchForm">
               <input id="ntSearchInput" class="nt-search" type="search" value="${esc(st.keyword)}" placeholder="输入6位代码 / 名称 / 关键词" aria-label="搜索公司公告" />
