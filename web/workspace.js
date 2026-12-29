@@ -468,7 +468,7 @@ async function lookupAnalysis(event) {
   event.preventDefault();
   const q = $("analysisQuery").value.trim(), out = $("analysisMatches");
   if (!q) return;
-  const go = code => { out.replaceChildren(); state.currentCode = code; loadChartView(code,state.currentPeriod); };
+  const go = code => { out.replaceChildren(); state.currentCode = code; switchTab("desk", "watch"); };
   if (/^\d{6}$/.test(q)) return go(q);
   out.textContent = "查找中…";
   try {
@@ -490,11 +490,6 @@ document.addEventListener("pilot-ready", () => {
   bindSubtabGroup("planSubtabs","ptab","ptab-",openPlanSection);
   if ($("analysisSearch")) $("analysisSearch").onsubmit = lookupAnalysis;
   if ($("analysisQuery")) $("analysisQuery").oninput = () => $("analysisMatches")?.replaceChildren();
-  if ($("scoreSort")) $("scoreSort").onclick = () => {
-    if (!state.lastScreen) return;
-    state.ascending = !state.ascending;
-    renderScreener(state.lastScreen);
-  };
   $("accountFilter").onclick = e => {
     if (!e.target.dataset.kind) return;
     for (const b of $("accountFilter").querySelectorAll("button")) b.classList.toggle("active",b===e.target);

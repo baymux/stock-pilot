@@ -283,7 +283,7 @@ def fetch_market_overview(db: Database, force_refresh: bool = False) -> dict[str
             temp_tip = "市场赚钱效应偏弱，只看最稳的绿灯位置，切忌追高接盘。"
         elif temp_score < 68:
             temp_label = "温和"
-            temp_tip = "多空相对均衡，按纪律找回踩企稳的标的，赚小钱就落袋。"
+            temp_tip = "多空相对均衡，关注结构分化与轮动。"
         else:
             temp_label = "火热"
             temp_tip = "普涨情绪高涨！越是热闹越要防追高站岗，持仓盈利注意分批落袋。"

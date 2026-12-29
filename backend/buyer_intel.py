@@ -889,7 +889,7 @@ def fetch_stock_buyer_audit(db: Any, code: str, *, force_refresh: bool = False) 
     elif len(yellow_flags) >= 2:
         grade = "caution"
         verdict_label = f"偏谨慎 · {len(yellow_flags)} 项黄灯提示"
-        plain_summary = f"没有硬伤红灯，但需留意「{yellow_flags[0]}」等黄灯项，控制仓位不追高。"
+        plain_summary = f"无明显硬伤，但需留意「{yellow_flags[0]}」等提示项。"
     else:
         grade = "pass"
         verdict_label = "排雷通过 · 未见明显硬伤"

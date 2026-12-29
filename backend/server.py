@@ -360,7 +360,7 @@ def plan_regime(db):
     cached = db.get_kline_cache("market_regime")
     if cached and time.time() - cached[1] < 300:
         return cached[0]
-    return _detect_market_regime(db) if db.get_kline_cache("510300:1d:120") else {"max_pos_pct": 20, "mode": "defense"}
+    return _detect_market_regime(db) if db.get_kline_cache("510300:1d:120") else {"mode": "neutral", "label": "指数状态待更新", "max_pos_pct": 100}
 
 
 def review_saved(ctx, plans):
@@ -1215,7 +1215,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     try:
                         regime = _detect_market_regime(ctx.db)
                     except Exception:
-                        regime = {"mode": "caution", "label": "震荡轻仓", "max_pos_pct": 40}
+                        regime = {"mode": "neutral", "label": "指数状态待更新", "max_pos_pct": 100}
                     if snap.get("total_assets") is not None:
                         trend_advice = build_real_asset_trend_advice(
                             total_assets=snap["total_assets"],

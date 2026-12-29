@@ -6,7 +6,6 @@ from . import radar, tape, advice, schedules, execution_book as book, order_repo
 from . import datasources, news_review, calendar_cn as cal, profiles
 
 PRESETS={
-    "budget":("我的预算够一手","含费最低金额 ≤ 实盘账户可用额度",1),
     "volume":("今天量比平时大","本日累计股数 / 前五交易日同刻中位数 ≥ 阈值",1.2),
     "board":("板块中有超过 10 只收盘涨停","日终同一涨停原因去重股数 > 阈值",10),
     "mean":("回到均线附近，先观察","收盘价偏离前 20 日均线的绝对值 ≤ 阈值 %",2),

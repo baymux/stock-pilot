@@ -93,7 +93,7 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "default_stop_loss_pct": 0.0,    # 默认不强加硬止损（0=仅按用户设置）
     "usable_budget": 0,              # 可用入场资金（0=不限）
     "breakeven_trigger_pct": 0.0,    # 默认不强加保本触发线（0=关闭）
-    "radar_enabled": True,
+    "radar_enabled": False,
     "breadth_enabled": False, "breadth_interval_sec": 300,
     "sector_enabled": False, "sector_interval_sec": 60,
     "radar_interval_sec": 60,
@@ -101,11 +101,11 @@ DEFAULT_RISK_CONFIG: dict[str, Any] = {
     "watch_auto_ranked": False, "watch_rank_enter": 10, "watch_rank_exit": 20,
     "watch_auto_limit": 8, "watch_auto_enter": 70, "watch_auto_exit": 60,
     "watch_auto_ai": True, "watch_auto_affordable_only": False, "watch_auto_from_selection": False,
-    "watch_enabled": True, "watch_interval_sec": 60,
+    "watch_enabled": False, "watch_interval_sec": 60,
     "analysis_enabled": False, "analysis_interval_sec": 600,
     "condition_interval_sec": 30,
-    "recap_enabled": True, "recap_interval_sec": 1800,
-    "monitor_enabled": True,         # 交易时段后台静默自动巡检（0 Token）
+    "recap_enabled": False, "recap_interval_sec": 1800,
+    "monitor_enabled": False,         # 交易时段后台静默自动巡检（0 Token）
     "monitor_interval_sec": 180,     # 后台静默巡检间隔（秒）
     "broker_mode": "paper",          # paper（模拟盘） / qmt（券商桥接预留）
     "broker_fee_profile": "datong_etf_free5",  # datong_etf_free5 / guosen_default / custom
@@ -222,45 +222,31 @@ def calc_fee(
     return round(commission + stamp, 2)
 
 
-# 19 只高流动性低门槛 ETF 候选池（含宽基/行业/防守，供稳健轮动与筛选推荐）
+# 19 只高流动性 ETF 池
 CORE_ETF_POOL: list[dict[str, Any]] = [
-    # 宽基核心（进攻）
-    {"code": "510300", "name": "沪深300ETF", "is_etf": 1, "sector": "宽基核心", "bucket": "宽基核心", "role": "offense"},
-    {"code": "510500", "name": "中证500ETF", "is_etf": 1, "sector": "中盘宽基", "bucket": "宽基中盘", "role": "offense"},
-    {"code": "159915", "name": "创业板ETF", "is_etf": 1, "sector": "成长宽基", "bucket": "成长宽基", "role": "offense"},
-    {"code": "588000", "name": "科创50ETF", "is_etf": 1, "sector": "科创宽基", "bucket": "科创宽基", "role": "offense"},
-    {"code": "512100", "name": "中证1000ETF", "is_etf": 1, "sector": "小盘宽基", "bucket": "小盘宽基", "role": "offense"},
-    # 防守/红利（大盘弱势避险）
-    {"code": "510880", "name": "红利ETF", "is_etf": 1, "sector": "银行红利", "bucket": "红利价值", "role": "defense"},
-    {"code": "512890", "name": "红利低波ETF", "is_etf": 1, "sector": "红利低波", "bucket": "红利价值", "role": "defense"},
-    {"code": "518880", "name": "黄金ETF", "is_etf": 1, "sector": "黄金有色", "bucket": "黄金避险", "role": "defense"},
-    {"code": "511260", "name": "十年国债ETF", "is_etf": 1, "sector": "国债防守", "bucket": "国债防守", "role": "defense"},
-    {"code": "512800", "name": "银行ETF", "is_etf": 1, "sector": "银行金融", "bucket": "银行", "role": "defense"},
-    # 科技/制造（进攻）
-    {"code": "512480", "name": "半导体ETF", "is_etf": 1, "sector": "半导体", "bucket": "半导体", "role": "offense"},
-    {"code": "515070", "name": "人工智能ETF", "is_etf": 1, "sector": "AI算力", "bucket": "AI算力", "role": "offense"},
-    {"code": "516160", "name": "新能源ETF", "is_etf": 1, "sector": "新能源锂电", "bucket": "新能源", "role": "offense"},
-    {"code": "512660", "name": "军工ETF", "is_etf": 1, "sector": "军工航天", "bucket": "军工", "role": "offense"},
-    {"code": "515880", "name": "通信ETF", "is_etf": 1, "sector": "通信光模块", "bucket": "通信光模块", "role": "offense"},
-    # 金融/消费/医药/周期（进攻）
-    {"code": "512880", "name": "证券ETF", "is_etf": 1, "sector": "券商金融", "bucket": "券商", "role": "offense"},
-    {"code": "159928", "name": "消费ETF", "is_etf": 1, "sector": "白酒消费", "bucket": "消费", "role": "offense"},
-    {"code": "512010", "name": "医药ETF", "is_etf": 1, "sector": "医药医疗", "bucket": "医药", "role": "offense"},
-    {"code": "512400", "name": "有色金属ETF", "is_etf": 1, "sector": "有色周期", "bucket": "有色周期", "role": "offense"},
-]
-
-# 10 只低单价高流动性 A 股核心蓝筹（1 手通常在 ¥300~¥950，确保 ¥1,000 小资金也能选到 A 股）
-LOW_PRICE_BLUECHIP_POOL: list[dict[str, Any]] = [
-    {"code": "601398", "name": "工商银行", "is_etf": 0, "sector": "银行红利", "bucket": "银行"},
-    {"code": "601288", "name": "农业银行", "is_etf": 0, "sector": "银行红利", "bucket": "银行"},
-    {"code": "601988", "name": "中国银行", "is_etf": 0, "sector": "银行红利", "bucket": "银行"},
-    {"code": "600028", "name": "中国石化", "is_etf": 0, "sector": "石油石化", "bucket": "石油石化"},
-    {"code": "601857", "name": "中国石油", "is_etf": 0, "sector": "石油石化", "bucket": "石油石化"},
-    {"code": "601668", "name": "中国建筑", "is_etf": 0, "sector": "基建央企", "bucket": "基建央企"},
-    {"code": "600019", "name": "宝钢股份", "is_etf": 0, "sector": "钢铁周期", "bucket": "钢铁周期"},
-    {"code": "601006", "name": "大秦铁路", "is_etf": 0, "sector": "高股息交运", "bucket": "交运红利"},
-    {"code": "600050", "name": "中国联通", "is_etf": 0, "sector": "电信运营", "bucket": "通信运营"},
-    {"code": "000725", "name": "京东方A", "is_etf": 0, "sector": "电子面板", "bucket": "消费电子"},
+    # 宽基指数
+    {"code": "510300", "name": "沪深300ETF", "is_etf": 1, "sector": "宽基核心", "bucket": "宽基核心"},
+    {"code": "510500", "name": "中证500ETF", "is_etf": 1, "sector": "中盘宽基", "bucket": "宽基中盘"},
+    {"code": "159915", "name": "创业板ETF", "is_etf": 1, "sector": "成长宽基", "bucket": "成长宽基"},
+    {"code": "588000", "name": "科创50ETF", "is_etf": 1, "sector": "科创宽基", "bucket": "科创宽基"},
+    {"code": "512100", "name": "中证1000ETF", "is_etf": 1, "sector": "小盘宽基", "bucket": "小盘宽基"},
+    # 红利/黄金/债券/银行
+    {"code": "510880", "name": "红利ETF", "is_etf": 1, "sector": "银行红利", "bucket": "红利价值"},
+    {"code": "512890", "name": "红利低波ETF", "is_etf": 1, "sector": "红利低波", "bucket": "红利价值"},
+    {"code": "518880", "name": "黄金ETF", "is_etf": 1, "sector": "黄金有色", "bucket": "黄金避险"},
+    {"code": "511260", "name": "十年国债ETF", "is_etf": 1, "sector": "国债防守", "bucket": "国债防守"},
+    {"code": "512800", "name": "银行ETF", "is_etf": 1, "sector": "银行金融", "bucket": "银行"},
+    # 科技/制造
+    {"code": "512480", "name": "半导体ETF", "is_etf": 1, "sector": "半导体", "bucket": "半导体"},
+    {"code": "515070", "name": "人工智能ETF", "is_etf": 1, "sector": "AI算力", "bucket": "AI算力"},
+    {"code": "516160", "name": "新能源ETF", "is_etf": 1, "sector": "新能源锂电", "bucket": "新能源"},
+    {"code": "512660", "name": "军工ETF", "is_etf": 1, "sector": "军工航天", "bucket": "军工"},
+    {"code": "515880", "name": "通信ETF", "is_etf": 1, "sector": "通信光模块", "bucket": "通信光模块"},
+    # 金融/消费/医药/周期
+    {"code": "512880", "name": "证券ETF", "is_etf": 1, "sector": "券商金融", "bucket": "券商"},
+    {"code": "159928", "name": "消费ETF", "is_etf": 1, "sector": "白酒消费", "bucket": "消费"},
+    {"code": "512010", "name": "医药ETF", "is_etf": 1, "sector": "医药医疗", "bucket": "医药"},
+    {"code": "512400", "name": "有色金属ETF", "is_etf": 1, "sector": "有色周期", "bucket": "有色周期"},
 ]
 
 # 主流大模型平台预设（OpenAI 协议通用 + 直达获取指引）
@@ -366,7 +352,7 @@ DATASOURCE_GUIDE: list[dict[str, str]] = [
         "field": "bocha_api_key",
         "name": "博查 Bocha（中文全网财经深度搜索）",
         "badge": "选填 · 中文情报",
-        "what_it_does": "为个股 AI 审股与一键投研补充近 7 天中文全网财经新闻与产业链动态，不填也有东财公告与研报兜底。",
+        "what_it_does": "补充近 7 天中文全网财经新闻与产业链动态，不填也有东财公告与研报兜底。",
         "free_tier": "注册赠送免费调用额度，中文财经结果质量高、国内直连无需代理",
         "signup_url": "https://open.bochaai.com/",
         "steps": "1. 打开博查 AI 开放平台登录；2. 进入「API Key 管理」创建密钥，复制以 sk- 开头的 Key 粘贴到下方。",
@@ -377,7 +363,7 @@ DATASOURCE_GUIDE: list[dict[str, str]] = [
         "field": "tavily_api_key",
         "name": "Tavily（海外新闻与社交观点检索）",
         "badge": "选填 · 外媒/大V",
-        "what_it_does": "仅在「观点核验」检索 X/微博公开大V观点，或为 AI 审股补充海外科技英文新闻时用到。",
+        "what_it_does": "补充海外科技与宏观英文新闻时使用。",
         "free_tier": "每月免费 1,000 次搜索额度（个人日常复盘足够）",
         "signup_url": "https://app.tavily.com/",
         "steps": "1. 打开 app.tavily.com 用邮箱/Google 登录；2. 在首页 API Keys 处复制 tvly- 开头的密钥粘贴到下方。",

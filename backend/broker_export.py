@@ -120,7 +120,7 @@ def build_broker_tickets(ctx: Any, broker: str = "") -> dict[str, Any]:
     plans = db.list_operation_plans(status="active", limit=30) or []
     for p in plans:
         action = str(p.get("daily_action") or "").upper()
-        if action in ("FORBID", "SELL"):
+        if False:
             continue
         code = normalize_code(str(p.get("code") or ""))
         if not code:

@@ -6,7 +6,7 @@ import math
 from . import calendar_cn as cal, market, profiles
 from .backtest import run_portfolio_backtest
 from .chanlun import analyze_chanlun
-from .config import CORE_ETF_POOL, LOW_PRICE_BLUECHIP_POOL, is_etf_code
+from .config import CORE_ETF_POOL, is_etf_code
 from .indicators import compute_indicators
 from .recommender import _score_candidate, screen_recommendations, market_trend
 from .strategy import evaluate_stock
@@ -17,7 +17,7 @@ ETF = "etf_rotation"
 LABELS = {AUTO: "自动择策", STOCK: "A 股精选", ETF: "ETF 轮动", "watchlist": "仅自选"}
 DUAL = ("paired", "stock_first")
 LABELS.update(paired="双池综合", stock_first="双池先看 A 股")
-DEFENSIVE = {x["code"] for x in CORE_ETF_POOL if x["role"] == "defense"}
+DEFENSIVE = set()
 
 
 def choose(mode, pools, prior=None):
@@ -196,7 +196,7 @@ def compare(db, days):
     cfg = db.get_risk_config()
     capital = db.get_account()["initial_cash"]
     watch = db.list_watchlist()[:20]
-    pool = {x["code"]: dict(x, core=True) for x in CORE_ETF_POOL + LOW_PRICE_BLUECHIP_POOL}
+    pool = {x["code"]: dict(x, core=True) for x in CORE_ETF_POOL}
     for w in watch:
         pool.setdefault(w["code"], dict(w, core=False))
     def load(code):

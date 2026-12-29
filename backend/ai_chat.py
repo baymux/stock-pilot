@@ -124,7 +124,7 @@ def _build_attached_context(ctx: Any, attach_context: str) -> tuple[str, str]:
             txt = (
                 f"【附带个股快照 · {ana.get('name') or code}({code})】\n"
                 f"- 现价：¥{dec.get('last_price', '--')}（{dec.get('last_pct', '--')}%）｜信号：{dec.get('badge', '--')} — {dec.get('headline', '')}\n"
-                f"- 买方排雷：{ba.get('verdict_label', '--')}｜拐点：{ba.get('inflection_label', '--')}｜红灯：{rf_txt}\n"
+                f"- 买方排雷：{ba.get('verdict_label', '--')}｜拐点：{ba.get('inflection_label', '--')}｜风险提示：{rf_txt}\n"
                 f"- 估值锚（{val.get('framework_label', '')}）：{val.get('valuation_label', '--')}｜{m_txt}\n"
             )
             return txt, f"个股 {code}"
@@ -180,7 +180,7 @@ def send_message(
     prompt_text = "\n\n".join(parts)
 
     sys_prompt = (
-        "你是 Stock Pilot 买方 A 股/ETF 投研助手。遵循不追高、不抄底、严格止损的纪律；"
+        "你是 Stock Pilot A 股/ETF 客观数据分析助手。仅基于行情、资金流与财务数据做中性分析，不强加写死的买卖纪律；"
         "回答务实清晰、用中文分点输出；若附带了实时客观数据请直接引用，未提供的数字明确标注待核，绝不编造。"
     )
     rep = llm.call_llm(

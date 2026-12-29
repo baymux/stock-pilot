@@ -15,7 +15,6 @@ from typing import Any
 from .config import (
     CORE_ETF_POOL,
     DEFAULT_WATCHLIST,
-    LOW_PRICE_BLUECHIP_POOL,
     calc_fee,
     calc_min_lot_cost,
     estimate_roundtrip_fee,
@@ -42,7 +41,7 @@ STYLE_LABELS: dict[str, str] = {
 }
 
 _ETF_META: dict[str, dict[str, Any]] = {x["code"]: x for x in CORE_ETF_POOL}
-_BLUECHIP_META: dict[str, dict[str, Any]] = {x["code"]: x for x in LOW_PRICE_BLUECHIP_POOL}
+_BLUECHIP_META: dict[str, dict[str, Any]] = {}
 _DEFENSE_ETF_CODES = {"518880", "511260", "510880", "512890", "512800"}
 
 
@@ -149,7 +148,7 @@ def _collect_candidates(
             rows, _ = _collect_candidates(ctx, group, asset_type, max_budget, shared_news_opp=news_opp)
             for item in rows:
                 for tag in item["tags"]:
-                    _add(item["code"], item["name"], item["is_etf"], tag, item["bucket"], item["role"])
+                    _add(item["code"], item["name"], item["is_etf"], tag, item["bucket"], item.get("role", "neutral"))
         return list(pool_map.values()), news_opp
 
     code_boost = news_opp.get("code_boost") or {}
@@ -160,7 +159,7 @@ def _collect_candidates(
         return list(pool_map.values())[:19], news_opp
 
     if style == "ashare_steady":
-        for item in LOW_PRICE_BLUECHIP_POOL:
+        for item in ():
             _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
         for item in DEFAULT_WATCHLIST:
             if not item.get("is_etf"):
@@ -194,14 +193,14 @@ def _collect_candidates(
     if False:
         for item in CORE_ETF_POOL:
             _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
-        for item in LOW_PRICE_BLUECHIP_POOL:
+        for item in ():
             _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
         for item in DEFAULT_WATCHLIST:
             _add(item["code"], item["name"], False, "指数权重", "权重龙头")
     else:
         for item in CORE_ETF_POOL[:14]:
             _add(item["code"], item["name"], True, item.get("sector", "ETF"), item.get("bucket", ""), item.get("role", "offense"))
-        for item in LOW_PRICE_BLUECHIP_POOL[:6]:
+        for item in ():
             _add(item["code"], item["name"], False, "低价蓝筹", item.get("bucket", "蓝筹"))
         for item in DEFAULT_WATCHLIST:
             _add(item["code"], item["name"], False, "指数权重", "权重龙头")
@@ -281,10 +280,10 @@ def _score_candidate(
         reasons.append(f"20日质量动量 {qm['score']:+.1f}（平滑度 R²={qm['r2']:.2f}，{qm['smooth_label']}）")
         if bias20 > 6.0:
             score -= 26
-            reasons.append(f"偏离20日线 +{bias20:.1f}% 过热，触发不追高红线")
+            reasons.append(f"偏离20日线 +{bias20:.1f}% 乖离偏大")
         elif -1.5 <= bias20 <= 3.5:
             score += 8
-            reasons.append(f"离20日线 {bias20:+.1f}%，位置温和不追高")
+            reasons.append(f"离20日线 {bias20:+.1f}%，乖离温和")
         if vcp.get("is_vcp"):
             score += 8
             reasons.append("缩量企稳（VCP），抛压较轻")
@@ -319,7 +318,7 @@ def _score_candidate(
             reasons.append("近期出现卖出/走弱信号")
         elif dec["action"] == "FORBID":
             score -= 28
-            reasons.append("触发不抄底/不追高红线，暂不建议买")
+            reasons.append("短线趋势偏弱或乖离偏大")
 
         if vcp.get("is_vcp") and style in ("short", "mid", "sequoia"):
             score += 10
@@ -338,17 +337,17 @@ def _score_candidate(
                 reasons.append("ETF 免印花税，适合稳健波段")
             if -1.5 <= bias20 <= 4.5:
                 score += 8
-                reasons.append(f"偏离20日线 {bias20:+.1f}%，位置不追高")
+                reasons.append(f"偏离20日线 {bias20:+.1f}%，乖离相对温和")
             if not seq.get("ma_volume") and not seq.get("turtle_yang"):
                 score -= 6
 
         elif style == "short":
             if -1.5 <= bias20 <= 3.0:
                 score += 12
-                reasons.append(f"离 20 日线很近（{bias20:+.1f}%），位置舒服不追高")
+                reasons.append(f"离 20 日线很近（{bias20:+.1f}%），距20日线较近")
             if is_etf:
                 score += 8
-                reasons.append("场内 ETF 免印花税，更适合赚小钱快进快出")
+                reasons.append("场内 ETF 免印花税，交易成本相对较低")
             if recent_chan and recent_chan.get("action") == "BUY":
                 score += 10
                 reasons.append(f"触发{recent_chan['plain_title'].split('（')[0]}")
@@ -370,7 +369,7 @@ def _score_candidate(
                 reasons.append("MACD 金叉多头区间，动能偏强")
             if -2.0 <= bias20 <= 4.0:
                 score += 8
-                reasons.append("回踩不追高，适合中线波段布局")
+                reasons.append("回踩均线附近，供中线观察")
             if boost_info and boost_info["score"] > 0:
                 score += min(10, boost_info["score"] * 3)
 
@@ -785,7 +784,7 @@ def build_daily_capital_plan(
         if lp_it <= 0:
             continue
         c_it = str(it.get("code") or "")
-        # H04：同代码已持有时严格遵守「只赢加、绝不亏补」
+        # H04：同代码持有状态检查
         if c_it in held_map and c_it != continuation:
             hinfo = held_map[c_it]
             if hinfo["net_pnl"] is None or hinfo["net_pnl"] <= 0 or hinfo["coach_action"] != "ADD_POSITION":

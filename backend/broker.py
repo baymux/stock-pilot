@@ -78,7 +78,7 @@ class RiskGuard:
         # 买入专项保险丝（卖出止损/落袋永远优先放行，不受亏损熔断和仓位限制阻碍）
         discipline_ok = True
         if side_u == "BUY":
-            # v7.0 已彻底移除写死的红绿灯/不抄底/不追高买入拦截门禁
+            # v7.0 已移除硬性买入拦截门禁
 
             # 保险丝 3：单日最大亏损熔断（G20：QMT 模式与模拟盘损益严格隔离）
             if bmode == "qmt":
@@ -715,7 +715,7 @@ class QMTBridgeBroker(BrokerAdapter):
 
 
 class AutoPilot:
-    """模拟自动巡检托管器：把「不抄底 / 不追高 / 赚小钱 / 硬止损」策略串成一轮可观测的自动决策。"""
+    """模拟自动巡检托管器（仅执行用户配置的规则）。"""
 
     def __init__(self, db: Database, broker: PaperBroker):
         self.db = db

@@ -116,7 +116,7 @@ JOB_META = {
 
 def policy(cfg, key, t):
     title, switch, field, minimum, default = JOBS[key]
-    enabled = bool(cfg.get(switch, switch in ("monitor_enabled", "recap_enabled", "watch_enabled", "radar_enabled")))
+    enabled = bool(cfg.get(switch, False))
     interval = max(minimum, int(cfg.get(field) or default))
     paper = key in ("strategy", "conditions")
     state = "waiting"
@@ -249,184 +249,6 @@ def finish(db, key, state, note, actions=None, *, close=False, observation=None)
         db.save_state("runs:" + key, {"rows": [item] + history[:29]})
 
 
-def _selection_schedule(db):
-    return None
-def _unused_selection_schedule(db):
-    try:
-        from . import selection_pool
-        sv = selection_pool.view(db)
-        scfg = sv.get("config") or {}
-        enabled = bool(scfg.get("enabled"))
-        if sv.get("stopped"):
-            st = "stopped"
-        elif not enabled:
-            st = "paused"
-        else:
-            st = "waiting"
-        runs = []
-        for x in (sv.get("past") or [])[:30]:
-            label = str(x.get("status") or "")
-            failed = list(x.get("failed") or [])
-            slot = str(x.get("slot") or "")
-            size = int(x.get("size") or 0)
-            rs = "ok" if label == "已完成" else ("partial" if "部分" in label else "failed")
-            note = f"触发 {slot} · 入池 {size} 只" + (f" · 缺失 {len(failed)} 只" if failed else "")
-            runs.append(dict(
-                at=str(x.get("at") or ""),
-                state=rs,
-                note=note,
-                slot=slot,
-                size=size,
-                status_label=label,
-                failed=failed,
-                duration=None,
-            ))
-        return dict(
-            key="selection_pool",
-            module="selection",
-            module_label="策略选股",
-            title="统一选股池定时筛选",
-            what="按设定时刻扫描核心 ETF、蓝筹与热门候选，更新统一选股池规则评分与信号",
-            window="交易日自定义时刻（最多 10 个）",
-            enabled=enabled,
-            times=list(scfg.get("times") or []),
-            next=str(sv.get("next") or ""),
-            state=st,
-            running=bool(sv.get("running")),
-            config=scfg,
-            runs=runs,
-        )
-    except Exception:
-        return None
-
-
-def _next_pipeline_time(pcfg, now):
-    if not pcfg.get("enabled"):
-        return ""
-    interval_min = max(15, int(pcfg.get("interval_minutes") or 30))
-    pre_on = bool(pcfg.get("pre_open_run", True))
-    post_on = bool(pcfg.get("post_close_run", True))
-    last_ts = float(pcfg.get("last_intraday_ts") or 0.0)
-    today_s = now.strftime("%Y-%m-%d")
-    start = now.replace(microsecond=0)
-    for i in range(16):
-        d = start + timedelta(days=i)
-        if not cal.is_calendar_known(d.date()):
-            break
-        if not cal.is_trading_day(d.date()):
-            continue
-        ds = d.strftime("%Y-%m-%d")
-        if pre_on and pcfg.get("last_pre_day") != ds:
-            t_pre = d.replace(hour=9, minute=15, second=0)
-            if t_pre > start:
-                return t_pre.strftime("%Y-%m-%d %H:%M:%S")
-        if ds == today_s:
-            for a, b in (("09:30", "11:30"), ("13:00", "14:57")):
-                win_start = d.replace(hour=int(a[:2]), minute=int(a[3:]), second=0)
-                win_end = d.replace(hour=int(b[:2]), minute=int(b[3:]), second=0)
-                cand = max(start, win_start)
-                if last_ts > 0:
-                    nxt = datetime.fromtimestamp(last_ts + interval_min * 60, tz=start.tzinfo).replace(microsecond=0)
-                    if nxt > cand:
-                        cand = nxt
-                if cand < win_end:
-                    return cand.strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            t_open = d.replace(hour=9, minute=30, second=0)
-            return t_open.strftime("%Y-%m-%d %H:%M:%S")
-        if post_on and pcfg.get("last_post_day") != ds:
-            t_post = d.replace(hour=15, minute=15, second=0)
-            if t_post > start:
-                return t_post.strftime("%Y-%m-%d %H:%M:%S")
-    return ""
-
-
-def _pipeline_schedule(db, now):
-    return None
-def _unused_pipeline_schedule(db, now):
-    try:
-        from . import pipeline
-        pcfg = pipeline.get_schedule_config(db)
-        risk = db.get_risk_config()
-        enabled = bool(pcfg.get("enabled"))
-        history = pipeline.list_history(db, limit=30)
-        is_running = any(str(r.get("status") or "") == "running" for r in history)
-        in_session = market_open(now)
-        if risk.get("emergency_stop"):
-            st = "stopped"
-        elif is_running:
-            st = "running"
-        elif not enabled:
-            st = "paused"
-        elif in_session or (cal.is_trading_day(now.date()) and "09:10" <= now.strftime("%H:%M") <= "15:20"):
-            st = "waiting"
-        else:
-            st = "closed"
-
-        runs = []
-        for r in history:
-            rst_raw = str(r.get("status") or "")
-            rs = "ok" if rst_raw == "ok" else ("running" if rst_raw == "running" else ("failed" if rst_raw in ("failed", "error") else "partial"))
-            stages = list(r.get("stages") or [])
-            actions = []
-            for stg in stages:
-                actions.append(dict(
-                    code="",
-                    name=f"第{stg.get('step', '')}步 · {stg.get('title', '')}",
-                    event="OK" if stg.get("status") == "done" else ("SKIP" if stg.get("status") == "pending" else str(stg.get("status") or "").upper()),
-                    detail=str(stg.get("summary") or "暂无摘要"),
-                ))
-            started = str(r.get("started_at") or "")
-            finished = str(r.get("finished_at") or "")
-            dur = None
-            if started and finished:
-                try:
-                    t0 = datetime.strptime(started[:19], "%Y-%m-%d %H:%M:%S")
-                    t1 = datetime.strptime(finished[:19], "%Y-%m-%d %H:%M:%S")
-                    dur = round(max(0.0, (t1 - t0).total_seconds()), 1)
-                except ValueError:
-                    dur = None
-            mode_lbl = "完整 AI 四步" if r.get("scan_mode") == "full_ai" else "极速买卖扫描"
-            trig_lbl = str(r.get("trigger_label") or ("定时巡检" if r.get("trigger") == "scheduled" else "手动执行"))
-            runs.append(dict(
-                id=str(r.get("id") or ""),
-                at=finished or started,
-                started_at=started,
-                state=rs,
-                note=f"[{trig_lbl} · {mode_lbl}] {str(r.get('summary') or '').strip()}".strip(),
-                duration=dur,
-                scan_mode=str(r.get("scan_mode") or ""),
-                trigger_label=trig_lbl,
-                stages=[dict(step=s.get("step"), title=s.get("title"), status=s.get("status"), summary=s.get("summary")) for s in stages],
-                actions=actions,
-            ))
-
-        interval_min = int(pcfg.get("interval_minutes") or 30)
-        scan_lbl = "完整 AI 四步投研" if pcfg.get("scan_mode") == "full_ai" else "极速买卖扫描"
-        parts = [f"盘中每 {interval_min} 分钟（{scan_lbl}）"]
-        if pcfg.get("pre_open_run", True):
-            parts.append("盘前 09:15")
-        if pcfg.get("post_close_run", True):
-            parts.append("盘后 15:15")
-        return dict(
-            key="pipeline_auto",
-            module="pipeline",
-            module_label="投研决策",
-            title="一键投研定时巡检",
-            what="按时段串联行情分析→策略选股（含 AI推荐记录+选股池）→个股深审→实盘计划与模拟盘条件单",
-            window="交易日 " + " / ".join(parts),
-            enabled=enabled,
-            interval=interval_min * 60,
-            next=_next_pipeline_time(pcfg, now) if st in ("waiting", "closed") else "",
-            state=st,
-            running=is_running,
-            config=pcfg,
-            runs=runs,
-        )
-    except Exception:
-        return None
-
-
 def status(db):
     now = cal.now_cn()
     cfg = db.get_risk_config()
@@ -462,16 +284,6 @@ def task_logs(db, key: str) -> dict:
     now = cal.now_cn()
     if k in ("pipeline_auto", "selection_pool"):
         raise ValueError("该模块已精简移除")
-    if False:
-        item = _pipeline_schedule(db, now)
-        if not item:
-            raise ValueError("无法读取一键投研定时配置")
-        return dict(ok=True, task=item, runs=item.get("runs") or [], trade_logs=[])
-    if k == "selection_pool":
-        item = _selection_schedule(db)
-        if not item:
-            raise ValueError("无法读取统一选股池定时配置")
-        return dict(ok=True, task=item, runs=item.get("runs") or [], trade_logs=[])
     if k not in JOBS:
         raise ValueError(f"未知任务标识：{k}")
     cfg = db.get_risk_config()
@@ -491,23 +303,6 @@ def trigger_task(ctx, key: str) -> dict:
     k = str(key or "").strip()
     if k in ("pipeline_auto", "selection_pool"):
         raise ValueError("该模块已精简移除")
-    if False:
-        from . import pipeline
-        pcfg = pipeline.get_schedule_config(ctx.db)
-        job = pipeline.start_pipeline(ctx, dict(
-            mode=pcfg.get("mode", "smart_time"),
-            scan_mode=pcfg.get("scan_mode", "fast_scan"),
-            max_pick_prompts=int(pcfg.get("max_pick_prompts") or 3),
-            max_stock_analyze=int(pcfg.get("max_stock_analyze") or 4),
-            add_real_plan=bool(pcfg.get("add_real_plan", True)),
-            add_paper=bool(pcfg.get("add_paper", True)),
-            trigger="manual",
-        ))
-        return dict(ok=True, key=k, message="已启动一键投研任务", job_id=job.get("id"))
-    if k == "selection_pool":
-        from . import selection_pool
-        res = selection_pool.start(ctx)
-        return dict(ok=True, key=k, message="已触发统一选股池筛选", result=res if isinstance(res, dict) else {})
     if k not in JOBS:
         raise ValueError(f"未知任务标识：{k}")
 
@@ -624,8 +419,6 @@ def _radar_tick(ctx, *, phase):
 
 
 def _tick(ctx, key, *, phase="session"):
-    if key == "selection":
-        return ""
     now=cal.now_cn()
     close=phase=="close"
     if key=="radar" and not close:

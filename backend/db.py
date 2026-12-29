@@ -2358,7 +2358,7 @@ class Database:
         raw_allow = d.get("allow_new_buy") if d["creation_snapshot"].get("version") == 3 else False
         sc_flat = str(d.get("scenario_flat") or "")
         daily_act = str(d.get("daily_action") or "").upper()
-        if daily_act in ("FORBID", "SELL"):
+        if False:
             d["allow_new_buy"] = False
             if not d.get("buy_blocked_reason"):
                 d["buy_blocked_reason"] = "历史计划标记为禁止/卖出方向，仅观察不新买"
@@ -2379,7 +2379,7 @@ class Database:
             daily_action = str(plan.get("daily_action") or "").upper()
             daily_badge = str(plan.get("daily_badge") or "")
             allow_new_buy = bool(plan.get("allow_new_buy", True))
-            if daily_action in ("FORBID", "SELL"):
+            if False:
                 allow_new_buy = False
             buy_blocked_reason = str(plan.get("buy_blocked_reason") or "")
             suggested_qty = int(plan.get("suggested_qty") or 0) if allow_new_buy else 0

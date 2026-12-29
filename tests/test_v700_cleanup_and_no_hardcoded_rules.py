@@ -240,5 +240,43 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         for banned in ("不抄底", "不追高", "赚小钱", "只赢加", "严禁亏钱补仓"):
             self.assertNotIn(banned, joined, f"Legacy slogan remained in DEFAULT_PROMPTS: {banned}")
 
+
+    def test_zero_residue_strict_audit(self) -> None:
+        # 1. Background collectors default to False so wiping DB stays clean on restart
+        for k in ("radar_enabled", "watch_enabled", "monitor_enabled", "recap_enabled"):
+            self.assertFalse(DEFAULT_RISK_CONFIG[k], f"{k} should default to False")
+
+        # 2. backend/ai_chat.py has no legacy discipline slogans
+        ai_chat_txt = (ROOT / "backend/ai_chat.py").read_text(encoding="utf-8")
+        for bad in ("不追高", "不抄底"):
+            self.assertNotIn(bad, ai_chat_txt)
+
+        # 3. backend/schedules.py has no dead pipeline/selection code
+        sched_txt = (ROOT / "backend/schedules.py").read_text(encoding="utf-8")
+        for bad in ("_unused_", "_next_pipeline_time", "_selection_schedule", "_pipeline_schedule"):
+            self.assertNotIn(bad, sched_txt)
+
+        # 4. backend/auto_watch.py has no sync_pipeline_picks / LOW_PRICE_BLUECHIP_POOL
+        aw_txt = (ROOT / "backend/auto_watch.py").read_text(encoding="utf-8")
+        for bad in ("sync_pipeline_picks", "LOW_PRICE_BLUECHIP_POOL", "_compute_budget_cap"):
+            self.assertNotIn(bad, aw_txt)
+
+        # 5. backend/llm.py has no recommend/chart MODULE prompts
+        llm_txt = (ROOT / "backend/llm.py").read_text(encoding="utf-8")
+        for bad in ('"recommend":', '"chart":'):
+            self.assertNotIn(bad, llm_txt)
+
+        # 6. Frontend workbench_v5.js and shell_v5.css have no dead deleted-tab code/styles
+        wb_txt = (ROOT / "web/workbench_v5.js").read_text(encoding="utf-8")
+        for bad in ("renderPipelinePage", "loadPipelinePage", "spChartRail", "renderChartRail"):
+            self.assertNotIn(bad, wb_txt)
+        css_txt = (ROOT / "web/shell_v5.css").read_text(encoding="utf-8")
+        for bad in ("#tab-recommend", "#tab-pipeline", "#tab-chart"):
+            self.assertNotIn(bad, css_txt)
+
+        # 7. Old selection tests are gone
+        for old_t in ("test_selection_library.py", "test_selection_manual.py", "test_selection_pool.py", "test_selection_prompts.py", "test_selection_synthesis.py"):
+            self.assertFalse((ROOT / "tests" / old_t).exists())
+
 if __name__ == "__main__":
     unittest.main()

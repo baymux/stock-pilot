@@ -195,7 +195,7 @@ def get_masked_datasource_config(db: Database) -> dict[str, Any]:
         "enabled_count": enabled_count,
         "free_sources": [
             {"name": "腾讯实时行情 / 日K / 分时 / 板块资金流", "status": "已内置 · 免配置"},
-            {"name": "东方财富数据中心 F10 财报 / 估值 / 质押解禁两融 / 公告研报 / 龙虎榜 / 免登录问句选股", "status": "已内置 · 免配置"},
+            {"name": "东方财富数据中心 F10 财报 / 估值 / 质押解禁两融 / 公告研报 / 龙虎榜", "status": "已内置 · 免配置"},
             {"name": "同花顺与财联社连板情绪 / 10日情绪曲线 / 7×24 快讯", "status": "已内置 · 免配置"},
             {"name": "上交所 / 深交所官方 ETF 份额与资金流", "status": "已内置 · 免配置"},
         ],
@@ -1082,7 +1082,7 @@ def _test_datasource(db: Database, source_id: str) -> dict[str, Any]:
     if sid == "iwencai_cookie":
         cookie = str(cfg.get("iwencai_cookie") or "").strip()
         if not cookie:
-            return {"ok": False, "error": "请先粘贴并保存同花顺问财 Cookie（或直接使用免登录的东财妙想问句选股）。"}
+            return {"ok": False, "error": "请先粘贴并保存同花顺问财 Cookie。"}
         res = search_iwencai_screener(db, "股价小于10元", page_size=3)
         if res.get("ok"):
             return {"ok": True, "message": f"✅ 同花顺问财连接成功（返回 {len(res.get('items') or [])} 条测试结果）。"}
@@ -1248,7 +1248,7 @@ def search_eastmoney_smart_tag(db: Database, keyword: str, page_size: int = 15, 
 
 
 def search_iwencai_screener(db: Database, keyword: str, page_size: int = 15) -> dict[str, Any]:
-    """同花顺问财全市场问句选股（需用户自备 Cookie）。"""
+    """同花顺问财检索接口（需用户自备 Cookie）。"""
     kw = str(keyword or "").strip()
     if not kw:
         return {"ok": False, "source": "iwencai", "message": "请输入选股问句", "items": [], "total": 0}

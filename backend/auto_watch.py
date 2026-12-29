@@ -1,11 +1,6 @@
 from __future__ import annotations
 
-"""盘中/手动智能维护观察名单（v6.6）。
-
-融合核心固定池、统一选股池、AI 推荐记录、趋势题材主线龙头与一键投研留精标的，
-按可用预算过滤「买得起」（1 手含费成本 ≤ 预算），并在配置大模型时由 AI 介入综合复核。
-只写入观察名单与调度状态，不自动下单。
-"""
+"""盘中/手动维护观察名单：融合核心池与趋势题材主线龙头，可选 AI 复核（不按资金门槛过滤，不自动下单）。"""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -17,7 +12,6 @@ from .chanlun import analyze_chanlun
 from .config import (
     CORE_ETF_POOL,
     DEFAULT_WATCHLIST,
-    LOW_PRICE_BLUECHIP_POOL,
     calc_min_lot_cost,
     is_etf_code,
     normalize_code,
@@ -26,9 +20,9 @@ from .indicators import compute_indicators
 from .recommender import _score_candidate, market_trend
 from .strategy import evaluate_stock
 
-POOL = {x["code"]: x for x in CORE_ETF_POOL + LOW_PRICE_BLUECHIP_POOL + DEFAULT_WATCHLIST}
+POOL = {x["code"]: x for x in CORE_ETF_POOL + DEFAULT_WATCHLIST}
 JOB = "watch_auto"
-_NON_CORE_PREFIXES = ("统一选股池", "AI推荐记录", "趋势题材", "一键投研留精")
+_NON_CORE_PREFIXES = ("趋势题材",)
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -39,28 +33,9 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _compute_budget_cap(db, cfg: dict[str, Any] | None = None) -> float:
-    """计算买得起过滤上限：优先取实盘/模拟盘较大可用现金（≥500），否则回退 usable_budget。"""
-    rcfg = cfg if isinstance(cfg, dict) else (db.get_risk_config() or {})
-    try:
-        real_cash = _safe_float((db.get_real_account() or {}).get("cash"))
-    except Exception:
-        real_cash = 0.0
-    try:
-        paper_cash = _safe_float((db.get_account() or {}).get("cash"))
-    except Exception:
-        paper_cash = 0.0
-    usable = _safe_float(rcfg.get("usable_budget"))
-    top_cash = max(real_cash, paper_cash)
-    if top_cash >= 500.0:
-        return round(top_cash, 2)
-    if usable > 0:
-        return round(usable, 2)
-    return 0.0
-
 
 def _collect_candidates(db, cfg: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """合并核心固定池与选股/AI推荐/趋势题材/一键投研多源候选。"""
+    """合并核心池与趋势题材主线龙头候选。"""
     core_codes = set(POOL.keys())
     candidates: dict[str, dict[str, Any]] = {}
     for c, meta in POOL.items():
@@ -404,7 +379,7 @@ def scan(db, *, manual: bool = False):
         return
 
     rows = {c: _score(m, regime, cfg, candidates.get(c)) for c, m in good.items()}
-    budget_cap = _compute_budget_cap(db, cfg)
+    budget_cap = 0.0
     state_snapshot = db.read_state("watch:auto") or {}
     # AI 复核放到写事务外，避免网络调用阻塞 SQLite 锁
     ai_reviews = _ai_review_candidates(
@@ -585,58 +560,6 @@ def _apply(
     schedules.finish(db, JOB, "ok", " · ".join(note_parts), actions)
 
 
-def sync_pipeline_picks(db, kept_items: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """一键投研留精后同步买得起且未排除的标的进自选观察池。"""
-    rcfg = cfg if isinstance(cfg, dict) else (db.get_risk_config() or {})
-    if not rcfg.get("watch_auto_from_selection", True) or not kept_items:
-        return []
-    budget_cap = _compute_budget_cap(db, rcfg)
-    affordable_only = bool(rcfg.get("watch_auto_affordable_only", True))
-    limit = int(rcfg.get("watch_auto_limit") or 8)
-    day = str(cal.now_cn().date())
-    stamp = cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
-    added: list[dict[str, Any]] = []
-
-    with db.transaction(immediate=True):
-        watch = {x["code"] for x in db.list_watchlist()}
-        state = db.read_state("watch:auto") or {}
-        managed = {c: item for c, item in (state.get("managed") or {}).items() if c in watch}
-        excluded = {c: d for c, d in (state.get("excluded") or {}).items() if d == day}
-
-        for item in kept_items:
-            if len(managed) >= limit:
-                break
-            c = normalize_code(str(item.get("code") or ""))
-            if not c or c in watch or c in excluded:
-                continue
-            name = str(item.get("name") or c).strip() or c
-            etf_flag = is_etf_code(c)
-            price = _safe_float(item.get("price"))
-            lot_cost = round(_safe_float(calc_min_lot_cost(price, etf_flag, rcfg)), 2) if price > 0 else 0.0
-            if affordable_only and budget_cap > 0 and lot_cost > 0 and lot_cost > budget_cap:
-                continue
-            reason = str(item.get("reason") or "一键投研留精").strip()[:60]
-            db.add_watchlist(c, name, etf_flag, automatic=True)
-            watch.add(c)
-            managed[c] = dict(
-                score=80.0,
-                weak=0,
-                stamp=stamp,
-                sources=["一键投研留精"],
-                ai_reason=reason,
-                ai_confidence=80,
-                price=price,
-                lot_cost=lot_cost,
-            )
-            added.append(dict(code=c, name=name, lot_cost=lot_cost, reason=reason))
-
-        if added:
-            state["managed"] = managed
-            state["excluded"] = excluded
-            state["last_budget_cap"] = round(budget_cap, 2)
-            db.save_state("watch:auto", state)
-    return added
-
 
 def summary(db):
     cfg = db.get_risk_config()
@@ -649,9 +572,9 @@ def summary(db):
         interval=job["interval"],
         latest=latest[0] if latest else None,
         managed=state.get("managed", {}),
-        budget_cap=_compute_budget_cap(db, cfg),
+        budget_cap=0.0,
         ai_enabled=bool(cfg.get("watch_auto_ai", True)),
-        affordable_only=bool(cfg.get("watch_auto_affordable_only", True)),
+        affordable_only=False,
         from_selection=bool(cfg.get("watch_auto_from_selection", True)),
         last_ai_view=str(state.get("last_ai_view") or ""),
         last_ai_model=str(state.get("last_ai_model") or ""),

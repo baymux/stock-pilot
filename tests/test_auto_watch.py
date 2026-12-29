@@ -190,7 +190,7 @@ class AutoWatchTests(TestCase):
             '601398': dict(code='601398', name='工商银行', etf=False, score=85.0, blocked=False,
                            stamp=str(self.now), price=6.2, lot_cost=625.0, sources=['核心池']),
             '300059': dict(code='300059', name='东方财富', etf=False, score=66.0, blocked=False,
-                           stamp=str(self.now), price=22.0, lot_cost=2205.0, sources=['统一选股池', 'AI推荐记录']),
+                           stamp=str(self.now), price=22.0, lot_cost=2205.0, sources=['趋势题材:金融科技']),
         }
         self.db.upsert_llm_model({
             'id': 'm_test', 'alias': 'TestLLM', 'provider': 'openai',

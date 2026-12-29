@@ -351,15 +351,6 @@
   });
 
   document.addEventListener("pilot-ready", () => {
-    if (typeof loadChartView === "function" && !loadChartView._bwWrapped) {
-      const orig = loadChartView;
-      window.loadChartView = function (code, ...rest) {
-        const res = orig.call(this, code, ...rest);
-        if (code) loadBuyerAudit(code, false);
-        return res;
-      };
-      window.loadChartView._bwWrapped = true;
-    }
     const tab = typeof state !== "undefined" ? state.activeTab : "desk";
     if (tab === "desk") loadMacroPulse(false);
     

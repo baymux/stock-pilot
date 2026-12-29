@@ -125,15 +125,9 @@
 }
 
 
-#tab-chart:not(.period-study) #periodStudy,#tab-chart.period-study .side-card:is(.plan-card,:has(#quickModelChart),:has(#simDateTag)),#tab-chart.period-study #evidenceDrawerBody{display:none}
 #periodStudy{font-size:14px;line-height:1.7;color:#50467a}
 @media(min-width:901px){
-  #tab-chart .side-col{display:flex;flex-direction:column;gap:14px}
-  #tab-chart .side-card:has(#stockRiskBadge){order:1}
-  #tab-chart .side-card.plan-card{order:2}
-  #tab-chart .side-card:has(#simDateTag){order:3}
-  #tab-chart .side-col .card{margin:0}
-}
+          }
 
 
 @media(min-width:901px){

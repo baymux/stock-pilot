@@ -27,7 +27,7 @@ def record_pool(db, key, label, items, batch):
             if qf.get("quote_time", "") < prior.get("quote_time", ""):
                 continue
             name = row.get("name", members.get(code, code))
-            action = "FORBID" if row.get("hard_veto") else row.get("action", "OUT")
+            action = row.get("action", "OUT")
             member = action in ("BUY", "WAIT")
             was_member = code in members
             snapshot = {"name": name, "action": action, "quote_time": qf.get("quote_time", ""),

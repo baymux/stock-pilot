@@ -247,7 +247,7 @@ def detect_kline_patterns(
                     bias="bull",
                     what="今天的红色阳线实体把昨天整根绿色阴线实体都「包」在了里面。",
                     meaning="昨天刚卖下去，今天就全部买回来还涨更多，说明短期买方反攻意愿很强。",
-                    action_tip="如果在上升回踩位置出现最靠谱；如果在下跌半山腰出现，仍要先防诱多不抄底。",
+                    action_tip="如果在上升回踩位置出现最靠谱；如果在下跌半山腰出现，需留意下行趋势尚未扭转。",
                 )
             elif (
                 mp["close"] > mp["open"]
@@ -314,7 +314,7 @@ def detect_kline_patterns(
                     bias="bull",
                     what=f"实体涨幅达 {m['body_pct']:.2f}%，且几乎没怎么留长影线，非常饱满。",
                     meaning="当天资金做多态度非常坚决，强力拉升。",
-                    action_tip="大阳线当天往往已经涨太急，按「不追高」纪律别硬追，等后续缩量回踩再找机会。",
+                    action_tip="大阳线当天往往已经涨太急，短期涨幅放大，需留意回踩波动风险。",
                 )
             elif m["close"] < m["open"] and abs(m["body_pct"]) >= big_th and m["body_ratio"] >= 0.60:
                 found = _make_pattern(

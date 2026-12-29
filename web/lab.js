@@ -275,7 +275,7 @@
         <div class="table-card">
           <table class="data-table">
             <thead><tr><th>情报来源分组</th><th class="num">信号数</th><th class="num">满5日样本</th><th class="num">5日均收益</th><th class="num">5日胜率</th><th class="num">均MAE</th><th class="num">平均延迟</th></tr></thead>
-            <tbody>${gRows || `<tr><td colspan="7" class="center muted pad-lg">暂无归因记录（访问「🌳 情报决策树」会自动沉淀）。</td></tr>`}</tbody>
+            <tbody>${gRows || `<tr><td colspan="7" class="center muted pad-lg">暂无归因记录。</td></tr>`}</tbody>
           </table>
         </div>
         ${sRows ? `<div class="table-card mt-8"><table class="data-table"><thead><tr><th>决策分类（含风控拦截对比）</th><th class="num">信号数</th><th class="num">满5日样本</th><th class="num">5日均收益</th><th class="num">均MAE</th></tr></thead><tbody>${sRows}</tbody></table></div>` : ""}

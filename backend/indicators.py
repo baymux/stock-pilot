@@ -331,7 +331,7 @@ def detect_vcp_contraction(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
         return {
             "is_vcp": True,
             "label": "🎯 缩量企稳（VCP）",
-            "detail": f"站在20日线上方，近5日振幅收窄至前期的 {int(amp_ratio * 100)}%，成交量缩至20日均量的 {int(vol_ratio_3_20 * 100)}%，抛压轻且不追高。",
+            "detail": f"站在20日线上方，近5日振幅收窄至前期的 {int(amp_ratio * 100)}%，成交量缩至20日均量的 {int(vol_ratio_3_20 * 100)}%，抛压较轻、波动收敛。",
             "amp_ratio": amp_ratio,
             "vol_ratio_3_20": vol_ratio_3_20,
         }
@@ -345,8 +345,8 @@ def detect_vcp_contraction(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
 
 
 def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None = None) -> dict[str, Any]:
-    """吸收 Sequoia-X（sngyai/Sequoia-X）稳健形态因子（严格保留不追高防诱多过滤）：
-      1. ma_volume：近 3 日内 MA5 上穿 MA20 且当日放量（>20日均量 1.35 倍）且不追高（BIAS20 ≤ 5.5%）
+    """吸收 Sequoia-X（sngyai/Sequoia-X）稳健形态因子（客观形态检测）：
+      1. ma_volume：近 3 日内 MA5 上穿 MA20 且当日放量（>20日均量 1.35 倍）（BIAS20 ≤ 5.5%）
       2. turtle_yang：收盘突破前 20 日最高价 + 真涨阳线防诱多（close>open 且 close>prev_close）+ 流动性过滤
       3. ret_60d_pct：60 日区间涨幅，供候选池横向计算欧奈尔 RPS 百分位（0~100）
     """
@@ -373,7 +373,7 @@ def detect_sequoia_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | Non
     if (ind or {}).get("intraday_volume"):
         vol_surge=False  # 依赖全天成交，盘中不确认
 
-    # 1. 近 3 个交易日内出现 MA5 金叉 MA20 + 温和放量 + 不追高
+    # 1. 近 3 个交易日内出现 MA5 金叉 MA20 + 温和放量
     ma_cross = False
     for idx in range(max(1, n - 3), n):
         if idx < len(ma5) and idx < len(ma20):
@@ -543,7 +543,7 @@ def compute_kline_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None
             picked_marker = {
                 "kind": "buy",
                 "label": "回踩买点",
-                "reason": f"均线向上且回踩 20 日线企稳收阳（乖离 {b20:+.1f}%），符合不追高纪律。",
+                "reason": f"均线向上且回踩 20 日线企稳收阳（乖离 {b20:+.1f}%），处于均线附近位置。",
             }
         elif prev_r is not None and prev_r < 32 and is_yang and day_pct >= 0.8:
             picked_marker = {
@@ -680,7 +680,7 @@ def compute_kline_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None
             "label": last_marker["label"],
             "tone": "sell",
             "reason": last_marker["reason"],
-            "action_hint": "优先保住本金或锁定利润，不抄底扛单。",
+            "action_hint": "处于偏弱区间，注意波动风险。",
         }
     elif last_marker and last_marker["label"] == "大涨别追":
         cur_state = {
@@ -688,7 +688,7 @@ def compute_kline_signals(bars: list[dict[str, Any]], ind: dict[str, Any] | None
             "label": "大涨别追",
             "tone": "warn",
             "reason": last_marker["reason"],
-            "action_hint": "宁可错过也不追高，耐心等回踩 20 日均线确认。",
+            "action_hint": "短期偏离均线较远，注意波动风险。",
         }
     elif last_marker and last_marker["kind"] == "buy":
         cur_state = {

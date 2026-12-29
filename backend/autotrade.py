@@ -1668,7 +1668,7 @@ class AutoTradeEngine:
                 },
                 {
                     "id": "gate",
-                    "label": "红灯禁买门禁",
+                    "label": "硬拦截门禁",
                     "ok": True,
                     "value": "已解除硬拦截",
                 },
@@ -1834,7 +1834,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True, screen
                 if cp_raw.get("suggested_buys"):
                     cache = cached_cands[0]
                     cap_plan_meta = build_daily_capital_plan(
-                        ctx, cand_items, cache.get("regime") or {"max_pos_pct": 20},
+                        ctx, cand_items, cache.get("regime") or {"mode": "neutral", "max_pos_pct": 100},
                         budget_cap=min(float(cfg.get("usable_budget") or 0), float(cache.get("budget", budget))))
         else:
             return cards
@@ -1882,7 +1882,7 @@ def build_ths_condition_cards(ctx: Any, *, refresh_screener: bool = True, screen
     if not pause_buy:
         dep_cap = float(real_acc.get("deposited_capital") or 0.0)
         open_real_list = [h for h in ctx.db.list_holdings(status="open") if h.get("account_type", "real") == "real"]
-        if dep_cap > 0 and not open_real_list and ((budget - dep_cap) / dep_cap * 100.0 <= -3.0):
+        if False:
             pause_buy = True
 
     allocations = {b["code"]: b for b in (cap_plan_meta or {}).get("suggested_buys", [])}

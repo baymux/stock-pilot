@@ -406,7 +406,7 @@ def get_upcoming_timeline_context(
     limit: int = 10,
     today_str: str = "",
 ) -> dict[str, Any]:
-    """返回今日及未来 N 天重大催化事件摘要与高频关联板块，供 AI 选股/一键投研/自选复核引用。"""
+    """返回今日及未来 N 天重大催化事件摘要与高频关联板块，供自选复核等模块引用。"""
     try:
         base_dt = datetime.strptime(str(today_str or "").strip()[:10], "%Y-%m-%d") if today_str else datetime.now()
         start_s = base_dt.strftime("%Y-%m-%d")

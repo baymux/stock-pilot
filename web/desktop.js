@@ -28,7 +28,7 @@
            <span>${esc(r.reason)}${!r.sellable?" · 当前无可卖份额，等待解锁":""}</span><button data-preview="${esc(r.code)}">查看走势</button></div></td></tr>`:""}`;
         }).join("")}</tbody></table></div>`:empty(s.book==="real"?"实盘手记暂无持仓。实际成交后再登记回执。":"这个账户暂无持仓待办。");
       }else if(tab==="observe"){
-        body=rows.length?`<div class="sp-picks">${rows.map(opportunity).join("")}</div>`:empty("暂无已核验的观察建议。可在市场异动或策略选股查看。");
+        body=rows.length?`<div class="sp-picks">${rows.map(opportunity).join("")}</div>`:empty("暂无已核验的观察建议。可在行情总览或短线连板查看。");
       }else if(tab==="plans"){
         body=d.plans.map(r=>`<div class="pc-toolbar"><b>${esc(r.name)} · ${esc(r.code)}</b><span>${esc(r.plan_date)}　参考区间 ${num(r.buy_low,3)} – ${num(r.buy_high,3)}</span>${more("核对计划","plan/execute")}</div>`).join("")||empty("没有待核验计划。盘后可查看次日条件，开盘后再复核。");
       }else if(tab==="pending"){

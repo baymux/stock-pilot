@@ -21,7 +21,7 @@ GLOSSARY: list[dict[str, str]] = [
         "term": "乖离率 BIAS20（离均线多远）",
         "short": "衡量当前股价高出或低于 20 日均线多少百分比。",
         "usage": "就像弹簧：拉得太长（高于 20 日线超过 6%），随时容易弹回来，此时买入就是典型追高。",
-        "pitfall": "强趋势股偶尔会连续高乖离，但对「稳健风控」来说，宁可错过也不追高接盘。",
+        "pitfall": "强趋势标的可能会持续保持较高乖离率。",
     },
     {
         "key": "macd",
@@ -70,7 +70,7 @@ GLOSSARY: list[dict[str, str]] = [
         "term": "缠论「二买」（回踩不破前低）",
         "short": "跌完反弹一笔后，再回调一次却没有跌破之前的低点。",
         "usage": "这是典型的右侧稳健买点：确认有人接盘、底部抬高，止损就放在前低附近，亏也亏得很少。",
-        "pitfall": "同样要配合「不追高」规则，如果反弹幅度已经很大就不算舒服的二买。",
+        "pitfall": "需结合反弹幅度与量能综合评估。",
     },
     {
         "key": "chan_3b",
@@ -83,7 +83,7 @@ GLOSSARY: list[dict[str, str]] = [
         "key": "t1_rule",
         "term": "A 股 T+1 与硬止损 / 保本损",
         "short": "今天买入的股票/ETF，必须等到下一个交易日才能卖出。",
-        "usage": "所以买之前更要克制不追高！买入盈利 ≥ 1.2% 后可把止损抬到成本价（保本损），确保这笔单子不亏钱。",
+        "usage": "T+1 制度意味着当日买入无法当日卖出，需自行评估隔夜波动风险。",
         "pitfall": "千万别因为「赚 1 块钱也是赚」就无限放大止损，小赚 + 死扛大亏一定会亏光。",
     },
     {
@@ -104,7 +104,7 @@ GLOSSARY: list[dict[str, str]] = [
         "key": "kline_patterns",
         "term": "经典 K 线形态（探底 / 避雷针 / 吞没 / 早晨黄昏星）",
         "short": "多根 K 线拼出的常见情绪信号，例如「阳包阴」偏多反攻、「长上影避雷针」和「阴包阳」提示卖压加重。",
-        "usage": "把它当成辅助提醒：盈利时见到「避雷针 / 阴包阳 / 黄昏星」果断落袋；大阳线当天反而要注意「不追高」。",
+        "usage": "K 线形态仅作位置与情绪的辅助参考。",
         "pitfall": "K 线形态在震荡市很容易失灵，记住「金针探底 ≠ 无脑抄底」，还是要看趋势站稳没有。",
     },
 ]
@@ -246,7 +246,7 @@ def evaluate_stock(
     # ---------- 构建白话体检清单 ----------
     checks: list[dict[str, Any]] = []
 
-    # 1. 不抄底：下跌趋势门禁
+    # 1. 趋势：均线方向
     if ma20 is not None and close < ma20 and ma20_falling:
         checks.append(
             {
@@ -281,7 +281,7 @@ def evaluate_stock(
             }
         )
 
-    # 2. 不抄底：连续下跌接飞刀
+    # 2. 短线：连续涨跌
     if consec_down >= 3 and (ma5 is not None and close < ma5):
         checks.append(
             {
@@ -305,7 +305,7 @@ def evaluate_stock(
             }
         )
 
-    # 3. 不追高：乖离率 BIAS20
+    # 3. 位置：乖离率 BIAS20
     if bias20 is not None and bias20 > 6.0:
         checks.append(
             {
@@ -341,7 +341,7 @@ def evaluate_stock(
             }
         )
 
-    # 4. 不追高：短期涨幅过猛
+    # 4. 短线：涨跌幅
     if pct > 4.0 or pct_5d > 10.0:
         checks.append(
             {
@@ -1367,7 +1367,7 @@ def evaluate_holding_coach(
     *,
     budget_known: bool = False,
 ) -> dict[str, Any]:
-    """持仓加仓/减仓/卖出 5 态智能教练（铁律：只赢加、绝不亏补，破止损线无条件走）。"""
+    """持仓客观盈亏、保本参考与技术位置分析。"""
     cfg = {**DEFAULT_RISK_CONFIG, **(risk_cfg or {})}
     dec = ana["decision"]
     ind = ana.get("indicators") or {}

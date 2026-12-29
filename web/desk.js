@@ -403,7 +403,7 @@ document.addEventListener("pilot-ready", () => {
   if ($("startScreen")) $("startScreen").onclick = () => switchTab("themes");
   if ($("riskProfiles")) $("riskProfiles").onclick = e => {
     const btn = e.target.closest("[data-profile]");
-    if (btn) { chooseProfile(btn.dataset.profile); loadScreener(); }
+    if (btn) { chooseProfile(btn.dataset.profile); }
   };
   $("planProfile").onchange = e => {chooseProfile(e.target.value); $("btnRefreshPlanHub").click();};
 });
@@ -481,8 +481,7 @@ $("refreshJournal").onclick = loadJournal;
 function resumeReview() {
   if (document.hidden) return;
   if (state.activeTab === "plan") document.querySelector("#planSubtabs .active")?.click();
-  if (state.activeTab === "recommend" && $("rtab-list")?.classList.contains("active")) loadScreener();
-  if (state.activeTab === "desk") loadDesk(true);
+    if (state.activeTab === "desk") loadDesk(true);
   if (state.activeTab === "holdings") loadHoldingSection(document.querySelector("#holdSubtabs .active")?.dataset.htab);
   if (state.activeTab === "chart" && state.currentCode) switchTab("chart");
 }
