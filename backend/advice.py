@@ -2,7 +2,7 @@
 from collections import Counter,defaultdict
 from datetime import datetime,timedelta
 import math
-from . import calendar_cn as cal, tape, execution_book as book, schedules
+from . import calendar_cn as cal, tape, execution_book as book
 from .profiles import fingerprint
 from .config import calc_fee
 
@@ -165,8 +165,7 @@ def build(db,data):
             rows.append(dict(item,strategy=strategy,direction=direction,basis=basis))
     rows=rank(rows)
     clock=datetime.fromisoformat(at).replace(tzinfo=cal.CN_TZ)
-    job=schedules.policy(db.get_risk_config(),"radar",clock)
-    next_at=schedules.next_time(job,db.read_state("timer:radar") or dict(day=day,started=clock.timestamp()),clock)
+    next_at=""
     for r in rows:
         r["next_at"]=next_at
         r["budgets"]={b:book.estimate(db,b,r["code"],r["price"]) for b in book.BOOKS}
@@ -174,11 +173,11 @@ def build(db,data):
         r["can_review"]=bool(r["eligible"] and real["qty"])
         blockers=r["blocks"]+([] if real["qty"] or not r["price"] else [real["reason"]])
         r["reason"]=" · ".join(blockers) or "等待日线、账户和交易时段复核"
-    valid_until=(clock+timedelta(seconds=min(job["interval"],180))).strftime(tape.CLOCK)
+    valid_until=(clock+timedelta(seconds=180)).strftime(tape.CLOCK)
     reference=fingerprint([VERSION,at,market,rows])
     return dict(id=reference,version=VERSION,at=at,day=day,valid_until=valid_until,market=market,
                 rows=rows,next_at=next_at,summary=data["summary"],blocked=sum(not r["eligible"] for r in rows),
-                sources=["腾讯分时","新浪各档净额","同花顺涨停原因","本机公告档案"],status=job["state"])
+                sources=["腾讯分时","新浪各档净额","同花顺涨停原因","本机公告档案"],status="manual")
 
 
 def publish(db,data):
@@ -206,7 +205,7 @@ def automate(ctx,run):
     from .plans import review_plan
     from .recommender import market_trend
     db=ctx.db
-    if not run or not schedules.market_open(cal.now_cn()) or db.get_risk_config().get("emergency_stop"):
+    if not run or not cal.market_open(cal.now_cn()) or db.get_risk_config().get("emergency_stop"):
         return
     row=next((x for x in run["rows"] if x["eligible"] and not x.get("conflict") and not x.get("blocks") and x["budgets"]["real"]["qty"]),None)
     if not row or book.outstanding(db):
@@ -255,7 +254,7 @@ def today(db,ref=""):
         for h in positions:
             q=quotes.get(h["code"]) or {}
             price=q.get("last") if q and not q.get("error") and q.get("trade_date")==str(now.date()) and (
-                not schedules.market_open(now) or 0<=(now.replace(tzinfo=None)-datetime.fromisoformat(q["market_time"])).total_seconds()<=180) else None
+                not cal.market_open(now) or 0<=(now.replace(tzinfo=None)-datetime.fromisoformat(q["market_time"])).total_seconds()<=180) else None
             qty=h["qty"]
             basis=h["avg_cost"]*qty
             cfg=db.get_risk_config()
@@ -271,10 +270,9 @@ def today(db,ref=""):
                 price=price,cost=h["avg_cost"],at=q.get("market_time"),pnl=pnl,stop=stop,
                 reason="估值待更新" if not price else "已触及保护线，请核对可卖数" if price<=stop else "核对止损与未成交委托"))
     risks.sort(key=lambda r:(r["price"] is not None and r["price"]>r["stop"],r["pnl"] or 0))
-    stale=not run or at>=run["valid_until"] or not schedules.market_open(now) or bool(ref)
-    job=schedules.policy(db.get_risk_config(),"radar",now)
+    stale=not run or at>=run["valid_until"] or not cal.market_open(now) or bool(ref)
     return dict(run=run,risks=risks,pending=pending,account=account,stale=stale,now=at,
-                next=schedules.next_time(job,db.read_state("timer:radar"),now),job=job["state"],
+                next="",job="manual",
                 plans=db.list_operation_plans(status="active",limit=50),prior=db.read_state("last_recap"),
                 message="暂不新增 · 尚无盯盘快照" if not run else "只供回看 · 等待盘中重验" if stale else
                 "暂不新增 · 先核对未完成委托" if pending else "暂不新增 · 未出现符合全部条件的机会"

@@ -11,7 +11,7 @@ import urllib.request
 from http.client import HTTPException
 from urllib.parse import urlsplit
 
-from . import calendar_cn as cal, schedules
+from . import calendar_cn as cal
 from .config import tx_symbol_of, is_etf_code, secid_of
 
 THS = ("https://data.10jqka.com.cn/dataapi/limit_up/limit_up_pool?"
@@ -107,7 +107,7 @@ def _cached(db, key, ttl, load):
         # 用户早于开盘查看的旧分时不能挡住首轮，限流退避仍生效。
         boundary = now.strftime("%Y-%m-%d ") + ("13:00" if now.hour>=13 else "09:30")
         new_session = ((key.startswith(("radar:minute:", "radar:flow:")) or key=="radar:pool:"+str(now.date()))
-                       and schedules.radar_open(now) and not state.get("restricted")
+                       and cal.radar_open(now) and not state.get("restricted")
                        and state.get("backoff",0)<180
                        and state.get("attempt","") < boundary)
         # 上轮末批因网络失败较晚返回，不能让 55 秒负缓存挡住下一轮。
@@ -559,7 +559,7 @@ def _flow(code, series):
         # 仅盘中自动任务对过期 A 股补查一次。两种返回使用同一方法与参数，
         # 各自完整对账，不拼字段。权限、限流或任一核对失败均不改判为通过。
         slots = getattr(_budget,"web_rechecks",None)
-        if (series["is_etf"] or slots is None or not schedules.radar_open(cal.now_cn())
+        if (series["is_etf"] or slots is None or not cal.radar_open(cal.now_cn())
                 or _budget.deadline-time.monotonic()<5 or not slots.acquire(blocking=False)):
             raise
         try:
@@ -801,7 +801,7 @@ def current_series(s, now):
     if not s.get("points") or s["trade_date"] != trade_day(now):
         return False
     stamp = s["points"][-1]["time"]+":00"
-    if schedules.radar_open(now):
+    if cal.radar_open(now):
         return bool(s.get("market_time")) and -10 <= _age(stamp,now) <= 180 and -10 <= _age(s["market_time"],now) <= 180
     return now.strftime("%H:%M")<"15:05" or s["points"][-1]["time"][11:16]=="15:00"
 
@@ -972,7 +972,7 @@ def refresh(db, focus=None, *, manual=False):
         if (focus is None and prior.get("day")==day and prior.get("at","")>requested.strftime(FORMAT)
                 and prior.get("observation")):
             return prior
-        deadline=time.monotonic()+48 if schedules.radar_open(now) else float("inf")
+        deadline=time.monotonic()+48 if cal.radar_open(now) else float("inf")
         snapshot = pool(db, day)
         watch = [w["code"] for w in db.list_watchlist()]
         leaders = [r["code"] for r in snapshot["rows"][:3]]
@@ -983,14 +983,14 @@ def refresh(db, focus=None, *, manual=False):
         delayed={q["code"] for q in prior.get("quotes",[]) if (q.get("error") or "").startswith("本轮采集超时")}
         order=sorted(codes,key=lambda c:c not in delayed)
         web_rechecks = (threading.Semaphore(MAX_WEB_RECHECKS)
-                        if not manual and schedules.radar_open(now) else None)
+                        if not manual and cal.radar_open(now) else None)
         with ThreadPoolExecutor(max_workers=4) as workers:
             def collect(c):
                 return _observe_safe(db,c,deadline,"" if manual else now.strftime(FORMAT),web_rechecks)
             by_code = {q["code"]:q for q in workers.map(collect,order)}
             pending = [c for c in order if by_code[c].get("opening_pending")]
             retried = []
-            if not manual and pending and now.strftime("%H:%M:%S") < "09:30:15" and schedules.radar_open(now):
+            if not manual and pending and now.strftime("%H:%M:%S") < "09:30:15" and cal.radar_open(now):
                 # 仅重取已有当日响应、首点尚未到时的证券。收盘旧图不作今日证据。
                 time.sleep(6)
                 if (cal.now_cn().strftime("%Y-%m-%d %H:%M")==day+" 09:30"
@@ -1033,7 +1033,7 @@ def refresh(db, focus=None, *, manual=False):
                 event.setdefault("captured",result["at"])
                 event["muted"]=bool(muted.intersection(event["codes"]))
                 if event["id"] not in seen and not event["muted"]:
-                    live = schedules.radar_open(now) and 0 <= _age(event["at"],cal.now_cn()) <= 180
+                    live = cal.radar_open(now) and 0 <= _age(event["at"],cal.now_cn()) <= 180
                     new.append(dict(event,live=live))
                 seen.add(event["id"])
                 tape.archive(db,"R03",tape.fingerprint([sorted(event["codes"]),event["at"],event["title"]]),
@@ -1061,7 +1061,7 @@ def view(db, focus="", manual=False):
     if focus and not re.fullmatch(r"[0365]\d{5}|159\d{3}", focus):
         raise ValueError("请输入沪深六位代码")
     now = cal.now_cn()
-    job = schedules.policy(db.get_risk_config(), "radar", now)
+    job = dict(key="radar", enabled=False, state="manual", next="", worker=dict(alive=False))
     data = db.read_state("radar:last")
     # 浏览器轮询只读。无人值守采集与收盘复核分别由后台领取运行资格。
     if manual:
@@ -1095,9 +1095,9 @@ def view(db, focus="", manual=False):
             gaps.append(dict(start=start.strftime(FORMAT),end=record["at"],seconds=record["seconds"]))
     alerts=db.read_state("radar:alerts")
     data=dict(data,alerts=alerts.get("rows",[]) if alerts.get("day")==data["day"] else [],interruptions=gaps,events=events[:200] if events else data["events"])
-    job["next"]=schedules.next_time(job,db.read_state("timer:radar"),now)
-    job["worker"]=schedules.worker_status(now)
-    job["last"]=db.read_state("timer:radar").get("started")
+    job["next"] = ""
+    job["worker"] = dict(alive=False)
+    job["last"] = None
     return dict(data=data, job=job, runs=db.read_state("runs:radar").get("rows", [])[:15],
                 now=cal.now_cn().strftime(FORMAT))
 
@@ -1130,9 +1130,9 @@ def market_strip(db):
         if not item or item["trade_date"] != day or item["symbol"] != symbol:
             return dict(symbol=symbol, error=res.get("error") or "当日指数未更新")
         gap = res.get("error")
-        if schedules.market_open(now) and _age(item["market_time"], now) > 180:
+        if cal.market_open(now) and _age(item["market_time"], now) > 180:
             gap = gap or "指数延迟"
-        if gap and not schedules.market_open(now) and item["market_time"][11:16]>="15:00" and item["points"][-1]["hm"]=="15:00":
+        if gap and not cal.market_open(now) and item["market_time"][11:16]>="15:00" and item["points"][-1]["hm"]=="15:00":
             return dict(item,error=None,warning=gap,cached_close=True)
         return dict(item, error=gap)
 

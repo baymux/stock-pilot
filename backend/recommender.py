@@ -7,7 +7,7 @@ import threading
 import time
 from collections import Counter
 from .events import record_pool
-from . import profiles, schedules, calendar_cn as cal
+from . import profiles, calendar_cn as cal
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
@@ -1419,9 +1419,7 @@ def screen_recommendations(
     pool_changes = record_pool(ctx.db, pool_key, label, raw_items, batch)
     allocations = {b["code"]: b["decision_contract"] for b in capital_plan.get("suggested_buys", [])}
     now=cal.now_cn()
-    # 手动筛选不会自动重跑，给出下一个可复核时刻，避开午休和休市。
-    slot=schedules.policy({"radar_enabled":True},"radar",now)
-    retry=schedules.next_time(slot,dict(day=str(now.date()),started=now.timestamp()),now)
+    retry=""
     for it in final_items:
         it["next_at"]=retry
         it["decision_contract"] = allocations.get(it["code"], {

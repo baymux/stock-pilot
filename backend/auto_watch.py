@@ -7,7 +7,7 @@ import math
 import re
 from typing import Any
 
-from . import calendar_cn as cal, llm, market, schedules
+from . import calendar_cn as cal, llm, market
 from .chanlun import analyze_chanlun
 from .config import (
     CORE_ETF_POOL,
@@ -23,6 +23,22 @@ from .strategy import evaluate_stock
 POOL = {x["code"]: x for x in CORE_ETF_POOL + DEFAULT_WATCHLIST}
 JOB = "watch_auto"
 _NON_CORE_PREFIXES = ("趋势题材",)
+
+
+def _record_run(db: Any, state: str, note: str, actions: list[dict[str, Any]] | None = None) -> None:
+    with db.transaction(immediate=True):
+        history = (db.read_state("runs:" + JOB) or {}).get("rows", [])
+        item: dict[str, Any] = {
+            "at": cal.now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+            "state": state,
+            "note": str(note or "")[:300],
+        }
+        if actions:
+            item["actions"] = [
+                {k: str(a.get(k, ""))[:180] for k in ("code", "name", "event", "detail")}
+                for a in actions[:40]
+            ]
+        db.save_state("runs:" + JOB, {"rows": [item] + history[:29]})
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -345,7 +361,8 @@ def _ai_review_candidates(
 
 
 def scan(db, *, manual: bool = False):
-    ticket = None if manual else db.read_state("timer:" + JOB)
+    if not manual:
+        return
     cfg = db.get_risk_config()
     candidates, core_codes = _collect_candidates(db, cfg)
     # 兼容测试中直接 patch.object(aw, "POOL", {...}) 缩减池子的情况
@@ -370,9 +387,8 @@ def scan(db, *, manual: bool = False):
         regime = market_trend(first_m["bars"])
 
     if not regime or not core_in_batch or len(core_good) < len(core_in_batch) * 0.8:
-        schedules.finish(
+        _record_run(
             db,
-            JOB,
             "failed",
             f"基准缺失或核心池有效行情不足八成（{len(core_good)}/{len(core_in_batch)}），保留自选",
         )
@@ -394,14 +410,6 @@ def scan(db, *, manual: bool = False):
     with db.transaction(immediate=True):
         now = cal.now_cn()
         cfg = db.get_risk_config()
-        if not manual and (
-            not ticket
-            or ticket != db.read_state("timer:" + JOB)
-            or schedules.policy(cfg, JOB, now)["state"] != "waiting"
-            or any(market.evaluate_quote_freshness(m, now_dt=now)["state"] != "live" for m in good.values())
-        ):
-            schedules.finish(db, JOB, "failed", "设置、交易时段或行情时效已变化，本轮不调整")
-            return
         if cfg.get("watch_auto_ranked"):
             rank_batch(
                 db,
@@ -557,19 +565,18 @@ def _apply(
         note_parts.append(f"AI复核({ai_reviews.get('model') or '已启用'}·驳回{ai_rejected})")
     if len(rows) < total_pool:
         note_parts.append("缺行情标的保持不变")
-    schedules.finish(db, JOB, "ok", " · ".join(note_parts), actions)
+    _record_run(db, "ok", " · ".join(note_parts), actions)
 
 
 
 def summary(db):
     cfg = db.get_risk_config()
-    job = schedules.policy(cfg, JOB, cal.now_cn())
-    latest = db.read_state("runs:" + JOB).get("rows", [])
+    latest = (db.read_state("runs:" + JOB) or {}).get("rows", [])
     state = db.read_state("watch:auto") or {}
     return dict(
-        enabled=job["enabled"],
-        state=job["state"],
-        interval=job["interval"],
+        enabled=False,
+        state="manual",
+        interval=0,
         latest=latest[0] if latest else None,
         managed=state.get("managed", {}),
         budget_cap=0.0,
@@ -592,7 +599,7 @@ def rank_batch(db, rows, cfg, day, batch, complete=True):
         if (not complete or not rows or batch <= data.get("batch", "") or
                 any(r["stamp"][:10] != day or r["stamp"] > batch or
                     r["stamp"] < prior.get(c, {}).get("stamp", "") for c, r in rows.items())):
-            schedules.finish(db, JOB, "partial", "残缺、重复或倒退批次，暂停增减")
+            _record_run(db, "partial", "残缺、重复或倒退批次，暂停增减")
             return
         watch = {x["code"] for x in db.list_watchlist()}
         protect = {h["code"] for h in db.list_holdings() + db.list_positions() + outstanding(db)}
@@ -629,4 +636,4 @@ def rank_batch(db, rows, cfg, day, batch, complete=True):
                 ))
         data.update(ranked=ranked, day=day, batch=batch, basis=basis)
         db.save_state("watch:auto", data)
-        schedules.finish(db, JOB, "ok", f"分组排名 · 完整 {len(rows)} 只 · 调整 {len(actions)} 只", actions)
+        _record_run(db, "ok", f"分组排名 · 完整 {len(rows)} 只 · 调整 {len(actions)} 只", actions)

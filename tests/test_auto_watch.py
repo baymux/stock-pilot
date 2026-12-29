@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from backend import auto_watch as aw, schedules
+from backend import auto_watch as aw
 from backend.db import Database
 
 
@@ -23,7 +23,7 @@ class AutoWatchTests(TestCase):
         clock = patch.object(aw.cal, 'now_cn', side_effect=lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
-        schedules.save(self.db, {'watch_auto_enabled': True})
+        self.db.save_risk_config({'watch_auto_enabled': False})
 
     def apply(self, scores, risks=(), advance=True):
         if advance:
@@ -37,7 +37,7 @@ class AutoWatchTests(TestCase):
         return {w['code'] for w in self.db.list_watchlist()}
 
     def test_rank_cap_entry_and_no_trading(self):
-        schedules.save(self.db, {'watch_auto_limit': 2})
+        self.db.save_risk_config({'watch_auto_limit': 2})
         self.db.add_watchlist('600519', '手动', False)
         self.apply({'600519': 20, '510300': 90, '600036': 80, '601318': 70,
                     '510500': 99, '600000': 69}, risks=['510500'])
@@ -93,58 +93,6 @@ class AutoWatchTests(TestCase):
             self.apply({'510300': 0, '600036': 0, '601318': 0})
         self.assertEqual(self.codes(), {'510300', '600036', '601318'})
 
-    def test_bad_rules_rollback_and_stopped_or_closed_skips(self):
-        for params in [dict(watch_auto_enter=40), dict(watch_auto_limit=True),
-                       dict(watch_auto_interval_sec=299), dict(watch_auto_exit=70)]:
-            with self.assertRaises(ValueError):
-                schedules.save(self.db, dict(params, watch_auto_enabled=False))
-        self.assertTrue(aw.summary(self.db)['enabled'])
-        self.assertFalse(schedules.claim(self.db, aw.JOB, self.now.replace(hour=12)))
-        self.db.save_risk_config({'emergency_stop': True})
-        self.assertFalse(schedules.claim(self.db, aw.JOB, self.now))
-
-    def test_atomic_changes_and_history(self):
-        with patch.object(schedules, 'finish', side_effect=RuntimeError):
-            with self.assertRaises(RuntimeError):
-                self.apply({'510300': 99})
-        self.assertFalse(self.codes() or aw.summary(self.db)['managed'])
-
-    def test_schedule_skips_when_feed_unavailable(self):
-        self.apply({'600036': 95})
-        with patch.object(aw, '_load', return_value=None):
-            schedules.local_tick(SimpleNamespace(db=self.db), aw.JOB)
-        self.assertEqual(aw.summary(self.db)['latest']['state'], 'failed')
-        self.assertEqual(self.codes(), {'600036'})
-
-    def test_pause_during_scan_invalidates_pending_changes(self):
-        sample = dict(code='510300', bars=[])
-        def pause(*args):
-            schedules.save(self.db, dict(watch_auto_enabled=False))
-            return dict(code='510300', name='样本', stamp=str(self.now), etf=True, score=90, blocked=False)
-        with patch.object(aw, 'POOL', {'510300': {}}), patch.object(aw, '_load', return_value=sample), \
-                patch.object(aw, 'market_trend', return_value={'mode': 'normal'}), \
-                patch.object(aw.market, 'evaluate_quote_freshness', return_value={'state': 'live'}), \
-                patch.object(aw, '_score', side_effect=pause):
-            self.assertEqual(schedules.local_tick(SimpleNamespace(db=self.db), aw.JOB), '')
-        self.assertFalse(self.codes())
-
-    def test_scheduler_adds_and_removes_without_browser(self):
-        def score(*args):
-            return dict(code="510300", name="样本", stamp=str(self.now), etf=True,
-                        score=84 if self.now.minute == 0 else 42, blocked=False)
-        with patch.object(aw, 'POOL', {'510300': {}}), patch.object(aw, '_load', return_value={'bars': []}), \
-                patch.object(aw, 'market_trend', return_value={'mode': 'normal'}), \
-                patch.object(aw.market, 'evaluate_quote_freshness', return_value={'state': 'live'}), \
-                patch.object(aw, '_score', side_effect=score):
-            for minute, expected in [(0, 1), (10, 1), (11, 1), (20, 0)]:
-                self.now = self.now.replace(minute=minute)
-                self.assertEqual(schedules.local_tick(SimpleNamespace(db=self.db), aw.JOB), '')
-                self.assertEqual(len(self.codes()), expected)
-        runs = self.db.read_state("runs:watch_auto")["rows"]
-        self.assertEqual(len(runs), 3)
-        self.assertEqual([a['event'] for r in reversed(runs) for a in r.get("actions", [])], ['加入', '移除'])
-        self.assertEqual(self.db.list_orders(), [])
-
     def test_scan_relaxes_partial_core_pool_threshold(self):
         pool_5 = {c: dict(code=c, name=c, is_etf=False) for c in ('510300', '600036', '601318', '601398', '601288')}
         def fake_load(_db, code):
@@ -164,7 +112,7 @@ class AutoWatchTests(TestCase):
                 patch.object(aw.market, 'evaluate_quote_freshness', return_value={'state': 'live'}), \
                 patch.object(aw, '_score', side_effect=fake_score), \
                 patch.object(aw, '_ai_review_candidates', return_value=None):
-            aw.scan(self.db, manual=False)
+            aw.scan(self.db, manual=True)
         latest = aw.summary(self.db)['latest']
         self.assertEqual(latest['state'], 'ok')
         self.assertIn('601398', self.codes())

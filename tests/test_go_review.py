@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from backend import advice, auto_watch, autotrade, calendar_cn as cal, execution_book as book
-from backend import server, profiles, llm, market, order_report, radar, recap, research, rotation, tape, schedules
+from backend import server, profiles, llm, market, order_report, radar, recap, research, rotation, tape
 from backend.db import Database
 from test_workspace_v31 import sample
 
@@ -345,24 +345,6 @@ class Offline(unittest.TestCase):
             self.assertEqual(self.db.get_active_plan_for_code(CODE)["id"],manual["id"])
         self.assertFalse(self.db.list_holdings())
 
-    def test_O01_two_processes(self):
-        import subprocess,sys
-        schedules.save(self.db,dict(watch_interval_sec=90,analysis_interval_sec=180,monitor_interval_sec=120))
-        script=("import sys;from backend.db import Database;from backend import schedules;"
-                "from datetime import datetime;db=Database(sys.argv[1]);"
-                "print(int(schedules.claim(db,'watch',datetime.fromisoformat(sys.argv[2]))));db.close()")
-        workers=[subprocess.Popen([sys.executable,"-c",script,str(self.path),self.now.isoformat()],
-                                  stdout=subprocess.PIPE) for _ in range(2)]
-        self.assertEqual(sorted(p.communicate(timeout=8)[0].strip() for p in workers),[b"0",b"1"])
-        schedules.finish(self.db,"watch","failed","样本故障")
-        schedules.save(self.db,dict(watch_enabled=False))
-        self.now=self.now.replace(minute=32)
-        self.assertFalse(schedules.claim(self.db,"watch",self.now))
-        schedules.save(self.db,dict(watch_enabled=True))
-        self.assertTrue(schedules.claim(self.db,"watch",self.now))
-        schedules.finish(self.db,"watch","ok","恢复")
-        self.assertTrue(self.db.reviews("job",1)[0]["payload"]["retry"])
-
     def test_O02_classify(self):
         from backend import credentials
         for status,label in ((401,"auth"),(402,"quota"),(403,"permission"),(429,"limited"),(503,"error")):
@@ -428,30 +410,6 @@ class Offline(unittest.TestCase):
         self.assertEqual(self.rows("R06")[0]["active"],"说明风险")
         research.post(self.ctx,path,dict(body,confirmed=True,expected="说明风险",text=row["active"]))
         self.assertEqual(self.rows("R06")[0]["active"],row["active"])
-
-    def test_D09_full_session(self):
-        from test_radar import RadarTests
-        sample_source=RadarTests()
-        sample_source.day=DAY
-        sample_source.net=-200
-        sample_source.close=10.2
-        elapsed=[]
-        with patch.object(radar,"_read",side_effect=sample_source.feed):
-            for minute in range(570,900):
-                self.now=self.now.replace(hour=minute//60,minute=minute%60,second=15)
-                sample_source.now=self.now
-                t0=time.monotonic()
-                for _ in range(2):
-                    schedules.local_tick(self.ctx,"radar")
-                if schedules.market_open(self.now):
-                    elapsed.append(time.monotonic()-t0)
-        jobs=[r["payload"] for r in self.db.reviews("job",-1) if r["ref"]=="radar"]
-        self.assertEqual((len(jobs),len(set(r["at"] for r in jobs))),(237,237))
-        self.assertFalse(any(r["state"]=="gap" for r in jobs))
-        p95=sorted(elapsed)[int(.95*len(elapsed))]
-        print("D09 synthetic 237 slots P95 ms",round(p95*1000,2))
-        self.assertLess(p95,10)
-        self.assertFalse(self.db.list_orders())
 
     def test_A05_rank_A08_quick(self):
         def tick(t):

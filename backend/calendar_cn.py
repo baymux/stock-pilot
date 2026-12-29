@@ -134,6 +134,19 @@ def is_cn_trading_time(dt: datetime | None = None) -> bool:
     return bool(get_trading_phase(dt)["in_trading_session"])
 
 
+def market_open(t: datetime) -> bool:
+    return is_trading_day(t.date()) and (
+        "09:30" <= t.strftime("%H:%M") < "11:30"
+        or "13:00" <= t.strftime("%H:%M") < "14:57"
+    )
+
+
+def radar_open(t: datetime) -> bool:
+    return market_open(t) or (
+        is_trading_day(t.date()) and "14:57" <= t.strftime("%H:%M") < "15:00"
+    )
+
+
 def fetch_szse_month_calendar(year: int, month: int, timeout: int = 8) -> dict[str, Any]:
     """只读校验深交所官方月历（含缺行、重日、非法/缺失 jybz 完整性校验；缺月绝不推断）。"""
     import calendar

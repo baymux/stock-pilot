@@ -2,7 +2,7 @@
 from collections import defaultdict
 from datetime import date, datetime
 from urllib.parse import urlencode
-from . import radar, tape, advice, schedules, execution_book as book, order_report, llm, market_snapshot
+from . import radar, tape, advice, execution_book as book, order_report, llm, market_snapshot
 from . import datasources, news_review, calendar_cn as cal, profiles
 
 PRESETS={
@@ -100,7 +100,7 @@ def primary(db,topic,code=""):
     if topic in ("M09","M10"):
         return sector_feed(db,topic)
     if topic in ("M07","M08"):
-        r=market_snapshot.fetch_market_snapshot(db,scope="ashare",ttl_sec=180 if schedules.market_open(cal.now_cn()) else 7200)
+        r=market_snapshot.fetch_market_snapshot(db,scope="ashare",ttl_sec=180 if cal.market_open(cal.now_cn()) else 7200)
         if not r["ok"] or not r["meta"]["complete"] or r.get("using_last_complete"):
             raise ValueError("全市场行情未齐")
         rows=r["rows"]

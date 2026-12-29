@@ -35,7 +35,6 @@
       <button class="tab-btn" data-tab="plan" title="实盘计划"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5H4v16h16V5h-4M8 3h8v4H8zM8 14l3 3 5-6"/></svg><span>实盘计划</span><b>计划</b></button>
       <button class="tab-btn" data-tab="holdings" title="持仓巡检"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h20v13H2zM3 7l14-4 1 4M22 12h-7v4h7"/></svg><span>持仓巡检</span><b>持仓</b></button>
       <button class="tab-btn" data-tab="review" title="交易复盘"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M8 16v-5m5 5V5m5 11V9"/></svg><span>交易复盘</span><b>复盘</b></button>
-      <button class="tab-btn" data-tab="tasks" title="任务执行"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>任务执行</span><b>任务</b></button>
     </nav>
     <div class="sp-sb-foot">
       <button type="button" id="btnSidebarConfig" class="sp-sb-foot-btn" title="系统设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>系统设置</span></button>
@@ -83,7 +82,6 @@
     <section id="tab-hub" class="tab-panel active" aria-label="概览"></section>
     <section id="tab-boards" class="tab-panel" aria-label="短线连板"></section>
     <section id="tab-themes" class="tab-panel" aria-label="趋势题材"></section>
-    <section id="tab-tasks" class="tab-panel" aria-label="任务执行"></section>
     <section id="tab-desk" class="tab-panel">
       <nav id="marketTabs" class="subtab-bar" aria-label="行情分类">
         <button class="subtab-btn active" data-mtab="overview">行情总览</button>
@@ -136,10 +134,8 @@
             <button id="watchAdd" class="quiet" aria-label="搜索并添加自选">＋ 添加</button>
           </div>
           <div class="watch-auto">
-            <label><input id="watchAuto" type="checkbox" role="switch" disabled> 自动增减</label>
             <div class="watch-auto-acts">
               <button type="button" class="quiet" id="watchAutoRun" title="立即按核心池与趋势题材执行一次 AI 综合筛选">⚡ 立即筛选</button>
-              <button type="button" class="quiet" data-setting="timers" id="watchAutoLog">规则与记录 ↗</button>
             </div>
             <small id="watchAutoStatus" role="status"></small>
           </div>
@@ -193,7 +189,7 @@
       </section>
       <section class="radar-area" id="radarArea" hidden>
         <div class="card radar-tools">
-          <div class="radar-head"><h2 id="radarTitle"></h2><button class="quiet" data-setting="timers">定时策略与记录 ↗</button></div>
+          <div class="radar-head"><h2 id="radarTitle"></h2></div>
           <form id="archiveForm" hidden>
             <label>交易日<input type="date" id="radarStart" required></label>
             <label id="radarEndLabel">截至<input type="date" id="radarEnd"></label>
@@ -553,7 +549,6 @@
         </div>
 
 
-        <div class="card pad-card mt-10"><div class="card-head"><h3>每轮判断与拦截</h3><button class="quiet" data-setting="timers">调整定时策略 ↗</button></div><div id="strategyRuns"></div></div>
         <div class="card pad-card mt-10">
           <div class="card-head" style="margin-bottom:8px"><div><h3 style="margin:0">模拟条件单</h3>
               <span class="muted small">支持「股价回踩买入」「止损价卖出」「达标后回落止盈」三种条件单</span>
@@ -1081,7 +1076,6 @@
           <button class="cfg-subtab active" data-ctab="accounts">实盘手工记账</button>
           <button class="cfg-subtab" data-ctab="paper">模拟账户</button>
           <button class="cfg-subtab" data-ctab="budget">预算与风控</button>
-          <button class="cfg-subtab" data-ctab="timers">定时策略</button>
           <button class="cfg-subtab" data-ctab="health">密钥可用性</button>
           <button class="cfg-subtab" data-ctab="llm">AI 模型</button>
           <button class="cfg-subtab" data-ctab="sources">数据源</button>
@@ -1105,19 +1099,6 @@
           <button class="btn btn-primary" data-hold="automation">自动交易与本金设置</button>
           <button class="btn btn-secondary" data-hold="paper">持仓与模拟流水</button>
           <button class="btn btn-secondary" data-hold="compare">策略收益对比</button>
-        </div>
-        <div id="ctab-timers" class="cfg-panel">
-          <div class="tm-top-bar">
-            <div>
-              <h3>定时策略</h3>
-              <div id="timerSummary" class="tm-summary"></div>
-            </div>
-            <div class="tm-top-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="reloadTimers">↻ 刷新记录</button>
-              <button type="button" class="btn btn-primary btn-sm" id="saveTimers">保存定时策略</button>
-            </div>
-          </div>
-          <div id="timerRows" class="tm-modules"></div>
         </div>
         <div id="ctab-health" class="cfg-panel"><h3>密钥可用性</h3>
           <p class="muted">根据最近实际调用或手动测试自动更新。修改凭据后重新验证。查看本页不会调用模型或发送消息。</p><div id="keyRows"></div></div>
@@ -1191,7 +1172,7 @@
             <div class="ds-core-head">
               <div>
                 <strong>已内置免费直连底座 · 零 Key 开箱可用</strong>
-                <div class="small muted mt-4">只需在「大模型」页签配置至少 1 个模型即可使用全部 AI 能力；以下所有增强数据源均为选填，不填不影响行情、连板、趋势题材、持仓巡检与定时扫描。</div>
+                <div class="small muted mt-4">只需在「大模型」页签配置至少 1 个模型即可使用全部 AI 能力；以下所有增强数据源均为选填，不填不影响行情、连板、趋势题材与持仓巡检。</div>
               </div>
               <span class="tag pill-buy">已就绪</span>
             </div>
@@ -1275,24 +1256,6 @@
           <button id="btnSubmitRealAcc" class="btn btn-primary">确认更新资金</button>
         </div>
       </div>
-    </div>
-  </div>
-
-  <!-- 任务详细执行日志弹窗 -->
-  <div id="taskLogModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="taskLogModalTitle">
-    <div class="modal-backdrop" data-close-tasklog></div>
-    <div class="modal-dialog v6-tk-modal-dialog">
-      <div class="modal-head">
-        <div>
-          <h3 id="taskLogModalTitle" style="margin:0">任务执行日志</h3>
-          <div id="taskLogMeta" class="v6-tk-modal-meta"></div>
-        </div>
-        <div style="display:flex;gap:8px;align-items:center">
-          <button type="button" id="btnRefreshTaskLog" class="btn btn-secondary btn-sm">↻ 刷新日志</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-close-tasklog>关闭 ✕</button>
-        </div>
-      </div>
-      <div class="modal-body" id="taskLogBody"></div>
     </div>
   </div>
 
@@ -1433,7 +1396,6 @@
   <script src="/coach.js"></script>
   <script src="/guide.js"></script>
   <script src="/themes.js"></script>
-  <script src="/tasks.js"></script>
   <script src="/workbench_v5.js"></script>
 </body>
 </html>

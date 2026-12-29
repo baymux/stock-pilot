@@ -53,7 +53,6 @@
     plan: ["实盘计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
     holdings: ["持仓巡检", "实盘手记、模拟盘自动交易、组合体检与一键调仓"],
     review: ["交易复盘", "收盘复盘、成交台账、回测可信度与数据能力矩阵"],
-    tasks: ["任务执行", "全系统定时任务分类总览、实时执行情况、下次执行时间与详细运行日志"],
   };
 
   let hubData = null;
@@ -1266,7 +1265,6 @@
     if (tab === "hub") loadHub(false);
     else if (tab === "boards") loadBoardsPage(false);
     else if (tab === "themes" && window.themesRadar) window.themesRadar.load(false);
-    else if (tab === "tasks" && window.tasksCenter) window.tasksCenter.load(false);
     else if (tab === "chat") loadChat();
   });
 })();

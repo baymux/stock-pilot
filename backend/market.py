@@ -15,8 +15,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from . import schedules
-from .calendar_cn import is_trading_day as is_cn_trading_day, now_cn
+from .calendar_cn import is_trading_day as is_cn_trading_day, market_open, now_cn
 from .config import (
     CACHE_TTL_BY_PERIOD,
     PERIOD_TO_KLT,
@@ -1438,7 +1437,7 @@ def fetch_klines(
 
     cached = db.get_kline_cache(cache_key)
     effective_ttl = ttl
-    if period == "1d" and not force_refresh and not schedules.market_open(now_cn()):
+    if period == "1d" and not force_refresh and not market_open(now_cn()):
         effective_ttl = max(ttl, 1800)
     if cached and not force_refresh:
         payload, updated_at = cached

@@ -15,12 +15,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from backend import auto_watch, execution_book, profiles, schedules, server
+from backend import auto_watch, execution_book, profiles, server
+from backend.autotrade import AutoTradeEngine
 from backend.broker import RiskGuard
 from backend.config import DEFAULT_RISK_CONFIG
 from backend.db import Database
 from backend.indicators import compute_indicators
 from backend.chanlun import analyze_chanlun
+from backend.monitor import HoldingMonitor
 from backend.recommender import apply_budget_and_dedupe, market_trend
 from backend.strategy import evaluate_holding_coach, evaluate_intraday, evaluate_stock, generate_operation_plan
 
@@ -89,10 +91,30 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, html)
 
-        # Remaining 9 modules present
-        for tab in ("hub", "chat", "desk", "boards", "themes", "plan", "holdings", "review", "tasks"):
+        # Remaining 8 modules present (tasks removed)
+        for tab in ("hub", "chat", "desk", "boards", "themes", "plan", "holdings", "review"):
             self.assertIn(f'data-tab="{tab}"', html)
             self.assertIn(f'id="tab-{tab}"', html)
+
+        for removed_file in (
+            "backend/schedules.py",
+            "web/tasks.js",
+            "tests/test_v640_task_center.py",
+            "tests/test_scheduled_gap.py",
+            "tests/test_radar_worker.py",
+        ):
+            self.assertFalse((ROOT / removed_file).exists(), f"Should be deleted: {removed_file}")
+
+        for forbidden_task in (
+            'id="tab-tasks"',
+            'data-tab="tasks"',
+            'id="taskLogModal"',
+            'id="ctab-timers"',
+            'data-ctab="timers"',
+            "/tasks.js",
+            'data-setting="timers"',
+        ):
+            self.assertNotIn(forbidden_task, html)
 
     def test_default_risk_config_and_migration_unlock_legacy_rules(self) -> None:
         self.assertFalse(DEFAULT_RISK_CONFIG["enforce_gate"])
@@ -204,18 +226,20 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         self.assertEqual(profiles.PROFILES["steady"][2], 100)
 
     def test_schedules_and_server_routes(self) -> None:
-        st = schedules.status(self.db)
-        mod_keys = [m["key"] for m in st["modules"]]
-        self.assertNotIn("pipeline", mod_keys)
-        self.assertNotIn("selection", mod_keys)
-        self.assertNotIn("pipeline_schedule", st)
-        self.assertNotIn("selection_schedule", st)
-
+        import threading
         ctx = SimpleNamespace(db=self.db, autotrade=SimpleNamespace(run_tick=Mock()))
         handler_cls = server.make_handler(ctx)
 
         # Deleted routes return 404
-        for path in ("/api/pipeline/latest", "/api/selection", "/api/strategy-lab/presets", "/api/rules", "/api/kol/list"):
+        for path in (
+            "/api/pipeline/latest",
+            "/api/selection",
+            "/api/strategy-lab/presets",
+            "/api/rules",
+            "/api/kol/list",
+            "/api/schedules",
+            "/api/tasks/logs",
+        ):
             req = object.__new__(handler_cls)
             req.path = path
             req._send_json = Mock()
@@ -223,14 +247,36 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             args, kwargs = req._send_json.call_args
             self.assertEqual(kwargs.get("status", 200), 404, f"{path} should be 404")
 
-        # Retained /api/schedules & /api/desk return 200
-        for path in ("/api/schedules", "/api/desk", "/api/health"):
+        # POST /api/schedules & /api/tasks/run return 404
+        for path in ("/api/schedules", "/api/tasks/run", "/api/monitor/config"):
+            import io
+            req = object.__new__(handler_cls)
+            req.path = path
+            req.headers = {"Content-Length": "2", "Content-Type": "application/json"}
+            req.rfile = io.BytesIO(b"{}")
+            req._send_json = Mock()
+            req.do_POST()
+            args, kwargs = req._send_json.call_args
+            self.assertEqual(kwargs.get("status", 200), 404, f"POST {path} should be 404")
+
+        # Retained /api/desk & /api/health return 200
+        for path in ("/api/desk", "/api/health"):
             req = object.__new__(handler_cls)
             req.path = path
             req._send_json = Mock()
             req.do_GET()
             payload = req._send_json.call_args.args[0]
             self.assertTrue(payload["ok"], f"{path} failed: {payload}")
+
+        # HoldingMonitor.start() and AutoTradeEngine.start() spawn zero threads
+        before_names = {t.name for t in threading.enumerate()}
+        mon = HoldingMonitor(ctx)
+        mon.start()
+        eng = AutoTradeEngine(SimpleNamespace(db=self.db, paper=Mock(), paper_only=True, analyze_symbol=Mock()))
+        eng.start()
+        self.assertIsNone(eng.scheduled_tick(manual=False))
+        after_names = {t.name for t in threading.enumerate()}
+        self.assertEqual(after_names - before_names, set())
 
 
 
@@ -251,10 +297,12 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         for bad in ("不追高", "不抄底"):
             self.assertNotIn(bad, ai_chat_txt)
 
-        # 3. backend/schedules.py has no dead pipeline/selection code
-        sched_txt = (ROOT / "backend/schedules.py").read_text(encoding="utf-8")
-        for bad in ("_unused_", "_next_pipeline_time", "_selection_schedule", "_pipeline_schedule"):
-            self.assertNotIn(bad, sched_txt)
+        # 3. Zero schedules references remain in backend/ and web/
+        for sub in ("backend", "web"):
+            for p in (ROOT / sub).rglob("*"):
+                if p.is_file() and p.suffix in (".py", ".js", ".html", ".css"):
+                    txt = p.read_text(encoding="utf-8", errors="ignore")
+                    self.assertNotIn("schedules", txt, f"Found residual 'schedules' in {p}")
 
         # 4. backend/auto_watch.py has no sync_pipeline_picks / LOW_PRICE_BLUECHIP_POOL
         aw_txt = (ROOT / "backend/auto_watch.py").read_text(encoding="utf-8")

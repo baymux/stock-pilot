@@ -143,7 +143,7 @@ class Revision(unittest.TestCase):
         self.assertEqual((r["net"],r["finance_day"],r["short_day"]),(30,"2026-12-22","2026-12-23"))
 
     def test_M05_M08_R03_D06_coverage_and_gap(self):
-        from backend import radar,schedules
+        from backend import radar
         with self.assertRaises(ValueError):
             self.ingest("M05",[example("M05",points=[dict(hm="10:01",price=2)])])
         self.db.add_watchlist(CODE,CODE,False)
@@ -156,13 +156,9 @@ class Revision(unittest.TestCase):
             dict(code=CODE,industry="硬件",concepts=["信创"])])))
         self.ingest("R03",[example("R03")])
         self.ingest("R04",[example("R04",source="通达信样本")])
-        self.assertTrue(schedules.claim(self.db,"radar",self.now))
-        self.now+=timedelta(minutes=6)
-        self.assertTrue(schedules.claim(self.db,"radar",self.now))
         data=radar.view(self.db)["data"]
         self.assertEqual(len(data["events"]),1)
         self.assertEqual(len(data["events"][0]["sources"]),2)
-        self.assertEqual(data["interruptions"],[dict(start=DAY+" 10:30:15",end=DAY+" 10:36:15",seconds=360)])
         e,=self.rows("R03")
         self.assertEqual((e["sectors"],e["concepts"]),(["硬件"],["信创"]))
 

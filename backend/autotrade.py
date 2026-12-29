@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import math
 import threading
-from . import schedules, rotation, market
+from . import rotation, market
 from .broker import PaperBroker
 import time
 import uuid
 from datetime import datetime
 from typing import Any, Callable
 
-from .calendar_cn import get_trading_phase, is_calendar_known, is_cn_trading_time, is_trading_day, now_cn
+from .calendar_cn import get_trading_phase, is_calendar_known, is_cn_trading_time, is_trading_day, market_open, now_cn
 from .config import BROKER_FEE_PRESETS, calc_fee, normalize_code, resolve_fee_rates
 from .datasources import send_webhook_notification
 from .db import today_str
@@ -108,11 +108,7 @@ class AutoTradeEngine:
         self._last_actions: list[dict[str, Any]] = []
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
         self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, name="AutoTradeEngine", daemon=True)
-        self._thread.start()
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -125,29 +121,20 @@ class AutoTradeEngine:
             return "qmt", self.ctx.qmt
         return "paper", self.ctx.paper
 
-    def _loop(self) -> None:
-        while not self._stop_evt.wait(3):
-            try:
-                self.scheduled_tick()
-            except Exception as exc:
-                self.ctx.db.add_autotrade_log(event="ERROR", mode="paper", detail=type(exc).__name__)
-
     def scheduled_tick(self, *, manual=False, strategy=True):
+        if not manual:
+            return None
         db = self.ctx.db
         with self._lock:
             now = now_cn()
-            if manual:
-                jobs = ["conditions", "strategy"] if strategy else ["conditions"]
-                if any(schedules.policy(db.get_risk_config(), key, now)["state"] != "waiting" for key in jobs):
-                    return dict(ok=False, message="仅在交易时段且模拟托管已开启、未急停时可以执行", actions=[])
-            else:
-                jobs = [k for k in ("conditions", "strategy") if schedules.claim(db, k, now)]
-            if not jobs:
-                return None
+            cfg = db.get_risk_config()
+            if (not market_open(now) or not cfg.get("auto_pilot_enabled")
+                    or cfg.get("emergency_stop") or cfg.get("broker_mode", "paper") != "paper"):
+                return dict(ok=False, message="仅在交易时段且模拟托管已开启、未急停时可以执行", actions=[])
+            jobs = ["conditions", "strategy"] if strategy else ["conditions"]
             self._scheduled = True
             self._evidence = {}
             try:
-                cfg = db.get_risk_config()
                 if (not isinstance(self.ctx.paper, PaperBroker) or cfg.get("broker_mode") != "paper"
                         or not cfg.get("auto_pilot_enabled") or cfg.get("emergency_stop")
                         or db.get_account()["sim_date"] > str(now.date())):
@@ -156,19 +143,7 @@ class AutoTradeEngine:
                     result = self.run_tick(include_strategy="strategy" in jobs,
                                            include_conditions="conditions" in jobs,
                                            enforce_trading_hours=True)
-                for key in jobs:
-                    actions = result.get(key, result.get("actions", []))
-                    failed = any(a["event"] in ("ERROR", "STALE", "UNCERTAIN") for a in actions)
-                    status = "blocked" if not result["ok"] else "failed" if failed else "ok"
-                    note = result["message"] if not result["ok"] else (
-                        f'{sum(a["event"] in ("BUY","SELL") for a in actions)} 笔模拟成交 · '
-                        + ("查看判断依据" if actions else "无待触发条件或未出现买卖信号"))
-                    schedules.finish(db, key, status, note, actions)
                 return result
-            except Exception as exc:
-                for key in jobs:
-                    schedules.finish(db, key, "failed", type(exc).__name__)
-                raise
             finally:
                 self._scheduled = False
                 self._evidence.clear()
@@ -346,7 +321,8 @@ class AutoTradeEngine:
                     quote = self._evidence.get(code, {})
                     price = (quote.get("decision") or {}).get("last_price", quote.get("last_price"))
                     if (broker is not self.ctx.paper or not isinstance(broker, PaperBroker)
-                            or schedules.policy(cfg, "strategy", now_cn())["state"] != "waiting"
+                            or not market_open(now_cn()) or not cfg.get("auto_pilot_enabled")
+                            or cfg.get("emergency_stop") or cfg.get("broker_mode", "paper") != "paper"
                             or self.ctx.db.get_account()["sim_date"] != str(now_cn().date())
                             or not self._quote_check(quote, code)[0] or kwargs["price"] != price):
                         return dict(ok=False, error="模拟托管已暂停、行情失效或不在交易时段")

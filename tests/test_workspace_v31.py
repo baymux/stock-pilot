@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from backend import autotrade, calendar_cn, credentials, ledger, llm, market, recap, rotation, schedules
+from backend import autotrade, calendar_cn, credentials, ledger, llm, market, recap, rotation
 from backend import datasources, market_snapshot, rules_engine, server
 from backend.broker import PaperBroker
 from backend.db import Database
@@ -137,15 +137,6 @@ class Workspace(unittest.TestCase):
         self.assertEqual(rotation.choose("caution", pools, next_one)["selected"], rotation.ETF)
         self.assertFalse(rotation.choose("defense", pools, first)["selected"])
         self.assertFalse(rotation.choose(None, pools)["selected"])
-
-    def test_timer_claim_and_persistence(self):
-        schedules.save(self.db, {"watch_interval_sec": 90})
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            self.assertEqual(sum(pool.map(lambda _: schedules.claim(self.db, "watch", self.now), range(16))), 1)
-        self.assertFalse(schedules.claim(self.db, "watch", self.now+timedelta(seconds=89)))
-        self.assertTrue(schedules.claim(self.db, "watch", self.now+timedelta(seconds=90)))
-        with self.assertRaises(ValueError):
-            schedules.save(self.db, {"auto_pilot_enabled": True})
 
     def test_credential_rotation_and_privacy(self):
         data = dict(id="test", alias="测试", api_key="synthetic-A", provider="openai",

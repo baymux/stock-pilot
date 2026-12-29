@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""后台静默持仓巡检器（借鉴 Vibe-Trading：平时规则 0 Token 盯盘，触发止损/止盈/异动才告警推送）。"""
+"""手动按需持仓体检器（已移除后台定时线程与雷达轮询，仅保留手动 run_checkup）。"""
 
 import threading
 from .events import record_risks
@@ -15,88 +15,25 @@ from .strategy import evaluate_holding_coach
 
 
 class HoldingMonitor:
-    """守护线程：交易时段每 N 秒用纯规则检查全部持仓（零 Token），异常时记录告警并可选推送飞书/企微/钉钉。"""
+    """按需持仓体检器：不启动后台线程，仅响应手动体检请求。"""
 
     def __init__(self, ctx: Any):
         self.ctx = ctx
         self._lock = threading.RLock()
         self._stop_evt = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._radar_thread = None
         self._last_checkup: dict[str, Any] | None = None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
         self._stop_evt.clear()
-        self._thread = threading.Thread(target=self._loop, name="HoldingMonitor", daemon=True)
-        self._thread.start()
-        if not self._radar_thread or not self._radar_thread.is_alive():
-            self._radar_thread = threading.Thread(target=self._radar_loop, name="RadarMonitor", daemon=True)
-            self._radar_thread.start()
 
     def stop(self) -> None:
         self._stop_evt.set()
-
-    def _radar_loop(self) -> None:
-        # 单独串行调度，不在持仓、资讯或全市场抓取的工作队列里等候。
-        from . import schedules, calendar_cn as cal
-        while not self._stop_evt.is_set():
-            delay = 5
-            try:
-                now = cal.now_cn()
-                schedules.radar_heartbeat(now)
-                job = schedules.policy(self.ctx.db.get_risk_config(), "radar", now)
-                if job["state"] == "waiting":
-                    ticket = self.ctx.db.read_state("timer:radar")
-                    due = ticket.get("started", 0) + job["interval"]
-                    if ticket.get("day") != str(now.date()) or due <= now.timestamp():
-                        if schedules.market_open(now):
-                            schedules.local_tick(self.ctx, "radar")
-                        else:
-                            schedules.radar_auction_tick(self.ctx)
-                        self._stop_evt.wait(.1)
-                        continue
-                    delay = min(5, max(.05, due-now.timestamp()))
-                elif job["state"] == "closed":
-                    if schedules.radar_close_due(self.ctx.db.read_state("timer:radar:close"), now):
-                        schedules.radar_close_tick(self.ctx)
-                    delay = min(5, 60-now.second-now.microsecond/1e6)
-            except Exception as exc:
-                schedules.radar_heartbeat(cal.now_cn(), type(exc).__name__)
-            self._stop_evt.wait(max(.05, delay))
-
-    def _loop(self) -> None:
-        from .operations import observe
-        from . import schedules
-        from concurrent.futures import ThreadPoolExecutor
-        import time
-        pending = {}
-        observed = 0
-        fault = ""
-        if self._stop_evt.wait(20):
-            return
-        with ThreadPoolExecutor(max_workers=6, thread_name_prefix="local") as pool:
-            while not self._stop_evt.is_set():
-                try:
-                    for key in ("monitor", "watch", "analysis", "recap", "watch_auto", "breadth", "sector", "selection"):
-                        if key in pending:
-                            if not pending[key].done():
-                                continue
-                            fault = pending.pop(key).result() or fault
-                        pending[key] = pool.submit(schedules.local_tick, self.ctx, key)
-                    if time.monotonic() - observed >= 60 or fault:
-                        observe(self.ctx.db, fault)
-                        observed, fault = time.monotonic(), ""
-                except Exception as exc:
-                    fault = type(exc).__name__
-                self._stop_evt.wait(5)
 
     def get_status(self) -> dict[str, Any]:
         cfg = self.ctx.db.get_risk_config()
         with self._lock:
             return {
-                "enabled": bool(cfg.get("monitor_enabled", True)),
+                "enabled": False,
                 "interval_sec": max(60, int(cfg.get("monitor_interval_sec") or 180)),
                 "in_trading_time": is_cn_trading_time(),
                 "last_checkup": self._last_checkup,

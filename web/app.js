@@ -258,7 +258,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "boards", "themes", "tasks", "desk", "plan", "holdings", "review", "chat"]);
+const VALID_TABS = new Set(["hub", "boards", "themes", "desk", "plan", "holdings", "review", "chat"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
   plan: ["planSubtabs", "ptab"],
@@ -338,16 +338,13 @@ function switchTab(tab, subtab = "") {
     if (subtab && /^\d{6}$/.test(subtab)) state.currentCode = subtab;
     return switchTab("desk", "watch");
   }
-  if (tab === "tree" || tab === "recommend" || tab === "pipeline") {
+  if (tab === "tree" || tab === "recommend" || tab === "pipeline" || tab === "tasks") {
     return switchTab("hub");
   }
   if(tab==="chart" && state.activeTab!=="chart") {
     state.returnTo={tab:state.activeTab,scroll:window.scrollY};
   }
   state.activeTab = tab;
-  if (tab !== "tasks" && window.tasksCenter && typeof window.tasksCenter.stopPoll === "function") {
-    window.tasksCenter.stopPoll();
-  }
   window.dispatchEvent(new CustomEvent("pilot-nav",{detail:{tab,subtab}}));
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
@@ -362,9 +359,6 @@ function switchTab(tab, subtab = "") {
   } else if (tab === "themes") {
     persistRoute("themes", "");
     if (window.themesRadar && typeof window.themesRadar.load === "function") window.themesRadar.load(false);
-  } else if (tab === "tasks") {
-    persistRoute("tasks", "");
-    if (window.tasksCenter && typeof window.tasksCenter.load === "function") window.tasksCenter.load(false);
   } else if (tab === "chat") {
     persistRoute("chat", "");
     if (window.workbenchV5 && typeof window.workbenchV5.loadChat === "function") window.workbenchV5.loadChat();
@@ -1500,7 +1494,6 @@ function renderBrokerState(bs) {
 /* ---------- 一站式配置中心弹窗（4 子页） ---------- */
 function switchConfigSubtab(ctab) {
   state.activeCfgTab = ctab;
-  if (ctab === "timers") loadTimers();
   if (ctab === "health") refreshHealth();
   document.querySelectorAll("#cfgSubtabs .cfg-subtab").forEach((b) => b.classList.toggle("active", b.dataset.ctab === ctab));
   document.querySelectorAll(".cfg-panel").forEach((p) => p.classList.toggle("active", p.id === "ctab-" + ctab));
@@ -3085,7 +3078,6 @@ function renderAutoTradePanel(d) {
   const onTxt = d.emergency_stop ? "已急停" : !d.enabled ? "已暂停" : d.in_trading_time ? "运行中" : "已启用 · 休市等待";
   $("btnAtToggle").dataset.enabled = String(d.enabled);
   $("paperSummary").textContent = onTxt + " · " + strategyName(d.auto_strategy) + " · 每 " + d.auto_interval_sec + " 秒扫描 · 本金 " + fmtMoney(d.account.initial_cash);
-  loadTimers(true);
   const lastTxt = d.last_run_at ? `｜上次执行：${d.last_run_at}` : "";
   $("atStatusLine").innerHTML = `状态：<strong>${onTxt}</strong> ｜ 引擎：<strong>${engLabel}</strong> ｜ ${tradingTxt} ｜ 模拟可用现金：<strong>¥${Number(d.account?.cash || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>（总资产 ¥${Number(d.paper_equity || 0).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}）${escapeHtml(lastTxt)}`;
   if (typeof window.refreshAutoTradeExtras === "function") window.refreshAutoTradeExtras(d);

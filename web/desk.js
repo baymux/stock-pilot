@@ -26,22 +26,20 @@ function sourceLabel(name) {
 }
 
 function drawWatchAuto(auto) {
-  desk.auto = auto;
-  const toggle = $("watchAuto");
-  toggle.checked = auto.enabled;
-  toggle.disabled = false;
-  const last = auto.latest;
-  const text = {closed:"休市等待",stopped:"急停",calendar:"交易日历未知",waiting:"盘中运行"}[auto.state];
-  const interval = auto.interval % 60 ? auto.interval + " 秒" : auto.interval / 60 + " 分钟";
-  const bTxt = "";
-  const aiTxt = auto.ai_enabled ? " · AI复核" : "";
-  $("watchAutoStatus").textContent = (!auto.enabled ? "已关闭 · 手动自选始终保留" :
-    (last && auto.state==="waiting" ? last.at.slice(11,16) + (last.state==="ok" ? " 已检查" : " 未调整") : text) +
-    " · 每 " + interval + " · 自动 " + Object.keys(auto.managed || {}).length + " 只") + bTxt + aiTxt;
+  desk.auto = auto || {};
+  const statusEl = $("watchAutoStatus");
+  if (!statusEl) return;
+  const last = desk.auto.latest;
+  const aiTxt = desk.auto.ai_enabled ? " · AI复核" : "";
+  statusEl.textContent = last
+    ? `${String(last.at || "").slice(11, 16)} ${last.state === "ok" ? "已完成筛选" : "未调整"}${aiTxt}`
+    : "点击「立即筛选」按需分析自选";
   const tipParts = [];
-  if (last) tipParts.push(last.at + " " + last.note);
-  if (auto.last_ai_view) tipParts.push("AI定调：" + auto.last_ai_view + (auto.last_ai_model ? "（" + auto.last_ai_model + "）" : ""));
-  $("watchAutoStatus").title = tipParts.join("\n") || "等待首次检查";
+  if (last) tipParts.push(`${last.at || ""} ${last.note || ""}`);
+  if (desk.auto.last_ai_view) {
+    tipParts.push("AI定调：" + desk.auto.last_ai_view + (desk.auto.last_ai_model ? "（" + desk.auto.last_ai_model + "）" : ""));
+  }
+  statusEl.title = tipParts.join("\n") || "按需手动筛选";
 }
 
 function watchOrder(a,b) {
@@ -296,17 +294,6 @@ document.addEventListener("pilot-ready", () => {
       btn.disabled = false;
       btn.textContent = "⚡ 立即筛选";
     }
-  };
-  $("watchAuto").onchange = async e => {
-    const toggle = e.target, enabled = toggle.checked;
-    toggle.disabled = true;
-    try {
-      const r = await apiPost("/api/schedules",{watch_auto_enabled:enabled});
-      if (!r.ok) throw new Error(r.error || "保存失败");
-      showToast(enabled ? "已开启自选自动增减，交易时段后台检查" : "已暂停自动增减，现有自选保留","ok");
-      await loadDesk();
-    } catch (err) { toggle.checked = !enabled; showToast(err.message,"error"); }
-    finally { toggle.disabled = false; }
   };
   document.querySelector('[data-mtab="watch"]').addEventListener("click", () => {
     const first = [...desk.watch].sort(watchOrder)[0];

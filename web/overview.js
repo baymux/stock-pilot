@@ -342,6 +342,5 @@
     tick();
     document.querySelector('[data-mtab="overview"]').addEventListener("click",tick);
     document.addEventListener("visibilitychange",tick);
-    setInterval(tick,5000);
   });
 })();

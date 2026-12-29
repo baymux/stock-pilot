@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from backend import calendar_cn as cal, radar, schedules
+from backend import calendar_cn as cal, radar
 from backend.db import Database
 
 
@@ -170,46 +170,9 @@ class RadarTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             radar.minute("600036")
 
-    def test_background_updates_change_evidence_without_trading(self):
-        db=self.db
-        original = (db.get_account(),db.get_real_account(),db.list_watchlist(),db.get_risk_config())
-        ctx=SimpleNamespace(db=db)
-        schedules.local_tick(ctx,"radar")
-        a=radar.view(db)
-        self.assertEqual(len(a["runs"]),1)
-        self.assertTrue(any(e["kind"]=="板块" for e in a["data"]["events"]))
-        self.assertIn("资金净流出",radar.context(db,"600036")["analysis"])
-        self.assertIn("算力",str(radar.context(db,"600000")))
-        self.assertEqual(radar.context(db,"600000")["events"][0]["kind"],"个股")
-        self.assertEqual(len(a["data"]["events"]),len(radar.refresh(db)["events"]))
-        self.close=9.8
-        self.net=100
-        self.now+=timedelta(seconds=59)
-        schedules.local_tick(ctx,"radar")
-        self.assertEqual(len(radar.view(db)["runs"]),1)
-        self.now+=timedelta(seconds=1)
-        schedules.local_tick(ctx,"radar")
-        b=radar.view(db)
-        self.assertEqual(len(b["runs"]),2)
-        self.assertIn("短时急跌",radar.context(db,"600036")["analysis"])
-        self.assertIn("净流入",radar.context(db,"600036")["analysis"])
-        self.assertEqual(original,(db.get_account(),db.get_real_account(),db.list_watchlist(),db.get_risk_config()))
-        self.assertEqual(db.list_positions(),[])
-
-    def test_pause_interval_after_hours_and_clearing_focus(self):
-        db=self.db
-        self.assertEqual(radar.view(db,"600008",True)["data"]["focus"],"600008")
-        self.assertFalse(radar.view(db,"",True)["data"]["focus"])
-        schedules.save(db,dict(radar_enabled=False,radar_interval_sec=120))
-        self.assertFalse(schedules.claim(db,"radar",self.now))
-        schedules.save(db,dict(radar_enabled=True))
-        self.assertTrue(schedules.claim(db,"radar",self.now))
-        self.assertFalse(schedules.claim(db,"radar",self.now+timedelta(seconds=119)))
-        self.assertTrue(schedules.claim(db,"radar",self.now+timedelta(seconds=120)))
-        with self.assertRaises(ValueError):
-            schedules.save(db,dict(radar_interval_sec=59))
-        self.now=self.now.replace(hour=16)
-        self.request.reset_mock()
-        schedules.local_tick(SimpleNamespace(db=db),"radar")
-        self.assertEqual(radar.view(db)["job"]["state"],"closed")
-        self.request.assert_not_called()
+    def test_manual_view_and_focus(self):
+        db = self.db
+        self.assertEqual(radar.view(db, "600008", True)["data"]["focus"], "600008")
+        self.assertFalse(radar.view(db, "", True)["data"]["focus"])
+        self.assertEqual(radar.view(db)["job"]["state"], "manual")
+        self.assertFalse(radar.view(db)["job"]["worker"]["alive"])

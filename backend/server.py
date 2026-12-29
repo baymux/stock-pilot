@@ -27,7 +27,7 @@ from .backtest import (
     verify_backtest_evidence_for_ctx,
 )
 from .broker import AutoPilot, PaperBroker, QMTBridgeBroker
-from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, now_cn
+from .calendar_cn import fetch_szse_month_calendar, get_trading_phase, market_open, now_cn
 from .chanlun import analyze_chanlun
 from .config import BROKER_FEE_PRESETS, DATA_DIR, WEB_DIR, calc_fee, is_etf_code, normalize_code
 from .reconcile import reconcile_paper_account, reconcile_real_account
@@ -72,7 +72,7 @@ from .market import (
     search_symbols,
 )
 from .monitor import HoldingMonitor
-from . import ledger, operations, observation, credentials, recap, rotation, schedules, market_snapshot, auto_watch
+from . import ledger, operations, observation, credentials, recap, rotation, market_snapshot, auto_watch
 from .plans import budget_limit, review_plan
 from .profiles import effective_budget, manual_limits, volume_pace
 from .news_review import (
@@ -132,11 +132,9 @@ class AppContext:
         self.qmt = QMTBridgeBroker(db)
         self.autopilot = AutoPilot(db, self.paper)
         self.monitor = HoldingMonitor(self)
-        self.monitor.start()
         paper_ctx = SimpleNamespace(db=db, paper=self.paper, paper_only=True,
                                     analyze_symbol=partial(self.analyze_symbol, paper=True))
         self.autotrade = AutoTradeEngine(paper_ctx)
-        self.autotrade.start()
 
     def analyze_symbol(self, code: str, period: str = "1d", force_refresh: bool = False, *, paper=False, research=False) -> dict[str, Any]:
         norm = normalize_code(code)
@@ -476,18 +474,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if path == "/api/radar":
                     focus = None if qs.get("preserve_focus") == ["1"] else qs.get("code", [""])[0]
                     self._send_json(dict(ok=True, **radar.view(ctx.db, focus, qs.get("refresh") == ["1"])))
-                    return
-
-                if path == "/api/schedules":
-                    self._send_json(dict(ok=True, **schedules.status(ctx.db)))
-                    return
-
-                if path == "/api/tasks/logs":
-                    key_q = qs.get("key", [""])[0]
-                    try:
-                        self._send_json(schedules.task_logs(ctx.db, key_q))
-                    except ValueError as exc:
-                        self._send_json({"ok": False, "error": str(exc)}, status=400)
                     return
 
                 if path == "/api/settings/summary":
@@ -838,7 +824,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     except Exception:
                         pass
                     if (not daily_dec or intra.get("is_stale") or not radar.current_series(intra, now_cn())
-                            or not schedules.market_open(now_cn()) or ana.get("quote_freshness", {}).get("state") != "live"):
+                            or not market_open(now_cn()) or ana.get("quote_freshness", {}).get("state") != "live"):
                         intra_eval = dict(markers=[], summary=dict(action="WAIT", badge="仅研究",
                             headline="休市或缺少有效的当日行情", detail="仅查看分时走势，暂停生成买卖提示。"))
                     else:
@@ -1311,19 +1297,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(dict(ok=True,data=result))
                     return
 
-                if path == "/api/schedules":
-                    schedules.save(ctx.db, body)
-                    self._send_json(dict(ok=True, **schedules.status(ctx.db)))
-                    return
-
-                if path == "/api/tasks/run":
-                    key_b = str(body.get("key") or "").strip()
-                    try:
-                        self._send_json(schedules.trigger_task(ctx, key_b))
-                    except ValueError as exc:
-                        self._send_json({"ok": False, "error": str(exc)}, status=400)
-                    return
-
                 if path == "/api/conditions/check":
                     if not all(isinstance(body.get(k), str) and body[k] for k in ("style", "asset_type", "profile", "key")):
                         raise ValueError("缺少有效的条件单核验参数")
@@ -1396,7 +1369,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     plan = review_saved(ctx, [row])[0]
                     dc = plan["decision_contract"]
                     if (not dc["allow_new_buy"] or dc["decision_id"] != body.get("decision_id")
-                            or dc["profile"] != body.get("profile") or not schedules.market_open(now_cn())):
+                            or dc["profile"] != body.get("profile") or not market_open(now_cn())):
                         raise ValueError(dc["blocked_reason"] or "许可或偏好已变化，请重新核验")
                     text = (f'计划 #{row["id"]} · {row["code"]} {row["name"]} · 买入上限 {dc["allowed_qty"]} 股'
                             f' · 参考区间 {row["buy_low"]}～{min(row["buy_high"],dc["price"])} 元'
@@ -1543,16 +1516,6 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     push = bool(body.get("push", False))
                     report = ctx.monitor.run_checkup(push_webhook=push, only_new_alerts=False)
                     self._send_json({"ok": True, "data": report, "message": report.get("push_msg") or "已完成全持仓体检！"})
-                    return
-
-                if path == "/api/monitor/config":
-                    updates = {}
-                    if "monitor_enabled" in body:
-                        updates["monitor_enabled"] = bool(body["monitor_enabled"])
-                    if "monitor_interval_sec" in body:
-                        updates["monitor_interval_sec"] = max(60, int(body["monitor_interval_sec"]))
-                    cfg = ctx.db.save_risk_config(updates)
-                    self._send_json({"ok": True, "risk_config": cfg, "status": ctx.monitor.get_status(), "message": "巡检设置已保存"})
                     return
 
                 if path == "/api/llm/roles":
