@@ -76,6 +76,316 @@ def calc_fees(amount: float, side: str, is_etf: bool) -> dict[str, float]:
     }
 
 
+DEFAULT_OPEN_RULES: dict[str, Any] = {
+    "limit_up_buy_mode": "skip",
+    "limit_up_reopen_pos_scale": 0.5,
+    "limit_up_hold_lock": True,
+    "high_gap_pct": 5.0,
+    "high_gap_mode": "wait_pullback",
+    "high_gap_pos_scale": 0.6,
+    "low_gap_min_pct": -2.5,
+    "low_gap_max_pct": -6.5,
+    "low_gap_rebound_pct": 1.2,
+    "low_gap_pos_scale": 0.8,
+    "limit_down_sell_block": True,
+    "limit_down_rebound_enabled": False,
+    "limit_down_rebound_trigger_pct": 2.0,
+    "limit_down_rebound_pos_scale": 0.4,
+}
+
+
+def get_price_limit_pct(code: str, name: str = "", is_etf: bool = False) -> float:
+    """按 A 股板块与品种返回涨跌幅限制百分比（ST 5% / 主板与常规ETF 10% / 双创 20% / 北交所 30%）。"""
+    c = normalize_code(str(code or ""))
+    nm = str(name or "").upper()
+    if "ST" in nm:
+        return 5.0
+    if is_etf:
+        if c.startswith(("588", "589")) or any(k in nm for k in ("科创", "创业", "双创")):
+            return 20.0
+        return 10.0
+    if c.startswith(("8", "4", "92")):
+        return 30.0
+    if c.startswith(("300", "301", "688", "689")):
+        return 20.0
+    return 10.0
+
+
+def classify_open_scenario(
+    code: str,
+    name: str,
+    is_etf: bool,
+    live_price: float,
+    live_pct: float | None,
+    *,
+    open_pct: float | None = None,
+    low_pct: float | None = None,
+    high_pct: float | None = None,
+    vwap: float = 0.0,
+    hit_limit_down: bool = False,
+    hit_limit_up: bool = False,
+    open_rules: dict[str, Any] | None = None,
+    overnight_gap_cap: float | None = None,
+) -> dict[str, Any]:
+    """识别并评估 A 股开盘极端/跳空行情（+10cm/+20cm 涨停、+6cm 高开、-3~4cm 低开、-10cm 跌停与撬板反抽）。"""
+    r = {**DEFAULT_OPEN_RULES, **(open_rules or {})}
+    limit_pct = get_price_limit_pct(code, name, is_etf)
+    scale = max(0.5, min(2.0, limit_pct / 10.0))
+
+    limit_up_th = round(limit_pct - 0.15, 2)
+    limit_down_th = -limit_up_th
+    high_gap_th = round(_safe_float(r.get("high_gap_pct"), 5.0) * scale, 2)
+    if overnight_gap_cap is not None and overnight_gap_cap > 0:
+        high_gap_th = min(high_gap_th, round(float(overnight_gap_cap), 2))
+    low_gap_min_th = round(_safe_float(r.get("low_gap_min_pct"), -2.5) * scale, 2)
+    low_gap_max_th = round(_safe_float(r.get("low_gap_max_pct"), -6.5) * scale, 2)
+
+    eff_open_pct = open_pct if open_pct is not None else live_pct
+    low_candidates = [x for x in (low_pct, live_pct) if x is not None]
+    eff_low_pct = min(low_candidates) if low_candidates else None
+    high_candidates = [x for x in (high_pct, live_pct) if x is not None]
+    eff_high_pct = max(high_candidates) if high_candidates else None
+
+    if live_pct is not None and eff_low_pct is not None and live_pct > eff_low_pct:
+        rebound_from_low_pct = round(((100.0 + live_pct) / max(1.0, 100.0 + eff_low_pct) - 1.0) * 100.0, 2)
+    else:
+        rebound_from_low_pct = 0.0
+
+    base = {
+        "limit_pct": limit_pct,
+        "limit_up_th": limit_up_th,
+        "limit_down_th": limit_down_th,
+        "high_gap_th": high_gap_th,
+        "rebound_from_low_pct": rebound_from_low_pct,
+        "eff_open_pct": eff_open_pct,
+        "eff_low_pct": eff_low_pct,
+        "eff_high_pct": eff_high_pct,
+        "trigger_type": "",
+        "hold_lock_sell": False,
+        "block_sell": False,
+        "can_buy": True,
+        "buy_signal": False,
+        "pos_scale": 1.0,
+    }
+
+    # 1. 一字涨停 / 涨停封死
+    if live_pct is not None and live_pct >= limit_up_th:
+        return {
+            **base,
+            "scenario_key": "LIMIT_UP_SEALED",
+            "scenario_label": f"涨停封死(+{int(limit_pct)}cm)",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": 0.0,
+            "hold_lock_sell": bool(r.get("limit_up_hold_lock", True)),
+            "analysis": "一字涨停/涨停封死无卖盘承接，严禁虚假成交；持仓端锁仓防卖飞",
+        }
+
+    # 2. 一字跌停 / 跌停封死
+    if live_pct is not None and live_pct <= limit_down_th:
+        return {
+            **base,
+            "scenario_key": "LIMIT_DOWN_SEALED",
+            "scenario_label": f"跌停封死(-{int(limit_pct)}cm)",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": 0.0,
+            "block_sell": bool(r.get("limit_down_sell_block", True)),
+            "analysis": "跌停封死无买盘承接，买方禁盲接飞刀、持仓禁虚假卖出，持续盯撬板反抽/开板止损",
+        }
+
+    # 3. 跌停撬板反抽（如 -10cm → -5cm）
+    if (hit_limit_down or (eff_low_pct is not None and eff_low_pct <= limit_down_th + 0.5)) and live_pct is not None and live_pct > limit_down_th + 0.5:
+        trig_pct = max(0.5, _safe_float(r.get("limit_down_rebound_trigger_pct"), 2.0))
+        reb_on = bool(r.get("limit_down_rebound_enabled", False))
+        reb_scale = max(0.2, min(0.8, _safe_float(r.get("limit_down_rebound_pos_scale"), 0.4)))
+        low_txt = f"{eff_low_pct:+.2f}%" if eff_low_pct is not None else f"{limit_down_th:+.2f}%"
+        if rebound_from_low_pct >= trig_pct:
+            if reb_on and limit_pct >= 10.0 and (vwap <= 0 or live_price >= vwap * 0.995 or rebound_from_low_pct >= trig_pct + 1.5):
+                return {
+                    **base,
+                    "scenario_key": "LIMIT_DOWN_REBOUND",
+                    "scenario_label": "跌停撬板反抽",
+                    "can_buy": True,
+                    "buy_signal": True,
+                    "trigger_type": "AUTO_REBOUND_BUY",
+                    "pos_scale": reb_scale,
+                    "analysis": f"跌停撬板有效反抽：自低点({low_txt})反弹 +{rebound_from_low_pct:.2f}% 至 {live_pct:+.2f}%，按极轻博弈仓(×{reb_scale:.1f})介入（注意A股T+1次日方可卖出，防尾盘回封）",
+                }
+            skip_why = "ST股禁止撬板" if limit_pct < 10.0 else "未开启跌停撬板博弈开关"
+            return {
+                **base,
+                "scenario_key": "LIMIT_DOWN_REBOUND",
+                "scenario_label": "跌停撬板反抽",
+                "can_buy": False,
+                "buy_signal": False,
+                "pos_scale": 0.0,
+                "analysis": f"跌停已撬板反抽（自低点反弹 +{rebound_from_low_pct:.2f}% 至 {live_pct:+.2f}%），{skip_why}，仅作预警观察",
+            }
+        return {
+            **base,
+            "scenario_key": "LIMIT_DOWN_REBOUND",
+            "scenario_label": "跌停开板观察",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": 0.0,
+            "analysis": f"跌停刚开板（自低点反弹 +{rebound_from_low_pct:.2f}% < 触发线 {trig_pct:.1f}%），谨防假撬板回封，继续观察",
+        }
+
+    # 4. 涨停炸板 / 开板
+    if (hit_limit_up or (eff_high_pct is not None and eff_high_pct >= limit_up_th)) and live_pct is not None and live_pct < limit_up_th:
+        lu_mode = str(r.get("limit_up_buy_mode") or "skip")
+        lu_scale = max(0.2, min(1.0, _safe_float(r.get("limit_up_reopen_pos_scale"), 0.5)))
+        if lu_mode == "reopen_pullback" and (vwap > 0 and live_price >= vwap * 0.998) and live_pct <= high_gap_th + 3.0:
+            return {
+                **base,
+                "scenario_key": "LIMIT_UP_REOPEN",
+                "scenario_label": "涨停炸板回踩",
+                "can_buy": True,
+                "buy_signal": True,
+                "trigger_type": "AUTO_PULLBACK_BUY",
+                "pos_scale": lu_scale,
+                "analysis": f"涨停炸板回踩分时均价线(¥{vwap:.2f})承接企稳，按 ×{lu_scale:.1f} 降仓介入",
+            }
+        return {
+            **base,
+            "scenario_key": "LIMIT_UP_REOPEN",
+            "scenario_label": "涨停炸板/开板",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": 0.0,
+            "analysis": "曾封涨停现已开板，不追炸板接盘，等待回踩企稳或放弃",
+        }
+
+    # 5. 大幅高开（如 +6cm 附近）
+    if (eff_open_pct is not None and eff_open_pct >= high_gap_th) or (live_pct is not None and live_pct >= high_gap_th):
+        gap_ref = eff_open_pct if (eff_open_pct is not None and eff_open_pct >= high_gap_th) else live_pct
+        hg_mode = str(r.get("high_gap_mode") or "wait_pullback")
+        hg_scale = max(0.2, min(1.0, _safe_float(r.get("high_gap_pos_scale"), 0.6)))
+        lbl = f"大幅高开(+{gap_ref:.1f}%)" if gap_ref is not None else "大幅高开"
+        cur_txt = f"{live_pct:+.2f}%" if live_pct is not None else "--"
+
+        if hg_mode == "skip":
+            return {
+                **base,
+                "scenario_key": "HIGH_GAP",
+                "scenario_label": lbl,
+                "can_buy": False,
+                "buy_signal": False,
+                "pos_scale": 0.0,
+                "analysis": f"高开 {cur_txt} ≥ +{high_gap_th:.1f}%，策略设为高开放弃不追",
+            }
+        if hg_mode == "reduced_buy":
+            if (vwap <= 0 or live_price >= vwap * 0.998) and (eff_open_pct is None or (live_pct is not None and live_pct >= eff_open_pct - 1.5)):
+                return {
+                    **base,
+                    "scenario_key": "HIGH_GAP",
+                    "scenario_label": lbl,
+                    "can_buy": True,
+                    "buy_signal": True,
+                    "trigger_type": "AUTO_PULLBACK_BUY",
+                    "pos_scale": hg_scale,
+                    "analysis": f"大幅高开 {cur_txt} 且站稳承接，按 ×{hg_scale:.1f} 轻仓跟进",
+                }
+            return {
+                **base,
+                "scenario_key": "HIGH_GAP",
+                "scenario_label": lbl,
+                "can_buy": False,
+                "buy_signal": False,
+                "pos_scale": hg_scale,
+                "analysis": f"高开低走跌破承接位（当前 {cur_txt}），暂停介入防诱多",
+            }
+        # 默认 wait_pullback
+        pullback_ok = (
+            (vwap > 0 and vwap * 0.996 <= live_price <= vwap * 1.015 and live_pct is not None and live_pct < limit_up_th)
+            or (eff_open_pct is not None and live_pct is not None and (eff_open_pct - live_pct) >= 0.8 and (vwap <= 0 or live_price >= vwap * 0.998) and live_pct > 0)
+        )
+        if pullback_ok:
+            return {
+                **base,
+                "scenario_key": "HIGH_GAP",
+                "scenario_label": "高开回踩企稳",
+                "can_buy": True,
+                "buy_signal": True,
+                "trigger_type": "AUTO_PULLBACK_BUY",
+                "pos_scale": hg_scale,
+                "analysis": f"大幅高开后回踩分时均价线企稳承接（当前 {cur_txt}），按 ×{hg_scale:.1f} 降仓介入",
+            }
+        return {
+            **base,
+            "scenario_key": "HIGH_GAP",
+            "scenario_label": lbl,
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": hg_scale,
+            "analysis": f"大幅高开 {cur_txt}（≥+{high_gap_th:.1f}%），不追开盘脉冲，等待回踩分时均价线承接确认后按 ×{hg_scale:.1f} 降仓买",
+        }
+
+    # 6. 中度低开（如 -3cm ~ -4cm）
+    in_low_gap = (
+        (eff_open_pct is not None and low_gap_max_th <= eff_open_pct <= low_gap_min_th)
+        or (eff_open_pct is None and live_pct is not None and low_gap_max_th <= live_pct <= low_gap_min_th)
+    )
+    if in_low_gap:
+        req_reb = max(0.3, _safe_float(r.get("low_gap_rebound_pct"), 1.2))
+        lg_scale = max(0.2, min(1.0, _safe_float(r.get("low_gap_pos_scale"), 0.8)))
+        open_txt = f"{eff_open_pct:+.2f}%" if eff_open_pct is not None else "--"
+        cur_txt = f"{live_pct:+.2f}%" if live_pct is not None else "--"
+        if rebound_from_low_pct >= req_reb and (vwap <= 0 or live_price >= vwap * 0.998) and live_pct is not None and eff_low_pct is not None and live_pct > eff_low_pct + 0.5:
+            return {
+                **base,
+                "scenario_key": "LOW_GAP_REBOUND",
+                "scenario_label": "低开企稳反抽",
+                "can_buy": True,
+                "buy_signal": True,
+                "trigger_type": "AUTO_LOW_DIP_BUY",
+                "pos_scale": lg_scale,
+                "analysis": f"中度低开({open_txt})后自日内低点反弹 +{rebound_from_low_pct:.2f}% 且站上均价线，确认错杀企稳，按 ×{lg_scale:.1f} 低吸",
+            }
+        return {
+            **base,
+            "scenario_key": "LOW_GAP",
+            "scenario_label": f"中度低开({eff_open_pct:.1f}%)" if eff_open_pct is not None else "中度低开",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": lg_scale,
+            "analysis": f"中度低开 {cur_txt}（当前自低点反弹 +{rebound_from_low_pct:.2f}% < {req_reb:.1f}% 或仍在均价线下），严禁盲接飞刀，等待放量企稳",
+        }
+
+    # 7. 深度低开（介于跌停与中度低开下沿之间）
+    if live_pct is not None and limit_down_th < live_pct < low_gap_max_th:
+        req_reb = max(_safe_float(r.get("low_gap_rebound_pct"), 1.2) * 1.5, 2.0)
+        if rebound_from_low_pct >= req_reb and (vwap > 0 and live_price >= vwap * 0.998):
+            return {
+                **base,
+                "scenario_key": "DEEP_LOW_GAP",
+                "scenario_label": "深跌反抽企稳",
+                "can_buy": True,
+                "buy_signal": True,
+                "trigger_type": "AUTO_LOW_DIP_BUY",
+                "pos_scale": 0.5,
+                "analysis": f"深度低开后强力反抽 +{rebound_from_low_pct:.2f}% 并收复均价线，按 ×0.5 极轻试探",
+            }
+        return {
+            **base,
+            "scenario_key": "DEEP_LOW_GAP",
+            "scenario_label": "深度低开观察",
+            "can_buy": False,
+            "buy_signal": False,
+            "pos_scale": 0.0,
+            "analysis": f"深度低开 {live_pct:+.2f}% 接近跌停区，暂不抄底，严防核按钮杀跌",
+        }
+
+    # 8. 常规行情
+    return {
+        **base,
+        "scenario_key": "NORMAL",
+        "scenario_label": "常规行情",
+        "analysis": "",
+    }
+
+
 SLOT_LABELS: dict[str, str] = {
     "pre_open": "盘前预选",
     "morning": "早盘确认",
@@ -159,6 +469,14 @@ def _ensure_watch_columns(db: Database) -> None:
         ("execution_mode", "TEXT DEFAULT 'SIGNAL_WATCH'"),
         ("valid_until_date", "TEXT DEFAULT ''"),
         ("max_open_gap_pct", "REAL DEFAULT 5.0"),
+        ("open_scenario", "TEXT DEFAULT ''"),
+        ("open_scenario_label", "TEXT DEFAULT ''"),
+        ("open_pos_scale", "REAL DEFAULT 1.0"),
+        ("intraday_open_pct", "REAL DEFAULT NULL"),
+        ("intraday_low_pct", "REAL DEFAULT NULL"),
+        ("hit_limit_down", "INTEGER DEFAULT 0"),
+        ("hit_limit_up", "INTEGER DEFAULT 0"),
+        ("intraday_date", "TEXT DEFAULT ''"),
     )
     for col, col_def in migrations:
         if col not in cols:
@@ -257,6 +575,14 @@ def ensure_tables(db: Database) -> None:
                     ai_logic TEXT DEFAULT '',
                     run_id TEXT DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'WATCHING',
+                    open_scenario TEXT DEFAULT '',
+                    open_scenario_label TEXT DEFAULT '',
+                    open_pos_scale REAL DEFAULT 1.0,
+                    intraday_open_pct REAL DEFAULT NULL,
+                    intraday_low_pct REAL DEFAULT NULL,
+                    hit_limit_down INTEGER DEFAULT 0,
+                    hit_limit_up INTEGER DEFAULT 0,
+                    intraday_date TEXT DEFAULT '',
                     last_signal_state TEXT DEFAULT '',
                     last_checked_at TEXT DEFAULT '',
                     created_at TEXT NOT NULL,
@@ -591,6 +917,14 @@ def list_watch_queue(db: Database, *, include_done: bool = True) -> list[dict[st
             "execution_mode": str(r["execution_mode"] or "SIGNAL_WATCH"),
             "valid_until_date": str(r["valid_until_date"] or ""),
             "max_open_gap_pct": round(_safe_float(r["max_open_gap_pct"], 5.0), 1),
+            "open_scenario": str(r["open_scenario"] or ""),
+            "open_scenario_label": str(r["open_scenario_label"] or ""),
+            "open_pos_scale": round(_safe_float(r["open_pos_scale"], 1.0), 2),
+            "intraday_open_pct": round(_safe_float(r["intraday_open_pct"]), 2) if r["intraday_open_pct"] is not None else None,
+            "intraday_low_pct": round(_safe_float(r["intraday_low_pct"]), 2) if r["intraday_low_pct"] is not None else None,
+            "hit_limit_down": bool(r["hit_limit_down"]),
+            "hit_limit_up": bool(r["hit_limit_up"]),
+            "intraday_date": str(r["intraday_date"] or ""),
             "run_id": str(r["run_id"] or ""),
             "status": str(r["status"]),
             "last_signal_state": str(r["last_signal_state"] or ""),
@@ -1028,6 +1362,7 @@ def get_dashboard(
     *,
     refresh_quotes: bool = True,
     exit_rules: dict[str, Any] | None = None,
+    open_rules: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """返回模拟盘完整看板数据（账户 KPI + 持仓明细与仓位占比 + 实时风控距离 + 成交汇总）。"""
@@ -1081,15 +1416,38 @@ def get_dashboard(
         locked = int(r["today_bought_shares"] or 0) if str(r["last_buy_date"] or "") == today_s else 0
         sellable = max(0, shares - locked)
         day_pct = _safe_float((q or {}).get("pct"), 0.0) if q else None
+        pos_name = str(r["name"] or code)
+        price_limit_pct = get_price_limit_pct(code, pos_name, etf)
+        pos_sc_key = ""
+        pos_sc_lbl = ""
+        if day_pct is not None:
+            pos_sc = classify_open_scenario(
+                code, pos_name, etf, cur_price, day_pct,
+                open_pct=_safe_float((q or {}).get("open_pct"), None) if (q or {}).get("open_pct") is not None else None,
+                low_pct=_safe_float((q or {}).get("low_pct"), None) if (q or {}).get("low_pct") is not None else None,
+                high_pct=_safe_float((q or {}).get("high_pct"), None) if (q or {}).get("high_pct") is not None else None,
+                open_rules=open_rules,
+            )
+            pos_sc_key = pos_sc["scenario_key"]
+            pos_sc_lbl = pos_sc["scenario_label"] if pos_sc_key != "NORMAL" else ""
         mon_info = _build_position_monitor_info(upnl_pct, dd_peak_pct, peak_price, avg_cost, sellable, locked, exit_rules, in_open)
+        if pos_sc_key == "LIMIT_UP_SEALED" and (open_rules or DEFAULT_OPEN_RULES).get("limit_up_hold_lock", True):
+            mon_info["monitor_status"] = f"涨停锁仓保护(+{int(price_limit_pct)}cm)，开板回落再执行止盈"
+            mon_info["monitor_alert"] = False
+        elif pos_sc_key == "LIMIT_DOWN_SEALED" and (open_rules or DEFAULT_OPEN_RULES).get("limit_down_sell_block", True):
+            mon_info["monitor_status"] = f"跌停封死(-{int(price_limit_pct)}cm)无买盘，盯开板后第一时间止损"
+            mon_info["monitor_alert"] = True
 
         market_value += mv
         total_unrealized += upnl
         positions.append(
             {
                 "code": code,
-                "name": str(r["name"] or code),
+                "name": pos_name,
                 "is_etf": etf,
+                "price_limit_pct": price_limit_pct,
+                "open_scenario": pos_sc_key,
+                "open_scenario_label": pos_sc_lbl,
                 "shares": shares,
                 "sellable_shares": sellable,
                 "locked_t1_shares": locked,
@@ -1356,8 +1714,10 @@ def check_positions_for_auto_sell(
     require_market_open: bool = False,
     now: datetime | None = None,
     check_strategy_sell: bool = True,
+    open_rules: dict[str, Any] | None = None,
+    live_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """根据止损、止盈、移动回撤与来源策略卖出信号自动执行模拟盘卖出。"""
+    """根据止损、止盈、移动回撤与来源策略卖出信号自动执行模拟盘卖出（含涨停锁仓保护与跌停封死防虚假成交）。"""
     ensure_tables(db)
     sess = get_market_session_state(now)
     if require_market_open and not sess["in_trading_session"]:
@@ -1372,7 +1732,8 @@ def check_positions_for_auto_sell(
             "checked_at": _now_str(now),
         }
 
-    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_rules, now=now)
+    op = {**DEFAULT_OPEN_RULES, **(open_rules or {})}
+    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_rules, open_rules=op, now=now)
     positions = dash.get("positions") or []
     rules = exit_rules or {}
 
@@ -1390,10 +1751,17 @@ def check_positions_for_auto_sell(
     for p in positions:
         code = p["code"]
         name = p["name"]
+        etf_flag = bool(p.get("is_etf"))
         pnl_pct = float(p["unrealized_pnl_pct"])
         dd_peak = float(p["drawdown_from_peak_pct"])
         trigger_type = ""
         reason = ""
+
+        q = (live_map or {}).get(code) or {}
+        day_pct = _safe_float(q.get("pct"), None) if q.get("pct") is not None else p.get("day_pct")
+        limit_pct = get_price_limit_pct(code, name, etf_flag)
+        limit_up_th = round(limit_pct - 0.15, 2)
+        limit_down_th = -limit_up_th
 
         if sl_on and sl_pct > 0 and pnl_pct <= -sl_pct:
             trigger_type = "AUTO_STOP_LOSS"
@@ -1425,6 +1793,29 @@ def check_positions_for_auto_sell(
                     pass
 
         if not trigger_type:
+            continue
+
+        # 涨停封死锁仓保护（防卖飞）
+        if trigger_type in ("AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL") and bool(op.get("limit_up_hold_lock", True)):
+            if day_pct is not None and day_pct >= limit_up_th:
+                msg = f"{name}({code}) {reason}，但涨停封死(+{int(limit_pct)}cm)锁仓保护，暂不卖飞，待开板回落再执行止盈"
+                skipped.append({"code": code, "name": name, "reason": msg})
+                alert_key = (id(db), code, "LIMIT_UP_LOCK")
+                now_mono = time.monotonic()
+                if now_mono - _ALERT_DEDUP.get(alert_key, 0.0) >= 300.0:
+                    _ALERT_DEDUP[alert_key] = now_mono
+                    log_action(db, "WATCH_ALERT", code, name, "skipped", msg, run_id=run_id)
+                continue
+
+        # 跌停封死无买盘禁止虚假卖出（盯开板/撬板后第一时间退出）
+        if bool(op.get("limit_down_sell_block", True)) and day_pct is not None and day_pct <= limit_down_th:
+            msg = f"{name}({code}) {reason}，但跌停封死(-{int(limit_pct)}cm)无买盘无法成交，持续盯开板/撬板后第一时间卖出"
+            skipped.append({"code": code, "name": name, "reason": msg})
+            alert_key = (id(db), code, "LIMIT_DOWN_BLOCK_SELL")
+            now_mono = time.monotonic()
+            if now_mono - _ALERT_DEDUP.get(alert_key, 0.0) >= 300.0:
+                _ALERT_DEDUP[alert_key] = now_mono
+                log_action(db, "WATCH_ALERT", code, name, "skipped", msg, run_id=run_id)
             continue
 
         sellable = int(p["sellable_shares"]) if enforce_t1 else int(p["shares"])
@@ -1486,6 +1877,7 @@ def run_realtime_watch_tick(
     in_open = sess["in_trading_session"]
     cap_cfg = (cfg or {}).get("capital") or {}
     exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
+    open_rules = {**DEFAULT_OPEN_RULES, **((cfg or {}).get("open_rules") or {})}
     require_open = bool(cap_cfg.get("sim_trading_hours_only", True))
     can_trade = in_open or (not require_open)
     auto_on = bool(cap_cfg.get("sim_auto_trade", True))
@@ -1533,13 +1925,13 @@ def run_realtime_watch_tick(
         exit_res = check_positions_for_auto_sell(
             db, exit_cfg, enforce_t1=enforce_t1, run_id=run_id,
             refresh_quotes=False, require_market_open=require_open, now=now,
-            check_strategy_sell=do_strat_sell,
+            check_strategy_sell=do_strat_sell, open_rules=open_rules, live_map=live_map,
         )
         sells = exit_res.get("sold") or []
         skipped_sells = exit_res.get("skipped") or []
 
-    # 3. 轨道 B：待买监控池实时买入信号监测（动态仓位计算）
-    dash = get_dashboard(db, refresh_quotes=False, exit_rules=exit_cfg, now=now)
+    # 3. 轨道 B：待买监控池实时买入信号监测（动态仓位计算 + 开盘极端行情策略）
+    dash = get_dashboard(db, refresh_quotes=False, exit_rules=exit_cfg, open_rules=open_rules, now=now)
     acc = dash.get("account") or {}
     held_codes = {p["code"] for p in (dash.get("positions") or [])}
     avail_cash = _safe_float(acc.get("cash"), 0.0)
@@ -1549,21 +1941,37 @@ def run_realtime_watch_tick(
     buys: list[dict[str, Any]] = []
     skipped_buys: list[dict[str, Any]] = []
 
-    def _try_dynamic_buy(item: dict[str, Any], live_price: float, trigger_type: str, reason_text: str) -> tuple[str, str, dict[str, Any] | None]:
+    def _try_dynamic_buy(
+        item: dict[str, Any],
+        live_price: float,
+        trigger_type: str,
+        reason_text: str,
+        pos_scale: float = 1.0,
+    ) -> tuple[str, str, dict[str, Any] | None]:
         nonlocal avail_cash
         code = item["code"]
+        eff_scale = max(0.2, min(1.0, _safe_float(pos_scale, 1.0)))
         wt_pct = _safe_float(item.get("target_weight_pct"), 0.0)
-        eff_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
+        base_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
+        eff_wt = round(base_wt * eff_scale, 2)
         target_budget = min(avail_cash, total_equity * eff_wt / 100.0)
         lots = int(target_budget // (live_price * 100.0)) if live_price > 0 else 0
-        buy_sh = lots * 100 if lots >= 1 else int(_safe_float(item.get("target_shares"), 0))
+        if lots >= 1:
+            buy_sh = lots * 100
+        else:
+            fallback_sh = int(_safe_float(item.get("target_shares"), 0))
+            if eff_scale < 0.99 and fallback_sh >= 200:
+                buy_sh = max(100, (int(fallback_sh * eff_scale) // 100) * 100)
+            else:
+                buy_sh = fallback_sh
         if buy_sh < 100 or (buy_sh * live_price > avail_cash * 1.001):
             msg = f"已出买入条件，但可用现金 ¥{avail_cash:,.0f} 不足以按 {eff_wt:.1f}% 建仓"
             return "WATCHING", msg, None
+        scale_note = f"·×{eff_scale:.1f}" if eff_scale < 0.99 else ""
         b_res = execute_buy(
             db, code, buy_sh, price=live_price, name=item["name"], is_etf=item["is_etf"],
             trigger_type=trigger_type,
-            reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%) · {reason_text}"[:200],
+            reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%{scale_note}) · {reason_text}"[:200],
             source_strategy=item.get("source_strategy", ""),
             run_id=run_id or item.get("run_id", ""),
             stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
@@ -1577,6 +1985,16 @@ def run_realtime_watch_tick(
             return "TRIGGERED_BOUGHT", f"已买入 {b_res['shares']}股 @ ¥{b_res['price']}（{reason_text}）", b_res
         return "WATCHING", str(b_res.get("error") or reason_text), None
 
+    def _fetch_vwap_safe(stock_code: str) -> float:
+        try:
+            intra = market.fetch_intraday(db, stock_code, force_refresh=False)
+            pts = (intra or {}).get("points") or []
+            if pts:
+                return _safe_float(pts[-1].get("avg_price"), 0.0)
+        except Exception:
+            pass
+        return 0.0
+
     for item in watch_items:
         code = item["code"]
         q = live_map.get(code) or {}
@@ -1586,8 +2004,39 @@ def run_realtime_watch_tick(
         valid_until = str(item.get("valid_until_date") or "")
         gap_cap = max(1.0, _safe_float(item.get("max_open_gap_pct"), 5.0))
 
+        # 维护当日开盘/最低/触及涨跌停状态（跨交易日自动重置）
+        same_day = str(item.get("intraday_date") or "") == today_s
+        intra_open_pct = item.get("intraday_open_pct") if same_day else None
+        intra_low_pct = item.get("intraday_low_pct") if same_day else None
+        hit_ld = bool(item.get("hit_limit_down")) if same_day else False
+        hit_lu = bool(item.get("hit_limit_up")) if same_day else False
+
+        q_open_pct = _safe_float(q.get("open_pct"), None) if q.get("open_pct") is not None else None
+        q_low_pct = _safe_float(q.get("low_pct"), None) if q.get("low_pct") is not None else None
+        q_high_pct = _safe_float(q.get("high_pct"), None) if q.get("high_pct") is not None else None
+
+        if q_open_pct is not None:
+            intra_open_pct = q_open_pct
+        elif intra_open_pct is None and in_open and live_pct is not None:
+            intra_open_pct = live_pct
+
+        low_cands = [x for x in (intra_low_pct, q_low_pct, live_pct) if x is not None]
+        if low_cands:
+            intra_low_pct = min(low_cands)
+
+        lim_pct = get_price_limit_pct(code, item["name"], item["is_etf"])
+        lim_up_th = round(lim_pct - 0.15, 2)
+        lim_down_th = -lim_up_th
+        if (live_pct is not None and live_pct <= lim_down_th + 0.05) or (intra_low_pct is not None and intra_low_pct <= lim_down_th + 0.05):
+            hit_ld = True
+        if (live_pct is not None and live_pct >= lim_up_th - 0.05) or (q_high_pct is not None and q_high_pct >= lim_up_th - 0.05):
+            hit_lu = True
+
         new_status = "WATCHING"
         sig_state = ""
+        scen_key = str(item.get("open_scenario") or "")
+        scen_lbl = str(item.get("open_scenario_label") or "")
+        scen_scale = _safe_float(item.get("open_pos_scale"), 1.0)
 
         if valid_until and valid_until < today_s:
             new_status = "EXPIRED"
@@ -1608,46 +2057,108 @@ def run_realtime_watch_tick(
                 sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
         elif len(held_codes) >= max_positions:
             sig_state = f"已达最大持仓数 {max_positions} 只，等待腾出仓位"
-        elif exec_mode == "OVERNIGHT_OPEN":
-            if live_pct is not None and live_pct > gap_cap:
-                exec_mode = "SIGNAL_WATCH"
-                sig_state = f"隔夜单开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，已转为盘中信号监控等待回踩"
-                log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
-            elif live_pct is not None and live_pct <= -9.5:
-                exec_mode = "SIGNAL_WATCH"
-                sig_state = f"隔夜单开盘跌停异常（{live_pct:+.2f}%），暂停开盘买入并转入观察"
-                log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
-            elif auto_on and live_price > 0:
-                new_status, sig_state, b_res = _try_dynamic_buy(
-                    item, live_price, "AUTO_OVERNIGHT_BUY",
-                    f"隔夜单开盘撮合（涨跌 {live_pct:+.2f}% ≤ +{gap_cap:.1f}%）" if live_pct is not None else "隔夜单开盘撮合",
-                )
-                if b_res:
-                    buys.append(b_res)
-                elif new_status == "WATCHING":
-                    skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
-            else:
-                sig_state = "隔夜单已达开盘窗口（自动交易已关闭，请手动确认）"
-        elif str(item.get("slot_type") or "") == "pre_open" and live_pct is not None and live_pct > gap_cap:
-            sig_state = f"盘前预选开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，等待回踩信号"
         else:
-            triggered, sig_reason = _evaluate_realtime_buy_signal(db, item, live_price, live_pct, cfg)
-            if triggered and auto_on:
-                new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, "AUTO_SIGNAL_BUY", sig_reason)
-                if b_res:
-                    buys.append(b_res)
-                elif new_status == "WATCHING":
-                    skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
-            elif triggered:
-                sig_state = f"已触发买入信号（自动交易已关闭，请手动确认）：{sig_reason}"
+            # 先按无需 VWAP 的轻量初筛判断是否属于极端/跳空场景；仅在非 NORMAL 场景下懒加载 VWAP
+            pre_sc = classify_open_scenario(
+                code, item["name"], item["is_etf"], live_price, live_pct,
+                open_pct=intra_open_pct, low_pct=intra_low_pct, high_pct=q_high_pct,
+                vwap=0.0, hit_limit_down=hit_ld, hit_limit_up=hit_lu,
+                open_rules=open_rules,
+                overnight_gap_cap=gap_cap if exec_mode == "OVERNIGHT_OPEN" else None,
+            )
+            vwap_val = 0.0
+            if pre_sc["scenario_key"] in ("HIGH_GAP", "LOW_GAP", "LOW_GAP_REBOUND", "DEEP_LOW_GAP", "LIMIT_UP_REOPEN", "LIMIT_DOWN_REBOUND"):
+                vwap_val = _fetch_vwap_safe(code)
+            sc = classify_open_scenario(
+                code, item["name"], item["is_etf"], live_price, live_pct,
+                open_pct=intra_open_pct, low_pct=intra_low_pct, high_pct=q_high_pct,
+                vwap=vwap_val, hit_limit_down=hit_ld, hit_limit_up=hit_lu,
+                open_rules=open_rules,
+                overnight_gap_cap=gap_cap if exec_mode == "OVERNIGHT_OPEN" else None,
+            )
+            scen_key = sc["scenario_key"]
+            scen_lbl = sc["scenario_label"] if scen_key != "NORMAL" else ""
+            scen_scale = sc["pos_scale"] if sc["pos_scale"] > 0 else 1.0
+
+            if exec_mode == "OVERNIGHT_OPEN":
+                if scen_key == "LIMIT_UP_SEALED":
+                    exec_mode = "SIGNAL_WATCH"
+                    sig_state = f"隔夜单开盘涨停封死（{live_pct:+.2f}%）无法成交，转为炸板/回踩监控"
+                    log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+                elif scen_key == "LIMIT_DOWN_SEALED":
+                    exec_mode = "SIGNAL_WATCH"
+                    sig_state = f"隔夜单开盘跌停封死（{live_pct:+.2f}%），暂停开盘买入并转入翘板监控"
+                    log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+                elif (live_pct is not None and live_pct > gap_cap) or scen_key == "HIGH_GAP":
+                    exec_mode = "SIGNAL_WATCH"
+                    pct_disp = f"{live_pct:+.2f}%" if live_pct is not None else "--"
+                    sig_state = f"隔夜单开盘高开 {pct_disp} 超过保护上限 +{gap_cap:.1f}%，已转为盘中信号监控等待回踩"
+                    log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+                elif scen_key in ("LOW_GAP", "DEEP_LOW_GAP"):
+                    exec_mode = "SIGNAL_WATCH"
+                    pct_disp = f"{live_pct:+.2f}%" if live_pct is not None else "--"
+                    sig_state = f"隔夜单开盘低开 {pct_disp}，暂不盲接飞刀，转入企稳反抽监控"
+                    log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+                elif scen_key in ("LOW_GAP_REBOUND", "LIMIT_DOWN_REBOUND"):
+                    if sc["buy_signal"] and auto_on:
+                        new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"])
+                        if b_res:
+                            buys.append(b_res)
+                        elif new_status == "WATCHING":
+                            skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+                    else:
+                        sig_state = sc["analysis"]
+                elif auto_on and live_price > 0:
+                    new_status, sig_state, b_res = _try_dynamic_buy(
+                        item, live_price, "AUTO_OVERNIGHT_BUY",
+                        f"隔夜单开盘撮合（涨跌 {live_pct:+.2f}% ≤ +{gap_cap:.1f}%）" if live_pct is not None else "隔夜单开盘撮合",
+                        pos_scale=1.0,
+                    )
+                    if b_res:
+                        buys.append(b_res)
+                    elif new_status == "WATCHING":
+                        skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+                else:
+                    sig_state = "隔夜单已达开盘窗口（自动交易已关闭，请手动确认）"
+            elif str(item.get("slot_type") or "") == "pre_open" and live_pct is not None and live_pct > gap_cap and scen_key == "NORMAL":
+                sig_state = f"盘前预选开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，等待回踩信号"
+            elif scen_key != "NORMAL":
+                if sc["buy_signal"] and auto_on:
+                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"])
+                    if b_res:
+                        buys.append(b_res)
+                    elif new_status == "WATCHING":
+                        skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+                elif sc["buy_signal"]:
+                    sig_state = f"已触发信号（自动交易已关闭，请手动确认）：{sc['analysis']}"
+                else:
+                    sig_state = sc["analysis"]
+                    if scen_key in ("LIMIT_UP_SEALED", "LIMIT_DOWN_SEALED", "LIMIT_DOWN_REBOUND"):
+                        alert_key = (id(db), code, scen_key)
+                        if now_mono - _ALERT_DEDUP.get(alert_key, 0.0) >= 300.0:
+                            _ALERT_DEDUP[alert_key] = now_mono
+                            log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
             else:
-                sig_state = sig_reason
+                triggered, sig_reason = _evaluate_realtime_buy_signal(db, item, live_price, live_pct, cfg)
+                if triggered and auto_on:
+                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, "AUTO_SIGNAL_BUY", sig_reason, pos_scale=1.0)
+                    if b_res:
+                        buys.append(b_res)
+                    elif new_status == "WATCHING":
+                        skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+                elif triggered:
+                    sig_state = f"已触发买入信号（自动交易已关闭，请手动确认）：{sig_reason}"
+                else:
+                    sig_state = sig_reason
 
         with db.transaction(immediate=True):
             db._conn.execute(
                 """
                 UPDATE sim_watch_queue
-                SET last_price=?, last_pct=?, execution_mode=?, status=?, last_signal_state=?, last_checked_at=?, updated_at=?
+                SET last_price=?, last_pct=?, execution_mode=?, status=?,
+                    open_scenario=?, open_scenario_label=?, open_pos_scale=?,
+                    intraday_open_pct=?, intraday_low_pct=?, hit_limit_down=?, hit_limit_up=?, intraday_date=?,
+                    last_signal_state=?, last_checked_at=?, updated_at=?
                 WHERE code=?
                 """,
                 (
@@ -1655,6 +2166,14 @@ def run_realtime_watch_tick(
                     round(live_pct, 2) if live_pct is not None else None,
                     exec_mode,
                     new_status,
+                    scen_key,
+                    scen_lbl,
+                    round(scen_scale, 2),
+                    round(intra_open_pct, 2) if intra_open_pct is not None else None,
+                    round(intra_low_pct, 2) if intra_low_pct is not None else None,
+                    1 if hit_ld else 0,
+                    1 if hit_lu else 0,
+                    today_s,
                     sig_state[:220],
                     now_s,
                     now_s,
@@ -1703,9 +2222,10 @@ def get_realtime_watch_view(
     ensure_tables(db)
     cap_cfg = (cfg or {}).get("capital") or {}
     exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
+    open_rules = {**DEFAULT_OPEN_RULES, **((cfg or {}).get("open_rules") or {})}
     timer_cfg = (cfg or {}).get("timer") or {}
     sess = get_market_session_state(now)
-    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_cfg, now=now)
+    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_cfg, open_rules=open_rules, now=now)
     wq = list_watch_queue(db, include_done=True)
     ws = db.read_state(WATCH_STATE_KV_KEY)
     if not isinstance(ws, dict):
@@ -1720,6 +2240,7 @@ def get_realtime_watch_view(
         "watch_queue": wq,
         "watching_count": sum(1 for x in wq if x["status"] == "WATCHING"),
         "exit_rules": exit_cfg,
+        "open_rules": open_rules,
         "trading_hours_only": bool(cap_cfg.get("sim_trading_hours_only", True)),
         "watch_enabled": bool(cap_cfg.get("sim_realtime_watch", True)),
         "watch_interval_sec": int(_safe_float(timer_cfg.get("watch_interval_sec"), 30)),

@@ -96,6 +96,22 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "trailing_stop_pct": 5.0,
         "strategy_sell_enabled": True,
     },
+    "open_rules": {
+        "limit_up_buy_mode": "skip",             # "skip" | "reopen_pullback"
+        "limit_up_reopen_pos_scale": 0.5,
+        "limit_up_hold_lock": True,
+        "high_gap_pct": 5.0,
+        "high_gap_mode": "wait_pullback",        # "wait_pullback" | "reduced_buy" | "skip"
+        "high_gap_pos_scale": 0.6,
+        "low_gap_min_pct": -2.5,
+        "low_gap_max_pct": -6.5,
+        "low_gap_rebound_pct": 1.2,
+        "low_gap_pos_scale": 0.8,
+        "limit_down_sell_block": True,
+        "limit_down_rebound_enabled": False,
+        "limit_down_rebound_trigger_pct": 2.0,
+        "limit_down_rebound_pos_scale": 0.4,
+    },
     "timer": {
         "enabled": False,
         "trading_days_only": True,
@@ -298,6 +314,26 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     e["trailing_stop_enabled"] = bool(e.get("trailing_stop_enabled", True))
     e["trailing_stop_pct"] = max(0.5, min(50.0, _safe_float(e.get("trailing_stop_pct"), 5.0)))
     e["strategy_sell_enabled"] = bool(e.get("strategy_sell_enabled", True))
+
+    op = out["open_rules"]
+    if op.get("limit_up_buy_mode") not in ("skip", "reopen_pullback"):
+        op["limit_up_buy_mode"] = "skip"
+    op["limit_up_reopen_pos_scale"] = round(max(0.2, min(1.0, _safe_float(op.get("limit_up_reopen_pos_scale"), 0.5))), 2)
+    op["limit_up_hold_lock"] = bool(op.get("limit_up_hold_lock", True))
+    op["high_gap_pct"] = round(max(1.0, min(15.0, _safe_float(op.get("high_gap_pct"), 5.0))), 2)
+    if op.get("high_gap_mode") not in ("wait_pullback", "reduced_buy", "skip"):
+        op["high_gap_mode"] = "wait_pullback"
+    op["high_gap_pos_scale"] = round(max(0.2, min(1.0, _safe_float(op.get("high_gap_pos_scale"), 0.6))), 2)
+    op["low_gap_min_pct"] = round(max(-8.0, min(-0.5, _safe_float(op.get("low_gap_min_pct"), -2.5))), 2)
+    op["low_gap_max_pct"] = round(max(-9.5, min(-1.0, _safe_float(op.get("low_gap_max_pct"), -6.5))), 2)
+    if op["low_gap_max_pct"] >= op["low_gap_min_pct"]:
+        op["low_gap_max_pct"] = round(max(-9.5, op["low_gap_min_pct"] - 2.0), 2)
+    op["low_gap_rebound_pct"] = round(max(0.3, min(6.0, _safe_float(op.get("low_gap_rebound_pct"), 1.2))), 2)
+    op["low_gap_pos_scale"] = round(max(0.2, min(1.0, _safe_float(op.get("low_gap_pos_scale"), 0.8))), 2)
+    op["limit_down_sell_block"] = bool(op.get("limit_down_sell_block", True))
+    op["limit_down_rebound_enabled"] = bool(op.get("limit_down_rebound_enabled", False))
+    op["limit_down_rebound_trigger_pct"] = round(max(0.5, min(8.0, _safe_float(op.get("limit_down_rebound_trigger_pct"), 2.0))), 2)
+    op["limit_down_rebound_pos_scale"] = round(max(0.2, min(0.8, _safe_float(op.get("limit_down_rebound_pos_scale"), 0.4))), 2)
 
     t = out["timer"]
     t["enabled"] = bool(t.get("enabled", False))

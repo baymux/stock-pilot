@@ -579,6 +579,122 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertIn("WATCH_ALERT", act_types)
         self.assertIn("WATCH_EXPIRED", act_types)
 
+    def test_open_extreme_scenarios_10cm_6cm_minus3cm_minus10cm_rebound(self) -> None:
+        # 1. Board-aware price limit pct
+        self.assertEqual(paper_sim.get_price_limit_pct("600519", "贵州茅台", False), 10.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("300750", "宁德时代", False), 20.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("688981", "中芯国际", False), 20.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("588000", "科创50ETF", True), 20.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("510300", "沪深300ETF", True), 10.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("832982", "锦波生物", False), 30.0)
+        self.assertEqual(paper_sim.get_price_limit_pct("000002", "*ST测试", False), 5.0)
+
+        # 2. Config persistence for open_rules
+        saved = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_auto_trade": True, "sim_trading_hours_only": True, "sim_max_positions": 8},
+            "open_rules": {
+                "limit_up_buy_mode": "skip",
+                "limit_up_hold_lock": True,
+                "high_gap_pct": 5.0,
+                "high_gap_mode": "wait_pullback",
+                "high_gap_pos_scale": 0.6,
+                "low_gap_min_pct": -2.5,
+                "low_gap_max_pct": -6.5,
+                "low_gap_rebound_pct": 1.2,
+                "low_gap_pos_scale": 0.8,
+                "limit_down_sell_block": True,
+                "limit_down_rebound_enabled": False,
+                "limit_down_rebound_trigger_pct": 2.0,
+                "limit_down_rebound_pos_scale": 0.4,
+            },
+        })
+        cfg = saved["config"]
+        self.assertEqual(cfg["open_rules"]["high_gap_pos_scale"], 0.6)
+        self.assertFalse(cfg["open_rules"]["limit_down_rebound_enabled"])
+
+        # Seed held positions from previous trading day so T+1 allows selling
+        dt_prev = datetime(2026, 12, 29, 10, 0, 0)
+        paper_sim.execute_buy(self.db, "600001", 1000, price=10.0, name="涨停锁仓股", now=dt_prev)
+        paper_sim.execute_buy(self.db, "600002", 1000, price=10.0, name="跌停受困股", now=dt_prev)
+
+        # Seed watch candidates
+        dt_open = datetime(2026, 12, 30, 9, 31, 0)
+        paper_sim.enqueue_watch_candidates(self.db, [
+            {"code": "600010", "name": "一字涨停股", "is_etf": False, "price": 10.0, "suggested_shares": 1000, "target_weight_pct": 20.0},
+            {"code": "600020", "name": "高开六点股", "is_etf": False, "price": 10.0, "suggested_shares": 1000, "target_weight_pct": 20.0},
+            {"code": "600030", "name": "低开三半股", "is_etf": False, "price": 10.0, "suggested_shares": 1000, "target_weight_pct": 20.0},
+            {"code": "600040", "name": "跌停翘板股", "is_etf": False, "price": 10.0, "suggested_shares": 1000, "target_weight_pct": 20.0},
+        ], trigger_source="overnight", max_open_gap_pct=5.0, now=dt_prev)
+
+        # Tick 1: extreme open at 09:31
+        quotes_t1 = {
+            "600001": {"price": 11.8, "pct": 10.0, "open_pct": 10.0, "low_pct": 10.0, "high_pct": 10.0, "name": "涨停锁仓股"},  # +18% profit (>15% TP) sealed at +10cm!
+            "600002": {"price": 8.8,  "pct": -10.0, "open_pct": -10.0, "low_pct": -10.0, "high_pct": -10.0, "name": "跌停受困股"},  # -12% loss (<-6% SL) sealed at -10cm!
+            "600010": {"price": 11.0, "pct": 10.0, "open_pct": 10.0, "low_pct": 10.0, "high_pct": 10.0, "name": "一字涨停股"},
+            "600020": {"price": 10.6, "pct": 6.0, "open_pct": 6.0, "low_pct": 5.8, "high_pct": 6.2, "name": "高开六点股"},
+            "600030": {"price": 9.65, "pct": -3.5, "open_pct": -3.5, "low_pct": -3.8, "high_pct": -3.4, "name": "低开三半股"},
+            "600040": {"price": 9.0,  "pct": -10.0, "open_pct": -10.0, "low_pct": -10.0, "high_pct": -10.0, "name": "跌停翘板股"},
+        }
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value=quotes_t1), \
+             patch("backend.paper_sim.market.fetch_intraday", return_value={"points": [{"avg_price": 10.4}]}):
+            t1 = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_open, refresh_quotes=True)
+            self.assertEqual(len(t1["buys"]), 0)   # NO fake buy on +10cm, no blind chase on +6cm, no knife-catch on -3.5cm/-10cm!
+            self.assertEqual(len(t1["sells"]), 0)  # 600001 locked on limit-up, 600002 blocked on limit-down!
+
+        wq1 = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq1["600010"]["open_scenario"], "LIMIT_UP_SEALED")
+        self.assertEqual(wq1["600020"]["open_scenario"], "HIGH_GAP")
+        self.assertIn("超过保护上限", wq1["600020"]["last_signal_state"])
+        self.assertEqual(wq1["600030"]["open_scenario"], "LOW_GAP")
+        self.assertEqual(wq1["600040"]["open_scenario"], "LIMIT_DOWN_SEALED")
+
+        # Tick 2: 09:45 — unsealing & pullbacks/rebounds!
+        # - 600001 opens board to +7% (still >15% TP profit!) -> now sells with AUTO_TAKE_PROFIT!
+        # - 600002 unseals to -5% (still <-6% SL loss!) -> now sells with AUTO_STOP_LOSS!
+        # - 600020 (+6cm open) pulls back to +4.5% right on VWAP (10.45) -> AUTO_PULLBACK_BUY at 0.6x!
+        # - 600030 (-3.5cm open) rebounds from -3.8% to -1.8% (+2.08%) above VWAP (9.75) -> AUTO_LOW_DIP_BUY at 0.8x!
+        # - 600040 (-10cm open) rebounds to -5.0% (+5.56% from -10%) while limit_down_rebound_enabled=False -> alert only, NO buy!
+        dt_t2 = datetime(2026, 12, 30, 9, 45, 0)
+        quotes_t2 = {
+            "600001": {"price": 11.6, "pct": 7.0, "open_pct": 10.0, "low_pct": 6.8, "high_pct": 10.0, "name": "涨停锁仓股"},
+            "600002": {"price": 9.3,  "pct": -5.0, "open_pct": -10.0, "low_pct": -10.0, "high_pct": -4.8, "name": "跌停受困股"},
+            "600010": {"price": 11.0, "pct": 10.0, "open_pct": 10.0, "low_pct": 10.0, "high_pct": 10.0, "name": "一字涨停股"},
+            "600020": {"price": 10.45, "pct": 4.5, "open_pct": 6.0, "low_pct": 4.4, "high_pct": 6.2, "name": "高开六点股"},
+            "600030": {"price": 9.82, "pct": -1.8, "open_pct": -3.5, "low_pct": -3.8, "high_pct": -1.5, "name": "低开三半股"},
+            "600040": {"price": 9.50, "pct": -5.0, "open_pct": -10.0, "low_pct": -10.0, "high_pct": -4.8, "name": "跌停翘板股"},
+        }
+        def fake_vwap(db, code, force_refresh=False):
+            vwaps = {"600020": 10.44, "600030": 9.75, "600040": 9.25}
+            return {"points": [{"avg_price": vwaps.get(code, 10.0)}]}
+
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value=quotes_t2), \
+             patch("backend.paper_sim.market.fetch_intraday", side_effect=fake_vwap):
+            t2 = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_t2, refresh_quotes=True)
+            sold_codes = {s["code"]: s["trigger_type"] for s in t2["sells"]}
+            self.assertEqual(sold_codes.get("600001"), "AUTO_TAKE_PROFIT")
+            self.assertEqual(sold_codes.get("600002"), "AUTO_STOP_LOSS")
+            bought_map = {b["code"]: b for b in t2["buys"]}
+            self.assertEqual(bought_map["600020"]["trigger_type"], "AUTO_PULLBACK_BUY")
+            self.assertEqual(bought_map["600030"]["trigger_type"], "AUTO_LOW_DIP_BUY")
+            self.assertLess(bought_map["600020"]["shares"], bought_map["600030"]["shares"])  # 0.6x < 0.8x!
+            self.assertNotIn("600040", bought_map)  # rebound switch OFF!
+
+        wq2 = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq2["600040"]["open_scenario"], "LIMIT_DOWN_REBOUND")
+        self.assertIn("未开启跌停撬板博弈开关", wq2["600040"]["last_signal_state"])
+
+        # Tick 3: enable limit_down_rebound_enabled -> 600040 triggers AUTO_REBOUND_BUY at 0.4x!
+        cfg_reb = smart_pick.save_smart_pick_config(self.db, {"open_rules": {"limit_down_rebound_enabled": True}})["config"]
+        dt_t3 = datetime(2026, 12, 30, 9, 50, 0)
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={"600040": quotes_t2["600040"], "600010": quotes_t2["600010"]}), \
+             patch("backend.paper_sim.market.fetch_intraday", side_effect=fake_vwap):
+            t3 = paper_sim.run_realtime_watch_tick(self.db, cfg_reb, now=dt_t3, refresh_quotes=True)
+            bought3 = {b["code"]: b for b in t3["buys"]}
+            self.assertIn("600040", bought3)
+            self.assertEqual(bought3["600040"]["trigger_type"], "AUTO_REBOUND_BUY")
+            self.assertLess(bought3["600040"]["shares"], 1000)  # 0.4x trial position!
+            self.assertNotIn("600010", bought3)  # still sealed limit-up!
+
 
 if __name__ == "__main__":
     unittest.main()

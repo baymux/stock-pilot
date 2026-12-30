@@ -1641,7 +1641,7 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
     url = (
         "https://push2.eastmoney.com/api/qt/ulist.np/get"
         f"?fltt=2&secids={urllib.parse.quote(joined)}"
-        "&fields=f2,f3,f4,f6,f8,f12,f14,f104,f105,f106,f124"
+        "&fields=f2,f3,f4,f6,f8,f12,f14,f15,f16,f17,f18,f104,f105,f106,f124"
     )
     try:
         payload = _http_get_json(url, timeout=timeout)
@@ -1669,12 +1669,24 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
             stamp = datetime.fromtimestamp(int(row["f124"]), timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             stamp = ""
-        for key in ("f2", "f3", "f4", "f6", "f8", "f104", "f105", "f106"):
+        for key in ("f2", "f3", "f4", "f6", "f8", "f15", "f16", "f17", "f18", "f104", "f105", "f106"):
             try:
                 val = float(row.get(key))
                 row[key] = val if math.isfinite(val) else None
             except (ValueError, TypeError, OverflowError):
                 row[key] = None
+        high_v = float(row["f15"]) if row.get("f15") not in (None, "-") else None
+        low_v = float(row["f16"]) if row.get("f16") not in (None, "-") else None
+        open_v = float(row["f17"]) if row.get("f17") not in (None, "-") else None
+        pre_close_v = float(row["f18"]) if row.get("f18") not in (None, "-") else None
+        if pre_close_v is not None and pre_close_v > 0:
+            open_pct = round((open_v - pre_close_v) / pre_close_v * 100.0, 2) if (open_v is not None and open_v > 0) else None
+            high_pct = round((high_v - pre_close_v) / pre_close_v * 100.0, 2) if (high_v is not None and high_v > 0) else None
+            low_pct = round((low_v - pre_close_v) / pre_close_v * 100.0, 2) if (low_v is not None and low_v > 0) else None
+        else:
+            open_pct = None
+            high_pct = None
+            low_pct = None
         out[code] = {
             "source": "eastmoney", "market_time": stamp, "price_date": stamp[:10],
             "adjust": "none", "fetched_at": now_cn().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1685,6 +1697,13 @@ def fetch_batch_quotes(secids: list[str], timeout: int = 8) -> dict[str, dict[st
             "chg": float(row["f4"]) if row.get("f4") not in (None, "-") else 0.0,
             "amount": float(row["f6"]) if row.get("f6") not in (None, "-") else 0.0,
             "turnover": float(row["f8"]) if row.get("f8") not in (None, "-") else 0.0,
+            "high": high_v,
+            "low": low_v,
+            "open": open_v,
+            "pre_close": pre_close_v,
+            "open_pct": open_pct,
+            "high_pct": high_pct,
+            "low_pct": low_pct,
             "up_count": int(row["f104"]) if row.get("f104") not in (None, "-") else 0,
             "down_count": int(row["f105"]) if row.get("f105") not in (None, "-") else 0,
             "flat_count": int(row["f106"]) if row.get("f106") not in (None, "-") else 0,

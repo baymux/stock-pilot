@@ -838,6 +838,17 @@
         </div>
       `;
 
+      const scenBadge = (key, label, scale) => {
+        if (!label || key === "NORMAL") return "";
+        let cls = "hg";
+        if (key === "LIMIT_UP_SEALED" || key === "LIMIT_UP_REOPEN") cls = "lu";
+        else if (key === "LIMIT_DOWN_SEALED") cls = "ld";
+        else if (key === "LIMIT_DOWN_REBOUND") cls = "reb";
+        else if (key === "LOW_GAP" || key === "LOW_GAP_REBOUND" || key === "DEEP_LOW_GAP") cls = "lg";
+        const scTxt = (scale && scale > 0 && scale < 0.99) ? ` ×${Number(scale).toFixed(1)}` : "";
+        return `<span class="sp-pick-scen ${cls}">${esc(label)}${scTxt}</span>`;
+      };
+
       const wRows = wq.map((w) => {
         const tier = w.position_tier || "标准主仓";
         const tierCls = tier.includes("核心") ? "core" : (tier.includes("轻仓") || tier.includes("观察") ? "light" : "std");
@@ -848,11 +859,12 @@
         const modeBadge = isOn
           ? `<span class="sp-pick-mode-badge overnight">次日开盘隔夜单</span>`
           : `<span class="sp-pick-mode-badge">盘中信号盯买</span>`;
+        const sBadge = scenBadge(w.open_scenario, w.open_scenario_label, w.open_pos_scale);
         return `
           <tr>
             <td>
               <button type="button" class="sp-pick-link" data-sp-chart="${esc(w.code)}"><b>${esc(w.name)}</b> <span class="muted">${esc(w.code)}</span></button>
-              <div class="sp-pick-mt6">${modeBadge} <span class="sp-pick-tag">${esc(w.slot_label || "手动选股")}</span></div>
+              <div class="sp-pick-mt6">${modeBadge} <span class="sp-pick-tag">${esc(w.slot_label || "手动选股")}</span> ${sBadge}</div>
               ${w.valid_until_date ? `<div class="small muted">有效至 ${esc(w.valid_until_date)}</div>` : ""}
             </td>
             <td><span class="sp-pick-tier ${tierCls}">${esc(tier)}</span>${renderWeightBar(w.target_weight_pct, tierCls)}<div class="small muted">目标 ${w.target_shares} 股</div></td>
@@ -867,9 +879,10 @@
 
       const pWatchRows = pos.map((p) => {
         const alertCls = p.monitor_alert ? "sp-pick-down" : "";
+        const psBadge = scenBadge(p.open_scenario, p.open_scenario_label, 1.0);
         return `
           <tr>
-            <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button><div class="small muted">${p.shares} 股（可卖 ${p.sellable_shares}）</div></td>
+            <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button>${psBadge ? `<div class="sp-pick-mt6">${psBadge}</div>` : ""}<div class="small muted">${p.shares} 股（可卖 ${p.sellable_shares}）</div></td>
             <td>${renderWeightBar(p.position_weight_pct, "std")}<div class="small muted">市值 ¥${fmtNum(p.market_value, 0)}</div></td>
             <td class="num">本 ¥${fmtNum(p.avg_cost, p.is_etf ? 3 : 2)}<div class="small">现 ¥${fmtNum(p.last_price, p.is_etf ? 3 : 2)}</div></td>
             <td class="num"><b class="${pctCls(p.unrealized_pnl)}">${fmtPct(p.unrealized_pnl_pct)}</b><div class="small ${pctCls(p.unrealized_pnl)}">${p.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(p.unrealized_pnl, 2)}</div></td>
@@ -952,7 +965,7 @@
         <div class="sp-pick-filter-bar">
           <select id="spActTypeSelect" class="sp-pick-select">
             <option value="">全部动作类型</option>
-            ${["AUTO_OVERNIGHT_BUY", "AUTO_SIGNAL_BUY", "OVERNIGHT_QUEUED", "BUY_FILLED", "BUY_DEFERRED", "BUY_SKIPPED", "SELL_FILLED", "SELL_DEFERRED", "SELL_SKIPPED", "AUTO_STOP_LOSS", "AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL", "WATCH_ENQUEUED", "WATCH_ALERT", "WATCH_EXPIRED", "WATCH_REMOVED", "EXIT_CHECK", "ACCOUNT_RESET"].map((k) => `<option value="${k}" ${st.actTypeFilter === k ? "selected" : ""}>${k}</option>`).join("")}
+            ${["AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY", "OVERNIGHT_QUEUED", "BUY_FILLED", "BUY_DEFERRED", "BUY_SKIPPED", "SELL_FILLED", "SELL_DEFERRED", "SELL_SKIPPED", "AUTO_STOP_LOSS", "AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL", "WATCH_ENQUEUED", "WATCH_ALERT", "WATCH_EXPIRED", "WATCH_REMOVED", "EXIT_CHECK", "ACCOUNT_RESET"].map((k) => `<option value="${k}" ${st.actTypeFilter === k ? "selected" : ""}>${k}</option>`).join("")}
           </select>
         </div>
         <div class="sp-pick-table-wrap"><table class="sp-pick-table">
@@ -1289,6 +1302,7 @@
     const sc = cfg.scan || {};
     const flt = cfg.special_filters || {};
     const ex = cfg.sim_exit_rules || {};
+    const op = cfg.open_rules || {};
     const tm = cfg.timer || {};
     const ts = st.timerStatus || {};
 
@@ -1375,6 +1389,42 @@
         </div>
 
         <div class="sp-pick-cfg-card">
+          <h4>📊 开盘极端/跳空行情应对策略（+10cm / +6cm / -3~4cm / -10cm 撬板）</h4>
+          <div class="sp-pick-open-hint">
+            自动适配板块涨跌幅限制：<b>主板/常规ETF ±10%</b> · <b>创业板300/科创板688/双创ETF ±20%</b> · <b>北交所 ±30%</b> · <b>ST ±5%</b>（所有阈值按板块自动等比缩放）。
+          </div>
+          <div class="sp-pick-cfg-grid sp-pick-mt8">
+            <label><span>开盘涨停买方策略 (+10cm/+20cm)</span>
+              <select id="cfgLuBuyMode">
+                <option value="skip" ${(op.limit_up_buy_mode || "skip") === "skip" ? "selected" : ""}>一字封死不追（严禁虚假成交）</option>
+                <option value="reopen_pullback" ${op.limit_up_buy_mode === "reopen_pullback" ? "selected" : ""}>炸板回踩均价线降仓介入</option>
+              </select>
+            </label>
+            <label><span>炸板回踩仓位系数 (0.2~1.0)</span><input id="cfgLuScale" type="number" step="0.1" min="0.2" max="1.0" value="${op.limit_up_reopen_pos_scale ?? 0.5}" /></label>
+            <label><span>大幅高开判定线 (%, 如 +6cm)</span><input id="cfgHgPct" type="number" step="0.5" min="1" max="15" value="${op.high_gap_pct ?? 5.0}" /></label>
+            <label><span>大幅高开应对策略 (+6cm 附近)</span>
+              <select id="cfgHgMode">
+                <option value="wait_pullback" ${(op.high_gap_mode || "wait_pullback") === "wait_pullback" ? "selected" : ""}>等待回踩均价线承接后降仓买</option>
+                <option value="reduced_buy" ${op.high_gap_mode === "reduced_buy" ? "selected" : ""}>站稳均价线直接降仓买</option>
+                <option value="skip" ${op.high_gap_mode === "skip" ? "selected" : ""}>高开放弃不追</option>
+              </select>
+            </label>
+            <label><span>大幅高开仓位系数 (0.2~1.0)</span><input id="cfgHgScale" type="number" step="0.1" min="0.2" max="1.0" value="${op.high_gap_pos_scale ?? 0.6}" /></label>
+            <label><span>中度低开仓位系数 (-3~4cm)</span><input id="cfgLgScale" type="number" step="0.1" min="0.2" max="1.0" value="${op.low_gap_pos_scale ?? 0.8}" /></label>
+            <label><span>中度低开上沿 (%)</span><input id="cfgLgMin" type="number" step="0.5" min="-8" max="-0.5" value="${op.low_gap_min_pct ?? -2.5}" /></label>
+            <label><span>中度低开下沿 (%)</span><input id="cfgLgMax" type="number" step="0.5" min="-9.5" max="-1" value="${op.low_gap_max_pct ?? -6.5}" /></label>
+            <label><span>低开企稳反弹触发 (%)</span><input id="cfgLgReb" type="number" step="0.1" min="0.3" max="6" value="${op.low_gap_rebound_pct ?? 1.2}" /></label>
+            <label><span>跌停撬板确认自低点反弹 (%)</span><input id="cfgLdRebTrig" type="number" step="0.5" min="0.5" max="8" value="${op.limit_down_rebound_trigger_pct ?? 2.0}" /></label>
+            <label><span>跌停撬板极轻博弈仓系数 (0.2~0.8)</span><input id="cfgLdRebScale" type="number" step="0.1" min="0.2" max="0.8" value="${op.limit_down_rebound_pos_scale ?? 0.4}" /></label>
+          </div>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgLuHoldLock" type="checkbox" ${op.limit_up_hold_lock !== false ? "checked" : ""} /> 已持仓涨停封死锁仓保护（不卖飞，开板回落再止盈）</label>
+            <label><input id="cfgLdSellBlock" type="checkbox" ${op.limit_down_sell_block !== false ? "checked" : ""} /> 已持仓跌停封死不虚假成交（盯开板/撬板后第一时间卖出）</label>
+            <label><input id="cfgLdRebOn" type="checkbox" ${op.limit_down_rebound_enabled ? "checked" : ""} /> 开启跌停撬板反抽博弈（如 -10cm→-5cm 约 +5.5% 反抽，默认关闭；注意 A 股 T+1 次日方可卖出防尾盘回封）</label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
           <h4>⏱ 全周期定时任务配置 <span class="small muted">（下次运行：${esc(ts.next_run_hint || "已关闭")}）</span></h4>
           <div class="sp-pick-cfg-checks">
             <label><input id="cfgTimerOn" type="checkbox" ${tm.enabled ? "checked" : ""} /> 启用智能选股定时自动运行</label>
@@ -1452,6 +1502,22 @@
           trailing_stop_enabled: document.getElementById("cfgTsOn").checked,
           trailing_stop_pct: Number(document.getElementById("cfgTsPct").value || 5),
           strategy_sell_enabled: document.getElementById("cfgStratSell").checked,
+        },
+        open_rules: {
+          limit_up_buy_mode: document.getElementById("cfgLuBuyMode").value,
+          limit_up_reopen_pos_scale: Number(document.getElementById("cfgLuScale").value || 0.5),
+          limit_up_hold_lock: document.getElementById("cfgLuHoldLock").checked,
+          high_gap_pct: Number(document.getElementById("cfgHgPct").value || 5.0),
+          high_gap_mode: document.getElementById("cfgHgMode").value,
+          high_gap_pos_scale: Number(document.getElementById("cfgHgScale").value || 0.6),
+          low_gap_min_pct: Number(document.getElementById("cfgLgMin").value || -2.5),
+          low_gap_max_pct: Number(document.getElementById("cfgLgMax").value || -6.5),
+          low_gap_rebound_pct: Number(document.getElementById("cfgLgReb").value || 1.2),
+          low_gap_pos_scale: Number(document.getElementById("cfgLgScale").value || 0.8),
+          limit_down_sell_block: document.getElementById("cfgLdSellBlock").checked,
+          limit_down_rebound_enabled: document.getElementById("cfgLdRebOn").checked,
+          limit_down_rebound_trigger_pct: Number(document.getElementById("cfgLdRebTrig").value || 2.0),
+          limit_down_rebound_pos_scale: Number(document.getElementById("cfgLdRebScale").value || 0.4),
         },
         timer: {
           enabled: document.getElementById("cfgTimerOn").checked,
