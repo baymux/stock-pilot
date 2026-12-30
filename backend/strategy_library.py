@@ -1,0 +1,1616 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""透明白盒策略库引擎（纯 Python 3.9 标准库）。
+
+架构参考 cinar/indicator 的清晰分类、策略组合器（AND/OR/MAJORITY/SPLIT）与严谨回测框架，
+全部指标与策略公式均按公开金融教材原创编写（MIT 许可，无任何 AGPL 代码拷贝）。
+
+包含：
+- 5 大类、25 套全透明可调参经典策略（trend / momentum / volatility / volume / ashare）
+- 自由组合器（AND / OR / MAJORITY / SPLIT）及 SQLite 自定义组合持久化
+- A 股本土化回测引擎（支持 next_open/close、T+1、一字涨跌停过滤、双边佣金+印花税、Sharpe/Sortino）
+- 单股全策略横向 PK 与透明漏斗选股扫描器
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import math
+from typing import Any, Callable
+import uuid
+
+from . import strategy_indicators as ind
+from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, is_etf_code, normalize_code
+from .db import Database
+from .market import fetch_klines
+
+COMPOSITES_STATE_KEY = "strategy_library:custom_composites"
+
+CATEGORIES: list[dict[str, str]] = [
+    {"key": "trend", "label": "趋势跟踪"},
+    {"key": "momentum", "label": "动量震荡"},
+    {"key": "volatility", "label": "波动与通道"},
+    {"key": "volume", "label": "量价与资金"},
+    {"key": "ashare", "label": "A股特色"},
+]
+
+CAT_LABEL_MAP = {c["key"]: c["label"] for c in CATEGORIES}
+
+StrategyFn = Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]]
+
+
+def _p_num(params: dict[str, Any], key: str, default: float, *, as_int: bool = False, lo: float | None = None, hi: float | None = None):
+    raw = params.get(key, default)
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            val = float(default)
+    except (TypeError, ValueError):
+        val = float(default)
+    if lo is not None:
+        val = max(lo, val)
+    if hi is not None:
+        val = min(hi, val)
+    return int(round(val)) if as_int else val
+
+
+def _blank(n: int) -> tuple[list[int], list[str]]:
+    return [0] * n, [""] * n
+
+
+def _last_valid(vals: list[Any], ndigits: int = 2) -> Any:
+    for v in reversed(vals):
+        if v is None:
+            continue
+        if isinstance(v, (int, bool)):
+            return v
+        try:
+            f = float(v)
+            if math.isfinite(f):
+                return round(f, ndigits)
+        except (TypeError, ValueError):
+            return v
+    return None
+
+
+def _pack(actions: list[int], reasons: list[str], metrics: dict[str, Any]) -> dict[str, Any]:
+    return {"actions": actions, "reasons": reasons, "latest_metrics": metrics}
+
+
+def _ma_series(closes: list[float], period: int, ma_type: str) -> list[float | None]:
+    t = str(ma_type or "SMA").upper()
+    if t == "EMA":
+        return ind.ema(closes, period)
+    if t == "WMA":
+        return ind.wma(closes, period)
+    return ind.sma(closes, period)
+
+
+# ==================== 25 套内置策略评估函数 ====================
+
+def _s_ma_cross(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    fast_n = _p_num(p, "fast", 5, as_int=True, lo=2, hi=60)
+    slow_n = _p_num(p, "slow", 20, as_int=True, lo=fast_n + 1, hi=250)
+    mt = str(p.get("ma_type") or "SMA").upper()
+    f = _ma_series(c, fast_n, mt)
+    s = _ma_series(c, slow_n, mt)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if f[i] is None or s[i] is None or f[i - 1] is None or s[i - 1] is None:
+            continue
+        if f[i - 1] <= s[i - 1] and f[i] > s[i]:
+            a[i], r[i] = 1, f"{mt}{fast_n}({f[i]:.2f})上穿{mt}{slow_n}({s[i]:.2f})金叉"
+        elif f[i - 1] >= s[i - 1] and f[i] < s[i]:
+            a[i], r[i] = -1, f"{mt}{fast_n}({f[i]:.2f})下穿{mt}{slow_n}({s[i]:.2f})死叉"
+    return _pack(a, r, {f"{mt}{fast_n}": _last_valid(f), f"{mt}{slow_n}": _last_valid(s)})
+
+
+def _s_ma_triple(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    n1 = _p_num(p, "short", 5, as_int=True, lo=2, hi=30)
+    n2 = _p_num(p, "mid", 20, as_int=True, lo=n1 + 1, hi=90)
+    n3 = _p_num(p, "long", 60, as_int=True, lo=n2 + 1, hi=250)
+    m1, m2, m3 = ind.sma(c, n1), ind.sma(c, n2), ind.sma(c, n3)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (m1[i], m2[i], m3[i], m1[i - 1], m2[i - 1], m3[i - 1]):
+            continue
+        bull_now = m1[i] > m2[i] > m3[i]
+        bull_prev = m1[i - 1] > m2[i - 1] > m3[i - 1]
+        if bull_now and not bull_prev:
+            a[i], r[i] = 1, f"均线多头排列成型 MA{n1}({m1[i]:.2f})>MA{n2}({m2[i]:.2f})>MA{n3}({m3[i]:.2f})"
+        elif m1[i - 1] >= m2[i - 1] and m1[i] < m2[i]:
+            a[i], r[i] = -1, f"MA{n1}({m1[i]:.2f})跌破MA{n2}({m2[i]:.2f})多头走弱"
+    return _pack(a, r, {f"MA{n1}": _last_valid(m1), f"MA{n2}": _last_valid(m2), f"MA{n3}": _last_valid(m3)})
+
+
+def _s_macd_cross(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    fast = _p_num(p, "fast", 12, as_int=True, lo=3, hi=50)
+    slow = _p_num(p, "slow", 26, as_int=True, lo=fast + 1, hi=100)
+    sig = _p_num(p, "signal", 9, as_int=True, lo=2, hi=40)
+    dif, dea, hist = ind.macd(c, fast, slow, sig)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (dif[i], dea[i], dif[i - 1], dea[i - 1]):
+            continue
+        if dif[i - 1] <= dea[i - 1] and dif[i] > dea[i]:
+            pos = "零轴上" if dif[i] >= 0 else "零轴下"
+            a[i], r[i] = 1, f"MACD{pos}金叉 DIF({dif[i]:.3f})>DEA({dea[i]:.3f})"
+        elif dif[i - 1] >= dea[i - 1] and dif[i] < dea[i]:
+            a[i], r[i] = -1, f"MACD死叉 DIF({dif[i]:.3f})<DEA({dea[i]:.3f})"
+    return _pack(a, r, {"DIF": _last_valid(dif, 3), "DEA": _last_valid(dea, 3), "MACD柱": _last_valid(hist, 3)})
+
+
+def _s_supertrend(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 10, as_int=True, lo=3, hi=50)
+    mult = _p_num(p, "mult", 3.0, lo=1.0, hi=6.0)
+    line, dirs = ind.supertrend(h, l, c, period, mult)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if dirs[i - 1] == -1 and dirs[i] == 1:
+            a[i], r[i] = 1, f"SuperTrend转多 收盘({c[i]:.2f})站上轨({line[i]:.2f})"
+        elif dirs[i - 1] == 1 and dirs[i] == -1:
+            a[i], r[i] = -1, f"SuperTrend转空 收盘({c[i]:.2f})跌破轨({line[i]:.2f})"
+    return _pack(a, r, {"SuperTrend": _last_valid(line), "方向": "多头" if dirs and dirs[-1] == 1 else ("空头" if dirs and dirs[-1] == -1 else "暖机")})
+
+
+def _s_adx_di(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 14, as_int=True, lo=5, hi=50)
+    th = _p_num(p, "threshold", 20.0, lo=10.0, hi=50.0)
+    adx_l, pdi, mdi = ind.adx(h, l, c, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (adx_l[i], pdi[i], mdi[i], pdi[i - 1], mdi[i - 1]):
+            continue
+        if pdi[i - 1] <= mdi[i - 1] and pdi[i] > mdi[i] and adx_l[i] >= th:
+            a[i], r[i] = 1, f"+DI({pdi[i]:.1f})上穿-DI({mdi[i]:.1f})且ADX({adx_l[i]:.1f})≥{th:.0f}"
+        elif pdi[i - 1] >= mdi[i - 1] and pdi[i] < mdi[i]:
+            a[i], r[i] = -1, f"-DI({mdi[i]:.1f})反超+DI({pdi[i]:.1f})趋势转弱"
+    return _pack(a, r, {"ADX": _last_valid(adx_l, 1), "+DI": _last_valid(pdi, 1), "-DI": _last_valid(mdi, 1)})
+
+
+def _s_aroon_cross(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, _, _ = ind.extract_ohlcv(bars)
+    n = len(h)
+    period = _p_num(p, "period", 25, as_int=True, lo=5, hi=60)
+    up, dn = ind.aroon(h, l, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (up[i], dn[i], up[i - 1], dn[i - 1]):
+            continue
+        if up[i - 1] <= dn[i - 1] and up[i] > dn[i] and up[i] >= 50:
+            a[i], r[i] = 1, f"AroonUp({up[i]:.0f})上穿Down({dn[i]:.0f})新趋势启动"
+        elif up[i - 1] >= dn[i - 1] and up[i] < dn[i]:
+            a[i], r[i] = -1, f"AroonDown({dn[i]:.0f})上穿Up({up[i]:.0f})走弱"
+    return _pack(a, r, {"AroonUp": _last_valid(up, 1), "AroonDown": _last_valid(dn, 1)})
+
+
+def _s_ichimoku(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    t_n = _p_num(p, "tenkan", 9, as_int=True, lo=4, hi=30)
+    k_n = _p_num(p, "kijun", 26, as_int=True, lo=t_n + 1, hi=60)
+    sb_n = _p_num(p, "senkou_b", 52, as_int=True, lo=k_n + 1, hi=120)
+    conv, base, sa, sb = ind.ichimoku(h, l, t_n, k_n, sb_n)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (conv[i], base[i], sa[i], sb[i], conv[i - 1], base[i - 1]):
+            continue
+        cloud_top = max(sa[i], sb[i])
+        cloud_bot = min(sa[i], sb[i])
+        if c[i] > cloud_top and conv[i - 1] <= base[i - 1] and conv[i] > base[i]:
+            a[i], r[i] = 1, f"价格({c[i]:.2f})在云顶({cloud_top:.2f})上且转换线上穿基准线"
+        elif c[i] < cloud_bot or (conv[i - 1] >= base[i - 1] and conv[i] < base[i]):
+            a[i], r[i] = -1, f"跌破云底({cloud_bot:.2f})或转换线下穿基准线"
+    return _pack(a, r, {"转换线": _last_valid(conv), "基准线": _last_valid(base), "云A": _last_valid(sa), "云B": _last_valid(sb)})
+
+
+def _s_rsi_reversion(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 14, as_int=True, lo=3, hi=50)
+    os_th = _p_num(p, "oversold", 30.0, lo=10.0, hi=48.0)
+    ob_th = _p_num(p, "overbought", 70.0, lo=52.0, hi=90.0)
+    rv = ind.rsi(c, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if rv[i] is None or rv[i - 1] is None:
+            continue
+        if rv[i - 1] < os_th <= rv[i]:
+            a[i], r[i] = 1, f"RSI{period}({rv[i]:.1f})从超卖区向上拐头(阈值{os_th:.0f})"
+        elif rv[i - 1] > ob_th >= rv[i]:
+            a[i], r[i] = -1, f"RSI{period}({rv[i]:.1f})从超买区向下回落(阈值{ob_th:.0f})"
+    return _pack(a, r, {f"RSI{period}": _last_valid(rv, 1)})
+
+
+def _s_kdj_cross(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    np_ = _p_num(p, "n", 9, as_int=True, lo=3, hi=30)
+    k, d, j = ind.kdj(h, l, c, np_, 3, 3)
+    os_th = _p_num(p, "buy_k_max", 35.0, lo=15.0, hi=80.0)
+    ob_th = _p_num(p, "sell_k_min", 75.0, lo=40.0, hi=95.0)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (k[i], d[i], k[i - 1], d[i - 1]):
+            continue
+        if k[i - 1] <= d[i - 1] and k[i] > d[i] and k[i] <= os_th:
+            a[i], r[i] = 1, f"KDJ低位金叉 K({k[i]:.1f})>D({d[i]:.1f})"
+        elif k[i - 1] >= d[i - 1] and k[i] < d[i] and k[i] >= ob_th:
+            a[i], r[i] = -1, f"KDJ高位死叉 K({k[i]:.1f})<D({d[i]:.1f})"
+    return _pack(a, r, {"K": _last_valid(k, 1), "D": _last_valid(d, 1), "J": _last_valid(j, 1)})
+
+
+def _s_cci_channel(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=5, hi=60)
+    low_th = _p_num(p, "low_th", -100.0, lo=-250.0, hi=-20.0)
+    high_th = _p_num(p, "high_th", 100.0, lo=20.0, hi=250.0)
+    cv = ind.cci(h, l, c, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if cv[i] is None or cv[i - 1] is None:
+            continue
+        if cv[i - 1] < low_th <= cv[i]:
+            a[i], r[i] = 1, f"CCI({cv[i]:.0f})上穿{low_th:.0f}摆脱超卖"
+        elif cv[i - 1] > high_th >= cv[i]:
+            a[i], r[i] = -1, f"CCI({cv[i]:.0f})下穿{high_th:.0f}动能衰竭"
+    return _pack(a, r, {f"CCI{period}": _last_valid(cv, 1)})
+
+
+def _s_williams_r(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 14, as_int=True, lo=3, hi=50)
+    os_th = _p_num(p, "oversold", -80.0, lo=-98.0, hi=-50.0)
+    ob_th = _p_num(p, "overbought", -20.0, lo=-50.0, hi=-2.0)
+    wr = ind.williams_r(h, l, c, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if wr[i] is None or wr[i - 1] is None:
+            continue
+        if wr[i - 1] < os_th <= wr[i]:
+            a[i], r[i] = 1, f"WR({wr[i]:.1f})上穿{os_th:.0f}超卖回升"
+        elif wr[i - 1] > ob_th >= wr[i]:
+            a[i], r[i] = -1, f"WR({wr[i]:.1f})跌破{ob_th:.0f}超买回落"
+    return _pack(a, r, {f"WR{period}": _last_valid(wr, 1)})
+
+
+def _s_stoch_rsi(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    rp = _p_num(p, "rsi_period", 14, as_int=True, lo=4, hi=40)
+    sp = _p_num(p, "stoch_period", 14, as_int=True, lo=4, hi=40)
+    k, d = ind.stoch_rsi(c, rp, sp, 3, 3)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (k[i], d[i], k[i - 1], d[i - 1]):
+            continue
+        if k[i - 1] <= d[i - 1] and k[i] > d[i] and k[i] < 35:
+            a[i], r[i] = 1, f"StochRSI低位金叉 K({k[i]:.1f})>D({d[i]:.1f})"
+        elif k[i - 1] >= d[i - 1] and k[i] < d[i] and k[i] > 70:
+            a[i], r[i] = -1, f"StochRSI高位死叉 K({k[i]:.1f})<D({d[i]:.1f})"
+    return _pack(a, r, {"StochK": _last_valid(k, 1), "StochD": _last_valid(d, 1)})
+
+
+def _s_td_sequential(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    target = _p_num(p, "count", 9, as_int=True, lo=6, hi=13)
+    bc, sc = ind.td_sequential(c)
+    a, r = _blank(n)
+    for i in range(n):
+        if bc[i] == target:
+            a[i], r[i] = 1, f"神奇低九完成：连续{target}根收盘低于4日前"
+        elif sc[i] == target:
+            a[i], r[i] = -1, f"神奇高九完成：连续{target}根收盘高于4日前"
+    return _pack(a, r, {"低九计数": bc[-1] if bc else 0, "高九计数": sc[-1] if sc else 0})
+
+
+def _s_boll_reversion(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=5, hi=60)
+    mult = _p_num(p, "mult", 2.0, lo=1.0, hi=3.5)
+    u, m, l, bw, pb = ind.bollinger_bands(c, period, mult)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (u[i], m[i], l[i], l[i - 1], u[i - 1]):
+            continue
+        if c[i - 1] <= l[i - 1] and c[i] > l[i]:
+            a[i], r[i] = 1, f"收盘({c[i]:.2f})收回布林下轨({l[i]:.2f})上方"
+        elif c[i - 1] >= u[i - 1] and c[i] < u[i]:
+            a[i], r[i] = -1, f"收盘({c[i]:.2f})跌回布林上轨({u[i]:.2f})下方"
+    return _pack(a, r, {"上轨": _last_valid(u), "中轨": _last_valid(m), "下轨": _last_valid(l), "%B": _last_valid(pb, 2), "带宽%": _last_valid(bw, 2)})
+
+
+def _s_donchian_turtle(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    entry_n = _p_num(p, "entry", 20, as_int=True, lo=5, hi=100)
+    exit_n = _p_num(p, "exit", 10, as_int=True, lo=3, hi=60)
+    up, dn = ind.donchian_channel(h, l, entry_n, exit_n)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if up[i] is not None and c[i] > up[i]:
+            a[i], r[i] = 1, f"突破前{entry_n}日高点({up[i]:.2f})"
+        elif dn[i] is not None and c[i] < dn[i]:
+            a[i], r[i] = -1, f"跌破前{exit_n}日低点({dn[i]:.2f})"
+    return _pack(a, r, {f"{entry_n}日高": _last_valid(up), f"{exit_n}日低": _last_valid(dn)})
+
+
+def _s_keltner_breakout(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    en = _p_num(p, "ema_period", 20, as_int=True, lo=5, hi=60)
+    an = _p_num(p, "atr_period", 14, as_int=True, lo=5, hi=40)
+    mult = _p_num(p, "mult", 1.8, lo=0.8, hi=4.0)
+    u, m, lo = ind.keltner_channel(h, l, c, en, an, mult)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (u[i], m[i], u[i - 1], m[i - 1]):
+            continue
+        if c[i - 1] <= u[i - 1] and c[i] > u[i]:
+            a[i], r[i] = 1, f"收盘({c[i]:.2f})突破肯特纳上轨({u[i]:.2f})"
+        elif c[i - 1] >= m[i - 1] and c[i] < m[i]:
+            a[i], r[i] = -1, f"收盘({c[i]:.2f})跌破肯特纳中轨({m[i]:.2f})"
+    return _pack(a, r, {"KC上轨": _last_valid(u), "KC中轨": _last_valid(m), "KC下轨": _last_valid(lo)})
+
+
+def _s_boll_squeeze(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=8, hi=60)
+    bw_th = _p_num(p, "squeeze_pct", 10.0, lo=2.0, hi=30.0)
+    u, m, lo, bw, _ = ind.bollinger_bands(c, period, 2.0)
+    a, r = _blank(n)
+    for i in range(3, n):
+        if None in (u[i], m[i], bw[i - 1]):
+            continue
+        recent_bw = [x for x in bw[max(0, i - 5) : i] if x is not None]
+        if recent_bw and min(recent_bw) <= bw_th and c[i - 1] <= u[i - 1] and c[i] > u[i]:
+            a[i], r[i] = 1, f"布林缩口(带宽{min(recent_bw):.1f}%≤{bw_th:.0f}%)后放量突破上轨({u[i]:.2f})"
+        elif c[i - 1] >= m[i - 1] and c[i] < m[i]:
+            a[i], r[i] = -1, f"跌破布林中轨({m[i]:.2f})突破失效"
+    return _pack(a, r, {"带宽%": _last_valid(bw, 1), "上轨": _last_valid(u), "中轨": _last_valid(m)})
+
+
+def _s_chandelier_exit(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 22, as_int=True, lo=5, hi=60)
+    mult = _p_num(p, "mult", 3.0, lo=1.5, hi=5.0)
+    ls, ss = ind.chandelier_exit(h, l, c, period, mult)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (ls[i], ss[i], ls[i - 1], ss[i - 1]):
+            continue
+        if c[i - 1] <= ss[i - 1] and c[i] > ss[i]:
+            a[i], r[i] = 1, f"收盘({c[i]:.2f})突破吊灯空头线({ss[i]:.2f})转强"
+        elif c[i - 1] >= ls[i - 1] and c[i] < ls[i]:
+            a[i], r[i] = -1, f"收盘({c[i]:.2f})跌破吊灯止损线({ls[i]:.2f})"
+    return _pack(a, r, {"吊灯止损": _last_valid(ls), "吊灯反转": _last_valid(ss)})
+
+
+def _s_obv_trend(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    ma_n = _p_num(p, "ma_period", 20, as_int=True, lo=5, hi=60)
+    ov = ind.obv(c, v)
+    ov_ma = ind.sma(ov, ma_n)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if ov_ma[i] is None or ov_ma[i - 1] is None:
+            continue
+        if ov[i - 1] <= ov_ma[i - 1] and ov[i] > ov_ma[i]:
+            a[i], r[i] = 1, f"OBV上穿{ma_n}日均线 资金能量转强"
+        elif ov[i - 1] >= ov_ma[i - 1] and ov[i] < ov_ma[i]:
+            a[i], r[i] = -1, f"OBV下穿{ma_n}日均线 量能走弱"
+    return _pack(a, r, {"OBV": _last_valid(ov, 0), f"OBV_MA{ma_n}": _last_valid(ov_ma, 0)})
+
+
+def _s_vwap_cross(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=5, hi=60)
+    vw = ind.rolling_vwap(h, l, c, v, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if vw[i] is None or vw[i - 1] is None:
+            continue
+        if c[i - 1] <= vw[i - 1] and c[i] > vw[i]:
+            a[i], r[i] = 1, f"收盘({c[i]:.2f})站上{period}日VWAP({vw[i]:.2f})"
+        elif c[i - 1] >= vw[i - 1] and c[i] < vw[i]:
+            a[i], r[i] = -1, f"收盘({c[i]:.2f})跌破{period}日VWAP({vw[i]:.2f})"
+    return _pack(a, r, {f"VWAP{period}": _last_valid(vw)})
+
+
+def _s_mfi_flow(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 14, as_int=True, lo=5, hi=40)
+    os_th = _p_num(p, "oversold", 25.0, lo=10.0, hi=45.0)
+    ob_th = _p_num(p, "overbought", 80.0, lo=55.0, hi=95.0)
+    mv = ind.mfi(h, l, c, v, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if mv[i] is None or mv[i - 1] is None:
+            continue
+        if mv[i - 1] < os_th <= mv[i]:
+            a[i], r[i] = 1, f"MFI({mv[i]:.1f})自超卖区回升 资金回流"
+        elif mv[i - 1] > ob_th >= mv[i]:
+            a[i], r[i] = -1, f"MFI({mv[i]:.1f})自超买区回落 资金派发"
+    return _pack(a, r, {f"MFI{period}": _last_valid(mv, 1)})
+
+
+def _s_cmf_flow(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=5, hi=60)
+    th = _p_num(p, "threshold", 0.05, lo=0.0, hi=0.3)
+    cv = ind.cmf(h, l, c, v, period)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if cv[i] is None or cv[i - 1] is None:
+            continue
+        if cv[i - 1] <= th < cv[i]:
+            a[i], r[i] = 1, f"CMF({cv[i]:+.3f})突破+{th:.2f} 买盘资金占优"
+        elif cv[i - 1] >= -th > cv[i]:
+            a[i], r[i] = -1, f"CMF({cv[i]:+.3f})跌破-{th:.2f} 卖压占优"
+    return _pack(a, r, {f"CMF{period}": _last_valid(cv, 3)})
+
+
+def _s_ma_pullback(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    fast_n = _p_num(p, "fast", 20, as_int=True, lo=5, hi=60)
+    slow_n = _p_num(p, "slow", 60, as_int=True, lo=fast_n + 5, hi=250)
+    vol_ratio_max = _p_num(p, "vol_max", 0.9, lo=0.3, hi=1.5)
+    mf = ind.sma(c, fast_n)
+    ms = ind.sma(c, slow_n)
+    vma5 = ind.sma(v, 5)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (mf[i], ms[i], vma5[i]) or vma5[i] <= 0:
+            continue
+        vr = v[i] / vma5[i]
+        near_ma = (l[i] <= mf[i] * 1.015) and (c[i] >= mf[i] * 0.985)
+        if mf[i] > ms[i] and near_ma and vr <= vol_ratio_max and c[i] >= c[i - 1]:
+            a[i], r[i] = 1, f"多头缩量回踩MA{fast_n}({mf[i]:.2f}) 量比{vr:.2f}"
+        elif c[i - 1] >= mf[i - 1] and c[i] < mf[i] * 0.97:
+            a[i], r[i] = -1, f"有效跌破MA{fast_n}支撑({mf[i]:.2f})"
+    return _pack(a, r, {f"MA{fast_n}": _last_valid(mf), f"MA{slow_n}": _last_valid(ms)})
+
+
+def _s_volume_breakout(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    lookback = _p_num(p, "lookback", 20, as_int=True, lo=5, hi=120)
+    vr_min = _p_num(p, "vol_mult", 1.5, lo=1.0, hi=5.0)
+    vma = ind.sma(v, 5)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    for i in range(lookback, n):
+        prev_h = max(h[i - lookback : i])
+        if vma[i] is None or vma[i] <= 0:
+            continue
+        vr = v[i] / vma[i]
+        if c[i] > prev_h and vr >= vr_min:
+            a[i], r[i] = 1, f"放量(量比{vr:.2f})突破前{lookback}日高点({prev_h:.2f})"
+        elif ma10[i] is not None and ma10[i - 1] is not None and c[i - 1] >= ma10[i - 1] and c[i] < ma10[i]:
+            a[i], r[i] = -1, f"收盘跌破MA10({ma10[i]:.2f})短线止盈/止损"
+    return _pack(a, r, {f"前{lookback}日高": _last_valid([max(h[max(0, n - lookback - 1) : n - 1])] if n > 1 else [None]), "MA10": _last_valid(ma10)})
+
+
+def _s_chanlun_macd(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    win = _p_num(p, "window", 20, as_int=True, lo=10, hi=60)
+    dif, dea, hist = ind.macd(c, 12, 26, 9)
+    a, r = _blank(n)
+    for i in range(win + 2, n):
+        if None in (dif[i], dea[i], hist[i], hist[i - 1]):
+            continue
+        prev_slice = slice(i - win, i - 3)
+        prev_low = min(l[prev_slice])
+        prev_hist = min((x for x in hist[prev_slice] if x is not None), default=0.0)
+        # 简化透明版底/顶背驰：创区间低点但MACD绿柱明显缩短后拐头
+        if l[i] <= prev_low * 1.005 and hist[i] > prev_hist * 0.65 and hist[i] > hist[i - 1] and dif[i] < 0:
+            a[i], r[i] = 1, f"疑似底背驰：新低({l[i]:.2f})但MACD柱({hist[i]:.3f})优于前低({prev_hist:.3f})"
+        elif dif[i - 1] >= dea[i - 1] and dif[i] < dea[i] and dif[i] > 0:
+            a[i], r[i] = -1, f"零轴上方MACD死叉 DIF({dif[i]:.3f})<DEA({dea[i]:.3f})"
+    return _pack(a, r, {"DIF": _last_valid(dif, 3), "MACD柱": _last_valid(hist, 3)})
+
+
+def _spec(
+    sid: str,
+    name: str,
+    cat: str,
+    summary: str,
+    formula: str,
+    buy_rule: str,
+    sell_rule: str,
+    best_for: str,
+    risk_note: str,
+    params: list[dict[str, Any]],
+    fn: StrategyFn,
+) -> dict[str, Any]:
+    return {
+        "id": sid,
+        "name": name,
+        "category": cat,
+        "category_label": CAT_LABEL_MAP[cat],
+        "summary": summary,
+        "formula": formula,
+        "buy_rule": buy_rule,
+        "sell_rule": sell_rule,
+        "best_for": best_for,
+        "risk_note": risk_note,
+        "params": params,
+        "fn": fn,
+    }
+
+
+STRATEGY_LIST: list[dict[str, Any]] = [
+    # --- 趋势跟踪 (7) ---
+    _spec(
+        "ma_cross", "双均线交叉（SMA/EMA）", "trend",
+        "最经典的趋势跟随策略，通过快慢均线交叉捕捉波段拐点。",
+        "FastMA(close, fast) 与 SlowMA(close, slow)",
+        "快均线上穿慢均线（金叉）",
+        "快均线下穿慢均线（死叉）",
+        "单边趋势市", "震荡盘整市易反复假信号止损",
+        [
+            {"key": "fast", "label": "快线周期", "type": "int", "default": 5, "min": 2, "max": 60},
+            {"key": "slow", "label": "慢线周期", "type": "int", "default": 20, "min": 5, "max": 250},
+            {"key": "ma_type", "label": "均线类型", "type": "select", "default": "SMA", "options": ["SMA", "EMA", "WMA"]},
+        ],
+        _s_ma_cross,
+    ),
+    _spec(
+        "ma_triple", "三均线多头排列", "trend",
+        "短中长三条均线发散多头确认，过滤单次短暂假突破。",
+        "MA(short) > MA(mid) > MA(long)",
+        "三均线首次形成多头排列",
+        "短期均线下穿中期均线",
+        "主升浪波段", "入场相对滞后，回撤时吐回部分利润",
+        [
+            {"key": "short", "label": "短均线", "type": "int", "default": 5, "min": 2, "max": 30},
+            {"key": "mid", "label": "中均线", "type": "int", "default": 20, "min": 5, "max": 90},
+            {"key": "long", "label": "长均线", "type": "int", "default": 60, "min": 20, "max": 250},
+        ],
+        _s_ma_triple,
+    ),
+    _spec(
+        "macd_cross", "MACD 金叉死叉", "trend",
+        "双指数均线差值（DIF）与信号线（DEA）交叉捕捉趋势动能切换。",
+        "DIF = EMA(fast)-EMA(slow), DEA = EMA(DIF, signal)",
+        "DIF 上穿 DEA（金叉）",
+        "DIF 下穿 DEA（死叉）",
+        "中线波段趋势", "横盘小幅震荡时交叉频繁",
+        [
+            {"key": "fast", "label": "快EMA", "type": "int", "default": 12, "min": 3, "max": 50},
+            {"key": "slow", "label": "慢EMA", "type": "int", "default": 26, "min": 10, "max": 100},
+            {"key": "signal", "label": "信号EMA", "type": "int", "default": 9, "min": 2, "max": 40},
+        ],
+        _s_macd_cross,
+    ),
+    _spec(
+        "supertrend", "SuperTrend 超级趋势", "trend",
+        "结合 ATR 自适应波动带宽的动态跟踪止损趋势线。",
+        "HL2 ± mult × ATR(period)",
+        "价格翻越上轨，方向由空转多",
+        "价格跌破下轨，方向由多转空",
+        "趋势明显、波动适中的股票/ETF", "急涨急跌剧烈反转时易出现大回撤",
+        [
+            {"key": "period", "label": "ATR周期", "type": "int", "default": 10, "min": 3, "max": 50},
+            {"key": "mult", "label": "带宽倍数", "type": "float", "default": 3.0, "min": 1.0, "max": 6.0, "step": 0.2},
+        ],
+        _s_supertrend,
+    ),
+    _spec(
+        "adx_di", "ADX + DI 趋势强度", "trend",
+        "只在 ADX 确认存在足够趋势强度时才跟随 +DI/-DI 方向信号。",
+        "DMI(+DI, -DI) + ADX(period)",
+        "+DI 上穿 -DI 且 ADX ≥ 阈值",
+        "-DI 反超 +DI",
+        "强趋势启动阶段", "ADX 偏滞后，可能错过底部第一段",
+        [
+            {"key": "period", "label": "DMI周期", "type": "int", "default": 14, "min": 5, "max": 50},
+            {"key": "threshold", "label": "ADX阈值", "type": "float", "default": 20.0, "min": 10.0, "max": 50.0, "step": 1.0},
+        ],
+        _s_adx_di,
+    ),
+    _spec(
+        "aroon_cross", "Aroon 阿隆趋势反转", "trend",
+        "衡量过去 N 日创出新高/新低的时距，识别新趋势诞生。",
+        "AroonUp/Down = (N - 距极值周期) / N × 100",
+        "AroonUp 上穿 Down 且 Up ≥ 50",
+        "AroonDown 上穿 Up",
+        "阶段底部反转与突破", "极窄幅震荡区间信号易失真",
+        [
+            {"key": "period", "label": "回溯周期", "type": "int", "default": 25, "min": 5, "max": 60},
+        ],
+        _s_aroon_cross,
+    ),
+    _spec(
+        "ichimoku", "一目均衡表（云图突破）", "trend",
+        "日本经典多维趋势系统，无未来函数对齐当前云带判断支撑与阻力。",
+        "转换线(9) / 基准线(26) / 先行云带(A, B)",
+        "收盘在云顶上方且转换线上穿基准线",
+        "收盘跌破云底或转换线下穿基准线",
+        "大波段趋势交易", "暖机期较长（约 78 根 K 线）",
+        [
+            {"key": "tenkan", "label": "转换线", "type": "int", "default": 9, "min": 4, "max": 30},
+            {"key": "kijun", "label": "基准线", "type": "int", "default": 26, "min": 10, "max": 60},
+            {"key": "senkou_b", "label": "先行B", "type": "int", "default": 52, "min": 28, "max": 120},
+        ],
+        _s_ichimoku,
+    ),
+
+    # --- 动量震荡 (6) ---
+    _spec(
+        "rsi_reversion", "RSI 超卖反弹", "momentum",
+        "Wilder 相对强弱指标，捕捉情绪过度宣泄后的均值修复。",
+        "RSI = 100 - 100 / (1 + AvgGain / AvgLoss)",
+        "RSI 从超卖线下方上穿回升",
+        "RSI 从超买线上方下穿回落",
+        "箱体震荡与急跌修复", "单边熊市易过早抄底、牛市易过早下车",
+        [
+            {"key": "period", "label": "RSI周期", "type": "int", "default": 14, "min": 3, "max": 50},
+            {"key": "oversold", "label": "超卖线", "type": "float", "default": 30.0, "min": 10.0, "max": 48.0, "step": 1.0},
+            {"key": "overbought", "label": "超买线", "type": "float", "default": 70.0, "min": 52.0, "max": 90.0, "step": 1.0},
+        ],
+        _s_rsi_reversion,
+    ),
+    _spec(
+        "kdj_cross", "KDJ 低位金叉 / 高位死叉", "momentum",
+        "A 股最常用摆动指标，结合位置过滤避免中位噪音交叉。",
+        "RSV=(C-L)/(H-L)×100, K/D 平滑, J=3K-2D",
+        "K ≤ 买区上限时 K 上穿 D",
+        "K ≥ 卖区下限时 K 下穿 D",
+        "短线震荡波段", "强趋势中容易钝化产生反手亏损",
+        [
+            {"key": "n", "label": "RSV周期", "type": "int", "default": 9, "min": 3, "max": 30},
+            {"key": "buy_k_max", "label": "买区K上限", "type": "float", "default": 35.0, "min": 15.0, "max": 80.0, "step": 5.0},
+            {"key": "sell_k_min", "label": "卖区K下限", "type": "float", "default": 75.0, "min": 40.0, "max": 95.0, "step": 5.0},
+        ],
+        _s_kdj_cross,
+    ),
+    _spec(
+        "cci_channel", "CCI 顺势指标", "momentum",
+        "衡量典型价格偏离均值的程度，识别超跌修复与过热回归。",
+        "CCI = (TP - SMA(TP)) / (0.015 × MeanDev)",
+        "CCI 自下而上突破 -100",
+        "CCI 自上而下跌破 +100",
+        "周期股与宽幅震荡标的", "极端消息冲击下偏离值可能长期徘徊",
+        [
+            {"key": "period", "label": "CCI周期", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "low_th", "label": "低位线", "type": "float", "default": -100.0, "min": -250.0, "max": -20.0, "step": 10.0},
+            {"key": "high_th", "label": "高位线", "type": "float", "default": 100.0, "min": 20.0, "max": 250.0, "step": 10.0},
+        ],
+        _s_cci_channel,
+    ),
+    _spec(
+        "williams_r", "Williams %R 威廉超卖", "momentum",
+        "与随机指标互补的反向超买超卖摆动线，灵敏度高。",
+        "%R = (HH - Close) / (HH - LL) × -100",
+        "%R 从 -80 下方上穿",
+        "%R 从 -20 上方下穿",
+        "短线反弹与高抛低吸", "单边下跌趋势下容易连续钝化",
+        [
+            {"key": "period", "label": "回溯周期", "type": "int", "default": 14, "min": 3, "max": 50},
+            {"key": "oversold", "label": "超卖线", "type": "float", "default": -80.0, "min": -98.0, "max": -50.0, "step": 5.0},
+            {"key": "overbought", "label": "超买线", "type": "float", "default": -20.0, "min": -50.0, "max": -2.0, "step": 5.0},
+        ],
+        _s_williams_r,
+    ),
+    _spec(
+        "stoch_rsi", "StochRSI 随机强弱", "momentum",
+        "对 RSI 再做随机归一化，较传统 RSI 更灵敏捕捉拐点。",
+        "Stoch(RSI(rsi_period), stoch_period) 平滑 K/D",
+        "K<35 且 K 上穿 D",
+        "K>70 且 K 下穿 D",
+        "波段切换与短线择时", "噪音较普通 RSI 多，建议搭配趋势过滤",
+        [
+            {"key": "rsi_period", "label": "RSI周期", "type": "int", "default": 14, "min": 4, "max": 40},
+            {"key": "stoch_period", "label": "Stoch周期", "type": "int", "default": 14, "min": 4, "max": 40},
+        ],
+        _s_stoch_rsi,
+    ),
+    _spec(
+        "td_sequential", "神奇九转（TD Setup）", "momentum",
+        "统计连续高于/低于 4 日前收盘价的计数，提示阶段性情绪竭尽。",
+        "连续 Close < Close[t-4] 计低九；反之计高九",
+        "达成低九（默认 9 根）",
+        "达成高九（默认 9 根）",
+        "宽基 ETF 与大盘蓝筹拐点辅助", "强趋势中可能出现九转后继续延伸",
+        [
+            {"key": "count", "label": "触发计数", "type": "int", "default": 9, "min": 6, "max": 13},
+        ],
+        _s_td_sequential,
+    ),
+
+    # --- 波动与通道 (5) ---
+    _spec(
+        "boll_reversion", "布林带均值回归（BOLL）", "volatility",
+        "利用标准差上下轨刻画统计极值，捕捉回归中轨的机会。",
+        "Mid = SMA(N), Upper/Lower = Mid ± mult × Std(N)",
+        "收盘从下轨外侧重新收回下轨上方",
+        "收盘从上轨外侧跌回上轨下方",
+        "震荡行情与低波动 ETF", "带口扩张单边行情下逆势风险大",
+        [
+            {"key": "period", "label": "中轨周期", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "mult", "label": "标准差倍数", "type": "float", "default": 2.0, "min": 1.0, "max": 3.5, "step": 0.1},
+        ],
+        _s_boll_reversion,
+    ),
+    _spec(
+        "donchian_turtle", "海龟唐奇安通道", "volatility",
+        "经典海龟交易法则核心：创 N 日新高追涨，破 M 日新低离场。",
+        "Entry = 前 entry 日最高；Exit = 前 exit 日最低（无未来函数）",
+        "收盘突破前 N 日最高价",
+        "收盘跌破前 M 日最低价",
+        "趋势爆发期与商品/行业 ETF", "震荡期假突破止损较多，胜率偏低靠盈亏比",
+        [
+            {"key": "entry", "label": "突破周期", "type": "int", "default": 20, "min": 5, "max": 100},
+            {"key": "exit", "label": "离场周期", "type": "int", "default": 10, "min": 3, "max": 60},
+        ],
+        _s_donchian_turtle,
+    ),
+    _spec(
+        "keltner_breakout", "肯特纳通道突破", "volatility",
+        "以 EMA 为中轴、ATR 为宽度的平滑通道，较布林带更抗毛刺。",
+        "Upper/Lower = EMA(ema_period) ± mult × ATR(atr_period)",
+        "收盘向上突破上轨",
+        "收盘跌破中轨",
+        "稳健趋势突破", "通道偏宽时入场略晚",
+        [
+            {"key": "ema_period", "label": "EMA周期", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "atr_period", "label": "ATR周期", "type": "int", "default": 14, "min": 5, "max": 40},
+            {"key": "mult", "label": "ATR倍数", "type": "float", "default": 1.8, "min": 0.8, "max": 4.0, "step": 0.1},
+        ],
+        _s_keltner_breakout,
+    ),
+    _spec(
+        "boll_squeeze", "布林缩口突破（Squeeze）", "volatility",
+        "先等待波动率极度压缩（变盘前兆），再捕捉向上突破第一波。",
+        "近 5 日存在 Bandwidth% ≤ squeeze_pct 且上穿 Upper",
+        "缩口后收盘突破布林上轨",
+        "收盘跌破布林中轨",
+        "横盘蓄势后启动的龙头", "需注意向上假突破回落风险",
+        [
+            {"key": "period", "label": "布林周期", "type": "int", "default": 20, "min": 8, "max": 60},
+            {"key": "squeeze_pct", "label": "缩口带宽%", "type": "float", "default": 10.0, "min": 2.0, "max": 30.0, "step": 1.0},
+        ],
+        _s_boll_squeeze,
+    ),
+    _spec(
+        "chandelier_exit", "吊灯止损跟踪", "volatility",
+        "以阶段最高/最低价减去多倍 ATR 动态护住趋势利润。",
+        "LongStop = HH(N) - mult×ATR, ShortStop = LL(N) + mult×ATR",
+        "收盘突破空头吊灯反转线",
+        "收盘跌破多头吊灯止损线",
+        "中长线趋势持仓保护", "剧烈回撤股可能触发频繁止损",
+        [
+            {"key": "period", "label": "ATR/极值周期", "type": "int", "default": 22, "min": 5, "max": 60},
+            {"key": "mult", "label": "ATR倍数", "type": "float", "default": 3.0, "min": 1.5, "max": 5.0, "step": 0.2},
+        ],
+        _s_chandelier_exit,
+    ),
+
+    # --- 量价与资金 (4) ---
+    _spec(
+        "obv_trend", "OBV 能量潮趋势", "volume",
+        "将涨跌日成交量累积为能量线，验证价升量增与资金先行。",
+        "OBV 累加 ±Volume，对比 SMA(OBV, ma_period)",
+        "OBV 上穿自身均线",
+        "OBV 下穿自身均线",
+        "主力建仓与放量启动股", "除权/天量对倒单日可能扭曲曲线",
+        [
+            {"key": "ma_period", "label": "均线周期", "type": "int", "default": 20, "min": 5, "max": 60},
+        ],
+        _s_obv_trend,
+    ),
+    _spec(
+        "vwap_cross", "滚动 VWAP 突破", "volume",
+        "以成交量加权的滚动平均成本线作为多空分水岭。",
+        "VWAP = Σ(TypicalPrice × Vol) / Σ(Vol)",
+        "收盘向上站上滚动 VWAP",
+        "收盘跌破滚动 VWAP",
+        "机构主导的大盘股与 ETF", "无量阴跌反抽时易反复穿越",
+        [
+            {"key": "period", "label": "滚动周期", "type": "int", "default": 20, "min": 5, "max": 60},
+        ],
+        _s_vwap_cross,
+    ),
+    _spec(
+        "mfi_flow", "MFI 资金流量指标", "volume",
+        "相当于加入成交量权重的 RSI，捕捉资金超卖回流与派发。",
+        "MF = TypicalPrice × Vol, MFI = 100 - 100/(1+Pos/Neg)",
+        "MFI 自超卖线下方拐头上穿",
+        "MFI 自超买线上方拐头下穿",
+        "活跃流动性标的", "成交量极小的小票指标易跳变",
+        [
+            {"key": "period", "label": "MFI周期", "type": "int", "default": 14, "min": 5, "max": 40},
+            {"key": "oversold", "label": "超卖线", "type": "float", "default": 25.0, "min": 10.0, "max": 45.0, "step": 5.0},
+            {"key": "overbought", "label": "超买线", "type": "float", "default": 80.0, "min": 55.0, "max": 95.0, "step": 5.0},
+        ],
+        _s_mfi_flow,
+    ),
+    _spec(
+        "cmf_flow", "CMF 蔡金资金流", "volume",
+        "根据收盘在日内高低区间的位置与成交量衡量持续吸筹/派发。",
+        "CMF = Σ(MFM × Vol) / Σ(Vol)",
+        "CMF 上穿 +threshold",
+        "CMF 下穿 -threshold",
+        "中线资金趋势跟踪", "一字涨跌停日高低差为 0，权重记 0",
+        [
+            {"key": "period", "label": "CMF周期", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "threshold", "label": "阈值", "type": "float", "default": 0.05, "min": 0.0, "max": 0.3, "step": 0.01},
+        ],
+        _s_cmf_flow,
+    ),
+
+    # --- A 股特色 (3) ---
+    _spec(
+        "ma_pullback", "均线多头缩量回踩", "ashare",
+        "A 股经典低吸思路：上升趋势中缩量回踩中期均线且当日企稳。",
+        "MA(fast) > MA(slow) 且回踩 MA(fast) ±1.5% 且量比 ≤ vol_max",
+        "多头趋势下缩量回踩均线企稳收红",
+        "收盘有效跌破 MA(fast) 3%",
+        "趋势核心股与行业龙头回调", "趋势末端假企稳可能直接破位",
+        [
+            {"key": "fast", "label": "回踩均线", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "slow", "label": "趋势均线", "type": "int", "default": 60, "min": 20, "max": 250},
+            {"key": "vol_max", "label": "最大量比", "type": "float", "default": 0.9, "min": 0.3, "max": 1.5, "step": 0.05},
+        ],
+        _s_ma_pullback,
+    ),
+    _spec(
+        "volume_breakout", "放量突破前高", "ashare",
+        "捕捉资金强力介入突破箱体前高的主升浪起爆点。",
+        "Close > HH(lookback) 且 量比 ≥ vol_mult",
+        "放量突破前 N 日最高价",
+        "收盘跌破 MA10 保护利润",
+        "情绪活跃期主线龙头", "高位放巨量滞涨突破易成诱多",
+        [
+            {"key": "lookback", "label": "前高周期", "type": "int", "default": 20, "min": 5, "max": 120},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 1.5, "min": 1.0, "max": 5.0, "step": 0.1},
+        ],
+        _s_volume_breakout,
+    ),
+    _spec(
+        "chanlun_macd", "MACD 底背驰反转", "ashare",
+        "简化透明版缠论背驰辅助：创新低但空头绿柱力度显著衰减。",
+        "区间新低 + MACD 绿柱优于前低且开始收敛",
+        "新低且 MACD 绿柱衰减拐头向上",
+        "零轴上方 MACD 死叉",
+        "急跌末端与下跌段衰竭点", "左侧信号，若基本面恶化可能二次背驰",
+        [
+            {"key": "window", "label": "比较窗口", "type": "int", "default": 20, "min": 10, "max": 60},
+        ],
+        _s_chanlun_macd,
+    ),
+]
+
+STRATEGY_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in STRATEGY_LIST}
+
+
+def get_public_catalog(db: Database | None = None) -> dict[str, Any]:
+    items = []
+    for s in STRATEGY_LIST:
+        items.append({k: v for k, v in s.items() if k != "fn"})
+    customs = list_custom_composites(db) if db is not None else []
+    return {
+        "ok": True,
+        "categories": list(CATEGORIES),
+        "strategies": items,
+        "custom_composites": customs,
+        "total_builtin": len(items),
+        "total_custom": len(customs),
+    }
+
+
+# ==================== 自定义组合持久化 ====================
+
+def list_custom_composites(db: Database) -> list[dict[str, Any]]:
+    raw = db.read_state(COMPOSITES_STATE_KEY) or {}
+    items = raw.get("items") if isinstance(raw, dict) else []
+    return [x for x in (items or []) if isinstance(x, dict) and x.get("id")]
+
+
+def _normalize_composite_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    mode = str(spec.get("mode") or "AND").upper()
+    if mode not in ("AND", "OR", "MAJORITY", "SPLIT"):
+        raise ValueError(f"不支持的组合模式：{mode}（可选 AND / OR / MAJORITY / SPLIT）")
+    name = str(spec.get("name") or "").strip() or f"{mode} 自定义组合"
+    if mode == "SPLIT":
+        buy_id = str(spec.get("buy_strategy_id") or "").strip()
+        sell_id = str(spec.get("sell_strategy_id") or "").strip()
+        if buy_id not in STRATEGY_MAP or sell_id not in STRATEGY_MAP:
+            raise ValueError("SPLIT 组合模式需要有效的买入策略与卖出策略 ID")
+        strategy_ids = list(dict.fromkeys([buy_id, sell_id]))
+    else:
+        raw_ids = spec.get("strategy_ids") or []
+        strategy_ids = [str(x).strip() for x in raw_ids if str(x).strip() in STRATEGY_MAP]
+        strategy_ids = list(dict.fromkeys(strategy_ids))
+        if len(strategy_ids) < 2:
+            raise ValueError(f"{mode} 组合至少需要勾选 2 套内置策略")
+        buy_id = ""
+        sell_id = ""
+    cid = str(spec.get("id") or "").strip() or f"comp_{uuid.uuid4().hex[:8]}"
+    params_map = spec.get("params_map") if isinstance(spec.get("params_map"), dict) else {}
+    return {
+        "id": cid,
+        "name": name[:40],
+        "mode": mode,
+        "strategy_ids": strategy_ids,
+        "buy_strategy_id": buy_id,
+        "sell_strategy_id": sell_id,
+        "params_map": params_map,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def save_custom_composite(db: Database, spec: dict[str, Any]) -> dict[str, Any]:
+    clean = _normalize_composite_spec(spec)
+    items = list_custom_composites(db)
+    updated = False
+    for idx, it in enumerate(items):
+        if it.get("id") == clean["id"]:
+            items[idx] = clean
+            updated = True
+            break
+    if not updated:
+        items.insert(0, clean)
+    db.save_state(COMPOSITES_STATE_KEY, {"items": items[:50]})
+    return {"ok": True, "item": clean, "items": items[:50]}
+
+
+def delete_custom_composite(db: Database, comp_id: str) -> dict[str, Any]:
+    cid = str(comp_id or "").strip()
+    items = list_custom_composites(db)
+    nxt = [x for x in items if x.get("id") != cid]
+    if len(nxt) == len(items):
+        return {"ok": False, "error": "未找到该自定义组合"}
+    db.save_state(COMPOSITES_STATE_KEY, {"items": nxt})
+    return {"ok": True, "items": nxt}
+
+
+# ==================== 信号评估（单策略 + 组合器） ====================
+
+def evaluate_strategy(bars: list[dict[str, Any]], strategy_id: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    spec = STRATEGY_MAP.get(strategy_id)
+    if not spec:
+        raise ValueError(f"未知策略：{strategy_id}")
+    res = spec["fn"](bars, params or {})
+    return {
+        "strategy_id": strategy_id,
+        "strategy_name": spec["name"],
+        "actions": res["actions"],
+        "reasons": res["reasons"],
+        "latest_metrics": res.get("latest_metrics") or {},
+    }
+
+
+def evaluate_composite(bars: list[dict[str, Any]], comp: dict[str, Any]) -> dict[str, Any]:
+    clean = _normalize_composite_spec(comp)
+    mode = clean["mode"]
+    n = len(bars)
+    actions, reasons = _blank(n)
+    sub_results: list[dict[str, Any]] = []
+    for sid in clean["strategy_ids"]:
+        sp = clean["params_map"].get(sid) if isinstance(clean["params_map"].get(sid), dict) else {}
+        sub_results.append(evaluate_strategy(bars, sid, sp))
+
+    by_id = {sr["strategy_id"]: sr for sr in sub_results}
+    m = len(sub_results)
+
+    if mode == "SPLIT":
+        bsr = by_id[clean["buy_strategy_id"]]
+        ssr = by_id[clean["sell_strategy_id"]]
+        for i in range(n):
+            if bsr["actions"][i] == 1:
+                actions[i] = 1
+                reasons[i] = f"买入条件({bsr['strategy_name']})：{bsr['reasons'][i]}"
+            elif ssr["actions"][i] == -1:
+                actions[i] = -1
+                reasons[i] = f"卖出条件({ssr['strategy_name']})：{ssr['reasons'][i]}"
+    else:
+        for i in range(n):
+            buy_hits = [sr for sr in sub_results if sr["actions"][i] == 1]
+            sell_hits = [sr for sr in sub_results if sr["actions"][i] == -1]
+            if mode == "AND":
+                if len(buy_hits) == m:
+                    actions[i] = 1
+                    reasons[i] = f"AND 全票买入({m}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
+                elif sell_hits:
+                    actions[i] = -1
+                    reasons[i] = f"AND 任一卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+            elif mode == "OR":
+                if buy_hits:
+                    actions[i] = 1
+                    reasons[i] = f"OR 触发买入({len(buy_hits)}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
+                elif len(sell_hits) * 2 >= m:
+                    actions[i] = -1
+                    reasons[i] = f"OR 触发卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+            elif mode == "MAJORITY":
+                if len(buy_hits) > m / 2.0:
+                    actions[i] = 1
+                    reasons[i] = f"多数投票买入({len(buy_hits)}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
+                elif len(sell_hits) > m / 2.0:
+                    actions[i] = -1
+                    reasons[i] = f"多数投票卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+
+    merged_metrics: dict[str, Any] = {}
+    for sr in sub_results:
+        for k, v in (sr.get("latest_metrics") or {}).items():
+            merged_metrics[f"{sr['strategy_name'].split('（')[0]}·{k}"] = v
+    return {
+        "strategy_id": clean["id"],
+        "strategy_name": clean["name"],
+        "mode": mode,
+        "actions": actions,
+        "reasons": reasons,
+        "latest_metrics": merged_metrics,
+        "sub_signals": [
+            {
+                "id": sr["strategy_id"],
+                "name": sr["strategy_name"],
+                "latest_action": sr["actions"][-1] if sr["actions"] else 0,
+                "latest_reason": next((x for x in reversed(sr["reasons"]) if x), ""),
+            }
+            for sr in sub_results
+        ],
+    }
+
+
+def _resolve_and_eval(
+    db: Database | None,
+    bars: list[dict[str, Any]],
+    strategy_id: str,
+    params: dict[str, Any] | None = None,
+    composite: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if composite:
+        return evaluate_composite(bars, composite)
+    if strategy_id in STRATEGY_MAP:
+        return evaluate_strategy(bars, strategy_id, params)
+    if db is not None:
+        for c in list_custom_composites(db):
+            if c.get("id") == strategy_id:
+                return evaluate_composite(bars, c)
+    raise ValueError(f"未找到策略或组合：{strategy_id}")
+
+
+# ==================== A 股本土化回测引擎 ====================
+
+def _is_limit_board(bar: dict[str, Any], prev_close: float, is_etf: bool) -> tuple[bool, bool]:
+    """估算一字涨停/一字跌停（近似：最高==最低 且 涨跌幅达到板幅附近）。"""
+    if prev_close <= 0:
+        return False, False
+    h = float(bar.get("high") or 0.0)
+    l = float(bar.get("low") or 0.0)
+    c = float(bar.get("close") or 0.0)
+    if h <= 0 or l <= 0 or abs(h - l) > 1e-6:
+        return False, False
+    pct = (c - prev_close) / prev_close * 100.0
+    th = 9.6 if not is_etf else 9.6
+    return pct >= th, pct <= -th
+
+
+def run_backtest_on_bars(
+    bars: list[dict[str, Any]],
+    eval_res: dict[str, Any],
+    *,
+    is_etf: bool = False,
+    period: str = "1d",
+    initial_cash: float = 100_000.0,
+    execution_timing: str = "next_open",
+    t_plus_1: bool = True,
+    check_limit_board: bool = True,
+    fee_rate: float | None = None,
+    stamp_duty: float | None = None,
+) -> dict[str, Any]:
+    n = len(bars)
+    actions = eval_res["actions"]
+    reasons = eval_res["reasons"]
+    if n < 5:
+        return {"ok": False, "error": "K 线数量不足，无法回测"}
+
+    timing = "close" if str(execution_timing).lower() == "close" else "next_open"
+    eff_fee = (0.0001 if is_etf else 0.00025) if fee_rate is None else float(fee_rate)
+    eff_stamp = (0.0 if is_etf else 0.0005) if stamp_duty is None else float(stamp_duty)
+    is_daily = period in ("1d", "1w", "1mo")
+
+    cash = float(initial_cash)
+    shares = 0.0
+    entry_price = 0.0
+    entry_idx = -1
+    entry_date = ""
+    entry_reason = ""
+
+    pending_action = 0
+    pending_reason = ""
+
+    trades: list[dict[str, Any]] = []
+    markers: list[dict[str, Any]] = []
+    equity_curve: list[dict[str, Any]] = []
+
+    base_close = float(bars[0]["close"])
+    peak_eq = cash
+    max_dd = 0.0
+
+    def _exec_buy(i: int, price: float, reason: str) -> None:
+        nonlocal cash, shares, entry_price, entry_idx, entry_date, entry_reason
+        if shares > 0 or price <= 0 or cash <= 0:
+            return
+        if check_limit_board and i > 0:
+            up_lim, _ = _is_limit_board(bars[i], float(bars[i - 1]["close"]), is_etf)
+            if up_lim:
+                return
+        # 预留手续费全仓模拟（整数股 100 股一手）
+        max_shares = int(cash / (price * (1.0 + eff_fee)) // 100) * 100
+        if max_shares <= 0:
+            return
+        gross = max_shares * price
+        fee = gross * eff_fee
+        cash -= gross + fee
+        shares = float(max_shares)
+        entry_price = price
+        entry_idx = i
+        entry_date = str(bars[i]["time"])
+        entry_reason = reason
+        markers.append(
+            {
+                "time": str(bars[i]["time"]),
+                "position": "belowBar",
+                "color": "#e11d48",
+                "shape": "arrowUp",
+                "text": "买",
+            }
+        )
+
+    def _exec_sell(i: int, price: float, reason: str) -> None:
+        nonlocal cash, shares, entry_price, entry_idx, entry_date, entry_reason
+        if shares <= 0 or price <= 0:
+            return
+        cur_day = str(bars[i]["time"])[:10]
+        if t_plus_1 and is_daily and cur_day <= entry_date[:10]:
+            return
+        if check_limit_board and i > 0:
+            _, dn_lim = _is_limit_board(bars[i], float(bars[i - 1]["close"]), is_etf)
+            if dn_lim:
+                return
+        gross = shares * price
+        fee = gross * (eff_fee + eff_stamp)
+        cash += gross - fee
+        cost = shares * entry_price * (1.0 + eff_fee)
+        pnl = (gross - fee) - cost
+        pnl_pct = pnl / cost * 100.0 if cost > 0 else 0.0
+        trades.append(
+            {
+                "entry_time": entry_date,
+                "exit_time": str(bars[i]["time"]),
+                "entry_price": round(entry_price, 3 if is_etf else 2),
+                "exit_price": round(price, 3 if is_etf else 2),
+                "shares": int(shares),
+                "pnl_yuan": round(pnl, 2),
+                "pnl_pct": round(pnl_pct, 2),
+                "hold_bars": max(1, i - entry_idx),
+                "entry_reason": entry_reason,
+                "exit_reason": reason,
+                "open": False,
+            }
+        )
+        markers.append(
+            {
+                "time": str(bars[i]["time"]),
+                "position": "aboveBar",
+                "color": "#059669",
+                "shape": "arrowDown",
+                "text": "卖",
+            }
+        )
+        shares = 0.0
+        entry_price = 0.0
+        entry_idx = -1
+        entry_date = ""
+        entry_reason = ""
+
+    for i in range(n):
+        b = bars[i]
+        o_price = float(b["open"])
+        c_price = float(b["close"])
+
+        if timing == "next_open" and pending_action != 0:
+            if pending_action == 1:
+                _exec_buy(i, o_price, pending_reason)
+            elif pending_action == -1:
+                _exec_sell(i, o_price, pending_reason)
+            pending_action = 0
+            pending_reason = ""
+
+        sig = int(actions[i]) if i < len(actions) else 0
+        rsn = reasons[i] if i < len(reasons) else ""
+        if sig != 0:
+            if timing == "close":
+                if sig == 1:
+                    _exec_buy(i, c_price, rsn)
+                elif sig == -1:
+                    _exec_sell(i, c_price, rsn)
+            else:
+                if i < n - 1:
+                    pending_action = sig
+                    pending_reason = rsn
+
+        eq = cash + shares * c_price
+        if eq > peak_eq:
+            peak_eq = eq
+        dd = (peak_eq - eq) / peak_eq * 100.0 if peak_eq > 0 else 0.0
+        if dd > max_dd:
+            max_dd = dd
+        bh_eq = initial_cash * (c_price / base_close) if base_close > 0 else initial_cash
+        equity_curve.append(
+            {
+                "time": str(b["time"]),
+                "strategy_pct": round((eq / initial_cash - 1.0) * 100.0, 2),
+                "benchmark_pct": round((bh_eq / initial_cash - 1.0) * 100.0, 2),
+                "equity": round(eq, 2),
+            }
+        )
+
+    final_eq = cash + shares * float(bars[-1]["close"])
+    if shares > 0:
+        last_p = float(bars[-1]["close"])
+        cost = shares * entry_price * (1.0 + eff_fee)
+        est_net = shares * last_p * (1.0 - eff_fee - eff_stamp)
+        pnl = est_net - cost
+        trades.append(
+            {
+                "entry_time": entry_date,
+                "exit_time": "持仓中",
+                "entry_price": round(entry_price, 3 if is_etf else 2),
+                "exit_price": round(last_p, 3 if is_etf else 2),
+                "shares": int(shares),
+                "pnl_yuan": round(pnl, 2),
+                "pnl_pct": round(pnl / cost * 100.0, 2) if cost > 0 else 0.0,
+                "hold_bars": max(1, (n - 1) - entry_idx),
+                "entry_reason": entry_reason,
+                "exit_reason": "期末未平仓浮盈/浮亏",
+                "open": True,
+            }
+        )
+
+    closed = [t for t in trades if not t.get("open")]
+    wins = [t for t in closed if t["pnl_yuan"] > 0]
+    losses = [t for t in closed if t["pnl_yuan"] <= 0]
+    gross_win = sum(t["pnl_yuan"] for t in wins)
+    gross_loss = abs(sum(t["pnl_yuan"] for t in losses))
+    profit_factor = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    win_rate = round(len(wins) / len(closed) * 100.0, 1) if closed else 0.0
+    avg_hold = round(sum(t["hold_bars"] for t in closed) / len(closed), 1) if closed else 0.0
+
+    # Sharpe / Sortino（年化因子）
+    ann_factor = {"1d": 252.0, "1w": 52.0, "60m": 252.0 * 4.0, "30m": 252.0 * 8.0}.get(period, 252.0)
+    eq_vals = [x["equity"] for x in equity_curve]
+    rets = [(eq_vals[i] / eq_vals[i - 1] - 1.0) for i in range(1, len(eq_vals)) if eq_vals[i - 1] > 0]
+    if len(rets) >= 5:
+        mean_r = sum(rets) / len(rets)
+        var_r = sum((x - mean_r) ** 2 for x in rets) / len(rets)
+        std_r = math.sqrt(var_r)
+        down_r = [min(0.0, x) for x in rets]
+        down_std = math.sqrt(sum(x ** 2 for x in down_r) / len(down_r))
+        sharpe = round(mean_r / std_r * math.sqrt(ann_factor), 2) if std_r > 1e-12 else 0.0
+        sortino = round(mean_r / down_std * math.sqrt(ann_factor), 2) if down_std > 1e-12 else 0.0
+    else:
+        sharpe = 0.0
+        sortino = 0.0
+
+    total_ret = (final_eq / initial_cash - 1.0) * 100.0
+    bh_ret = (float(bars[-1]["close"]) / base_close - 1.0) * 100.0 if base_close > 0 else 0.0
+    years = max(len(bars) / ann_factor, 1.0 / 12.0)
+    ann_ret = ((final_eq / initial_cash) ** (1.0 / years) - 1.0) * 100.0 if final_eq > 0 else -100.0
+
+    latest_idx = next((i for i in range(n - 1, -1, -1) if actions[i] != 0), -1)
+    latest_action = int(actions[-1]) if n > 0 else 0
+    latest_reason = reasons[-1] if (n > 0 and reasons[-1]) else (
+        f"最近触发({bars[latest_idx]['time']})：{reasons[latest_idx]}" if latest_idx >= 0 else "样本期内暂无触发"
+    )
+
+    return {
+        "ok": True,
+        "strategy_id": eval_res.get("strategy_id"),
+        "strategy_name": eval_res.get("strategy_name"),
+        "execution_timing": timing,
+        "t_plus_1": bool(t_plus_1),
+        "metrics": {
+            "total_return_pct": round(total_ret, 2),
+            "buy_hold_return_pct": round(bh_ret, 2),
+            "excess_return_pct": round(total_ret - bh_ret, 2),
+            "annualized_return_pct": round(ann_ret, 2),
+            "max_drawdown_pct": round(max_dd, 2),
+            "win_rate_pct": win_rate,
+            "profit_factor": profit_factor,
+            "sharpe_ratio": sharpe,
+            "sortino_ratio": sortino,
+            "trade_count": len(closed),
+            "win_trades": len(wins),
+            "loss_trades": len(losses),
+            "avg_hold_days": avg_hold,
+            "final_equity": round(final_eq, 2),
+            "current_signal": latest_action,
+            "last_signal_action": int(actions[latest_idx]) if latest_idx >= 0 else 0,
+            "last_signal_time": str(bars[latest_idx]["time"]) if latest_idx >= 0 else "",
+            "latest_reason": latest_reason,
+            "latest_metrics": eval_res.get("latest_metrics") or {},
+        },
+        "sub_signals": eval_res.get("sub_signals") or [],
+        "equity_curve": equity_curve,
+        "markers": markers,
+        "trades": trades,
+    }
+
+
+def backtest_symbol(
+    db: Database,
+    code: str,
+    strategy_id: str,
+    *,
+    period: str = "1d",
+    limit: int = 240,
+    params: dict[str, Any] | None = None,
+    composite: dict[str, Any] | None = None,
+    execution_timing: str = "next_open",
+    t_plus_1: bool = True,
+    initial_cash: float = 100_000.0,
+) -> dict[str, Any]:
+    norm_code = normalize_code(code)
+    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+    safe_lim = max(60, min(int(limit or 240), 480))
+    kd = fetch_klines(db, norm_code, period=p, limit=safe_lim)
+    bars = kd.get("bars") or []
+    eval_res = _resolve_and_eval(db, bars, strategy_id, params=params, composite=composite)
+    bt = run_backtest_on_bars(
+        bars,
+        eval_res,
+        is_etf=bool(kd.get("is_etf", is_etf_code(norm_code))),
+        period=p,
+        initial_cash=initial_cash,
+        execution_timing=execution_timing,
+        t_plus_1=t_plus_1,
+    )
+    if not bt.get("ok"):
+        return bt
+    bt.update(
+        {
+            "code": norm_code,
+            "name": str(kd.get("name") or norm_code),
+            "is_etf": bool(kd.get("is_etf", is_etf_code(norm_code))),
+            "period": p,
+            "bar_count": len(bars),
+            "start_date": str(bars[0]["time"]) if bars else "",
+            "end_date": str(bars[-1]["time"]) if bars else "",
+            "source": str(kd.get("source") or ""),
+            "bars": bars,
+        }
+    )
+    return bt
+
+
+def compare_strategies_for_symbol(
+    db: Database,
+    code: str,
+    *,
+    period: str = "1d",
+    limit: int = 240,
+    execution_timing: str = "next_open",
+    t_plus_1: bool = True,
+) -> dict[str, Any]:
+    norm_code = normalize_code(code)
+    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+    kd = fetch_klines(db, norm_code, period=p, limit=max(80, min(int(limit or 240), 480)))
+    bars = kd.get("bars") or []
+    if len(bars) < 20:
+        return {"ok": False, "error": f"{norm_code} K 线样本不足，无法横向 PK"}
+    etf = bool(kd.get("is_etf", is_etf_code(norm_code)))
+
+    rows: list[dict[str, Any]] = []
+    for s in STRATEGY_LIST:
+        er = evaluate_strategy(bars, s["id"], {})
+        bt = run_backtest_on_bars(bars, er, is_etf=etf, period=p, execution_timing=execution_timing, t_plus_1=t_plus_1)
+        if not bt.get("ok"):
+            continue
+        m = bt["metrics"]
+        rows.append(
+            {
+                "id": s["id"],
+                "name": s["name"],
+                "category": s["category"],
+                "category_label": s["category_label"],
+                "is_custom": False,
+                **m,
+            }
+        )
+    for c in list_custom_composites(db):
+        try:
+            er = evaluate_composite(bars, c)
+            bt = run_backtest_on_bars(bars, er, is_etf=etf, period=p, execution_timing=execution_timing, t_plus_1=t_plus_1)
+            if not bt.get("ok"):
+                continue
+            rows.append(
+                {
+                    "id": c["id"],
+                    "name": f"[组合] {c['name']}",
+                    "category": "custom",
+                    "category_label": f"组合 · {c['mode']}",
+                    "is_custom": True,
+                    **bt["metrics"],
+                }
+            )
+        except Exception:
+            continue
+
+    rows.sort(key=lambda x: x["total_return_pct"], reverse=True)
+    bh = rows[0]["buy_hold_return_pct"] if rows else 0.0
+    return {
+        "ok": True,
+        "code": norm_code,
+        "name": str(kd.get("name") or norm_code),
+        "is_etf": etf,
+        "period": p,
+        "bar_count": len(bars),
+        "start_date": str(bars[0]["time"]),
+        "end_date": str(bars[-1]["time"]),
+        "buy_hold_return_pct": bh,
+        "execution_timing": execution_timing,
+        "rows": rows,
+    }
+
+
+def _resolve_scan_universe(db: Database, universe: str, custom_codes: list[str] | None = None, limit: int = 30) -> tuple[str, list[dict[str, str]]]:
+    u = str(universe or "watchlist").lower()
+    if u == "core_etf":
+        return "核心 ETF 池 (19)", [{"code": x["code"], "name": x["name"]} for x in CORE_ETF_POOL]
+    if u == "hot_stocks":
+        try:
+            from .hot_center import fetch_hot_stocks_cn
+            hc = fetch_hot_stocks_cn(limit=max(10, min(int(limit or 30), 50)))
+            items = [{"code": x["code"], "name": x["name"]} for x in (hc.get("items") or []) if x.get("code")]
+            if items:
+                return f"沪深热股 Top {len(items)}", items
+        except Exception:
+            pass
+        return "默认龙头股池", [{"code": x["code"], "name": x["name"]} for x in DEFAULT_WATCHLIST]
+    if u == "custom":
+        cleaned = []
+        seen = set()
+        for raw in (custom_codes or []):
+            c = normalize_code(raw)
+            if len(c) == 6 and c.isdigit() and c not in seen:
+                seen.add(c)
+                cleaned.append({"code": c, "name": c})
+        return f"自定义代码 ({len(cleaned)})", cleaned[:50]
+    wl = db.list_watchlist()
+    if not wl:
+        wl = list(DEFAULT_WATCHLIST)
+    return f"我的自选 ({len(wl)})", [{"code": x["code"], "name": x["name"]} for x in wl]
+
+
+def scan_market_with_strategy(
+    db: Database,
+    strategy_id: str,
+    *,
+    universe: str = "watchlist",
+    custom_codes: list[str] | None = None,
+    params: dict[str, Any] | None = None,
+    composite: dict[str, Any] | None = None,
+    signal_filter: str = "all",
+    lookback_days: int = 5,
+    period: str = "1d",
+) -> dict[str, Any]:
+    u_label, targets = _resolve_scan_universe(db, universe, custom_codes)
+    if not targets:
+        return {"ok": False, "error": "扫描候选池为空，请先添加自选或输入有效代码"}
+
+    safe_lb = max(1, min(int(lookback_days or 5), 30))
+    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+
+    # 验证策略存在
+    if not composite and strategy_id not in STRATEGY_MAP:
+        if not any(c.get("id") == strategy_id for c in list_custom_composites(db)):
+            return {"ok": False, "error": f"未找到策略：{strategy_id}"}
+
+    def _scan_one(item: dict[str, str]) -> dict[str, Any] | None:
+        code = item["code"]
+        try:
+            kd = fetch_klines(db, code, period=p, limit=240)
+            bars = kd.get("bars") or []
+            if len(bars) < 25:
+                return None
+            etf = bool(kd.get("is_etf", is_etf_code(code)))
+            er = _resolve_and_eval(db, bars, strategy_id, params=params, composite=composite)
+            bt = run_backtest_on_bars(bars, er, is_etf=etf, period=p, execution_timing="next_open", t_plus_1=True)
+            acts = er["actions"]
+            rsns = er["reasons"]
+            recent_idx = -1
+            for idx in range(len(acts) - 1, max(-1, len(acts) - 1 - safe_lb), -1):
+                if acts[idx] != 0:
+                    recent_idx = idx
+                    break
+            sig = int(acts[recent_idx]) if recent_idx >= 0 else 0
+            sig_time = str(bars[recent_idx]["time"]) if recent_idx >= 0 else ""
+            sig_reason = rsns[recent_idx] if recent_idx >= 0 else f"近{safe_lb}根未触发新信号"
+            last_c = float(bars[-1]["close"])
+            prev_c = float(bars[-2]["close"]) if len(bars) >= 2 else last_c
+            pct = (last_c - prev_c) / prev_c * 100.0 if prev_c > 0 else 0.0
+            m = bt.get("metrics") or {}
+            return {
+                "code": code,
+                "name": str(kd.get("name") or item["name"] or code),
+                "is_etf": etf,
+                "price": round(last_c, 3 if etf else 2),
+                "pct": round(pct, 2),
+                "signal": sig,
+                "signal_label": "买入信号" if sig == 1 else ("卖出信号" if sig == -1 else "观望"),
+                "signal_time": sig_time,
+                "reason": sig_reason,
+                "latest_metrics": er.get("latest_metrics") or {},
+                "bt_return_pct": m.get("total_return_pct", 0.0),
+                "bt_win_rate_pct": m.get("win_rate_pct", 0.0),
+                "bt_max_dd_pct": m.get("max_drawdown_pct", 0.0),
+            }
+        except Exception:
+            return None
+
+    scanned_all: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(_scan_one, targets):
+            if res is not None:
+                scanned_all.append(res)
+
+    buy_cnt = sum(1 for x in scanned_all if x["signal"] == 1)
+    sell_cnt = sum(1 for x in scanned_all if x["signal"] == -1)
+    hold_cnt = len(scanned_all) - buy_cnt - sell_cnt
+
+    sf = str(signal_filter or "all").lower()
+    if sf == "buy":
+        filtered = [x for x in scanned_all if x["signal"] == 1]
+    elif sf == "sell":
+        filtered = [x for x in scanned_all if x["signal"] == -1]
+    else:
+        filtered = list(scanned_all)
+    filtered.sort(key=lambda x: (0 if x["signal"] == 1 else (1 if x["signal"] == -1 else 2), -float(x["bt_return_pct"] or 0.0)))
+
+    st_name = (composite.get("name") if composite else None) or (STRATEGY_MAP.get(strategy_id) or {}).get("name") or strategy_id
+    return {
+        "ok": True,
+        "strategy_id": strategy_id,
+        "strategy_name": st_name,
+        "universe": universe,
+        "universe_label": u_label,
+        "period": p,
+        "lookback_days": safe_lb,
+        "signal_filter": sf,
+        "funnel": {
+            "total_candidates": len(targets),
+            "valid_bars": len(scanned_all),
+            "buy_count": buy_cnt,
+            "sell_count": sell_cnt,
+            "hold_count": hold_cnt,
+            "shown_count": len(filtered),
+        },
+        "items": filtered,
+        "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }

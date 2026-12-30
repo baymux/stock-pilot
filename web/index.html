@@ -26,6 +26,7 @@
       <div class="sp-nav-group">投研决策</div>
       <button class="tab-btn active" data-tab="hub" title="概览"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg><span>概览</span><b>概览</b></button>
       <button class="tab-btn" data-tab="chat" title="AI 对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>AI 对话</span><b>对话</b></button>
+      <button class="tab-btn" data-tab="strategies" title="策略库"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 11l3-3 2 2 4-4"/></svg><span>策略库</span><b>策略</b></button>
       <div class="sp-nav-group">市场行情</div>
       <button class="tab-btn" data-tab="desk" title="行情总览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>行情总览</span><b>行情</b></button>
       <button class="tab-btn" data-tab="boards" title="短线连板"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c.5 3.5-1 5.5-2.5 7A6 6 0 1 0 18 14c0-3.5-2.5-5.5-3.5-7-.2 1.8-.8 2.8-1.5 3.5.3-2.5 0-5.8-1-8.5z"/></svg><span>短线连板</span><b>连板</b></button>
@@ -229,13 +230,14 @@
     </section>
 
     <section id="tab-chat" class="tab-panel" aria-label="AI 对话"></section>
+    <section id="tab-strategies" class="tab-panel" aria-label="策略库"></section>
     <section id="tab-data" class="tab-panel" aria-label="数据目录"></section>
   </main>
   <footer class="sp-statusbar">
     <span><i class="sp-sb-dot"></i>http://127.0.0.1:8765</span>
     <span>Stock Pilot v6.1 · 仅供个人学习与研究，不构成任何投资建议，投资有风险 · <button type="button" id="btnOpenDisclaimer" class="sp-sb-link">免责声明</button></span>
   </footer>
-  <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="hub">概览</button><button data-open="desk/overview">行情</button><button data-open="desk/watch">自选</button><button data-open="boards">连板</button><button data-open="themes">题材</button><button data-open="data">数据</button><button data-open="chat">对话</button></nav>
+  <nav id="spMobile" aria-label="移动端快捷入口"><button data-open="hub">概览</button><button data-open="desk/overview">行情</button><button data-open="desk/watch">自选</button><button data-open="boards">连板</button><button data-open="themes">题材</button><button data-open="strategies">策略</button><button data-open="data">数据</button><button data-open="chat">对话</button></nav>
   <footer class="chart-credit">Stock Pilot v6.1　·　图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供　<a href="/vendor/lightweight-charts.NOTICE.txt">署名</a>　<a href="/vendor/lightweight-charts.LICENSE.txt">Apache 2.0</a></footer>
 
   <!-- 学习词典弹窗 -->
@@ -514,6 +516,7 @@
   <script src="/guide.js"></script>
   <script src="/themes.js"></script>
   <script src="/data_catalog.js"></script>
+  <script src="/strategies.js"></script>
   <script src="/workbench_v5.js"></script>
 </body>
 </html>

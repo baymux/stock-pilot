@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""策略库（25 套经典策略 + 组合器 + A 股回测 + 透明扫描）专项测试（全离线）。"""
+
+from datetime import date, timedelta
+import json
+import math
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.request
+
+from backend import strategy_indicators as ind, strategy_library as sl
+from backend.db import Database
+from backend.server import create_server
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_bars(n: int = 160, pattern: str = "wave") -> list[dict]:
+    bars = []
+    d = date(2026, 1, 2)
+    price = 10.0
+    for i in range(n):
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+        if pattern == "up":
+            step = 0.008 + 0.004 * math.sin(i * 0.25)
+        elif pattern == "down":
+            step = -0.007 + 0.004 * math.cos(i * 0.25)
+        else:
+            step = 0.025 * math.sin(i * 0.22) + 0.003
+        o = price
+        c = max(1.0, o * (1.0 + step))
+        h = max(o, c) * 1.012
+        l = min(o, c) * 0.988
+        vol = 10000.0 + (6000.0 if abs(step) > 0.015 else 0.0) + (i % 7) * 500.0
+        bars.append(
+            {
+                "time": d.isoformat(),
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": vol,
+            }
+        )
+        price = c
+        d += timedelta(days=1)
+    return bars
+
+
+class TestV740StrategyLibrary(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "strat_test.db")
+        self.wave_bars = _make_bars(180, "wave")
+        self.up_bars = _make_bars(180, "up")
+        self.down_bars = _make_bars(180, "down")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_all_25_strategies_registered_and_run_cleanly(self) -> None:
+        cat = sl.get_public_catalog(self.db)
+        self.assertTrue(cat["ok"])
+        self.assertEqual(len(cat["categories"]), 5)
+        self.assertEqual(cat["total_builtin"], 25)
+        self.assertEqual(len(sl.STRATEGY_LIST), 25)
+
+        seen: set[str] = set()
+        for spec in cat["strategies"]:
+            sid = spec["id"]
+            self.assertNotIn(sid, seen)
+            seen.add(sid)
+            for k in ("name", "category", "category_label", "summary", "formula", "buy_rule", "sell_rule", "best_for", "risk_note", "params"):
+                self.assertIn(k, spec)
+            for bars in (self.wave_bars, self.up_bars, self.down_bars):
+                ev = sl.evaluate_strategy(bars, sid, {})
+                self.assertEqual(len(ev["actions"]), len(bars))
+                self.assertEqual(len(ev["reasons"]), len(bars))
+                self.assertTrue(set(ev["actions"]).issubset({-1, 0, 1}))
+                bt = sl.run_backtest_on_bars(bars, ev, is_etf=False, period="1d")
+                self.assertTrue(bt["ok"])
+                self.assertIn("sharpe_ratio", bt["metrics"])
+                self.assertIn("sortino_ratio", bt["metrics"])
+                self.assertEqual(len(bt["equity_curve"]), len(bars))
+
+    def test_indicator_math_invariants(self) -> None:
+        _, _, h, l, c, v = ind.extract_ohlcv(self.wave_bars)
+        n = len(c)
+        self.assertEqual(len(ind.sma(c, 20)), n)
+        self.assertIsNone(ind.sma(c, 20)[18])
+        self.assertIsNotNone(ind.sma(c, 20)[19])
+        rv = [x for x in ind.rsi(c, 14) if x is not None]
+        self.assertTrue(all(0.0 <= x <= 100.0 for x in rv))
+        mv = [x for x in ind.mfi(h, l, c, v, 14) if x is not None]
+        self.assertTrue(all(0.0 <= x <= 100.0 for x in mv))
+        cm = [x for x in ind.cmf(h, l, c, v, 20) if x is not None]
+        self.assertTrue(all(-1.01 <= x <= 1.01 for x in cm))
+        wr = [x for x in ind.williams_r(h, l, c, 14) if x is not None]
+        self.assertTrue(all(-100.0 <= x <= 0.0 for x in wr))
+
+    def test_composite_modes_and_persistence(self) -> None:
+        fake_bars = self.wave_bars[:20]
+        # 构造可控子策略返回
+        def _fake_eval(_bars, sid, _params=None):
+            acts = [0] * 20
+            if sid == "ma_cross":
+                acts[5], acts[10], acts[15] = 1, 1, -1
+            elif sid == "macd_cross":
+                acts[5], acts[12], acts[15] = 1, -1, 0
+            elif sid == "rsi_reversion":
+                acts[5], acts[10], acts[15] = 1, 1, -1
+            return {"strategy_id": sid, "strategy_name": sid, "actions": acts, "reasons": [f"r_{sid}"] * 20, "latest_metrics": {}}
+
+        with mock.patch.object(sl, "evaluate_strategy", side_effect=_fake_eval):
+            r_and = sl.evaluate_composite(fake_bars, {"name": "t_and", "mode": "AND", "strategy_ids": ["ma_cross", "macd_cross", "rsi_reversion"]})
+            self.assertEqual(r_and["actions"][5], 1)   # 全票买
+            self.assertEqual(r_and["actions"][10], 0)  # 未全票
+            self.assertEqual(r_and["actions"][12], -1) # 任一卖
+
+            r_or = sl.evaluate_composite(fake_bars, {"name": "t_or", "mode": "OR", "strategy_ids": ["ma_cross", "macd_cross", "rsi_reversion"]})
+            self.assertEqual(r_or["actions"][10], 1)   # 任一买
+            self.assertEqual(r_or["actions"][15], -1)  # 2/3 卖
+
+            r_maj = sl.evaluate_composite(fake_bars, {"name": "t_maj", "mode": "MAJORITY", "strategy_ids": ["ma_cross", "macd_cross", "rsi_reversion"]})
+            self.assertEqual(r_maj["actions"][10], 1)  # 2/3 买
+            self.assertEqual(r_maj["actions"][12], 0)  # 1/3 卖不够过半
+            self.assertEqual(r_maj["actions"][15], -1) # 2/3 卖
+
+            r_split = sl.evaluate_composite(fake_bars, {"name": "t_sp", "mode": "SPLIT", "buy_strategy_id": "ma_cross", "sell_strategy_id": "macd_cross"})
+            self.assertEqual(r_split["actions"][10], 1)
+            self.assertEqual(r_split["actions"][12], -1)
+            self.assertEqual(r_split["actions"][15], 0)  # macd_cross 在 15 没卖
+
+        saved = sl.save_custom_composite(self.db, {"name": "双趋势确认", "mode": "AND", "strategy_ids": ["ma_cross", "macd_cross"]})
+        self.assertTrue(saved["ok"])
+        cid = saved["item"]["id"]
+        self.assertEqual(len(sl.list_custom_composites(self.db)), 1)
+        deleted = sl.delete_custom_composite(self.db, cid)
+        self.assertTrue(deleted["ok"])
+        self.assertEqual(len(sl.list_custom_composites(self.db)), 0)
+
+    def test_backtest_next_open_t1_limit_board_and_fees(self) -> None:
+        bars = [
+            {"time": "2026-01-05", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "volume": 1000},
+            {"time": "2026-01-06", "open": 11.0, "high": 11.0, "low": 11.0, "close": 11.0, "volume": 500},  # 一字涨停 10%
+            {"time": "2026-01-07", "open": 11.2, "high": 11.5, "low": 11.0, "close": 11.4, "volume": 1200},
+            {"time": "2026-01-08", "open": 11.5, "high": 12.0, "low": 11.4, "close": 11.9, "volume": 1300},
+            {"time": "2026-01-09", "open": 12.0, "high": 12.2, "low": 11.8, "close": 12.0, "volume": 1100},
+        ]
+        # 1) 在第 0 根信号买 -> 次日第 1 根一字涨停买不进
+        ev_lim = {"strategy_id": "t", "strategy_name": "t", "actions": [1, 0, 0, -1, 0], "reasons": ["b", "", "", "s", ""], "latest_metrics": {}}
+        bt_lim = sl.run_backtest_on_bars(bars, ev_lim, execution_timing="next_open", check_limit_board=True)
+        self.assertEqual(bt_lim["metrics"]["trade_count"], 0)
+        self.assertEqual(len(bt_lim["trades"]), 0)
+
+        # 2) 在第 1 根信号买 -> 第 2 根开盘 11.2 买入；第 3 根信号卖 -> 第 4 根开盘 12.0 卖出（扣佣金+印花税）
+        ev_ok = {"strategy_id": "t", "strategy_name": "t", "actions": [0, 1, 0, -1, 0], "reasons": ["", "b", "", "s", ""], "latest_metrics": {}}
+        bt_ok = sl.run_backtest_on_bars(bars, ev_ok, execution_timing="next_open", t_plus_1=True, check_limit_board=True)
+        self.assertEqual(bt_ok["metrics"]["trade_count"], 1)
+        tr = bt_ok["trades"][0]
+        self.assertEqual(tr["entry_time"], "2026-01-07")
+        self.assertEqual(tr["entry_price"], 11.2)
+        self.assertEqual(tr["exit_time"], "2026-01-09")
+        self.assertEqual(tr["exit_price"], 12.0)
+        # 无手续费毛利为 (12-11.2)*shares，扣手续费与印花税后必小于毛利
+        gross = (12.0 - 11.2) * tr["shares"]
+        self.assertLess(tr["pnl_yuan"], gross)
+        self.assertGreater(tr["pnl_yuan"], 0)
+
+    def test_compare_scan_and_http_endpoints(self) -> None:
+        fake_kd = {"code": "300059", "name": "东方财富", "is_etf": False, "bars": self.wave_bars, "source": "mock"}
+        with mock.patch.object(sl, "fetch_klines", return_value=fake_kd):
+            cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
+            self.assertTrue(cmp_res["ok"])
+            self.assertEqual(len(cmp_res["rows"]), 25)
+            # 确认降序排列
+            rets = [x["total_return_pct"] for x in cmp_res["rows"]]
+            self.assertEqual(rets, sorted(rets, reverse=True))
+
+            scan_res = sl.scan_market_with_strategy(self.db, "ma_cross", universe="custom", custom_codes=["300059", "600519"], lookback_days=20)
+            self.assertTrue(scan_res["ok"])
+            self.assertEqual(scan_res["funnel"]["total_candidates"], 2)
+            self.assertEqual(scan_res["funnel"]["valid_bars"], 2)
+
+        srv = create_server(host="127.0.0.1", port=0, db=self.db)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/catalog", timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(body["total_builtin"], 25)
+
+            req_save = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/strategies/composites",
+                data=json.dumps({"name": "HTTP测试组合", "mode": "AND", "strategy_ids": ["ma_cross", "rsi_reversion"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_save, timeout=5) as r:
+                saved = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(saved["ok"])
+            cid = saved["item"]["id"]
+
+            req_del = urllib.request.Request(f"http://127.0.0.1:{port}/api/strategies/composites/{cid}", method="DELETE")
+            with urllib.request.urlopen(req_del, timeout=5) as r:
+                deleted = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(deleted["ok"])
+
+            with mock.patch.object(sl, "fetch_klines", return_value=fake_kd):
+                req_bt = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/strategies/backtest",
+                    data=json.dumps({"code": "300059", "strategy_id": "ma_cross", "period": "1d"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_bt, timeout=5) as r:
+                    bt_body = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(bt_body["ok"])
+                self.assertIn("equity_curve", bt_body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        self.assertIn('data-tab="strategies"', html)
+        self.assertIn('id="tab-strategies"', html)
+        self.assertIn('/strategies.js', html)
+
+
+if __name__ == "__main__":
+    unittest.main()

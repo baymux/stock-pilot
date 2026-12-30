@@ -27,6 +27,7 @@
   const HANDBOOK_ITEMS = [
     {cat:"desk",label:"行情总览与 8 个子板块",what:"同屏查看行情总览、我的自选、涨停与板块、资金流向、龙虎榜、当前热门、公司公告与政策新闻。",look:"支持自由输入涨停家数阈值过滤热点概念和行业。",focus:"封板开板多次说明分歧大，注意波动风险。"},
     {cat:"chat",label:"AI 对话",what:"支持多会话持久化与流式输出，可附带今日大盘情绪或指定个股行情。",look:"在左侧新建或切换历史会话，右上角可切换已配置模型。",focus:"大模型回答可能存在误差，请自行核实数据。"},
+    {cat:"strategies",label:"策略库",what:"内置 5 大类 25 套白盒经典策略，支持 AND/OR/MAJORITY/SPLIT 自由组合、A 股回测（NextOpen/T+1/佣金印花税）与透明漏斗扫描。",look:"可直接在「25 策略 PK」对单只标的横向排名，点击任意行跳转到单股回测查看 K 线买卖点标注与净值曲线。",focus:"历史回测与指标信号仅供学习研究，不构成投资建议。"},
     {cat:"data",label:"数据目录",what:"完整列出系统使用的全部数据项、本地 /api 接口、上游数据源 URL、备援链与更新频次。",look:"支持按分类、是否需配 Key 和关键词筛选，点击本地 API 标签可复制路径，并可查看实时数据源健康状态。",focus:"全部数据均为按需触发 + 本地缓存，0 后台定时轮询；不会泄露任何 API Key。"},
     ...TOUR_STEPS.map(step => ({...step, cat:step.tab, label:step.title})),
     {cat:"topbar",label:"搜索与设置中心",what:"顶部可搜索 A 股/ETF 代码或名称；设置中心管理 AI 模型、数据源、通知推送与提示词。",look:"免费行情数据源开箱即用，只需配置至少 1 个大模型即可使用 AI 功能。",focus:"所有密钥仅保存在本机 SQLite 数据库中。"}
@@ -37,6 +38,7 @@
     ["topbar", "顶部全局"],
     ["hub", "概览"],
     ["chat", "AI 对话"],
+    ["strategies", "策略库"],
     ["desk", "行情总览"],
     ["boards", "短线连板"],
     ["themes", "趋势题材"],
@@ -46,6 +48,7 @@
   const TAB_TO_CAT = {
     hub: "hub",
     chat: "chat",
+    strategies: "strategies",
     desk: "desk",
     boards: "boards",
     themes: "themes",

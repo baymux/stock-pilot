@@ -366,6 +366,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(data_catalog.build_data_catalog(ctx.db))
                     return
 
+                if path == "/api/strategies/catalog":
+                    from . import strategy_library
+                    self._send_json(strategy_library.get_public_catalog(ctx.db))
+                    return
+
                 if path == "/api/system/capabilities":
                     self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db),
                                      "snapshots": operations.snapshot_status(ctx.db),
@@ -982,6 +987,65 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res)
                     return
 
+                if path == "/api/strategies/backtest":
+                    from . import strategy_library
+                    res = strategy_library.backtest_symbol(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        str(body.get("strategy_id") or ""),
+                        period=str(body.get("period") or "1d"),
+                        limit=int(body.get("limit") or 240),
+                        params=body.get("params") if isinstance(body.get("params"), dict) else None,
+                        composite=body.get("composite") if isinstance(body.get("composite"), dict) else None,
+                        execution_timing=str(body.get("execution_timing") or "next_open"),
+                        t_plus_1=bool(body.get("t_plus_1", True)),
+                        initial_cash=float(body.get("initial_cash") or 100000.0),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/strategies/compare":
+                    from . import strategy_library
+                    res = strategy_library.compare_strategies_for_symbol(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        period=str(body.get("period") or "1d"),
+                        limit=int(body.get("limit") or 240),
+                        execution_timing=str(body.get("execution_timing") or "next_open"),
+                        t_plus_1=bool(body.get("t_plus_1", True)),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/strategies/scan":
+                    from . import strategy_library
+                    raw_codes = body.get("custom_codes")
+                    if isinstance(raw_codes, str):
+                        custom_codes = [x.strip() for x in re.split(r"[\s,;]+", raw_codes) if x.strip()]
+                    elif isinstance(raw_codes, list):
+                        custom_codes = [str(x).strip() for x in raw_codes if str(x).strip()]
+                    else:
+                        custom_codes = None
+                    res = strategy_library.scan_market_with_strategy(
+                        ctx.db,
+                        str(body.get("strategy_id") or ""),
+                        universe=str(body.get("universe") or "watchlist"),
+                        custom_codes=custom_codes,
+                        params=body.get("params") if isinstance(body.get("params"), dict) else None,
+                        composite=body.get("composite") if isinstance(body.get("composite"), dict) else None,
+                        signal_filter=str(body.get("signal_filter") or "all"),
+                        lookback_days=int(body.get("lookback_days") or 5),
+                        period=str(body.get("period") or "1d"),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/strategies/composites":
+                    from . import strategy_library
+                    res = strategy_library.save_custom_composite(ctx.db, body)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
                 self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -996,6 +1060,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_chat_del:
                 from . import ai_chat
                 self._send_json(ai_chat.delete_session(ctx.db, m_chat_del.group(1)))
+                return
+            m_comp_del = re.fullmatch(r"/api/strategies/composites/([0-9a-zA-Z_-]+)", path)
+            if m_comp_del:
+                from . import strategy_library
+                res = strategy_library.delete_custom_composite(ctx.db, m_comp_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
                 return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)
             if m_llm_del:

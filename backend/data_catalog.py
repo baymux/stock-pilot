@@ -648,6 +648,31 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
         "auth_label": "本机数据",
         "cap_key": None,
     },
+    {
+        "id": "strategy_library",
+        "category": "optional_ai",
+        "name": "策略库计算、组合与回测引擎",
+        "desc": "内置 5 大类 25 套白盒策略（纯本地公式计算），支持 AND/OR/Majority/Split 组合、A 股回测（NextOpen/T+1/佣金印花税）与透明选股扫描。",
+        "modules": ["策略库"],
+        "local_apis": [
+            {"method": "GET", "path": "/api/strategies/catalog"},
+            {"method": "POST", "path": "/api/strategies/backtest"},
+            {"method": "POST", "path": "/api/strategies/compare"},
+            {"method": "POST", "path": "/api/strategies/scan"},
+            {"method": "POST", "path": "/api/strategies/composites"},
+            {"method": "DELETE", "path": "/api/strategies/composites/<code>"},
+        ],
+        "primary_source": "本机量化公式引擎（复用 K 线缓存）",
+        "fallback_sources": [],
+        "upstream_urls": [],
+        "update_trigger": "点击运行回测、PK 或选股扫描时按需计算",
+        "update_freq": "本机实时计算（无额外网络请求）",
+        "cache_ttl_sec": None,
+        "storage": "data/stock_pilot.db（保存自定义组合）",
+        "auth_mode": "local",
+        "auth_label": "本机数据",
+        "cap_key": None,
+    },
 ]
 
 _STATUS_LABEL_MAP: dict[str, str] = {
