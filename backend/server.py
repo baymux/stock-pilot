@@ -335,6 +335,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json({"ok": True, "quotes": quotes})
                     return
 
+                if path == "/api/data/catalog":
+                    from . import data_catalog
+                    self._send_json(data_catalog.build_data_catalog(ctx.db))
+                    return
+
                 if path == "/api/system/capabilities":
                     self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db),
                                      "snapshots": operations.snapshot_status(ctx.db),

@@ -87,8 +87,8 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, html)
 
-        # Remaining 5 pure market-research modules present (execution & review removed)
-        for tab in ("hub", "chat", "desk", "boards", "themes"):
+        # Remaining 6 pure market-research modules present (execution & review removed)
+        for tab in ("hub", "chat", "desk", "boards", "themes", "data"):
             self.assertIn(f'data-tab="{tab}"', html)
             self.assertIn(f'id="tab-{tab}"', html)
 
