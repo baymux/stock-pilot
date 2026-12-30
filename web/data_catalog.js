@@ -31,6 +31,8 @@
     cleaning: false,
   };
 
+  let _detailModal = null;
+
   function _statusClass(status) {
     if (status === "ready" || status === "configured" || status === "local") return "is-ok";
     if (status === "degraded") return "is-warn";
@@ -45,14 +47,14 @@
     return "is-opt";
   }
 
-  function _shortUrl(raw) {
+  async function _copyText(text, label = "内容") {
+    const val = String(text || "");
+    if (!val) return;
     try {
-      const u = new URL(raw);
-      const path = u.pathname === "/" ? "" : u.pathname;
-      const s = u.host + path;
-      return s.length > 44 ? s.slice(0, 42) + "…" : s;
+      await navigator.clipboard.writeText(val);
+      if (typeof showToast === "function") showToast(`已复制${label}：${val}`, "ok");
     } catch {
-      return raw.length > 44 ? raw.slice(0, 42) + "…" : raw;
+      if (typeof showToast === "function") showToast(`${label}：${val}`, "ok");
     }
   }
 
@@ -89,12 +91,167 @@
     </button>`;
   }
 
-  function _renderUpstreamList(urls) {
-    if (!urls || !urls.length) return `<span class="muted small">无外部请求（本机存储）</span>`;
-    const head = urls.slice(0, 2).map((u) => `<div class="dc-url" title="${esc(u)}">${esc(_shortUrl(u))}</div>`).join("");
-    if (urls.length <= 2) return head;
-    const rest = urls.slice(2).map((u) => `<div class="dc-url" title="${esc(u)}">${esc(_shortUrl(u))}</div>`).join("");
-    return `${head}<details class="dc-url-more"><summary>展开其余 ${urls.length - 2} 个上游地址</summary>${rest}</details>`;
+  function _renderModChips(modules) {
+    return (modules || [])
+      .map((m) => {
+        if (m === "设置中心") {
+          return `<button type="button" class="dc-mod-chip" data-dc-open-settings="sources">${esc(m)}</button>`;
+        }
+        const route = MODULE_ROUTE[m];
+        if (route) {
+          return `<button type="button" class="dc-mod-chip" data-dc-tab="${esc(route[0])}" data-dc-sub="${esc(route[1])}">${esc(m)}</button>`;
+        }
+        return `<span class="dc-mod-chip is-static">${esc(m)}</span>`;
+      })
+      .join("");
+  }
+
+  function _closeDetailModal() {
+    if (_detailModal) _detailModal.classList.add("hidden");
+  }
+
+  function _ensureDetailModal() {
+    if (_detailModal) return _detailModal;
+    const modal = document.createElement("div");
+    modal.id = "dcDetailModal";
+    modal.className = "dc-modal hidden";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-labelledby", "dcModalTitle");
+    modal.innerHTML = `
+      <div class="dc-modal-backdrop" data-dc-close="1"></div>
+      <div class="dc-modal-dialog">
+        <div class="dc-modal-head">
+          <div class="dc-modal-head-main">
+            <h3 id="dcModalTitle"></h3>
+            <div class="dc-modal-badges" id="dcModalBadges"></div>
+          </div>
+          <button type="button" class="dc-modal-close" data-dc-close="1" aria-label="关闭弹窗">×</button>
+        </div>
+        <div class="dc-modal-body" id="dcModalBody"></div>
+        <div class="dc-modal-foot">
+          <span class="small muted">展示完整路径与上游地址（不含任何密钥/Token）</span>
+          <button type="button" class="btn btn-primary btn-sm" data-dc-close="1">关闭</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    modal.addEventListener("click", (e) => {
+      if (e.target.closest("[data-dc-close]")) {
+        _closeDetailModal();
+        return;
+      }
+      const copyApi = e.target.closest("[data-modal-copy-api]");
+      if (copyApi) {
+        _copyText(copyApi.dataset.modalCopyApi, "接口");
+        return;
+      }
+      const copyUrl = e.target.closest("[data-modal-copy-url]");
+      if (copyUrl) {
+        _copyText(copyUrl.dataset.modalCopyUrl, "上游地址");
+        return;
+      }
+      const tabBtn = e.target.closest("[data-dc-tab]");
+      if (tabBtn) {
+        _closeDetailModal();
+        if (typeof switchTab === "function") switchTab(tabBtn.dataset.dcTab, tabBtn.dataset.dcSub || "");
+        return;
+      }
+      const setBtn = e.target.closest("[data-dc-open-settings]");
+      if (setBtn) {
+        _closeDetailModal();
+        if (typeof openConfigCenter === "function") openConfigCenter(setBtn.dataset.dcOpenSettings || "sources");
+      }
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && _detailModal && !_detailModal.classList.contains("hidden")) {
+        _closeDetailModal();
+      }
+    });
+    _detailModal = modal;
+    return modal;
+  }
+
+  function _openDetailModal(item) {
+    if (!item) return;
+    const modal = _ensureDetailModal();
+    const catLabelMap = Object.fromEntries((st.data?.categories || []).map((c) => [c.key, c.label]));
+    modal.querySelector("#dcModalTitle").textContent = item.name || "";
+    modal.querySelector("#dcModalBadges").innerHTML = `
+      <span class="dc-cat-tag">${esc(catLabelMap[item.category] || item.category)}</span>
+      <span class="dc-auth-pill ${_authClass(item.auth_mode)}">${esc(item.auth_label)}</span>
+      <span class="dc-status-pill ${_statusClass(item.runtime_status)}">${esc(item.runtime_label)}</span>
+    `;
+
+    const apis = item.local_apis || [];
+    const apiRows = apis.length
+      ? apis
+          .map((a) => {
+            const mCls = a.method === "POST" ? "m-post" : "m-get";
+            return `<div class="dc-detail-row">
+              <div class="dc-detail-code-wrap">
+                <em class="dc-method ${mCls}">${esc(a.method)}</em>
+                <code>${esc(a.path)}</code>
+              </div>
+              <button type="button" class="dc-copy-btn" data-modal-copy-api="${esc(a.path)}">复制</button>
+            </div>`;
+          })
+          .join("")
+      : `<div class="dc-detail-empty">无本地接口</div>`;
+
+    const urls = item.upstream_urls || [];
+    const fbTxt = (item.fallback_sources || []).length
+      ? `备援：${item.fallback_sources.join(" → ")}`
+      : "无额外备援源";
+    const urlRows = urls.length
+      ? urls
+          .map(
+            (u) => `<div class="dc-detail-row">
+              <div class="dc-detail-code-wrap"><code>${esc(u)}</code></div>
+              <button type="button" class="dc-copy-btn" data-modal-copy-url="${esc(u)}">复制</button>
+            </div>`
+          )
+          .join("")
+      : `<div class="dc-detail-empty">无外部请求（本机 SQLite 存储）</div>`;
+
+    const tel = item.telemetry;
+    const telHtml = tel
+      ? `<div class="dc-kv-grid dc-kv-sub">
+          <div><small>实际来源</small><b>${esc(tel.actual_source || "—")}</b></div>
+          <div><small>复权口径</small><b>${esc(tel.adjust || "—")}</b></div>
+          <div><small>成功 / 失败</small><b>${Number(tel.ok_count || 0)} / ${Number(tel.fail_count || 0)}</b></div>
+          <div><small>最近观测</small><b>${esc(tel.updated_at || "待触发")}</b></div>
+        </div>
+        ${tel.detail ? `<p class="dc-detail-note">${esc(tel.detail)}</p>` : ""}`
+      : "";
+
+    modal.querySelector("#dcModalBody").innerHTML = `
+      <section class="dc-detail-sec">
+        <h4>用途与所属模块</h4>
+        <p class="dc-detail-desc">${esc(item.desc || "")}</p>
+        <div class="dc-mod-wrap">${_renderModChips(item.modules)}</div>
+      </section>
+      <section class="dc-detail-sec">
+        <h4>全部本地接口（${apis.length} 个）</h4>
+        <div class="dc-detail-list">${apiRows}</div>
+      </section>
+      <section class="dc-detail-sec">
+        <h4>上游数据源与完整地址（${urls.length} 个）</h4>
+        <div class="dc-detail-src-meta"><strong>主源：${esc(item.primary_source || "—")}</strong><span>${esc(fbTxt)}</span></div>
+        <div class="dc-detail-list">${urlRows}</div>
+      </section>
+      <section class="dc-detail-sec">
+        <h4>更新频次与缓存策略</h4>
+        <div class="dc-kv-grid">
+          <div><small>更新频次</small><b>${esc(item.update_freq || "—")}</b></div>
+          <div><small>触发方式</small><b>${esc(item.update_trigger || "—")}</b></div>
+          <div><small>缓存 / 存储</small><b>${esc(item.storage || "—")}</b></div>
+          <div><small>缓存时长</small><b>${item.cache_ttl_sec != null ? `${Number(item.cache_ttl_sec)} 秒` : "按需 / 按日"}</b></div>
+        </div>
+        ${telHtml}
+      </section>
+    `;
+    modal.classList.remove("hidden");
   }
 
   function _renderCatalogTable(items) {
@@ -104,26 +261,26 @@
     const catLabelMap = Object.fromEntries((st.data?.categories || []).map((c) => [c.key, c.label]));
     const rows = items
       .map((it) => {
-        const mods = (it.modules || [])
-          .map((m) => {
-            if (m === "设置中心") {
-              return `<button type="button" class="dc-mod-chip" data-dc-open-settings="sources">${esc(m)}</button>`;
-            }
-            const route = MODULE_ROUTE[m];
-            if (route) {
-              return `<button type="button" class="dc-mod-chip" data-dc-tab="${esc(route[0])}" data-dc-sub="${esc(route[1])}">${esc(m)}</button>`;
-            }
-            return `<span class="dc-mod-chip is-static">${esc(m)}</span>`;
-          })
-          .join("");
+        const apis = it.local_apis || [];
+        const visibleApis = apis.slice(0, 2);
+        const extraApiCount = apis.length - visibleApis.length;
+        const moreApiBtn =
+          extraApiCount > 0
+            ? `<button type="button" class="dc-more-pill" data-dc-detail="${esc(it.id)}">+${extraApiCount} 个接口</button>`
+            : "";
+
         const fbTxt = (it.fallback_sources || []).length
           ? `<div class="dc-fb">备援：${esc(it.fallback_sources.join(" → "))}</div>`
           : "";
+        const urlCount = (it.upstream_urls || []).length;
+        const urlMeta = urlCount > 0 ? `${urlCount} 个上游地址` : "本机存储";
+
         const tel = it.telemetry;
         const telTxt =
           tel && (tel.ok_count || tel.fail_count || tel.updated_at)
             ? `<div class="dc-tel">成功 ${tel.ok_count} / 失败 ${tel.fail_count}${tel.updated_at ? ` · ${esc(String(tel.updated_at).slice(11, 19))}` : ""}</div>`
             : "";
+
         return `<tr>
           <td class="dc-col-name">
             <div class="dc-item-head">
@@ -132,22 +289,28 @@
             </div>
             <p class="dc-item-desc">${esc(it.desc)}</p>
           </td>
-          <td class="dc-col-mod"><div class="dc-mod-wrap">${mods}</div></td>
-          <td class="dc-col-api"><div class="dc-api-wrap">${(it.local_apis || []).map(_renderApiChip).join("")}</div></td>
-          <td class="dc-col-src">
-            <div class="dc-src-main">${esc(it.primary_source)}</div>
-            ${fbTxt}
-            <div class="dc-url-list">${_renderUpstreamList(it.upstream_urls)}</div>
+          <td class="dc-col-mod"><div class="dc-mod-wrap">${_renderModChips(it.modules)}</div></td>
+          <td class="dc-col-api">
+            <div class="dc-api-wrap">
+              ${visibleApis.map(_renderApiChip).join("")}
+              ${moreApiBtn}
+            </div>
           </td>
           <td class="dc-col-freq">
-            <div class="dc-freq-badge">${esc(it.update_freq)}</div>
-            <div class="dc-freq-sub">${esc(it.update_trigger)}</div>
-            <div class="dc-freq-store">${esc(it.storage)}</div>
+            <div class="dc-src-main">${esc(it.primary_source)}</div>
+            ${fbTxt}
+            <div class="dc-freq-line">
+              <span class="dc-freq-badge">${esc(it.update_freq)}</span>
+            </div>
+            <div class="dc-freq-store">${esc(it.storage)} · ${esc(urlMeta)}</div>
           </td>
           <td class="dc-col-status">
-            <span class="dc-auth-pill ${_authClass(it.auth_mode)}">${esc(it.auth_label)}</span>
-            <span class="dc-status-pill ${_statusClass(it.runtime_status)}">${esc(it.runtime_label)}</span>
-            ${telTxt}
+            <div class="dc-status-stack">
+              <span class="dc-auth-pill ${_authClass(it.auth_mode)}">${esc(it.auth_label)}</span>
+              <span class="dc-status-pill ${_statusClass(it.runtime_status)}">${esc(it.runtime_label)}</span>
+              ${telTxt}
+              <button type="button" class="dc-detail-btn" data-dc-detail="${esc(it.id)}">查看全部接口 ›</button>
+            </div>
           </td>
         </tr>`;
       })
@@ -157,12 +320,11 @@
       <table class="dc-table">
         <thead>
           <tr>
-            <th>数据名称与用途</th>
-            <th>所属模块</th>
-            <th>本地接口（点击复制）</th>
-            <th>上游数据源与地址</th>
-            <th>更新频次 / 缓存</th>
-            <th>配置与状态</th>
+            <th class="dc-col-name">数据名称与用途</th>
+            <th class="dc-col-mod">所属模块</th>
+            <th class="dc-col-api">本地接口</th>
+            <th class="dc-col-freq">上游来源与更新频次</th>
+            <th class="dc-col-status">状态与详情</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -293,7 +455,7 @@
           </div>
         </div>
         <div class="dc-policy-strip">
-          <span>ℹ️ ${esc(d.refresh_policy || "全部数据按需刷新 + 内存/本地 SQLite 缓存，0 后台定时轮询")}。点击任意本地 API 标签可复制路径，点击所属模块标签可直接跳转。</span>
+          <span>ℹ️ ${esc(d.refresh_policy || "全部数据按需刷新 + 内存/本地 SQLite 缓存，0 后台定时轮询")}。点击接口标签可直接复制，点击「查看全部接口 ›」查看完整上游地址。</span>
         </div>
         ${bodyHtml}
       </section>
@@ -335,14 +497,12 @@
       });
     }
     host.querySelectorAll("[data-copy-api]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const path = btn.dataset.copyApi || "";
-        try {
-          await navigator.clipboard.writeText(path);
-          if (typeof showToast === "function") showToast("已复制接口：" + path, "ok");
-        } catch {
-          if (typeof showToast === "function") showToast("接口路径：" + path, "ok");
-        }
+      btn.addEventListener("click", () => _copyText(btn.dataset.copyApi, "接口"));
+    });
+    host.querySelectorAll("[data-dc-detail]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = (st.data?.items || []).find((x) => x.id === btn.dataset.dcDetail);
+        _openDetailModal(item);
       });
     });
     host.querySelectorAll("[data-dc-tab]").forEach((btn) => {
