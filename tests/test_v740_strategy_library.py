@@ -292,8 +292,19 @@ class TestV740StrategyLibrary(unittest.TestCase):
                 {"code": "000002", "name": "ST测试", "price": 5.0, "volume": 1000, "amount": 1e6, "suspended": False},
             ],
         }
+        def _fake_snap(_db, scope="ashare", force_refresh=False):
+            if scope == "etf":
+                return {
+                    "ok": True,
+                    "rows": [
+                        {"code": "510300", "name": "沪深300ETF", "price": 4.0, "volume": 200000, "amount": 6e8, "suspended": False},
+                        {"code": "512480", "name": "半导体ETF", "price": 0.9, "volume": 300000, "amount": 4e8, "suspended": False},
+                    ],
+                }
+            return fake_snap
+
         with mock.patch.object(sl, "fetch_klines", return_value=fake_kd), \
-             mock.patch("backend.market_snapshot.fetch_market_snapshot", return_value=fake_snap):
+             mock.patch("backend.market_snapshot.fetch_market_snapshot", side_effect=_fake_snap):
             cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
             self.assertTrue(cmp_res["ok"])
             self.assertEqual(len(cmp_res["rows"]), 49)
@@ -308,6 +319,14 @@ class TestV740StrategyLibrary(unittest.TestCase):
             self.assertEqual(scan_all["funnel"]["market_total"], 3)
             self.assertEqual(scan_all["funnel"]["total_candidates"], 2)  # ST 被过滤
             self.assertEqual(scan_all["funnel"]["valid_bars"], 2)
+
+            scan_both = sl.scan_market_with_strategy(self.db, "ma_cross", universe="all_market", scan_limit=10, lookback_days=20)
+            self.assertTrue(scan_both["ok"])
+            self.assertEqual(scan_both["funnel"]["market_total"], 5)  # 3 A股 + 2 ETF
+            self.assertEqual(scan_both["funnel"]["total_candidates"], 4)  # ST 被过滤，保留 2 A股 + 2 ETF
+            self.assertEqual(scan_both["funnel"]["valid_bars"], 4)
+            codes_both = {x["code"] for x in scan_both["items"]}
+            self.assertEqual(codes_both, {"300059", "600519", "510300", "512480"})
 
             scan_preset = sl.scan_market_with_strategy(self.db, "preset_trend_momentum_and", universe="custom", custom_codes=["300059"], lookback_days=20)
             self.assertTrue(scan_preset["ok"])
@@ -378,6 +397,7 @@ class TestV740StrategyLibrary(unittest.TestCase):
         self.assertIn('id="slDrawer"', st_js)
         self.assertNotIn("core_etf", st_js)
         self.assertNotIn("hot_stocks", st_js)
+        self.assertIn("all_market", st_js)
         self.assertIn("all_ashare", st_js)
         self.assertIn("all_etf", st_js)
 

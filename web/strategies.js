@@ -53,7 +53,7 @@
     compSellId: "chandelier_exit",
     // scan
     scanStrategyId: "ma_cross",
-    scanUniverse: "all_ashare",
+    scanUniverse: "all_market",
     scanLimit: 80,
     scanCustomCodes: "",
     scanFilter: "all",
@@ -539,6 +539,7 @@
         const st = findAnyMeta(slState.scanStrategyId);
         if (st && st.asset_scope === "etf") slState.scanUniverse = "all_etf";
         else if (st && st.asset_scope === "ashare") slState.scanUniverse = "all_ashare";
+        else slState.scanUniverse = "all_market";
         openDrawer("scan", { resetStack: true });
         return;
       }
@@ -1466,13 +1467,14 @@
 
   // ==================== 抽屉 2：全市场透明扫描 ====================
   function renderScanDrawer(body) {
-    const isMarket = slState.scanUniverse === "all_ashare" || slState.scanUniverse === "all_etf";
+    const isMarket = ["all_market", "all_ashare", "all_etf"].includes(slState.scanUniverse);
     body.innerHTML = `
       <div class="sl-bt-ctrl">
         <div class="sl-form-row">
           <label class="sl-grow"><span>扫描策略 / 组合</span><select id="slScanStrat">${strategyOptionsHtml(slState.scanStrategyId)}</select></label>
           <label><span>扫描范围</span>
             <select id="slScanUniv">
+              <option value="all_market" ${slState.scanUniverse === "all_market" ? "selected" : ""}>全部（A股 + ETF）</option>
               <option value="all_ashare" ${slState.scanUniverse === "all_ashare" ? "selected" : ""}>全市场 A 股</option>
               <option value="all_etf" ${slState.scanUniverse === "all_etf" ? "selected" : ""}>全市场 ETF</option>
               <option value="watchlist" ${slState.scanUniverse === "watchlist" ? "selected" : ""}>我的自选</option>
@@ -1510,7 +1512,7 @@
     body.querySelector("#slScanUniv").onchange = (e) => {
       slState.scanUniverse = e.target.value;
       body.querySelector("#slScanCustomWrap").classList.toggle("hidden", e.target.value !== "custom");
-      body.querySelector("#slScanLimWrap").classList.toggle("hidden", !["all_ashare", "all_etf"].includes(e.target.value));
+      body.querySelector("#slScanLimWrap").classList.toggle("hidden", !["all_market", "all_ashare", "all_etf"].includes(e.target.value));
     };
     body.querySelector("#slScanBtn").onclick = () => {
       slState.scanStrategyId = body.querySelector("#slScanStrat").value;

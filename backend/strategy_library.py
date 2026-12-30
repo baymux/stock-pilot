@@ -2322,14 +2322,13 @@ def _resolve_scan_universe(
 ) -> tuple[str, list[dict[str, str]], int]:
     """解析真实扫描范围（彻底移除硬编码核心 ETF 与热股预设）。
 
+    支持 all_market（全部：A股 + ETF）、all_ashare、all_etf、watchlist、custom。
     返回 (范围标签, 待扫描目标列表, 全市场快照原始总数)。
     """
-    u = str(universe or "all_ashare").lower()
+    u = str(universe or "all_market").lower()
     cap = max(10, min(int(scan_limit or 80), 240))
 
-    if u in ("all_ashare", "all_etf"):
-        scope = "etf" if u == "all_etf" else "ashare"
-        scope_label = "全市场 ETF" if scope == "etf" else "全市场 A 股"
+    def _load_scope_rows(scope: str) -> tuple[list[dict[str, Any]], int]:
         from . import market_snapshot as ms
         snap = ms.fetch_market_snapshot(db, scope=scope, force_refresh=False)
         rows = snap.get("rows") or []
@@ -2337,7 +2336,7 @@ def _resolve_scan_universe(
             cached = db.get_kline_cache(ms._COMPLETE_KEY.format(scope=scope))
             if cached and isinstance(cached[0], dict):
                 rows = cached[0].get("rows") or []
-        market_total = len(rows)
+        total = len(rows)
         valid: list[dict[str, Any]] = []
         for r in rows:
             code = normalize_code(str(r.get("code") or ""))
@@ -2352,6 +2351,38 @@ def _resolve_scan_universe(
                 continue
             valid.append({"code": code, "name": name, "amount": float(r.get("amount") or 0.0)})
         valid.sort(key=lambda x: x["amount"], reverse=True)
+        return valid, total
+
+    if u in ("all_market", "all"):
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fa = ex.submit(_load_scope_rows, "ashare")
+            fe = ex.submit(_load_scope_rows, "etf")
+            valid_a, total_a = fa.result()
+            valid_e, total_e = fe.result()
+        market_total = total_a + total_e
+        etf_cap = min(len(valid_e), max(10, cap // 4)) if valid_a else min(len(valid_e), cap)
+        ashare_cap = min(len(valid_a), max(0, cap - etf_cap))
+        if ashare_cap < max(0, cap - etf_cap):
+            etf_cap = min(len(valid_e), cap - ashare_cap)
+        merged: list[dict[str, Any]] = []
+        seen_m: set[str] = set()
+        for item in valid_a[:ashare_cap] + valid_e[:etf_cap]:
+            if item["code"] not in seen_m:
+                seen_m.add(item["code"])
+                merged.append(item)
+        merged.sort(key=lambda x: x["amount"], reverse=True)
+        chosen = [{"code": x["code"], "name": x["name"]} for x in merged[:cap]]
+        label = (
+            f"全部（A股 + ETF）· 活跃前 {len(chosen)} / {market_total}"
+            if market_total
+            else "全部（A股 + ETF）（暂无快照）"
+        )
+        return label, chosen, market_total
+
+    if u in ("all_ashare", "all_etf"):
+        scope = "etf" if u == "all_etf" else "ashare"
+        scope_label = "全市场 ETF" if scope == "etf" else "全市场 A 股"
+        valid, market_total = _load_scope_rows(scope)
         chosen = [{"code": x["code"], "name": x["name"]} for x in valid[:cap]]
         label = f"{scope_label} · 成交额前 {len(chosen)} / {market_total}" if market_total else f"{scope_label}（暂无快照）"
         return label, chosen, market_total
