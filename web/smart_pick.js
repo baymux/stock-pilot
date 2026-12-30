@@ -2,6 +2,8 @@
 (function () {
   "use strict";
 
+  const SESSION_JOB_KEY = "sp_smart_pick_job_id";
+
   const st = {
     view: "pipeline", // pipeline | paper | history
     stepView: 3,      // 1 | 2 | 3 | 4
@@ -18,11 +20,29 @@
     deliveries: [],
     actions: [],
     runningJobId: "",
+    jobProgress: 0,
+    jobMessage: "",
+    jobStartedAt: "",
     pollTimer: null,
     initialized: false,
     modalMode: "", // "" | "buy" | "sell"
     modalSellPos: null,
   };
+
+  function setSavedJobId(jobId) {
+    try {
+      if (jobId) sessionStorage.setItem(SESSION_JOB_KEY, jobId);
+      else sessionStorage.removeItem(SESSION_JOB_KEY);
+    } catch (_) {}
+  }
+
+  function getSavedJobId() {
+    try {
+      return sessionStorage.getItem(SESSION_JOB_KEY) || "";
+    } catch (_) {
+      return "";
+    }
+  }
 
   function esc(v) {
     return String(v == null ? "" : v)
@@ -119,6 +139,15 @@
       const res = await reqGet("/api/smart-pick/runs?limit=30");
       if (res && res.ok) {
         st.runs = res.items || [];
+        const aj = res.active_job;
+        if (aj && aj.status === "running" && aj.job_id) {
+          st.runningJobId = aj.job_id;
+          st.jobProgress = Number(aj.progress || 5);
+          st.jobMessage = aj.message || "执行中…";
+          st.jobStartedAt = aj.started_at || "";
+          setSavedJobId(aj.job_id);
+          if (!st.pollTimer) pollJob();
+        }
       }
     } catch (_) {}
   }
@@ -157,6 +186,38 @@
       host.innerHTML = `<div class="sp-pick-loading">正在加载智能选股工作台与模拟盘看板…</div>`;
     }
     await Promise.all([fetchConfig(), fetchRuns(), fetchPaperData(false)]);
+
+    if (!st.runningJobId) {
+      const savedId = getSavedJobId();
+      if (savedId) {
+        try {
+          const j = await reqGet(`/api/smart-pick/jobs/${encodeURIComponent(savedId)}`);
+          if (j && j.ok) {
+            if (j.status === "running") {
+              st.runningJobId = j.job_id || savedId;
+              st.jobProgress = Number(j.progress || 5);
+              st.jobMessage = j.message || "执行中…";
+              st.jobStartedAt = j.started_at || "";
+              pollJob();
+            } else if (j.status === "completed") {
+              setSavedJobId("");
+              if (j.run_id) await fetchRunDetail(j.run_id);
+              toast("上次智能选股任务已完成！");
+            } else if (j.status === "error" || j.status === "interrupted") {
+              setSavedJobId("");
+              toast(j.message || j.error || "上次选股任务已中断", true);
+            } else {
+              setSavedJobId("");
+            }
+          } else {
+            setSavedJobId("");
+          }
+        } catch (_) {
+          setSavedJobId("");
+        }
+      }
+    }
+
     if (!st.activeRun && st.runs.length > 0) {
       await fetchRunDetail(st.runs[0].id);
     }
@@ -175,6 +236,13 @@
         return;
       }
       st.runningJobId = res.job_id;
+      st.jobProgress = Number(res.progress || 5);
+      st.jobMessage = res.message || "正在启动智能选股四步流水线…";
+      st.jobStartedAt = res.started_at || "";
+      setSavedJobId(res.job_id);
+      if (res.already_running) {
+        toast("检测到已有运行中的选股任务，已自动续接进度");
+      }
       st.view = "pipeline";
       renderMain();
       pollJob();
@@ -183,25 +251,60 @@
     }
   }
 
+  function formatElapsed(startedAt) {
+    if (!startedAt) return "";
+    const parsed = Date.parse(String(startedAt).replace(" ", "T"));
+    if (!Number.isFinite(parsed)) return "";
+    const sec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+    if (sec < 60) return `已运行 ${sec}s`;
+    const mm = Math.floor(sec / 60);
+    const ss = sec % 60;
+    return `已运行 ${mm}m${String(ss).padStart(2, "0")}s`;
+  }
+
+  function formatBannerText() {
+    const parts = [`${Number(st.jobProgress || 5)}%`, st.jobMessage || "正在启动智能选股四步流水线…"];
+    const el = formatElapsed(st.jobStartedAt);
+    if (el) parts.push(el);
+    else if (st.jobStartedAt) parts.push(`启动于 ${String(st.jobStartedAt).slice(11, 19)}`);
+    return parts.join(" · ");
+  }
+
   function pollJob() {
-    if (st.pollTimer) clearTimeout(st.pollTimer);
+    if (st.pollTimer) {
+      clearTimeout(st.pollTimer);
+      st.pollTimer = null;
+    }
     if (!st.runningJobId) return;
     st.pollTimer = setTimeout(async () => {
+      st.pollTimer = null;
+      if (!st.runningJobId) return;
       try {
         const j = await reqGet(`/api/smart-pick/jobs/${encodeURIComponent(st.runningJobId)}`);
         if (!j || !j.ok) {
           st.runningJobId = "";
+          setSavedJobId("");
           renderMain();
           return;
         }
+        st.jobProgress = Number(j.progress || st.jobProgress || 5);
+        st.jobMessage = j.message || "执行中…";
+        st.jobStartedAt = j.started_at || st.jobStartedAt || "";
+
         const bar = document.getElementById("spJobProgBar");
         const txt = document.getElementById("spJobProgText");
-        if (bar) bar.style.width = `${Math.max(4, Number(j.progress || 0))}%`;
-        if (txt) txt.textContent = `${j.progress || 0}% · ${j.message || "执行中…"}`;
+        if (bar) bar.style.width = `${Math.max(4, st.jobProgress)}%`;
+        if (txt) txt.textContent = formatBannerText();
+        const histBadge = document.getElementById("spHistRunBadge");
+        const histMsg = document.getElementById("spHistRunMsg");
+        if (histBadge) histBadge.textContent = `执行中 ${st.jobProgress}%`;
+        if (histMsg) histMsg.textContent = `${st.jobMessage}${formatElapsed(st.jobStartedAt) ? " · " + formatElapsed(st.jobStartedAt) : ""}`;
 
         if (j.status === "completed") {
           const doneRunId = j.run_id;
           st.runningJobId = "";
+          st.jobProgress = 100;
+          setSavedJobId("");
           toast("智能选股四步流水线执行完成！");
           await Promise.all([fetchRuns(), fetchPaperData(false)]);
           if (doneRunId) await fetchRunDetail(doneRunId);
@@ -209,9 +312,10 @@
           renderMain();
           return;
         }
-        if (j.status === "error") {
+        if (j.status === "error" || j.status === "interrupted") {
           st.runningJobId = "";
-          toast("智能选股执行出错：" + (j.error || j.message || "未知错误"), true);
+          setSavedJobId("");
+          toast(j.message || ("智能选股执行出错：" + (j.error || "未知错误")), true);
           renderMain();
           return;
         }
@@ -261,8 +365,8 @@
         </div>
         ${st.runningJobId ? `
           <div class="sp-pick-job-banner">
-            <div class="sp-pick-job-track"><div id="spJobProgBar" class="sp-pick-job-fill" style="width:8%"></div></div>
-            <div id="spJobProgText" class="small muted">正在启动智能选股四步流水线…</div>
+            <div class="sp-pick-job-track"><div id="spJobProgBar" class="sp-pick-job-fill" style="width:${Math.max(4, Number(st.jobProgress || 5))}%"></div></div>
+            <div id="spJobProgText" class="small muted">${esc(formatBannerText())}</div>
           </div>
         ` : ""}
         <div class="sp-pick-cap-strip">
@@ -653,7 +757,15 @@
   }
 
   function renderHistoryView() {
-    const rows = st.runs.map((r) => `
+    const runningRow = st.runningJobId ? `
+      <tr style="background:#eff6ff">
+        <td class="mono small">${esc(st.jobStartedAt || "刚刚")}</td>
+        <td><span id="spHistRunBadge" class="sp-pick-tag is-hi">执行中 ${Number(st.jobProgress || 5)}%</span></td>
+        <td id="spHistRunMsg" colspan="5" class="small">${esc(st.jobMessage || "智能选股四步流水线正在后台执行…")}</td>
+        <td><button type="button" class="btn btn-primary btn-xs" data-sp-view="pipeline">查看进度</button></td>
+      </tr>
+    ` : "";
+    const rows = runningRow + st.runs.map((r) => `
       <tr>
         <td class="mono small">${esc(r.created_at)}</td>
         <td><span class="sp-pick-tag">${esc(r.trigger_source === "manual" ? "手动" : r.trigger_source)}</span></td>

@@ -427,7 +427,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 m_sp_job = re.fullmatch(r"/api/smart-pick/jobs/([0-9a-zA-Z_-]+)", path)
                 if m_sp_job:
                     from . import smart_pick
-                    res = smart_pick.get_smart_pick_job(m_sp_job.group(1))
+                    res = smart_pick.get_smart_pick_job(m_sp_job.group(1), db=ctx.db)
                     self._send_json(res, status=(200 if res.get("ok") else 404))
                     return
 

@@ -346,6 +346,65 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_smart_pick_active_job_recovery_and_dedup(self) -> None:
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_pipeline(db, *, trigger_source="manual", overrides=None, progress_cb=None):
+            if progress_cb:
+                progress_cb(45, "第二步交叉验证中…")
+            entered.set()
+            gate.wait(timeout=5.0)
+            return {"ok": True, "run": {"id": "sp_mock_done"}}
+
+        with patch("backend.smart_pick.run_smart_pick_pipeline", side_effect=slow_pipeline):
+            j1 = smart_pick.start_smart_pick_job(self.db, trigger_source="manual")
+            self.assertTrue(j1["ok"])
+            self.assertFalse(j1.get("already_running"))
+            self.assertTrue(entered.wait(timeout=3.0))
+
+            # Duplicate start returns the same running job
+            j2 = smart_pick.start_smart_pick_job(self.db, trigger_source="manual")
+            self.assertTrue(j2["ok"])
+            self.assertTrue(j2.get("already_running"))
+            self.assertEqual(j2["job_id"], j1["job_id"])
+
+            # list_smart_pick_runs & /api/smart-pick/jobs/active expose active_job
+            runs_res = smart_pick.list_smart_pick_runs(self.db)
+            self.assertIsNotNone(runs_res["active_job"])
+            self.assertEqual(runs_res["active_job"]["job_id"], j1["job_id"])
+            self.assertEqual(runs_res["active_job"]["progress"], 45)
+
+            active_res = smart_pick.get_smart_pick_job("active", db=self.db)
+            self.assertTrue(active_res["ok"])
+            self.assertEqual(active_res["job"]["job_id"], j1["job_id"])
+
+            gate.set()
+            import time
+            for _ in range(50):
+                st_done = smart_pick.get_smart_pick_job(j1["job_id"], db=self.db)
+                if st_done.get("status") == "completed":
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(st_done["status"], "completed")
+            self.assertEqual(st_done["run_id"], "sp_mock_done")
+            self.assertIsNone(smart_pick.get_active_smart_pick_job(self.db))
+
+        # Stale running job in kv_settings (simulated restart) transitions to interrupted
+        stale = {
+            "job_id": "spj_stale_test",
+            "status": "running",
+            "progress": 60,
+            "message": "执行中",
+            "started_at": "2026-12-30 10:00:00",
+        }
+        smart_pick._persist_job_state(self.db, stale)
+        self.assertIsNone(smart_pick.get_active_smart_pick_job(self.db))
+        after = smart_pick.get_smart_pick_job("spj_stale_test", db=self.db)
+        self.assertTrue(after["ok"])
+        self.assertEqual(after["status"], "interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

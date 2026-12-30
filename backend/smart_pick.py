@@ -8,7 +8,7 @@ from __future__ import annotations
 4. 执行可配置的特殊策略筛选（不追高、成交额、ST、PE、共振数等），分别按实盘资金与模拟盘资金给出可执行方案，并联动模拟盘自动买卖。
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 import json
 import math
@@ -39,6 +39,7 @@ from .config import is_etf_code, normalize_code
 from .db import Database
 
 CONFIG_KV_KEY = "smart_pick:config"
+JOBS_KV_KEY = "smart_pick:active_job"
 
 DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
     "capital": {
@@ -319,7 +320,7 @@ def _run_step1(
 
     if include_quant:
         if progress_cb:
-            progress_cb(12, "第一步：正在拉取扫描池行情并全量运行量化策略与组合策略…")
+            progress_cb(8, f"第一步：正在解析扫描范围（{universe}）…")
         u_label, targets, market_total = strategy_library._resolve_scan_universe(
             db, universe, scan_limit=scan_limit
         )
@@ -329,6 +330,8 @@ def _run_step1(
         quant_count = len(quant_list)
         preset_count = len(preset_list)
         custom_count = len(custom_comps)
+        if progress_cb and targets:
+            progress_cb(10, f"第一步量化扫描：准备扫描 {len(targets)} 只标的（{quant_count + preset_count + custom_count} 套策略）…")
 
         def _scan_symbol(item: dict[str, str]) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
             code = item["code"]
@@ -406,12 +409,23 @@ def _run_step1(
                 return code, None, []
 
         if targets:
+            total_t = len(targets)
+            done_t = 0
+            buy_hits = 0
+            total_q_strats = quant_count + preset_count + custom_count
             with ThreadPoolExecutor(max_workers=8) as ex:
-                for code, sym_cache, hits in ex.map(_scan_symbol, targets):
+                futs = [ex.submit(_scan_symbol, item) for item in targets]
+                for fut in as_completed(futs):
+                    code, sym_cache, hits = fut.result()
+                    done_t += 1
                     if sym_cache is not None:
                         bars_cache[code] = sym_cache
                     if hits:
                         records.extend(hits)
+                        buy_hits += sum(1 for h in hits if int(h.get("signal") or 0) == 1)
+                    if progress_cb and (done_t == total_t or done_t % 4 == 0):
+                        pct = 10 + int(20 * done_t / max(1, total_t))
+                        progress_cb(pct, f"第一步量化扫描：{done_t}/{total_t} 只（{total_q_strats} 套策略 · 已发现买入信号 {buy_hits} 条）")
 
     # AI 提示词策略
     ai_prompts_run = 0
@@ -422,8 +436,6 @@ def _run_step1(
         if not has_llm:
             ai_prompts_skipped_reason = "未配置 AI 大模型，已跳过 AI 提示词策略"
         else:
-            if progress_cb:
-                progress_cb(32, "第一步：正在并发执行 AI 提示词选股策略…")
             cat = _safe(lambda: ai_strategies.get_ai_strategy_catalog(db), {})
             all_pick_prompts = [
                 p for p in (cat.get("prompts") or cat.get("items") or [])
@@ -436,12 +448,15 @@ def _run_step1(
                 chosen_prompts = all_pick_prompts
 
             if chosen_prompts:
+                if progress_cb:
+                    progress_cb(32, f"第一步：正在采集全市场上下文，准备执行 {len(chosen_prompts)} 套 AI 提示词策略…")
                 mkt_ctx, pool_map, _mkt_sum = _safe(
                     lambda: ai_strategies._collect_market_context(db),
                     ("", {}, ""),
                 )
 
-                def _run_one_ai(p: dict[str, Any]) -> list[dict[str, Any]]:
+                def _run_one_ai(p: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+                    p_label = str(p.get("label") or p.get("key") or "")
                     prompt_body = f"## 用户策略提示词：{p.get('label', '')}\n{p.get('guide', '')}\n\n{mkt_ctx}"
                     try:
                         resp = llm.call_llm(
@@ -454,7 +469,7 @@ def _run_step1(
                             timeout_limit=45.0,
                         )
                         if not resp or not resp.get("ok"):
-                            return []
+                            return p_label, []
                         _md, picks = ai_strategies._extract_picks(str(resp.get("content") or ""), pool_map, allow_fallback=False)
                         out: list[dict[str, Any]] = []
                         for pk in picks:
@@ -479,15 +494,23 @@ def _run_step1(
                                     "reason": str(pk.get("reason") or "AI 提示词策略入选")[:160],
                                 }
                             )
-                        return out
+                        return p_label, out
                     except Exception:
-                        return []
+                        return p_label, []
 
-                with ThreadPoolExecutor(max_workers=3) as ex:
-                    for ai_hits in ex.map(_run_one_ai, chosen_prompts):
+                total_ai = len(chosen_prompts)
+                ai_buy_hits = 0
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    ai_futs = [ex.submit(_run_one_ai, p) for p in chosen_prompts]
+                    for fut in as_completed(ai_futs):
+                        p_label, ai_hits = fut.result()
                         ai_prompts_run += 1
                         if ai_hits:
                             records.extend(ai_hits)
+                            ai_buy_hits += len(ai_hits)
+                        if progress_cb:
+                            pct = 34 + int(14 * ai_prompts_run / max(1, total_ai))
+                            progress_cb(pct, f"第一步 AI 提示词：{ai_prompts_run}/{total_ai}（刚完成：{p_label[:16]} · 累计 AI 买入 {ai_buy_hits} 条）")
 
     buy_records = [r for r in records if int(r["signal"]) == 1]
     sell_records = [r for r in records if int(r["signal"]) == -1]
@@ -524,7 +547,7 @@ def _run_step2_cross_validate(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     t0 = time.monotonic()
     if progress_cb:
-        progress_cb(48, "第二步：正在对买入信号标的进行多维度交叉验证…")
+        progress_cb(50, "第二步：正在对买入信号标的进行多维度交叉验证…")
 
     buy_by_code: dict[str, list[dict[str, Any]]] = {}
     sell_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -717,10 +740,18 @@ def _run_step2_cross_validate(
             return cand["code"], res
 
         audit_map: dict[str, dict[str, Any]] = {}
+        total_aud = len(top_for_audit)
+        done_aud = 0
         with ThreadPoolExecutor(max_workers=6) as ex:
-            for c, aud in ex.map(_audit, top_for_audit):
+            aud_futs = [ex.submit(_audit, cand) for cand in top_for_audit]
+            for fut in as_completed(aud_futs):
+                c, aud = fut.result()
+                done_aud += 1
                 if isinstance(aud, dict) and aud.get("ok"):
                     audit_map[c] = aud
+                if progress_cb and (done_aud == total_aud or done_aud % 3 == 0):
+                    pct = 54 + int(10 * done_aud / max(1, total_aud))
+                    progress_cb(pct, f"第二步基本面核验：{done_aud}/{total_aud} 只")
 
         for cand in candidates:
             aud = audit_map.get(cand["code"])
@@ -1053,13 +1084,16 @@ def _run_step3_ai_analysis(
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     if progress_cb:
-        progress_cb(68, "第三步：正在采集「行情总览/短线连板/趋势题材」全部子页签情报并提交 AI 分析…")
+        progress_cb(66, "第三步：正在并发采集「行情总览(8子页签) + 短线连板 + 趋势题材」市场情报…")
 
     top_n = max(3, min(30, int(cfg["scan"].get("step3_ai_top_n") or 15)))
     target_cands = candidates[:top_n]
     cand_codes = {c["code"] for c in target_cands}
 
     dossier_md, manifest = _collect_full_market_intel_for_step3(db, cand_codes)
+    if progress_cb:
+        ok_cnt = sum(1 for m in manifest if m.get("status") == "ok")
+        progress_cb(75, f"第三步：已完成 {ok_cnt}/{len(manifest)} 项市场行情子页签采集，正在提交大模型综合分析…")
 
     if not target_cands:
         return {
@@ -1130,6 +1164,8 @@ def _run_step3_ai_analysis(
         }
 
     clean_md, parsed = _parse_step3_ai_json(str(resp.get("content") or ""))
+    if progress_cb:
+        progress_cb(84, "第三步：AI 综合研判完成，即将进入第四步特殊策略筛选与分仓…")
     items_map: dict[str, dict[str, Any]] = {}
     for it in (parsed.get("items") or []):
         if not isinstance(it, dict):
@@ -1248,7 +1284,7 @@ def _run_step4_filter_and_size(
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     if progress_cb:
-        progress_cb(86, "第四步：正在执行特殊策略筛选并生成实盘 / 模拟盘分仓方案…")
+        progress_cb(88, "第四步：正在执行特殊策略筛选并生成实盘 / 模拟盘分仓方案…")
 
     now_s = _now_str()
     flt = cfg["special_filters"]
@@ -1399,6 +1435,9 @@ def run_smart_pick_pipeline(
     if overrides and isinstance(overrides, dict):
         cfg = _sanitize_config(_deep_merge(cfg, overrides))
 
+    if progress_cb:
+        progress_cb(5, "已进入队列，正在启动第一步策略扫描…")
+
     with _PIPELINE_RUN_LOCK:
         step1_records, step1_summary, bars_cache = _run_step1(db, cfg, progress_cb=progress_cb)
         step2_cands, step2_summary = _run_step2_cross_validate(db, step1_records, bars_cache, progress_cb=progress_cb)
@@ -1466,6 +1505,39 @@ def run_smart_pick_pipeline(
     return {"ok": True, "run": payload}
 
 
+def _persist_job_state(db: Database, job: dict[str, Any]) -> None:
+    try:
+        with db.transaction(immediate=True):
+            db._conn.execute(
+                "INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (JOBS_KV_KEY, json.dumps(job, ensure_ascii=False)),
+            )
+    except Exception:
+        pass
+
+
+def get_active_smart_pick_job(db: Database | None = None) -> dict[str, Any] | None:
+    """返回内存中正在运行的智能选股任务；若无且库内残留 running（服务重启），自动标记为 interrupted。"""
+    with _JOBS_LOCK:
+        running = [dict(j) for j in _JOBS.values() if j.get("status") == "running"]
+    if running:
+        running.sort(key=lambda x: str(x.get("started_at") or ""), reverse=True)
+        return running[0]
+    if db is not None:
+        try:
+            saved = db.read_state(JOBS_KV_KEY)
+            if isinstance(saved, dict) and saved.get("status") == "running":
+                saved = dict(saved)
+                saved["status"] = "interrupted"
+                saved["message"] = "服务重启导致上次选股任务中断，请重新执行"
+                saved["finished_at"] = _now_str()
+                saved["updated_at"] = saved["finished_at"]
+                _persist_job_state(db, saved)
+        except Exception:
+            pass
+    return None
+
+
 def start_smart_pick_job(
     db: Database,
     *,
@@ -1473,25 +1545,42 @@ def start_smart_pick_job(
     overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ensure_tables(db)
-    job_id = f"spj_{uuid4().hex[:10]}"
+    now_s = _now_str()
     with _JOBS_LOCK:
-        _JOBS[job_id] = {
+        running = [j for j in _JOBS.values() if j.get("status") == "running"]
+        if running:
+            running.sort(key=lambda x: str(x.get("started_at") or ""), reverse=True)
+            return {"ok": True, "already_running": True, **dict(running[0])}
+
+        job_id = f"spj_{uuid4().hex[:10]}"
+        job_obj = {
             "job_id": job_id,
+            "trigger_source": trigger_source,
             "status": "running",
             "progress": 3,
             "message": "正在启动智能选股四步流水线…",
-            "started_at": _now_str(),
+            "started_at": now_s,
+            "updated_at": now_s,
             "finished_at": "",
             "run_id": "",
             "error": "",
         }
+        _JOBS[job_id] = job_obj
+        job_snapshot = dict(job_obj)
+
+    _persist_job_state(db, job_snapshot)
 
     def _on_progress(pct: int, msg: str) -> None:
+        snap = None
         with _JOBS_LOCK:
             j = _JOBS.get(job_id)
             if j:
                 j["progress"] = pct
                 j["message"] = msg
+                j["updated_at"] = _now_str()
+                snap = dict(j)
+        if snap is not None:
+            _persist_job_state(db, snap)
 
     def _worker() -> None:
         try:
@@ -1502,6 +1591,8 @@ def start_smart_pick_job(
                 progress_cb=_on_progress,
             )
             run_id = str((res.get("run") or {}).get("id") or "")
+            done_s = _now_str()
+            snap = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id)
                 if j:
@@ -1509,27 +1600,54 @@ def start_smart_pick_job(
                     j["progress"] = 100
                     j["message"] = "智能选股四步流水线执行完成"
                     j["run_id"] = run_id
-                    j["finished_at"] = _now_str()
+                    j["finished_at"] = done_s
+                    j["updated_at"] = done_s
+                    snap = dict(j)
+            if snap is not None:
+                _persist_job_state(db, snap)
         except Exception as exc:
+            err_s = _now_str()
+            snap = None
             with _JOBS_LOCK:
                 j = _JOBS.get(job_id)
                 if j:
                     j["status"] = "error"
                     j["error"] = str(exc)
                     j["message"] = f"执行失败：{exc}"
-                    j["finished_at"] = _now_str()
+                    j["finished_at"] = err_s
+                    j["updated_at"] = err_s
+                    snap = dict(j)
+            if snap is not None:
+                _persist_job_state(db, snap)
 
     th = threading.Thread(target=_worker, name=f"smart-pick-{job_id}", daemon=True)
     th.start()
-    return {"ok": True, "job_id": job_id, "status": "running"}
+    return {"ok": True, "already_running": False, **job_snapshot}
 
 
-def get_smart_pick_job(job_id: str) -> dict[str, Any]:
+def get_smart_pick_job(job_id: str, db: Database | None = None) -> dict[str, Any]:
+    jid = str(job_id or "")
+    if jid == "active":
+        return {"ok": True, "job": get_active_smart_pick_job(db)}
     with _JOBS_LOCK:
-        j = _JOBS.get(str(job_id or ""))
-        if not j:
-            return {"ok": False, "error": "未找到该任务"}
-        return {"ok": True, **dict(j)}
+        j = _JOBS.get(jid)
+        if j:
+            return {"ok": True, **dict(j)}
+    if db is not None:
+        try:
+            saved = db.read_state(JOBS_KV_KEY)
+            if isinstance(saved, dict) and str(saved.get("job_id") or "") == jid:
+                saved = dict(saved)
+                if saved.get("status") == "running":
+                    saved["status"] = "interrupted"
+                    saved["message"] = "服务重启导致上次选股任务中断，请重新执行"
+                    saved["finished_at"] = _now_str()
+                    saved["updated_at"] = saved["finished_at"]
+                    _persist_job_state(db, saved)
+                return {"ok": True, **saved}
+        except Exception:
+            pass
+    return {"ok": False, "error": "未找到该任务"}
 
 
 def list_smart_pick_runs(db: Database, *, limit: int = 30) -> dict[str, Any]:
@@ -1554,7 +1672,7 @@ def list_smart_pick_runs(db: Database, *, limit: int = 30) -> dict[str, Any]:
                 **s,
             }
         )
-    return {"ok": True, "count": len(items), "items": items}
+    return {"ok": True, "count": len(items), "items": items, "active_job": get_active_smart_pick_job(db)}
 
 
 def get_smart_pick_run(db: Database, run_id: str) -> dict[str, Any]:
