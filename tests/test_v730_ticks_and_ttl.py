@@ -238,8 +238,72 @@ class TestV730TicksAndTTL(unittest.TestCase):
         self.assertIn('id="deskTicksCard"', html)
         self.assertIn('id="dtFilterGroup"', html)
         self.assertIn('id="dtTableBody"', html)
+        self.assertIn('data-k="intraday"', html)
+        self.assertIn('id="dtOrderbook"', html)
+        self.assertIn('class="desk-terminal-body"', html)
         self.assertIn("/api/ticks/", js)
         self.assertIn("loadStockTicks", js)
+        self.assertIn("drawIntradayChart", js)
+        self.assertIn("renderOrderbook", js)
+
+    def test_parse_tencent_orderbook_and_name_backfill(self) -> None:
+        fields = [""] * 52
+        fields[1] = "东方财富"
+        fields[2] = "300059"
+        fields[3] = "17.93"
+        fields[4] = "17.90"
+        fields[5] = "17.88"
+        fields[6] = "684211"
+        fields[7] = "377750"
+        fields[8] = "306460"
+        for i, (bp, bv) in enumerate([("17.92", "100"), ("17.91", "200"), ("17.90", "300"), ("17.89", "400"), ("17.88", "500")]):
+            fields[9 + i * 2] = bp
+            fields[10 + i * 2] = bv
+        for i, (ap, av) in enumerate([("17.93", "50"), ("17.94", "150"), ("17.95", "250"), ("17.96", "350"), ("17.97", "450")]):
+            fields[19 + i * 2] = ap
+            fields[20 + i * 2] = av
+        fields[30] = "20261230112754"
+        fields[31] = "0.03"
+        fields[32] = "0.17"
+        fields[33] = "18.06"
+        fields[34] = "17.84"
+        fields[37] = "122790"
+        fields[38] = "0.51"
+        fields[43] = "1.23"
+        fields[49] = "1.24"
+        raw = 'v_sz300059="' + "~".join(fields) + '";'
+        ob = market._parse_tencent_orderbook(raw, "300059")
+        self.assertIsNotNone(ob)
+        self.assertEqual(ob["name"], "东方财富")
+        self.assertEqual(ob["asks"][0]["level"], "卖5")
+        self.assertEqual(ob["asks"][-1]["level"], "卖1")
+        self.assertEqual(ob["bids"][0]["level"], "买1")
+        self.assertEqual(ob["bid_total"], 1500)
+        self.assertEqual(ob["ask_total"], 1250)
+        self.assertAlmostEqual(ob["weibi_pct"], round(250 / 2750 * 100, 2), places=2)
+        self.assertEqual(ob["vol_ratio"], 1.24)
+        self.assertEqual(ob["turnover_pct"], 0.51)
+
+        em_res = {
+            "code": "300059",
+            "name": "",
+            "is_etf": False,
+            "decimal": 2,
+            "pre_close": None,
+            "trade_date": "2026-12-30",
+            "ticks": [
+                {"time": "11:27:00", "price": 17.93, "change": 0.03, "vol_lots": 100, "amount_yuan": 179300.0, "deals": 1, "side": "B", "is_big": False}
+            ],
+            "source": "eastmoney",
+            "source_label": "东方财富",
+        }
+        with mock.patch.object(market, "_fetch_eastmoney_ticks", return_value=em_res), \
+             mock.patch.object(market, "_fetch_tencent_orderbook", return_value=ob), \
+             mock.patch.object(market, "market_open", return_value=True):
+            res = market.fetch_stock_ticks(self.db, "300059", limit=20)
+        self.assertEqual(res["name"], "东方财富")
+        self.assertEqual(res["pre_close"], 17.90)
+        self.assertEqual(res["orderbook"]["bid_total"], 1500)
 
 
 if __name__ == "__main__":

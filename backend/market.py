@@ -1952,6 +1952,96 @@ def _parse_em_ticks(payload: dict[str, Any], code: str, limit: int) -> dict[str,
     }
 
 
+def _parse_tencent_orderbook(raw_text: str, code: str) -> dict[str, Any] | None:
+    """解析腾讯实时快照中的五档盘口与核心日内指标。"""
+    m = re.search(r'"([^"]+)"', str(raw_text or ""))
+    if not m:
+        return None
+    p = m.group(1).split("~")
+    if len(p) < 39:
+        return None
+
+    def _f(idx: int, default: float = 0.0) -> float:
+        try:
+            v = p[idx] if idx < len(p) else ""
+            return float(v) if v not in ("", "-") else default
+        except (TypeError, ValueError):
+            return default
+
+    def _i(idx: int, default: int = 0) -> int:
+        try:
+            v = p[idx] if idx < len(p) else ""
+            return int(round(float(v))) if v not in ("", "-") else default
+        except (TypeError, ValueError):
+            return default
+
+    norm_code = normalize_code(code)
+    etf_flag = is_etf_code(norm_code)
+    dec = 3 if etf_flag else 2
+    price = round(_f(3), dec)
+    pre_close = round(_f(4), dec)
+    if price <= 0 and pre_close <= 0:
+        return None
+
+    bids = [
+        {"level": f"买{idx + 1}", "price": round(_f(9 + idx * 2), dec), "vol": _i(10 + idx * 2)}
+        for idx in range(5)
+    ]
+    # 卖档按 卖五 -> 卖一 倒序排列，便于盘口自上而下直观展示
+    asks = [
+        {"level": f"卖{idx + 1}", "price": round(_f(19 + idx * 2), dec), "vol": _i(20 + idx * 2)}
+        for idx in range(4, -1, -1)
+    ]
+    bid_total = sum(x["vol"] for x in bids)
+    ask_total = sum(x["vol"] for x in asks)
+    weicha = bid_total - ask_total
+    weibi_pct = round(weicha / (bid_total + ask_total) * 100.0, 2) if (bid_total + ask_total) > 0 else 0.0
+
+    raw_ts = str(p[30]).strip() if len(p) > 30 else ""
+    market_time = (
+        f"{raw_ts[:4]}-{raw_ts[4:6]}-{raw_ts[6:8]} {raw_ts[8:10]}:{raw_ts[10:12]}:{raw_ts[12:14]}"
+        if len(raw_ts) == 14 and raw_ts.isdigit()
+        else raw_ts
+    )
+    return {
+        "code": norm_code,
+        "name": str(p[1] or "").strip(),
+        "is_etf": etf_flag,
+        "decimal": dec,
+        "price": price,
+        "pre_close": pre_close,
+        "open": round(_f(5), dec),
+        "high": round(_f(33), dec),
+        "low": round(_f(34), dec),
+        "change": round(_f(31), dec),
+        "pct": round(_f(32), 2),
+        "volume_lots": _i(6),
+        "outer_vol": _i(7),
+        "inner_vol": _i(8),
+        "amount_wan": round(_f(37), 2),
+        "turnover_pct": round(_f(38), 2),
+        "amplitude_pct": round(_f(43), 2) if len(p) > 43 else 0.0,
+        "vol_ratio": round(_f(49), 2) if len(p) > 49 else 0.0,
+        "market_time": market_time,
+        "bids": bids,
+        "asks": asks,
+        "bid_total": bid_total,
+        "ask_total": ask_total,
+        "weicha": weicha,
+        "weibi_pct": weibi_pct,
+        "source": "tencent",
+    }
+
+
+def _fetch_tencent_orderbook(code: str) -> dict[str, Any] | None:
+    try:
+        tx_sym = tx_symbol_of(normalize_code(code))
+        raw = _http_get_text(f"https://qt.gtimg.cn/q={tx_sym}", referer="https://gu.qq.com/", timeout=5)
+        return _parse_tencent_orderbook(raw, code)
+    except Exception:
+        return None
+
+
 def _fetch_eastmoney_ticks(code: str, limit: int) -> dict[str, Any]:
     norm_code = normalize_code(code)
     safe_limit = max(20, min(int(limit or 120), 300))
@@ -2114,6 +2204,13 @@ def fetch_stock_ticks(
         raise RuntimeError(f"无法获取 {norm_code} 分时逐笔明细：{'；'.join(errors)[:160]}")
 
     wl_item = db.get_watchlist_item(norm_code) if hasattr(db, "get_watchlist_item") else None
+    orderbook = _fetch_tencent_orderbook(norm_code)
+    if orderbook:
+        result["orderbook"] = orderbook
+        if (not result.get("name") or result.get("name") == norm_code) and orderbook.get("name"):
+            result["name"] = orderbook["name"]
+        if not result.get("pre_close") and orderbook.get("pre_close"):
+            result["pre_close"] = orderbook["pre_close"]
     if not result.get("name"):
         result["name"] = str((wl_item or {}).get("name") or norm_code)
     result["trade_date"] = str(result.get("trade_date") or now_cn().strftime("%Y-%m-%d"))

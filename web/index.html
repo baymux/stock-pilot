@@ -126,56 +126,77 @@
         </aside>
         <article class="card desk-chart">
           <button type="button" class="quiet" id="watchReturn">↑ 返回自选列表</button>
-          <div class="desk-heading">
-            <h2 id="deskName">行情</h2><span id="deskCode"></span>
-            <strong id="deskPrice">--</strong><span id="deskChange">--</span>
+          <div class="desk-heading desk-term-head">
+            <div class="desk-term-title">
+              <h2 id="deskName">行情</h2><span id="deskCode"></span>
+              <strong id="deskPrice">--</strong><span id="deskChange">--</span>
+            </div>
+            <div id="deskMetrics" class="desk-metrics" aria-label="今日核心行情指标"></div>
+            <button class="quiet" id="deskStar"></button>
           </div>
           <div class="desk-tools">
             <div id="deskPeriods" class="btn-group">
-              <button data-k="1d" class="chip active">日 K</button>
+              <button data-k="intraday" class="chip active">分时</button>
+              <button data-k="1d" class="chip">日 K</button>
+              <button data-k="1w" class="chip">周 K</button>
               <button data-k="60m" class="chip">60 分</button>
               <button data-k="30m" class="chip">30 分</button>
+              <button data-k="15m" class="chip">15 分</button>
+              <button data-k="5m" class="chip">5 分</button>
             </div>
             <div id="deskOhlc"></div>
           </div>
-          <div id="deskPlot" aria-label="蜡烛图、均线和成交量"></div>
-          <div class="desk-foot"><span id="deskAsOf" role="status"></span><button class="quiet" id="deskStar"></button></div>
+          <div class="desk-terminal-body">
+            <div class="desk-plot-col">
+              <div id="deskPlot" aria-label="分时图与 K 线图"></div>
+            </div>
+            <aside class="desk-side-tape" id="deskTicksCard" aria-label="五档盘口与分时逐笔明细">
+              <div class="dt-ob-panel" id="dtOrderbook">
+                <div class="dt-ob-head">
+                  <span>五档盘口</span>
+                  <span id="dtSymbolTag" class="dt-symbol-tag">--</span>
+                  <span id="dtWeibi" class="dt-weibi">委比 --</span>
+                </div>
+                <div id="dtOrderbookBody" class="dt-ob-body">
+                  <div class="dt-ob-empty">加载五档盘口…</div>
+                </div>
+                <div id="dtOrderbookFoot" class="dt-ob-foot">
+                  <span>外盘 --</span><span>内盘 --</span>
+                </div>
+              </div>
+              <div class="dt-ticks-panel">
+                <div class="dt-head-compact">
+                  <strong>分时逐笔</strong>
+                  <div class="dt-controls-compact">
+                    <div class="btn-group" id="dtFilterGroup" role="group" aria-label="逐笔筛选">
+                      <button type="button" class="chip active" data-tfilter="all">全部</button>
+                      <button type="button" class="chip" data-tfilter="big">大单</button>
+                    </div>
+                    <button type="button" id="dtRefreshBtn" class="dt-refresh-icon" title="刷新五档与逐笔" aria-label="刷新五档与逐笔">↻</button>
+                  </div>
+                </div>
+                <div id="dtSummary" class="dt-summary-compact"></div>
+                <div class="dt-table-wrap">
+                  <table class="dt-table dt-table-compact">
+                    <thead>
+                      <tr>
+                        <th>时间</th>
+                        <th class="dt-num">价格</th>
+                        <th class="dt-num">手数</th>
+                        <th class="dt-side-col">方向</th>
+                      </tr>
+                    </thead>
+                    <tbody id="dtTableBody">
+                      <tr><td colspan="4" class="dt-empty">选择标的后显示逐笔</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </aside>
+          </div>
+          <div class="desk-foot"><span id="deskAsOf" role="status"></span><span id="dtMeta" class="dt-meta">等待选择标的</span></div>
         </article>
       </div>
-      <section class="card desk-ticks" id="deskTicksCard" aria-label="分时逐笔成交明细">
-        <div class="dt-head">
-          <div class="dt-title-wrap">
-            <h3>分时逐笔成交</h3>
-            <span id="dtSymbolTag" class="dt-symbol-tag">--</span>
-            <span id="dtMeta" class="dt-meta">等待选择标的</span>
-          </div>
-          <div class="dt-controls">
-            <div class="btn-group" id="dtFilterGroup" role="group" aria-label="逐笔筛选">
-              <button type="button" class="chip active" data-tfilter="all">全部</button>
-              <button type="button" class="chip" data-tfilter="big">仅看大单 ≥20万</button>
-            </div>
-            <button type="button" id="dtRefreshBtn" class="btn btn-secondary btn-sm">↻ 刷新逐笔</button>
-          </div>
-        </div>
-        <div id="dtSummary" class="dt-summary"></div>
-        <div class="dt-table-wrap">
-          <table class="dt-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th class="dt-num">成交价</th>
-                <th class="dt-num">涨跌</th>
-                <th class="dt-num">成交手数</th>
-                <th class="dt-num">成交额</th>
-                <th class="dt-side-col">方向</th>
-              </tr>
-            </thead>
-            <tbody id="dtTableBody">
-              <tr><td colspan="6" class="dt-empty">选择自选标的后显示最新逐笔成交明细</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
       </div>
       <section class="subtab-panel" id="mtab-fundflow" aria-label="资金流向">
         <div id="fundflowRoot" class="fl-shell"></div>

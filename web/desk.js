@@ -1,5 +1,5 @@
 /* 行情看板。行情请求与本地账户独立加载，旧请求不得覆盖新选择。 */
-const desk = {watch: [], quotes: {}, holdings: [], period: "1d", sequence: 0, revision: 0, sort: 0, tickSeq: 0, tickFilter: "all", tickData: null};
+const desk = {watch: [], quotes: {}, holdings: [], period: "intraday", sequence: 0, revision: 0, sort: 0, tickSeq: 0, tickFilter: "all", tickData: null};
 
 // 依据服务端核验时刻计算剩余展示时间，避免浏览器时区或设备时钟偏差。
 const expiryTimers = new Map();
@@ -117,20 +117,171 @@ function drawDeskChart(data) {
   chart.subscribeCrosshairMove(e => legend(bars[e.logical] ? e.logical : bars.length-1));
 }
 
-async function selectSymbol(code, refresh=false) {
+function drawIntradayChart(data) {
+  const el = $("deskPlot");
+  const pts = (data.points || []).filter(p => Number(p.price) > 0 && p.time);
+  if (!pts.length) throw new Error("暂无分时走势数据");
+  el.replaceChildren();
+  const dec = Number(data.decimal ?? (data.is_etf ? 3 : 2));
+  const preClose = Number(data.pre_close || pts[0].price || 0);
+  const chart = LightweightCharts.createChart(el, {
+    autoSize: true,
+    layout: {attributionLogo:false, textColor:"#586b80", fontSize:11.5, background:{color:"#fff"}},
+    grid: {vertLines:{color:"#f2f5f8"}, horzLines:{color:"#eef2f6"}},
+    timeScale: {timeVisible:true, secondsVisible:false, borderColor:"#dce4ed"},
+    rightPriceScale: {borderVisible:false, scaleMargins:{top:0.08, bottom:0.24}},
+    crosshair: {mode:LightweightCharts.CrosshairMode.Normal}
+  });
+  desk.chart = chart;
+  const toTs = t => toChartTime(t, "1m");
+  const seriesPts = [];
+  const seenTs = new Set();
+  for (const p of pts) {
+    const ts = toTs(p.time);
+    if (typeof ts !== "number" || seenTs.has(ts)) continue;
+    seenTs.add(ts);
+    seriesPts.push({...p, ts});
+  }
+  if (!seriesPts.length) throw new Error("暂无有效分时时间点");
+  const priceSeries = chart.addAreaSeries({
+    lineColor:"#2563eb", lineWidth:1.8,
+    topColor:"rgba(37, 99, 235, 0.16)", bottomColor:"rgba(37, 99, 235, 0.01)",
+    priceFormat:{type:"price", precision:dec, minMove:data.is_etf ? 0.001 : 0.01},
+    lastValueVisible:true, priceLineVisible:true, priceLineColor:"#2563eb"
+  });
+  priceSeries.setData(seriesPts.map(p => ({time:p.ts, value:Number(p.price)})));
+  if (preClose > 0) {
+    priceSeries.createPriceLine({
+      price: preClose, color:"#94a3b8", lineWidth:1,
+      lineStyle:LightweightCharts.LineStyle.Dashed,
+      axisLabelVisible:true, title:"昨收"
+    });
+  }
+  const avgSeries = chart.addLineSeries({
+    color:"#eab308", lineWidth:1.4,
+    lastValueVisible:false, priceLineVisible:false, crosshairMarkerVisible:false
+  });
+  avgSeries.setData(seriesPts.flatMap(p => Number(p.avg_price) > 0 ? [{time:p.ts, value:Number(p.avg_price)}] : []));
+  const volSeries = chart.addHistogramSeries({
+    priceScaleId:"vol", priceFormat:{type:"volume"},
+    lastValueVisible:false, priceLineVisible:false
+  });
+  volSeries.priceScale().applyOptions({scaleMargins:{top:0.80, bottom:0}});
+  volSeries.setData(seriesPts.map((p, i) => {
+    const prev = i > 0 ? Number(seriesPts[i - 1].price) : preClose;
+    return {time:p.ts, value:Number(p.volume || 0), color:Number(p.price) >= prev ? "#ff91ad" : "#6fdfc5"};
+  }));
+  chart.timeScale().fitContent();
+
+  const legend = idx => {
+    const p = seriesPts[idx];
+    if (!p) return;
+    const pctVal = p.pct != null ? Number(p.pct) : (preClose > 0 ? (Number(p.price) - preClose) / preClose * 100 : 0);
+    const cls = pctVal > 0 ? "dt-up" : (pctVal < 0 ? "dt-down" : "");
+    $("deskOhlc").innerHTML = `<span>${escapeHtml(p.hm || String(p.time).slice(11, 16))}</span>` +
+      `<span>现价 <b class="${cls}">${Number(p.price).toFixed(dec)}</b></span>` +
+      `<span style="color:#b36b05">均价 ${Number(p.avg_price || 0).toFixed(dec)}</span>` +
+      `<span class="${cls}">${pctVal > 0 ? "+" : ""}${pctVal.toFixed(2)}%</span>` +
+      `<span>量 ${Math.round(Number(p.volume || 0)).toLocaleString("zh-CN")}手</span>`;
+  };
+  legend(seriesPts.length - 1);
+  chart.subscribeCrosshairMove(e => {
+    const i = e.logical != null && seriesPts[Math.round(e.logical)] ? Math.round(e.logical) : seriesPts.length - 1;
+    legend(i);
+  });
+}
+
+function fmtAmountWan(wan) {
+  const v = Number(wan || 0);
+  if (Math.abs(v) >= 1e4) return (v / 1e4).toFixed(2) + "亿";
+  return v.toFixed(0) + "万";
+}
+
+function renderOrderbook(ob, isEtfFallback=false, decFallback=2) {
+  const body = $("dtOrderbookBody");
+  const foot = $("dtOrderbookFoot");
+  const wbEl = $("dtWeibi");
+  const metricsEl = $("deskMetrics");
+  if (!body || !foot || !wbEl) return;
+  if (!ob || (!ob.asks?.length && !ob.bids?.length)) {
+    body.innerHTML = '<div class="dt-ob-empty">暂无五档盘口</div>';
+    foot.innerHTML = "<span>外盘 --</span><span>内盘 --</span>";
+    wbEl.textContent = "委比 --";
+    wbEl.className = "dt-weibi";
+    if (metricsEl) metricsEl.innerHTML = "";
+    return;
+  }
+  const dec = Number(ob.decimal ?? (isEtfFallback ? 3 : decFallback));
+  const pre = Number(ob.pre_close || 0);
+  const priceCls = p => pre > 0 ? (Number(p) > pre ? "dt-up" : (Number(p) < pre ? "dt-down" : "")) : "";
+
+  if (metricsEl) {
+    const amt = fmtAmountWan(ob.amount_wan);
+    metricsEl.innerHTML =
+      `<span>今开<b class="${priceCls(ob.open)}">${Number(ob.open || 0).toFixed(dec)}</b></span>` +
+      `<span>最高<b class="${priceCls(ob.high)}">${Number(ob.high || 0).toFixed(dec)}</b></span>` +
+      `<span>最低<b class="${priceCls(ob.low)}">${Number(ob.low || 0).toFixed(dec)}</b></span>` +
+      `<span>昨收<b>${pre.toFixed(dec)}</b></span>` +
+      `<span>换手<b>${Number(ob.turnover_pct || 0).toFixed(2)}%</b></span>` +
+      `<span>量比<b>${Number(ob.vol_ratio || 0).toFixed(2)}</b></span>` +
+      `<span>额<b>${escapeHtml(amt)}</b></span>`;
+  }
+
+  const allVols = [...(ob.asks || []), ...(ob.bids || [])].map(x => Number(x.vol || 0));
+  const maxVol = Math.max(1, ...allVols);
+  const rowHtml = (r, isAsk) => {
+    const pct = Math.max(2, Math.min(100, Number(r.vol || 0) / maxVol * 100));
+    const pStr = Number(r.price || 0) > 0 ? Number(r.price).toFixed(dec) : "--";
+    return `<div class="dt-ob-row">
+      <i class="dt-ob-bar ${isAsk ? "is-ask" : "is-bid"}" style="width:${pct.toFixed(1)}%" aria-hidden="true"></i>
+      <span class="dt-ob-lbl">${escapeHtml(r.level)}</span>
+      <span class="dt-ob-price ${priceCls(r.price)}">${pStr}</span>
+      <span class="dt-ob-vol">${Number(r.vol || 0).toLocaleString("zh-CN")}</span>
+    </div>`;
+  };
+  body.innerHTML = (ob.asks || []).map(r => rowHtml(r, true)).join("") +
+    '<div class="dt-ob-sep"></div>' +
+    (ob.bids || []).map(r => rowHtml(r, false)).join("");
+
+  const wb = Number(ob.weibi_pct || 0);
+  wbEl.textContent = `委比 ${wb > 0 ? "+" : ""}${wb.toFixed(2)}%`;
+  wbEl.className = "dt-weibi " + (wb > 0 ? "dt-up" : (wb < 0 ? "dt-down" : ""));
+  foot.innerHTML =
+    `<span>外盘<b class="dt-up">${Number(ob.outer_vol || 0).toLocaleString("zh-CN")}</b></span>` +
+    `<span>内盘<b class="dt-down">${Number(ob.inner_vol || 0).toLocaleString("zh-CN")}</b></span>`;
+}
+
+async function selectSymbol(code, refresh=false, reloadTicks=true) {
   const request = ++desk.sequence;
   state.currentCode = code;
   desk.data = null;
   desk.chart?.remove();
   desk.chart = null;
   drawWatch();
-  loadStockTicks(code, refresh);
+  if (reloadTicks) loadStockTicks(code, refresh);
   $("deskName").textContent = desk.watch.find(w => w.code === code)?.name || "证券行情";
   $("deskCode").textContent = code;
   $("deskPrice").textContent = $("deskChange").textContent = "--";
   $("deskAsOf").textContent = $("deskOhlc").textContent = "";
   $("deskPlot").innerHTML = '<div class="plot-empty">加载行情中…</div>';
   try {
+    if (desk.period === "intraday") {
+      const {data} = await apiGet(`/api/intraday/${code}?refresh=${Number(refresh)}`);
+      if (request !== desk.sequence || state.activeTab !== "desk") return;
+      drawIntradayChart(data);
+      desk.data = data;
+      const pts = data.points || [];
+      const lastPt = pts[pts.length - 1] || {};
+      const preClose = Number(data.pre_close || 0);
+      const lastPrice = Number(lastPt.price || 0);
+      const pctVal = lastPt.pct != null ? Number(lastPt.pct) : (preClose > 0 ? (lastPrice - preClose) / preClose * 100 : 0);
+      $("deskName").textContent = data.name || code;
+      $("deskPrice").textContent = fmtPrice(lastPrice, data.is_etf);
+      $("deskChange").textContent = (pctVal > 0 ? "+" : "") + pctVal.toFixed(2) + "%";
+      $("deskPrice").className = $("deskChange").className = pctClass(pctVal);
+      $("deskAsOf").textContent = [data.trade_date, data.market_time?.slice(-8) || lastPt.hm, sourceLabel(data.source), data.is_stale ? "旧缓存" : "分时走势"].filter(Boolean).join("  ·  ");
+      return;
+    }
     const {data} = await apiGet(`/api/analyze/${code}?period=${desk.period}&refresh=${Number(refresh)}`);
     if (request !== desk.sequence || state.activeTab !== "desk") return;
     drawDeskChart(data);
@@ -147,7 +298,7 @@ async function selectSymbol(code, refresh=false) {
   } catch (err) {
     if (request !== desk.sequence) return;
     $("deskPlot").innerHTML = '<div class="plot-empty"><strong>暂时没有行情</strong><span>检查网络或切换标的，恢复后重新加载。</span><button class="btn btn-secondary" id="retryPlot">重新加载</button></div>';
-    $("retryPlot").onclick = () => selectSymbol(code,true);
+    $("retryPlot").onclick = () => selectSymbol(code, true, false);
     $("deskAsOf").textContent = err.message;
   }
 }
@@ -176,44 +327,40 @@ function renderStockTicks() {
   const bigNetCls = bigNet > 0 ? "dt-up" : (bigNet < 0 ? "dt-down" : "");
   const bigNetStr = (bigNet > 0 ? "+" : "") + fmtTickAmount(bigNet);
   sumEl.innerHTML = `
-    <div class="dt-ratio-box">
-      <div class="dt-ratio-labels">
-        <span class="dt-up">主动买 ${Number(s.buy_lots || 0).toLocaleString("zh-CN")}手 (${buyPct.toFixed(1)}%)</span>
-        <span class="dt-down">主动卖 ${Number(s.sell_lots || 0).toLocaleString("zh-CN")}手 (${sellPct.toFixed(1)}%)</span>
-      </div>
-      <div class="dt-bar" role="img" aria-label="主动买卖盘占比">
-        <span class="dt-bar-buy" style="width:${buyPct.toFixed(1)}%"></span>
-        <span class="dt-bar-sell" style="width:${sellPct.toFixed(1)}%"></span>
-      </div>
+    <div class="dt-ratio-labels">
+      <span class="dt-up">买 ${buyPct.toFixed(1)}%</span>
+      <span class="dt-down">卖 ${sellPct.toFixed(1)}%</span>
     </div>
-    <div class="dt-stat-pills">
-      <span class="dt-stat-pill">明细 <b>${Number(s.total_count || 0)}</b> 笔</span>
-      <span class="dt-stat-pill">大单 <b>${Number(s.big_count || 0)}</b> 笔</span>
-      <span class="dt-stat-pill">大单净额 <b class="${bigNetCls}">${escapeHtml(bigNetStr)}</b></span>
+    <div class="dt-bar" role="img" aria-label="主动买卖盘占比">
+      <span class="dt-bar-buy" style="width:${buyPct.toFixed(1)}%"></span>
+      <span class="dt-bar-sell" style="width:${sellPct.toFixed(1)}%"></span>
+    </div>
+    <div class="dt-mini-stats">
+      <span>明细 <b>${Number(s.total_count || 0)}</b> 笔</span>
+      <span>大单 <b>${Number(s.big_count || 0)}</b></span>
+      <span>净 <b class="${bigNetCls}">${escapeHtml(bigNetStr)}</b></span>
     </div>
   `;
 
   const rows = desk.tickFilter === "big" ? d.ticks.filter(t => t.is_big) : d.ticks;
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="6" class="dt-empty">${desk.tickFilter === "big" ? "当前明细窗口内暂无 ≥20万 或 ≥500手 的大单成交" : "暂无逐笔成交数据"}</td></tr>`;
+    body.innerHTML = `<tr><td colspan="4" class="dt-empty">${desk.tickFilter === "big" ? "暂无 ≥20万 或 ≥500手 大单" : "暂无逐笔数据"}</td></tr>`;
     return;
   }
   const dec = Number(d.decimal ?? (d.is_etf ? 3 : 2));
   body.innerHTML = rows.map(t => {
     const chg = Number(t.change || 0);
     const chgCls = chg > 0 ? "dt-up" : (chg < 0 ? "dt-down" : "");
-    const chgStr = (chg > 0 ? "+" : "") + chg.toFixed(dec);
     const side = String(t.side || "M").toUpperCase();
     const sideBadge = side === "B"
-      ? '<span class="dt-side dt-side-b">买盘</span>'
-      : (side === "S" ? '<span class="dt-side dt-side-s">卖盘</span>' : '<span class="dt-side dt-side-m">竞/中</span>');
-    const bigBadge = t.is_big ? '<span class="dt-big-tag">大单</span>' : "";
-    return `<tr class="${t.is_big ? "dt-row-big" : ""}">
+      ? '<span class="dt-side dt-side-b">买</span>'
+      : (side === "S" ? '<span class="dt-side dt-side-s">卖</span>' : '<span class="dt-side dt-side-m">中</span>');
+    const bigBadge = t.is_big ? '<span class="dt-big-tag">大</span>' : "";
+    const tip = `${t.time} 成交额 ${fmtTickAmount(t.amount_yuan)}`;
+    return `<tr class="${t.is_big ? "dt-row-big" : ""}" title="${escapeHtml(tip)}">
       <td class="dt-time">${escapeHtml(t.time)}${bigBadge}</td>
       <td class="dt-num ${chgCls}">${Number(t.price || 0).toFixed(dec)}</td>
-      <td class="dt-num ${chgCls}">${escapeHtml(chgStr)}</td>
       <td class="dt-num">${Number(t.vol_lots || 0).toLocaleString("zh-CN")}</td>
-      <td class="dt-num">${escapeHtml(fmtTickAmount(t.amount_yuan))}</td>
       <td class="dt-side-col">${sideBadge}</td>
     </tr>`;
   }).join("");
@@ -224,25 +371,28 @@ async function loadStockTicks(code, refresh=false) {
   if (!card || !code) return;
   const seq = ++desk.tickSeq;
   const symName = desk.watch.find(w => w.code === code)?.name || code;
-  $("dtSymbolTag").textContent = `${symName} ${code}`;
-  $("dtMeta").textContent = "拉取逐笔明细中…";
-  $("dtTableBody").innerHTML = '<tr><td colspan="6" class="dt-empty">正在加载分时逐笔明细…</td></tr>';
+  $("dtSymbolTag").textContent = symName === code ? code : `${symName}`;
+  $("dtMeta").textContent = "五档与逐笔加载中…";
+  $("dtTableBody").innerHTML = '<tr><td colspan="4" class="dt-empty">加载逐笔明细…</td></tr>';
   try {
     const resp = await apiGet(`/api/ticks/${encodeURIComponent(code)}?limit=120&refresh=${Number(refresh)}`);
     if (seq !== desk.tickSeq || state.currentCode !== code) return;
     if (!resp.ok || !resp.data) throw new Error(resp.error || "逐笔数据不可用");
     desk.tickData = resp.data;
     const d = resp.data;
-    $("dtSymbolTag").textContent = `${d.name || symName} ${d.code || code}`;
-    const cacheTag = d.is_stale ? "旧缓存兜底" : (d.cached ? `缓存 ${d.ttl_sec || 10}s` : (d.market_open ? `盘中 ${d.ttl_sec || 10}s 缓存` : `休市 ${Math.round((d.ttl_sec || 300) / 60)}m 缓存`));
-    $("dtMeta").textContent = [d.source_label || sourceLabel(d.source), d.trade_date, String(d.fetched_at || "").slice(-8), cacheTag].filter(Boolean).join(" · ");
+    const label = d.name && d.name !== d.code ? d.name : (symName || d.code || code);
+    $("dtSymbolTag").textContent = label;
+    const cacheTag = d.is_stale ? "旧缓存" : (d.cached ? `缓存${d.ttl_sec || 10}s` : (d.market_open ? `盘中${d.ttl_sec || 10}s` : `休市${Math.round((d.ttl_sec || 300) / 60)}m`));
+    $("dtMeta").textContent = ["盘口: 腾讯", `逐笔: ${d.source_label || sourceLabel(d.source)}`, String(d.fetched_at || "").slice(-8), cacheTag].filter(Boolean).join(" · ");
+    renderOrderbook(d.orderbook || null, d.is_etf, d.decimal);
     renderStockTicks();
   } catch (err) {
     if (seq !== desk.tickSeq) return;
     desk.tickData = null;
-    $("dtMeta").textContent = "拉取失败";
+    renderOrderbook(null);
+    $("dtMeta").textContent = "逐笔拉取失败";
     $("dtSummary").innerHTML = "";
-    $("dtTableBody").innerHTML = `<tr><td colspan="6" class="dt-empty">${escapeHtml(err.message || "暂时无法获取逐笔明细")}</td></tr>`;
+    $("dtTableBody").innerHTML = `<tr><td colspan="4" class="dt-empty">${escapeHtml(err.message || "暂时无法获取逐笔明细")}</td></tr>`;
   }
 }
 
@@ -339,7 +489,7 @@ document.addEventListener("pilot-ready", () => {
     if (!e.target.dataset.k) return;
     desk.period = e.target.dataset.k;
     for (const btn of $("deskPeriods").children) btn.classList.toggle("active",btn === e.target);
-    selectSymbol(state.currentCode);
+    selectSymbol(state.currentCode, false, false);
   };
   if ($("dtFilterGroup")) {
     $("dtFilterGroup").onclick = e => {
