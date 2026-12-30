@@ -371,6 +371,42 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(strategy_library.get_public_catalog(ctx.db))
                     return
 
+                if path == "/api/strategies/ai/catalog":
+                    from . import ai_strategies
+                    self._send_json(ai_strategies.get_ai_strategy_catalog(ctx.db))
+                    return
+
+                m_ai_job = re.fullmatch(r"/api/strategies/ai/jobs/([0-9a-zA-Z_-]+)", path)
+                if m_ai_job:
+                    from . import ai_strategies
+                    res = ai_strategies.get_ai_strategy_job(ctx.db, m_ai_job.group(1))
+                    self._send_json(res, status=(200 if res.get("ok") else 404))
+                    return
+
+                if path == "/api/strategies/ai/picks":
+                    from . import ai_strategies
+                    self._send_json(
+                        ai_strategies.list_ai_picks(
+                            ctx.db,
+                            prompt_key=str(qs.get("prompt_key", [""])[0] or ""),
+                            category=str(qs.get("category", [""])[0] or ""),
+                            q=str(qs.get("q", [""])[0] or ""),
+                        )
+                    )
+                    return
+
+                if path == "/api/strategies/ai/records":
+                    from . import ai_strategies
+                    self._send_json(
+                        ai_strategies.list_ai_records(
+                            ctx.db,
+                            prompt_key=str(qs.get("prompt_key", [""])[0] or ""),
+                            category=str(qs.get("category", [""])[0] or ""),
+                            q=str(qs.get("q", [""])[0] or ""),
+                        )
+                    )
+                    return
+
                 if path == "/api/system/capabilities":
                     self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db),
                                      "snapshots": operations.snapshot_status(ctx.db),
@@ -1051,6 +1087,28 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 
+                if path == "/api/strategies/ai/run":
+                    from . import ai_strategies
+                    res = ai_strategies.start_ai_strategy_job(
+                        ctx.db,
+                        prompt_key=str(body.get("prompt_key") or ""),
+                        symbol=str(body.get("symbol") or ""),
+                        model_mode=str(body.get("model_mode") or "all"),
+                        model_id=str(body.get("model_id") or ""),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/strategies/ai/prompts":
+                    from . import ai_strategies
+                    res = ai_strategies.save_custom_ai_prompt(
+                        ctx.db,
+                        body,
+                        prompt_key=str(body.get("prompt_key") or ""),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
                 self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -1070,6 +1128,28 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_comp_del:
                 from . import strategy_library
                 res = strategy_library.delete_custom_composite(ctx.db, m_comp_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            m_ai_prompt_del = re.fullmatch(r"/api/strategies/ai/prompts/([0-9a-zA-Z_-]+)", path)
+            if m_ai_prompt_del:
+                from . import ai_strategies
+                res = ai_strategies.delete_custom_ai_prompt(ctx.db, m_ai_prompt_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            if path == "/api/strategies/ai/picks":
+                from . import ai_strategies
+                self._send_json(ai_strategies.clear_ai_picks(ctx.db))
+                return
+            m_ai_pick_del = re.fullmatch(r"/api/strategies/ai/picks/(\d+)", path)
+            if m_ai_pick_del:
+                from . import ai_strategies
+                res = ai_strategies.delete_ai_pick(ctx.db, int(m_ai_pick_del.group(1)))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            m_ai_rec_del = re.fullmatch(r"/api/strategies/ai/records/(\d+)", path)
+            if m_ai_rec_del:
+                from . import ai_strategies
+                res = ai_strategies.delete_ai_record(ctx.db, int(m_ai_rec_del.group(1)))
                 self._send_json(res, status=(200 if res.get("ok") else 404))
                 return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)

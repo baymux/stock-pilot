@@ -1,4 +1,4 @@
-/* Stock Pilot 策略库工作台：列表主视图 + 右侧滑出抽屉弹窗（35 套白盒策略 · 自由组合 · A 股回测 · 全市场扫描） */
+/* Stock Pilot 策略库工作台：量化策略与组合（35+8） + AI 提示词策略（45 全量无精简 + 多模型交叉验证） */
 (function () {
   "use strict";
 
@@ -16,6 +16,7 @@
   };
 
   const slState = {
+    mainMode: "quant", // "quant" | "ai"
     loaded: false,
     categories: [],
     strategies: [],
@@ -24,9 +25,9 @@
     catFilter: "all",
     scopeFilter: "all",
     keyword: "",
-    // drawer state: null | "backtest" | "scan" | "compare" | "composite"
+    // drawer state: null | "backtest" | "scan" | "compare" | "composite" | "ai_view" | "ai_edit" | "ai_run" | "ai_picks" | "ai_records"
     drawerMode: null,
-    drawerBackStack: [], // previous modes for breadcrumb back navigation
+    drawerBackStack: [],
     // backtest
     btCode: "300059",
     btStrategyId: "ma_cross",
@@ -52,12 +53,41 @@
     compSellId: "chandelier_exit",
     // scan
     scanStrategyId: "ma_cross",
-    scanUniverse: "all_ashare", // all_ashare | all_etf | watchlist | custom
+    scanUniverse: "all_ashare",
     scanLimit: 80,
     scanCustomCodes: "",
     scanFilter: "all",
     scanLookback: 5,
     scanResult: null,
+    // ai strategies
+    ai: {
+      loaded: false,
+      categories: [],
+      prompts: [],
+      models: [],
+      activeModelId: "",
+      currentSlot: null,
+      totalBuiltin: 45,
+      totalCustom: 0,
+      picksCount: 0,
+      recordsCount: 0,
+      catFilter: "all",
+      scopeFilter: "all",
+      keyword: "",
+      activePromptKey: "",
+      editDraft: null,
+      runSymbol: "300059",
+      runModelMode: "all",
+      runModelId: "",
+      activeJobId: "",
+      pollTimer: null,
+      lastJob: null,
+      activeModelIdx: 0,
+      picks: [],
+      picksQuery: "",
+      records: [],
+      recordsQuery: "",
+    },
   };
 
   function getWatchList() {
@@ -85,6 +115,17 @@
     return findStrategy(id) || findPreset(id) || slState.composites.find((c) => c.id === id) || null;
   }
 
+  function findAiPrompt(key) {
+    return slState.ai.prompts.find((p) => p.key === key) || null;
+  }
+
+  function stopAiPoll() {
+    if (slState.ai.pollTimer) {
+      clearInterval(slState.ai.pollTimer);
+      slState.ai.pollTimer = null;
+    }
+  }
+
   function destroyCharts() {
     if (slState.kChart) {
       try { slState.kChart.remove(); } catch (_e) {}
@@ -108,6 +149,11 @@
     const n = Number(v);
     const cls = n > 0 ? "sl-up" : n < 0 ? "sl-down" : "";
     return `<span class="${cls}">${n > 0 ? "+" : ""}${n.toFixed(2)}${suffix}</span>`;
+  }
+
+  function renderMdSafe(md) {
+    if (typeof formatAiMarkdown === "function") return formatAiMarkdown(String(md || ""));
+    return `<div style="white-space:pre-wrap">${esc(md || "")}</div>`;
   }
 
   function strategyOptionsHtml(selectedId, opts = {}) {
@@ -134,47 +180,44 @@
     return groups.join("");
   }
 
-  // ==================== 主页面骨架（列表 + 隐藏式右侧抽屉） ====================
+  async function ensureAiCatalog(force = false) {
+    if (slState.ai.loaded && !force) return;
+    const data = await apiGet("/api/strategies/ai/catalog");
+    slState.ai.categories = data.categories || [];
+    slState.ai.prompts = data.prompts || [];
+    slState.ai.models = data.models || [];
+    slState.ai.activeModelId = data.active_model_id || "";
+    slState.ai.currentSlot = data.current_slot || null;
+    slState.ai.totalBuiltin = Number(data.total_builtin || 45);
+    slState.ai.totalCustom = Number(data.total_custom || 0);
+    slState.ai.picksCount = Number(data.picks_count || 0);
+    slState.ai.recordsCount = Number(data.records_count || 0);
+    slState.ai.loaded = true;
+    if (!slState.ai.runModelId && slState.ai.activeModelId) {
+      slState.ai.runModelId = slState.ai.activeModelId;
+    }
+  }
+
+  // ==================== 主页面骨架（模式切换 + 列表 + 右侧抽屉） ====================
   function buildShell(host) {
+    const quantTotal = slState.strategies.length + slState.presets.length + slState.composites.length;
+    const aiTotal = slState.ai.loaded ? slState.ai.prompts.length : slState.ai.totalBuiltin;
+    const isAi = slState.mainMode === "ai";
+
     host.innerHTML = `
       <div class="sl-shell">
-        <div class="card sl-toolbar">
-          <div class="sl-toolbar-left">
-            <div class="sl-cat-pills" id="slCatPills"></div>
+        <div class="sl-mode-bar">
+          <div class="sl-mode-tabs" role="tablist">
+            <button type="button" class="sl-mode-tab ${!isAi ? "active" : ""}" data-sl-mode="quant">
+              量化指标与组合 <em>${quantTotal}</em>
+            </button>
+            <button type="button" class="sl-mode-tab ${isAi ? "active" : ""}" data-sl-mode="ai">
+              AI 提示词策略 <em>${aiTotal}</em>
+            </button>
           </div>
-          <div class="sl-toolbar-right">
-            <select id="slScopeFilter" class="sl-scope-select" aria-label="适用标的筛选">
-              <option value="all" ${slState.scopeFilter === "all" ? "selected" : ""}>全部标的</option>
-              <option value="ashare" ${slState.scopeFilter === "ashare" ? "selected" : ""}>仅 A股</option>
-              <option value="etf" ${slState.scopeFilter === "etf" ? "selected" : ""}>仅 ETF</option>
-              <option value="general" ${slState.scopeFilter === "general" ? "selected" : ""}>通用策略</option>
-            </select>
-            <input id="slSearchInput" class="sl-search" type="search" placeholder="搜策略名 / 公式 / 出处…" value="${esc(slState.keyword)}" />
-            <button type="button" id="slOpenCompBtn" class="btn btn-secondary btn-sm">＋ 新建组合</button>
-            <button type="button" id="slOpenCompareBtn" class="btn btn-primary btn-sm">⚡ 单股全策略 PK</button>
-          </div>
+          <span class="sl-mode-note">${isAi ? "45 套全量无精简提示词 · 无人工买卖禁令 · 仅客观公开数据驱动" : "纯本地白盒量化公式 · 点击操作在右侧抽屉打开 · 仅供参考"}</span>
         </div>
-        <div class="card sl-list-card">
-          <div class="sl-list-head">
-            <span id="slListMeta" class="sl-muted">加载中…</span>
-            <span class="sl-badge-note">纯本地白盒公式 · 点击操作在右侧抽屉打开 · 仅供参考不构成投资建议</span>
-          </div>
-          <div class="sl-catalog-wrap">
-            <table class="sl-catalog-table">
-              <thead>
-                <tr>
-                  <th style="width:210px">策略名称与标签</th>
-                  <th style="width:22%">核心原理与公式</th>
-                  <th style="width:20%">买卖规则</th>
-                  <th style="width:16%">适用与风险</th>
-                  <th style="width:68px" class="sl-num">参数</th>
-                  <th style="width:188px" class="sl-act-col">操作</th>
-                </tr>
-              </thead>
-              <tbody id="slCatalogBody"></tbody>
-            </table>
-          </div>
-        </div>
+        <div id="slMainContent"></div>
       </div>
 
       <div id="slDrawer" class="sl-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="slDrawerTitle">
@@ -195,19 +238,22 @@
       </div>
     `;
 
-    host.querySelector("#slScopeFilter").onchange = (e) => {
-      slState.scopeFilter = e.target.value;
-      renderCatalogTable();
-    };
-    const inp = host.querySelector("#slSearchInput");
-    inp.oninput = () => {
-      slState.keyword = inp.value;
-      renderCatalogTable();
-    };
-    host.querySelector("#slOpenCompBtn").onclick = () => openDrawer("composite", { resetStack: true });
-    host.querySelector("#slOpenCompareBtn").onclick = () => {
-      openDrawer("compare", { resetStack: true });
-    };
+    host.querySelectorAll("[data-sl-mode]").forEach((btn) => {
+      btn.onclick = async () => {
+        const nxt = btn.dataset.slMode;
+        if (nxt === slState.mainMode) return;
+        closeDrawer();
+        slState.mainMode = nxt;
+        if (nxt === "ai" && !slState.ai.loaded) {
+          try {
+            await ensureAiCatalog();
+          } catch (err) {
+            showToast(`AI 策略加载失败：${err.message}`, "error");
+          }
+        }
+        buildShell(host);
+      };
+    });
     host.querySelectorAll("[data-sl-close]").forEach((el) => {
       el.onclick = () => closeDrawer();
     });
@@ -222,6 +268,64 @@
         if (e.key === "Escape" && slState.drawerMode) closeDrawer();
       });
     }
+
+    const content = host.querySelector("#slMainContent");
+    if (isAi) buildAiView(content);
+    else buildQuantView(content);
+  }
+
+  // ==================== 模式 A：量化指标与组合 ====================
+  function buildQuantView(container) {
+    container.innerHTML = `
+      <div class="card sl-toolbar">
+        <div class="sl-toolbar-left">
+          <div class="sl-cat-pills" id="slCatPills"></div>
+        </div>
+        <div class="sl-toolbar-right">
+          <select id="slScopeFilter" class="sl-scope-select" aria-label="适用标的筛选">
+            <option value="all" ${slState.scopeFilter === "all" ? "selected" : ""}>全部标的</option>
+            <option value="ashare" ${slState.scopeFilter === "ashare" ? "selected" : ""}>仅 A股</option>
+            <option value="etf" ${slState.scopeFilter === "etf" ? "selected" : ""}>仅 ETF</option>
+            <option value="general" ${slState.scopeFilter === "general" ? "selected" : ""}>通用策略</option>
+          </select>
+          <input id="slSearchInput" class="sl-search" type="search" placeholder="搜策略名 / 公式 / 出处…" value="${esc(slState.keyword)}" />
+          <button type="button" id="slOpenCompBtn" class="btn btn-secondary btn-sm">＋ 新建组合</button>
+          <button type="button" id="slOpenCompareBtn" class="btn btn-primary btn-sm">⚡ 单股全策略 PK</button>
+        </div>
+      </div>
+      <div class="card sl-list-card">
+        <div class="sl-list-head">
+          <span id="slListMeta" class="sl-muted">加载中…</span>
+          <span class="sl-badge-note">纯本地白盒公式 · 点击操作在右侧抽屉打开 · 仅供参考不构成投资建议</span>
+        </div>
+        <div class="sl-catalog-wrap">
+          <table class="sl-catalog-table">
+            <thead>
+              <tr>
+                <th style="width:210px">策略名称与标签</th>
+                <th style="width:22%">核心原理与公式</th>
+                <th style="width:20%">买卖规则</th>
+                <th style="width:16%">适用与风险</th>
+                <th style="width:68px" class="sl-num">参数</th>
+                <th style="width:188px" class="sl-act-col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="slCatalogBody"></tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    container.querySelector("#slScopeFilter").onchange = (e) => {
+      slState.scopeFilter = e.target.value;
+      renderCatalogTable();
+    };
+    const inp = container.querySelector("#slSearchInput");
+    inp.oninput = () => {
+      slState.keyword = inp.value;
+      renderCatalogTable();
+    };
+    container.querySelector("#slOpenCompBtn").onclick = () => openDrawer("composite", { resetStack: true });
+    container.querySelector("#slOpenCompareBtn").onclick = () => openDrawer("compare", { resetStack: true });
     renderCatalogPills();
     renderCatalogTable();
   }
@@ -291,6 +395,33 @@
       meta.textContent = `显示 ${compRows.length + presetRows.length + builtRows.length} / ${total} 条策略（内置 ${slState.strategies.length} · 精选组合 ${slState.presets.length} · 我的组合 ${slState.composites.length}）`;
     }
 
+    const compHtml = compRows.map((c) => {
+      const names = (c.strategy_ids || []).map((id) => findStrategy(id)?.name || id).join(" · ");
+      const ruleTxt = c.mode === "SPLIT"
+        ? `<div><em class="sl-tag-buy">买</em> ${esc(findStrategy(c.buy_strategy_id)?.name || c.buy_strategy_id)}</div><div><em class="sl-tag-sell">卖</em> ${esc(findStrategy(c.sell_strategy_id)?.name || c.sell_strategy_id)}</div>`
+        : `<div>${esc(c.mode)} 组合：${esc(names)}</div>`;
+      return `
+        <tr class="sl-row-custom">
+          <td>
+            <div class="sl-name-cell"><b>${esc(c.name)}</b></div>
+            <div class="sl-tags-row">
+              <span class="sl-cat-pill is-custom">组合 · ${esc(c.mode)}</span>
+            </div>
+          </td>
+          <td class="sl-desc-cell">用户自定义组合策略（${esc(c.updated_at || "--")}）</td>
+          <td class="sl-rule-cell">${ruleTxt}</td>
+          <td class="sl-muted">由子策略信号按 ${esc(c.mode)} 规则实时合成</td>
+          <td class="sl-num sl-muted">${(c.strategy_ids || []).length} 子策略</td>
+          <td class="sl-act-col">
+            <div class="sl-acts">
+              <button type="button" class="btn btn-primary btn-sm" data-bt-id="${esc(c.id)}">回测</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-scan-id="${esc(c.id)}">扫描</button>
+              <button type="button" class="sl-del-btn" data-del-comp="${esc(c.id)}" title="删除组合">删</button>
+            </div>
+          </td>
+        </tr>`;
+    }).join("");
+
     const presetHtml = presetRows.map((p) => {
       const sc = p.asset_scope || "all";
       const scLabel = SCOPE_LABEL[sc] || "通用";
@@ -325,33 +456,6 @@
               <button type="button" class="btn btn-primary btn-sm" data-bt-id="${esc(p.id)}">回测</button>
               <button type="button" class="btn btn-secondary btn-sm" data-scan-id="${esc(p.id)}">扫描</button>
               <button type="button" class="btn btn-ghost btn-sm" data-clone-preset="${esc(p.id)}" title="复制到组合器编辑">复制</button>
-            </div>
-          </td>
-        </tr>`;
-    }).join("");
-
-    const compHtml = compRows.map((c) => {
-      const names = (c.strategy_ids || []).map((id) => findStrategy(id)?.name || id).join(" · ");
-      const ruleTxt = c.mode === "SPLIT"
-        ? `<div><em class="sl-tag-buy">买</em> ${esc(findStrategy(c.buy_strategy_id)?.name || c.buy_strategy_id)}</div><div><em class="sl-tag-sell">卖</em> ${esc(findStrategy(c.sell_strategy_id)?.name || c.sell_strategy_id)}</div>`
-        : `<div>${esc(c.mode)} 组合：${esc(names)}</div>`;
-      return `
-        <tr class="sl-row-custom">
-          <td>
-            <div class="sl-name-cell"><b>${esc(c.name)}</b></div>
-            <div class="sl-tags-row">
-              <span class="sl-cat-pill is-custom">组合 · ${esc(c.mode)}</span>
-            </div>
-          </td>
-          <td class="sl-desc-cell">用户自定义组合策略（${esc(c.updated_at || "--")}）</td>
-          <td class="sl-rule-cell">${ruleTxt}</td>
-          <td class="sl-muted">由子策略信号按 ${esc(c.mode)} 规则实时合成</td>
-          <td class="sl-num sl-muted">${(c.strategy_ids || []).length} 子策略</td>
-          <td class="sl-act-col">
-            <div class="sl-acts">
-              <button type="button" class="btn btn-primary btn-sm" data-bt-id="${esc(c.id)}">回测</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-scan-id="${esc(c.id)}">扫描</button>
-              <button type="button" class="sl-del-btn" data-del-comp="${esc(c.id)}" title="删除组合">删</button>
             </div>
           </td>
         </tr>`;
@@ -448,6 +552,199 @@
     };
   }
 
+  // ==================== 模式 B：AI 提示词策略（45 套全量 + 自定义 + 多模型交叉验证） ====================
+  function buildAiView(container) {
+    container.innerHTML = `
+      <div class="card sl-toolbar">
+        <div class="sl-toolbar-left">
+          <div class="sl-cat-pills" id="slAiCatPills"></div>
+        </div>
+        <div class="sl-toolbar-right">
+          <select id="slAiScopeFilter" class="sl-scope-select" aria-label="AI 策略范围筛选">
+            <option value="all" ${slState.ai.scopeFilter === "all" ? "selected" : ""}>全部范围</option>
+            <option value="market_pick" ${slState.ai.scopeFilter === "market_pick" ? "selected" : ""}>全市场选股</option>
+            <option value="market_analysis" ${slState.ai.scopeFilter === "market_analysis" ? "selected" : ""}>全市场研判</option>
+            <option value="single_stock" ${slState.ai.scopeFilter === "single_stock" ? "selected" : ""}>需指定个股</option>
+          </select>
+          <input id="slAiSearchInput" class="sl-search" type="search" placeholder="搜名称 / 作用 / 提示词全文…" value="${esc(slState.ai.keyword)}" />
+          <button type="button" id="slAiNewBtn" class="btn btn-secondary btn-sm">＋ 新建 AI 策略</button>
+          <button type="button" id="slAiPicksBtn" class="btn btn-secondary btn-sm">推荐记录 (${slState.ai.picksCount})</button>
+          <button type="button" id="slAiRecordsBtn" class="btn btn-primary btn-sm">分析记录 (${slState.ai.recordsCount})</button>
+        </div>
+      </div>
+      <div class="card sl-list-card">
+        <div class="sl-list-head">
+          <span id="slAiListMeta" class="sl-muted">加载中…</span>
+          <span class="sl-badge-note">支持多模型并发交叉验证 · 已配置 ${slState.ai.models.length} 个模型 · 仅供参考不构成投资建议</span>
+        </div>
+        <div class="sl-catalog-wrap">
+          <table class="sl-catalog-table">
+            <thead>
+              <tr>
+                <th style="width:220px">策略名称与分类</th>
+                <th style="width:21%">策略作用</th>
+                <th style="width:26%">提示词全文预览</th>
+                <th style="width:120px">类型与范围</th>
+                <th style="width:82px">参考时段</th>
+                <th style="width:188px" class="sl-act-col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="slAiBody"></tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    container.querySelector("#slAiScopeFilter").onchange = (e) => {
+      slState.ai.scopeFilter = e.target.value;
+      renderAiTable();
+    };
+    const inp = container.querySelector("#slAiSearchInput");
+    inp.oninput = () => {
+      slState.ai.keyword = inp.value;
+      renderAiTable();
+    };
+    container.querySelector("#slAiNewBtn").onclick = () => {
+      slState.ai.editDraft = {
+        prompt_key: "",
+        label: "",
+        group_key: "multi",
+        kind: "pick",
+        requires_symbol: false,
+        purpose: "",
+        guide: "",
+      };
+      openDrawer("ai_edit", { resetStack: true });
+    };
+    container.querySelector("#slAiPicksBtn").onclick = () => openDrawer("ai_picks", { resetStack: true });
+    container.querySelector("#slAiRecordsBtn").onclick = () => openDrawer("ai_records", { resetStack: true });
+
+    renderAiPills();
+    renderAiTable();
+  }
+
+  function renderAiPills() {
+    const el = document.getElementById("slAiCatPills");
+    if (!el) return;
+    const total = slState.ai.prompts.length;
+    const customCnt = slState.ai.prompts.filter((p) => p.is_custom).length;
+    const btns = [
+      { key: "all", label: `全部 ${total}` },
+      ...slState.ai.categories.map((c) => ({ key: c.key, label: `${c.label} ${c.count}` })),
+      { key: "custom", label: `自定义 ${customCnt}` },
+    ];
+    el.innerHTML = btns
+      .map((b) => `<button type="button" class="chip ${slState.ai.catFilter === b.key ? "active" : ""}" data-aicat="${esc(b.key)}">${esc(b.label)}</button>`)
+      .join("");
+    el.onclick = (e) => {
+      const btn = e.target.closest("[data-aicat]");
+      if (!btn) return;
+      slState.ai.catFilter = btn.dataset.aicat;
+      renderAiPills();
+      renderAiTable();
+    };
+  }
+
+  function renderAiTable() {
+    const tbody = document.getElementById("slAiBody");
+    const meta = document.getElementById("slAiListMeta");
+    if (!tbody) return;
+    const kw = slState.ai.keyword.trim().toLowerCase();
+    const cf = slState.ai.catFilter;
+    const sf = slState.ai.scopeFilter;
+
+    const rows = slState.ai.prompts.filter((p) => {
+      if (cf === "custom" && !p.is_custom) return false;
+      if (cf !== "all" && cf !== "custom" && p.group !== cf) return false;
+      if (sf !== "all" && p.scope !== sf) return false;
+      if (!kw) return true;
+      return `${p.label} ${p.title || ""} ${p.category} ${p.purpose} ${p.guide}`.toLowerCase().includes(kw);
+    });
+
+    if (meta) {
+      const customCnt = slState.ai.prompts.filter((p) => p.is_custom).length;
+      meta.textContent = `显示 ${rows.length} / ${slState.ai.prompts.length} 条 AI 策略（内置全量 ${slState.ai.totalBuiltin} 条 · 自定义 ${customCnt} 条）`;
+    }
+
+    tbody.innerHTML = rows.map((p) => {
+      const numTag = p.is_custom ? '<span class="sl-cat-pill is-preset">自定义</span>' : `<span class="sl-ai-num">#${esc(p.orig_num)}</span>`;
+      const preview = String(p.guide || "").replace(/[═─━\-_=]{4,}/g, " ").replace(/\s+/g, " ").trim().slice(0, 140);
+      return `
+        <tr class="${p.is_custom ? "sl-row-custom-ai" : ""}">
+          <td>
+            <div class="sl-name-cell">${numTag}<b>${esc(p.label)}</b></div>
+            <div class="sl-tags-row">
+              <span class="sl-cat-pill is-trend">${esc(p.category)}</span>
+              ${p.style_label ? `<span class="sl-scope-pill is-all">${esc(p.style_label)}</span>` : ""}
+            </div>
+          </td>
+          <td class="sl-desc-cell">${esc(p.purpose)}</td>
+          <td class="sl-desc-cell">
+            <div class="sl-ai-preview">${esc(preview)}</div>
+            <button type="button" class="sl-ai-link" data-ai-view="${esc(p.key)}">共 ${Number(p.char_count || 0)} 字 · 查看全文</button>
+          </td>
+          <td>
+            <div class="sl-tags-row">
+              <span class="sl-kind-pill is-${esc(p.kind)}">${esc(p.kind_label)}</span>
+              <span class="sl-scope-pill is-${esc(p.scope)}">${esc(p.scope_label)}</span>
+            </div>
+          </td>
+          <td><span class="sl-slot-pill">${esc(p.time_slot_label)}</span></td>
+          <td class="sl-act-col">
+            <div class="sl-acts">
+              <button type="button" class="btn btn-primary btn-sm" data-ai-run="${esc(p.key)}">执行</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-ai-view="${esc(p.key)}">查看</button>
+              ${p.is_custom ? `<button type="button" class="btn btn-ghost btn-sm" data-ai-edit="${esc(p.key)}">改</button><button type="button" class="sl-del-btn" data-ai-del="${esc(p.key)}">删</button>` : ""}
+            </div>
+          </td>
+        </tr>`;
+    }).join("") || '<tr><td colspan="6" class="sl-empty">没有匹配当前筛选条件的 AI 策略</td></tr>';
+
+    tbody.onclick = async (e) => {
+      const runBtn = e.target.closest("[data-ai-run]");
+      if (runBtn) {
+        slState.ai.activePromptKey = runBtn.dataset.aiRun;
+        slState.ai.lastJob = null;
+        openDrawer("ai_run", { resetStack: true });
+        return;
+      }
+      const viewBtn = e.target.closest("[data-ai-view]");
+      if (viewBtn) {
+        slState.ai.activePromptKey = viewBtn.dataset.aiView;
+        openDrawer("ai_view", { resetStack: true });
+        return;
+      }
+      const editBtn = e.target.closest("[data-ai-edit]");
+      if (editBtn) {
+        const p = findAiPrompt(editBtn.dataset.aiEdit);
+        if (!p) return;
+        slState.ai.editDraft = {
+          prompt_key: p.key,
+          label: p.label,
+          group_key: p.group,
+          kind: p.kind,
+          requires_symbol: Boolean(p.requires_symbol),
+          purpose: p.purpose,
+          guide: p.guide,
+        };
+        openDrawer("ai_edit", { resetStack: true });
+        return;
+      }
+      const delBtn = e.target.closest("[data-ai-del]");
+      if (delBtn) {
+        if (!confirm("确认删除该自定义 AI 策略？")) return;
+        const r = await apiDelete(`/api/strategies/ai/prompts/${encodeURIComponent(delBtn.dataset.aiDel)}`);
+        if (r.ok) {
+          showToast("已删除自定义 AI 策略", "ok");
+          await ensureAiCatalog(true);
+          renderAiPills();
+          renderAiTable();
+        } else {
+          showToast(r.error || "删除失败", "error");
+        }
+      }
+    };
+  }
+
   // ==================== 右侧抽屉控制 ====================
   function openDrawer(mode, opts = {}) {
     const drawer = document.getElementById("slDrawer");
@@ -458,6 +755,7 @@
     if (!drawer || !bodyEl) return;
 
     destroyCharts();
+    stopAiPoll();
     if (opts.resetStack) {
       slState.drawerBackStack = [];
     } else if (!opts.fromBack && slState.drawerMode && slState.drawerMode !== mode) {
@@ -470,6 +768,11 @@
       scan: ["全市场透明扫描", "实时全市场快照 → 按成交额覆盖 → 逐只核算精确指标与触发明文"],
       compare: ["单股全策略横向 PK", "同一份 K 线批量对比 35 套单策略 + 8 套精选组合及自定义组合"],
       composite: ["自由策略组合器", "支持 AND / OR / MAJORITY / SPLIT 四种透明共振与拆分逻辑"],
+      ai_view: ["AI 策略提示词全文", "保留原始完整正文，零精简、零人工限制，可一键复制为自定义编辑"],
+      ai_edit: ["编辑 AI 提示词策略", "自定义提示词保存在本机 SQLite，随时可多模型执行与复核"],
+      ai_run: ["执行 AI 策略", "实时采集客观公开数据 · 支持多模型并发交叉验证 · 结果自动归档"],
+      ai_picks: ["AI 推荐股票记录", "汇总各 AI 策略提取的标的，可一键跳转量化回测或加入自选"],
+      ai_records: ["AI 策略分析记录", "完整归档历史报告与多模型交叉验证明细"],
     };
     const [t, s] = metaMap[mode] || ["策略工具", ""];
     titleEl.textContent = t;
@@ -483,14 +786,456 @@
     else if (mode === "scan") renderScanDrawer(bodyEl);
     else if (mode === "compare") renderCompareDrawer(bodyEl);
     else if (mode === "composite") renderCompositeDrawer(bodyEl);
+    else if (mode === "ai_view") renderAiViewDrawer(bodyEl);
+    else if (mode === "ai_edit") renderAiEditDrawer(bodyEl);
+    else if (mode === "ai_run") renderAiRunDrawer(bodyEl);
+    else if (mode === "ai_picks") renderAiPicksDrawer(bodyEl);
+    else if (mode === "ai_records") renderAiRecordsDrawer(bodyEl);
   }
 
   function closeDrawer() {
     destroyCharts();
+    stopAiPoll();
     slState.drawerMode = null;
     slState.drawerBackStack = [];
     const drawer = document.getElementById("slDrawer");
     if (drawer) drawer.classList.add("hidden");
+  }
+
+  // ==================== AI 抽屉 1：查看全文 ====================
+  function renderAiViewDrawer(body) {
+    const p = findAiPrompt(slState.ai.activePromptKey);
+    if (!p) {
+      body.innerHTML = '<div class="sl-empty sl-err">未找到该 AI 策略</div>';
+      return;
+    }
+    body.innerHTML = `
+      <div class="sl-ai-meta-bar">
+        ${p.is_custom ? '<span class="sl-cat-pill is-preset">自定义</span>' : `<span class="sl-cat-pill is-trend">内置 #${esc(p.orig_num)}</span>`}
+        <span class="sl-cat-pill is-volume">${esc(p.category)}</span>
+        <span class="sl-kind-pill is-${esc(p.kind)}">${esc(p.kind_label)}</span>
+        <span class="sl-scope-pill is-${esc(p.scope)}">${esc(p.scope_label)}</span>
+        <span class="sl-slot-pill">${esc(p.time_slot_label)}</span>
+        <span class="sl-muted">共 ${Number(p.char_count || 0)} 字</span>
+      </div>
+      <div>
+        <strong style="font-size:15px">${esc(p.label)}</strong>
+        <div class="sl-muted" style="margin-top:4px">${esc(p.purpose)}</div>
+      </div>
+      <div class="sl-ai-fulltext">${esc(p.guide)}</div>
+      <div class="sl-acts" style="justify-content:flex-start">
+        <button type="button" id="slAiViewRun" class="btn btn-primary btn-sm">▶ 立即执行</button>
+        <button type="button" id="slAiViewClone" class="btn btn-secondary btn-sm">复制为自定义编辑</button>
+        ${p.is_custom ? '<button type="button" id="slAiViewEdit" class="btn btn-ghost btn-sm">编辑当前</button>' : ""}
+      </div>
+    `;
+    body.querySelector("#slAiViewRun").onclick = () => {
+      slState.ai.lastJob = null;
+      openDrawer("ai_run");
+    };
+    body.querySelector("#slAiViewClone").onclick = () => {
+      slState.ai.editDraft = {
+        prompt_key: "",
+        label: `${p.label} (副本)`,
+        group_key: p.group,
+        kind: p.kind,
+        requires_symbol: Boolean(p.requires_symbol),
+        purpose: p.purpose,
+        guide: p.guide,
+      };
+      openDrawer("ai_edit");
+    };
+    const editBtn = body.querySelector("#slAiViewEdit");
+    if (editBtn) {
+      editBtn.onclick = () => {
+        slState.ai.editDraft = {
+          prompt_key: p.key,
+          label: p.label,
+          group_key: p.group,
+          kind: p.kind,
+          requires_symbol: Boolean(p.requires_symbol),
+          purpose: p.purpose,
+          guide: p.guide,
+        };
+        openDrawer("ai_edit");
+      };
+    }
+  }
+
+  // ==================== AI 抽屉 2：新建 / 编辑自定义 ====================
+  function renderAiEditDrawer(body) {
+    const d = slState.ai.editDraft || {
+      prompt_key: "",
+      label: "",
+      group_key: "multi",
+      kind: "pick",
+      requires_symbol: false,
+      purpose: "",
+      guide: "",
+    };
+    const catOpts = slState.ai.categories
+      .map((c) => `<option value="${esc(c.key)}" ${c.key === d.group_key ? "selected" : ""}>${esc(c.label)}</option>`)
+      .join("");
+    body.innerHTML = `
+      <form id="slAiEditForm" class="sl-ai-form">
+        <div class="sl-ai-form-grid">
+          <label><span>策略名称</span><input id="slAiEdLabel" type="text" maxlength="60" value="${esc(d.label)}" placeholder="例如：我的主线突破 AI 策略" required /></label>
+          <label><span>所属分类</span><select id="slAiEdCat">${catOpts}</select></label>
+          <label><span>策略类型</span>
+            <select id="slAiEdKind">
+              <option value="pick" ${d.kind === "pick" ? "selected" : ""}>选股（提取推荐标的）</option>
+              <option value="analysis" ${d.kind === "analysis" ? "selected" : ""}>分析（研判报告）</option>
+            </select>
+          </label>
+        </div>
+        <label><span>一句话作用</span><input id="slAiEdPurpose" type="text" maxlength="120" value="${esc(d.purpose)}" placeholder="简短说明该策略的用途" /></label>
+        <label class="sl-chk" style="flex-direction:row;align-items:center"><input id="slAiEdReqSym" type="checkbox" ${d.requires_symbol ? "checked" : ""} /><span>执行时需要指定具体股票/ETF（否则基于全市场客观数据执行）</span></label>
+        <label><span>提示词正文（完整保存，不精简）</span><textarea id="slAiEdGuide" placeholder="粘贴或编辑完整提示词…" required>${esc(d.guide)}</textarea></label>
+        <div class="sl-acts" style="justify-content:flex-start">
+          <button type="submit" class="btn btn-primary btn-sm">保存 AI 策略</button>
+          <button type="button" id="slAiEdCancel" class="btn btn-secondary btn-sm">取消</button>
+        </div>
+      </form>
+    `;
+    body.querySelector("#slAiEdCancel").onclick = () => closeDrawer();
+    body.querySelector("#slAiEditForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const payload = {
+        prompt_key: d.prompt_key || "",
+        label: body.querySelector("#slAiEdLabel").value.trim(),
+        group_key: body.querySelector("#slAiEdCat").value,
+        kind: body.querySelector("#slAiEdKind").value,
+        requires_symbol: body.querySelector("#slAiEdReqSym").checked,
+        purpose: body.querySelector("#slAiEdPurpose").value.trim(),
+        guide: body.querySelector("#slAiEdGuide").value.trim(),
+      };
+      const r = await apiPost("/api/strategies/ai/prompts", payload);
+      if (!r.ok) {
+        showToast(r.error || "保存失败", "error");
+        return;
+      }
+      showToast("AI 策略已保存", "ok");
+      await ensureAiCatalog(true);
+      const host = document.getElementById("tab-strategies");
+      if (host) {
+        renderAiPills();
+        renderAiTable();
+      }
+      closeDrawer();
+    };
+  }
+
+  // ==================== AI 抽屉 3：执行与多模型交叉验证 ====================
+  function renderAiRunDrawer(body) {
+    const p = findAiPrompt(slState.ai.activePromptKey);
+    if (!p) {
+      body.innerHTML = '<div class="sl-empty sl-err">未找到该 AI 策略</div>';
+      return;
+    }
+    const wl = getWatchList();
+    const models = slState.ai.models || [];
+    const modelOpts = [
+      models.length >= 2
+        ? `<option value="all" ${slState.ai.runModelMode === "all" ? "selected" : ""}>全部已配置模型并发交叉验证（${models.length} 个）</option>`
+        : "",
+      ...models.map((m) => {
+        const val = `single:${m.id}`;
+        const sel = (slState.ai.runModelMode === "single" && slState.ai.runModelId === m.id) || (models.length === 1);
+        return `<option value="${esc(val)}" ${sel ? "selected" : ""}>单模型：${esc(m.alias || m.model)}</option>`;
+      }),
+    ].join("");
+
+    body.innerHTML = `
+      <div class="sl-bt-ctrl">
+        <div class="sl-ai-meta-bar">
+          <strong>${esc(p.label)}</strong>
+          <span class="sl-cat-pill is-trend">${esc(p.category)}</span>
+          <span class="sl-kind-pill is-${esc(p.kind)}">${esc(p.kind_label)}</span>
+          <span class="sl-scope-pill is-${esc(p.scope)}">${esc(p.scope_label)}</span>
+          <span class="sl-muted">${Number(p.char_count || 0)} 字</span>
+        </div>
+        ${p.requires_symbol ? `
+          <div class="sl-wl-chips">
+            <span class="sl-muted">自选快捷：</span>
+            ${wl.slice(0, 8).map((w) => `<button type="button" class="chip ${w.code === slState.ai.runSymbol ? "active" : ""}" data-ai-wl="${esc(w.code)}">${esc(w.name)}</button>`).join("")}
+          </div>
+        ` : ""}
+        <div class="sl-form-row">
+          ${p.requires_symbol ? `<label><span>标的</span><input id="slAiRunSym" type="text" maxlength="12" value="${esc(slState.ai.runSymbol)}" style="width:110px" placeholder="如 300059" /></label>` : ""}
+          <label class="sl-grow"><span>执行模型</span>
+            <select id="slAiRunModel">${modelOpts || '<option value="">尚未配置大模型（请前往系统设置）</option>'}</select>
+          </label>
+          <button type="button" id="slAiRunStartBtn" class="btn btn-primary btn-sm" ${models.length ? "" : "disabled"}>▶ 开始执行</button>
+        </div>
+        <details class="sl-ai-details">
+          <summary>查看本次执行的完整提示词（共 ${Number(p.char_count || 0)} 字，无精简）</summary>
+          <div class="sl-ai-fulltext">${esc(p.guide)}</div>
+        </details>
+      </div>
+      <div id="slAiRunOutput">${slState.ai.lastJob ? "" : '<div class="sl-empty">点击「开始执行」拉取客观公开数据并调用大模型执行该策略。</div>'}</div>
+    `;
+
+    body.querySelectorAll("[data-ai-wl]").forEach((btn) => {
+      btn.onclick = () => {
+        slState.ai.runSymbol = btn.dataset.aiWl;
+        const inp = body.querySelector("#slAiRunSym");
+        if (inp) inp.value = slState.ai.runSymbol;
+        body.querySelectorAll("[data-ai-wl]").forEach((x) => x.classList.toggle("active", x === btn));
+      };
+    });
+    body.querySelector("#slAiRunStartBtn").onclick = async () => {
+      const symEl = body.querySelector("#slAiRunSym");
+      if (symEl) slState.ai.runSymbol = symEl.value.trim();
+      const mv = body.querySelector("#slAiRunModel").value;
+      if (mv.startsWith("single:")) {
+        slState.ai.runModelMode = "single";
+        slState.ai.runModelId = mv.slice(7);
+      } else {
+        slState.ai.runModelMode = "all";
+        slState.ai.runModelId = "";
+      }
+      await startAiJob(p);
+    };
+
+    if (slState.ai.lastJob) {
+      paintAiJob(slState.ai.lastJob);
+    }
+  }
+
+  async function startAiJob(prompt) {
+    stopAiPoll();
+    const out = document.getElementById("slAiRunOutput");
+    if (out) out.innerHTML = '<div class="sl-empty">正在启动任务…</div>';
+    try {
+      const res = await apiPost("/api/strategies/ai/run", {
+        prompt_key: prompt.key,
+        symbol: prompt.requires_symbol ? slState.ai.runSymbol : "",
+        model_mode: slState.ai.runModelMode,
+        model_id: slState.ai.runModelId,
+      });
+      if (!res.ok) throw new Error(res.error || "启动失败");
+      slState.ai.activeJobId = res.job_id;
+      slState.ai.lastJob = res;
+      slState.ai.activeModelIdx = 0;
+      paintAiJob(res);
+      slState.ai.pollTimer = setInterval(async () => {
+        try {
+          const j = await apiGet(`/api/strategies/ai/jobs/${encodeURIComponent(slState.ai.activeJobId)}`);
+          if (!j.ok) return;
+          slState.ai.lastJob = j;
+          if (slState.drawerMode === "ai_run") paintAiJob(j);
+          if (j.status === "done" || j.status === "error") {
+            stopAiPoll();
+            if (j.status === "done") {
+              await ensureAiCatalog(true);
+              const picksBtn = document.getElementById("slAiPicksBtn");
+              const recBtn = document.getElementById("slAiRecordsBtn");
+              if (picksBtn) picksBtn.textContent = `推荐记录 (${slState.ai.picksCount})`;
+              if (recBtn) recBtn.textContent = `分析记录 (${slState.ai.recordsCount})`;
+            }
+          }
+        } catch (_e) {}
+      }, 1200);
+    } catch (err) {
+      if (out) out.innerHTML = `<div class="sl-empty sl-err">${esc(err.message || "执行失败")}</div>`;
+    }
+  }
+
+  function paintAiJob(job) {
+    const out = document.getElementById("slAiRunOutput");
+    if (!out) return;
+    const stepsHtml = (job.steps || [])
+      .map(
+        (st) => `
+        <div class="sl-ai-step is-${esc(st.status)}">
+          <span class="sl-ai-step-dot"></span>
+          <span>${esc(st.label)}</span>
+          <small>${esc(st.detail || "")}</small>
+        </div>`
+      )
+      .join("");
+
+    let bodyHtml = `<div class="sl-ai-steps">${stepsHtml}</div>`;
+    if (job.status === "error") {
+      bodyHtml += `<div class="sl-empty sl-err">${esc(job.error || "执行失败")}</div>`;
+    } else if (job.status === "done") {
+      const cv = job.cross_validation || {};
+      const mrs = job.model_results || [];
+      const picks = job.picks || [];
+      if (cv.summary) {
+        bodyHtml += `<div class="sl-ai-cv-box"><span><b>${esc(cv.summary)}</b></span><span class="sl-muted">${esc(job.data_summary || "")}</span></div>`;
+      }
+      if (picks.length) {
+        bodyHtml += `
+          <div class="sl-table-card">
+            <div class="sl-chart-title">提取推荐标的（已自动归档至推荐记录，可一键量化回测）</div>
+            <div class="sl-table-wrap">
+              <table class="sl-table">
+                <thead>
+                  <tr><th>标的</th><th class="sl-num">现价</th><th>共识</th><th>入选逻辑与风险</th><th>操作</th></tr>
+                </thead>
+                <tbody>
+                  ${picks.map((pk) => `
+                    <tr>
+                      <td><b>${esc(pk.name)}</b> <span class="sl-muted">${esc(pk.code)}</span></td>
+                      <td class="sl-num">${pk.price > 0 ? Number(pk.price).toFixed(2) : "--"}</td>
+                      <td><span class="sl-cat-pill is-preset">${pk.votes || 1}/${cv.ok_models || 1}</span></td>
+                      <td class="sl-rsn-cell"><div>${esc(pk.reason)}</div>${pk.risk ? `<div class="sl-risk">⚠ ${esc(pk.risk)}</div>` : ""}</td>
+                      <td class="sl-acts">
+                        <button type="button" class="btn btn-primary btn-sm" data-ai-bt="${esc(pk.code)}">量化回测</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-ai-add="${esc(pk.code)}" data-ai-name="${esc(pk.name)}">+自选</button>
+                      </td>
+                    </tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`;
+      }
+      const okMrs = mrs.filter((x) => x.ok);
+      if (okMrs.length) {
+        const idx = Math.min(slState.ai.activeModelIdx || 0, okMrs.length - 1);
+        const tabs = okMrs.length >= 2
+          ? `<div class="sl-ai-model-tabs">${okMrs.map((m, i) => `<button type="button" class="chip ${i === idx ? "active" : ""}" data-ai-mtab="${i}">${esc(m.model_alias)}</button>`).join("")}</div>`
+          : "";
+        bodyHtml += `${tabs}<div class="sl-ai-md">${renderMdSafe(okMrs[idx].report_markdown || job.report_markdown || "")}</div>`;
+      }
+      const failMrs = mrs.filter((x) => !x.ok);
+      if (failMrs.length) {
+        bodyHtml += `<div class="sl-muted sl-err">部分模型失败：${failMrs.map((x) => `${esc(x.model_alias)}(${esc(x.error)})`).join("；")}</div>`;
+      }
+    }
+    out.innerHTML = bodyHtml;
+
+    out.querySelectorAll("[data-ai-mtab]").forEach((btn) => {
+      btn.onclick = () => {
+        slState.ai.activeModelIdx = Number(btn.dataset.aiMtab || 0);
+        paintAiJob(job);
+      };
+    });
+    out.querySelectorAll("[data-ai-bt]").forEach((btn) => {
+      btn.onclick = () => {
+        slState.btCode = btn.dataset.aiBt;
+        slState.btCustomComposite = null;
+        openDrawer("backtest");
+        runBacktest();
+      };
+    });
+    out.querySelectorAll("[data-ai-add]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await apiPost("/api/watchlist", { code: btn.dataset.aiAdd, name: btn.dataset.aiName });
+        if (r.ok) showToast(`已加入自选：${btn.dataset.aiName}`, "ok");
+        else showToast(r.error || "添加失败", "error");
+      };
+    });
+  }
+
+  // ==================== AI 抽屉 4：推荐股票记录 ====================
+  async function renderAiPicksDrawer(body) {
+    body.innerHTML = '<div class="sl-empty">加载推荐记录中…</div>';
+    const data = await apiGet(`/api/strategies/ai/picks?q=${encodeURIComponent(slState.ai.picksQuery || "")}`);
+    slState.ai.picks = data.items || [];
+    slState.ai.picksCount = slState.ai.picks.length;
+    const rows = slState.ai.picks.map((r) => `
+      <tr>
+        <td><b>${esc(r.name)}</b> <span class="sl-muted">${esc(r.code)}</span></td>
+        <td class="sl-num">${Number(r.rec_price || 0) > 0 ? Number(r.rec_price).toFixed(2) : "--"}</td>
+        <td><div>${esc(r.prompt_label)}</div><div class="sl-muted">${esc(r.recommended_at)}</div></td>
+        <td class="sl-rsn-cell"><div>${esc(r.basis)}</div>${r.model_name ? `<div class="sl-muted">模型：${esc(r.model_name)}</div>` : ""}</td>
+        <td class="sl-acts">
+          <button type="button" class="btn btn-primary btn-sm" data-pk-bt="${esc(r.code)}">量化回测</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-pk-wl="${esc(r.code)}" data-pk-nm="${esc(r.name)}">+自选</button>
+          <button type="button" class="sl-del-btn" data-pk-del="${esc(r.id)}">删</button>
+        </td>
+      </tr>`).join("");
+    body.innerHTML = `
+      <div class="sl-form-row">
+        <input id="slAiPickQ" class="sl-search sl-grow" type="search" placeholder="按代码 / 名称 / 策略筛选…" value="${esc(slState.ai.picksQuery)}" />
+        <button type="button" id="slAiPickFilterBtn" class="btn btn-secondary btn-sm">筛选</button>
+        <button type="button" id="slAiPickClearBtn" class="btn btn-ghost btn-sm">清空全部</button>
+      </div>
+      <div class="sl-table-card">
+        <div class="sl-table-wrap" style="max-height:66vh">
+          <table class="sl-table">
+            <thead><tr><th>标的</th><th class="sl-num">推荐价</th><th>来源策略与时间</th><th>依据与模型</th><th>操作</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="5" class="sl-empty">暂无 AI 推荐记录</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    body.querySelector("#slAiPickFilterBtn").onclick = () => {
+      slState.ai.picksQuery = body.querySelector("#slAiPickQ").value.trim();
+      renderAiPicksDrawer(body);
+    };
+    body.querySelector("#slAiPickClearBtn").onclick = async () => {
+      if (!confirm("确认清空全部 AI 推荐记录？")) return;
+      await apiDelete("/api/strategies/ai/picks");
+      renderAiPicksDrawer(body);
+    };
+    body.querySelectorAll("[data-pk-bt]").forEach((btn) => {
+      btn.onclick = () => {
+        slState.btCode = btn.dataset.pkBt;
+        slState.btCustomComposite = null;
+        openDrawer("backtest");
+        runBacktest();
+      };
+    });
+    body.querySelectorAll("[data-pk-wl]").forEach((btn) => {
+      btn.onclick = async () => {
+        const r = await apiPost("/api/watchlist", { code: btn.dataset.pkWl, name: btn.dataset.pkNm });
+        showToast(r.ok ? `已加入自选：${btn.dataset.pkNm}` : (r.error || "添加失败"), r.ok ? "ok" : "error");
+      };
+    });
+    body.querySelectorAll("[data-pk-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        await apiDelete(`/api/strategies/ai/picks/${encodeURIComponent(btn.dataset.pkDel)}`);
+        renderAiPicksDrawer(body);
+      };
+    });
+  }
+
+  // ==================== AI 抽屉 5：分析记录 ====================
+  async function renderAiRecordsDrawer(body) {
+    body.innerHTML = '<div class="sl-empty">加载分析记录中…</div>';
+    const data = await apiGet(`/api/strategies/ai/records?q=${encodeURIComponent(slState.ai.recordsQuery || "")}`);
+    slState.ai.records = data.items || [];
+    slState.ai.recordsCount = slState.ai.records.length;
+    const listHtml = slState.ai.records.map((r) => `
+      <div class="sl-ai-rec-item">
+        <div class="sl-ai-rec-head">
+          <div>
+            <b>${esc(r.prompt_label)}</b>
+            ${r.target_code ? `<span class="sl-scope-pill is-single_stock">${esc(r.target_name || r.target_code)} (${esc(r.target_code)})</span>` : ""}
+            <span class="sl-cat-pill is-trend">${esc(r.prompt_category)}</span>
+            <span class="sl-cat-pill is-preset">${esc(r.consensus_label || "完成")}</span>
+          </div>
+          <div class="sl-acts">
+            <span class="sl-muted">${esc(r.analyzed_at)}</span>
+            <button type="button" class="sl-del-btn" data-rec-del="${esc(r.id)}">删</button>
+          </div>
+        </div>
+        <div class="sl-muted">${esc(r.consensus_summary || "")}${r.model_summary ? ` · 模型：${esc(r.model_summary)}` : ""}</div>
+        <details>
+          <summary>展开完整分析报告</summary>
+          <div class="sl-ai-md" style="margin-top:8px">${renderMdSafe(r.report_markdown || "")}</div>
+        </details>
+      </div>`).join("");
+    body.innerHTML = `
+      <div class="sl-form-row">
+        <input id="slAiRecQ" class="sl-search sl-grow" type="search" placeholder="按标的 / 策略 / 摘要筛选…" value="${esc(slState.ai.recordsQuery)}" />
+        <button type="button" id="slAiRecFilterBtn" class="btn btn-secondary btn-sm">筛选</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px">${listHtml || '<div class="sl-empty">暂无 AI 分析记录</div>'}</div>
+    `;
+    body.querySelector("#slAiRecFilterBtn").onclick = () => {
+      slState.ai.recordsQuery = body.querySelector("#slAiRecQ").value.trim();
+      renderAiRecordsDrawer(body);
+    };
+    body.querySelectorAll("[data-rec-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        await apiDelete(`/api/strategies/ai/records/${encodeURIComponent(btn.dataset.recDel)}`);
+        renderAiRecordsDrawer(body);
+      };
+    });
   }
 
   // ==================== 抽屉 1：单股回测 ====================
@@ -751,7 +1496,7 @@
           <input id="slScanCustom" class="sl-search" style="width:100%" placeholder="输入 6 位代码，逗号或空格分隔，例如：600519, 300750, 510300" value="${esc(slState.scanCustomCodes)}" />
         </div>
       </div>
-      <div id="slScanOutput"><div class="sl-empty">已去掉预设池：直接从全市场实时快照（或自选/自定义代码）透明扫描，展示 3 步漏斗与精确指标。</div></div>
+      <div id="slScanOutput"><div class="sl-empty">直接从全市场实时快照（或自选/自定义代码）透明扫描，展示 3 步漏斗与精确指标。</div></div>
     `;
     body.querySelector("#slScanUniv").onchange = (e) => {
       slState.scanUniverse = e.target.value;
@@ -850,7 +1595,7 @@
     });
   }
 
-  // ==================== 抽屉 3：单股 35+ 策略 PK ====================
+  // ==================== 抽屉 3：单股全策略 PK ====================
   function renderCompareDrawer(body) {
     const wl = getWatchList();
     body.innerHTML = `
@@ -1067,11 +1812,29 @@
     if (!slState.loaded) {
       host.innerHTML = '<div class="card sl-empty">加载策略库中…</div>';
       try {
-        const data = await apiGet("/api/strategies/catalog");
+        const [data, aiData] = await Promise.all([
+          apiGet("/api/strategies/catalog"),
+          apiGet("/api/strategies/ai/catalog").catch(() => null),
+        ]);
         slState.categories = data.categories || [];
         slState.strategies = data.strategies || [];
         slState.presets = data.preset_composites || [];
         slState.composites = data.custom_composites || [];
+        if (aiData && aiData.ok) {
+          slState.ai.categories = aiData.categories || [];
+          slState.ai.prompts = aiData.prompts || [];
+          slState.ai.models = aiData.models || [];
+          slState.ai.activeModelId = aiData.active_model_id || "";
+          slState.ai.currentSlot = aiData.current_slot || null;
+          slState.ai.totalBuiltin = Number(aiData.total_builtin || 45);
+          slState.ai.totalCustom = Number(aiData.total_custom || 0);
+          slState.ai.picksCount = Number(aiData.picks_count || 0);
+          slState.ai.recordsCount = Number(aiData.records_count || 0);
+          slState.ai.loaded = true;
+          if (!slState.ai.runModelId && slState.ai.activeModelId) {
+            slState.ai.runModelId = slState.ai.activeModelId;
+          }
+        }
         slState.loaded = true;
       } catch (err) {
         host.innerHTML = `<div class="card sl-empty sl-err">策略库加载失败：${esc(err.message)}</div>`;

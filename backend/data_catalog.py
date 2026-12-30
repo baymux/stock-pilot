@@ -673,6 +673,33 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
         "auth_label": "本机数据",
         "cap_key": None,
     },
+    {
+        "id": "ai_strategies",
+        "category": "optional_ai",
+        "name": "AI 策略库（45 套全量提示词 + 多模型交叉验证）",
+        "desc": "完整收录 45 套无精简 AI 投研与选股提示词（原表 53 行精确去重，零人工约束限制），支持自定义编辑、单股/全市场实时数据采集、多模型并发交叉验证及推荐/分析记录归档。",
+        "modules": ["策略库"],
+        "local_apis": [
+            {"method": "GET", "path": "/api/strategies/ai/catalog"},
+            {"method": "POST", "path": "/api/strategies/ai/run"},
+            {"method": "GET", "path": "/api/strategies/ai/jobs/<code>"},
+            {"method": "POST", "path": "/api/strategies/ai/prompts"},
+            {"method": "DELETE", "path": "/api/strategies/ai/prompts/<code>"},
+            {"method": "GET", "path": "/api/strategies/ai/picks"},
+            {"method": "DELETE", "path": "/api/strategies/ai/picks"},
+            {"method": "GET", "path": "/api/strategies/ai/records"},
+        ],
+        "primary_source": "用户配置的 OpenAI 兼容大模型 + 本机公开行情缓存",
+        "fallback_sources": [],
+        "upstream_urls": [],
+        "update_trigger": "用户点击「立即执行」时按需并发调用",
+        "update_freq": "按需触发（无后台轮询）",
+        "cache_ttl_sec": None,
+        "storage": "data/stock_pilot.db（自定义提示词、推荐与分析记录）",
+        "auth_mode": "optional_key",
+        "auth_label": "需配置模型 Key",
+        "cap_key": None,
+    },
 ]
 
 _STATUS_LABEL_MAP: dict[str, str] = {
