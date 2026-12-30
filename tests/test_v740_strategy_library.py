@@ -69,14 +69,16 @@ class TestV740StrategyLibrary(unittest.TestCase):
         cat = sl.get_public_catalog(self.db)
         self.assertTrue(cat["ok"])
         self.assertEqual(len(cat["categories"]), 7)
-        self.assertEqual(cat["total_builtin"], 39)
-        self.assertEqual(len(sl.STRATEGY_LIST), 39)
+        self.assertEqual(cat["total_builtin"], 48)
+        self.assertEqual(len(sl.STRATEGY_LIST), 48)
         ashare_cnt = sum(1 for x in cat["strategies"] if x["category"] == "ashare")
         etf_cnt = sum(1 for x in cat["strategies"] if x["category"] == "etf")
         t0_cnt = sum(1 for x in cat["strategies"] if x["category"] == "intraday_t")
-        self.assertEqual(ashare_cnt, 8)
+        instock_cnt = sum(1 for x in cat["strategies"] if x["id"].startswith("instock_"))
+        self.assertEqual(ashare_cnt, 13)
         self.assertEqual(etf_cnt, 5)
         self.assertEqual(t0_cnt, 4)
+        self.assertEqual(instock_cnt, 9)
 
         seen: set[str] = set()
         for spec in cat["strategies"]:
@@ -216,9 +218,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
 
     def test_preset_composites_registered_and_run_cleanly(self) -> None:
         cat = sl.get_public_catalog(self.db)
-        self.assertEqual(cat["total_preset"], 10)
+        self.assertEqual(cat["total_preset"], 12)
         presets = cat["preset_composites"]
-        self.assertEqual(len(presets), 10)
+        self.assertEqual(len(presets), 12)
         seen: set[str] = set()
         for p in presets:
             pid = p["id"]
@@ -282,6 +284,69 @@ class TestV740StrategyLibrary(unittest.TestCase):
         self.assertEqual(bt_t1["metrics"]["trade_count"], 0)
         self.assertEqual(bt_t0["metrics"]["trade_count"], 1)
 
+    def test_instock_9_strategies_behavior(self) -> None:
+        # 1) 放量上涨 + 放量跌停
+        bars_vs = []
+        p = 10.0
+        for i in range(28):
+            o = p
+            c = p * 1.002
+            vol = 100000.0
+            amt = c * vol * 100.0
+            if i == 12:
+                c = p * 1.05
+                vol = 350000.0
+                amt = 4e8
+            elif i == 22:
+                c = p * 0.90
+                vol = 450000.0
+                amt = 4e8
+            bars_vs.append({"time": f"2026-06-{i + 1:02d}", "open": round(o, 2), "high": round(max(o, c) * 1.005, 2), "low": round(min(o, c) * 0.995, 2), "close": round(c, 2), "volume": vol, "amount": amt})
+            p = c
+        ev_vs = sl.evaluate_strategy(bars_vs, "instock_vol_surge", {})
+        self.assertEqual(ev_vs["actions"][12], 1)
+        ev_cl = sl.evaluate_strategy(bars_vs, "instock_climax_limitdown", {})
+        self.assertEqual(ev_cl["actions"][22], 1)
+
+        # 2) 停机坪：T-3 涨停创 15 日新高，后 3 日高位窄幅整固
+        bars_pa = []
+        p = 10.0
+        for i in range(25):
+            if i == 18:
+                o, c = p, round(p * 1.10, 2)
+            elif i in (19, 20, 21):
+                o, c = round(p * 1.008, 2), round(p * 1.012, 2)
+            else:
+                o, c = round(p, 2), round(p * 1.002, 2)
+            bars_pa.append({"time": f"2026-07-{i + 1:02d}", "open": o, "high": max(o, c) * 1.003, "low": min(o, c) * 0.997, "close": c, "volume": 100000.0})
+            p = c
+        ev_pa = sl.evaluate_strategy(bars_pa, "instock_parking_apron", {})
+        self.assertEqual(ev_pa["actions"][21], 1)
+
+        # 3) MA30 阶梯持续上涨 + 无大幅回撤慢牛
+        bars_bull = []
+        p = 10.0
+        for i in range(90):
+            o = p
+            c = p * 1.006
+            bars_bull.append({"time": f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}", "open": round(o, 2), "high": round(c * 1.004, 2), "low": round(o * 0.996, 2), "close": round(c, 2), "volume": 120000.0})
+            p = c
+        ev_ki = sl.evaluate_strategy(bars_bull, "instock_keep_increasing", {})
+        self.assertIn(1, ev_ki["actions"])
+        ev_ld = sl.evaluate_strategy(bars_bull, "instock_low_drawdown_rise", {})
+        self.assertIn(1, ev_ld["actions"])
+
+        # 4) 所有 9 套 InStock 策略在 320 根模拟 K 线下均可无异常运行
+        long_bars = _make_bars(320, "wave")
+        for sid in (
+            "instock_vol_surge", "instock_climax_limitdown", "instock_low_atr",
+            "instock_backtrace_ma250", "instock_platform_breakout", "instock_parking_apron",
+            "instock_high_tight_flag", "instock_keep_increasing", "instock_low_drawdown_rise",
+        ):
+            ev = sl.evaluate_strategy(long_bars, sid, {})
+            bt = sl.run_backtest_on_bars(long_bars, ev, period="1d")
+            self.assertTrue(bt["ok"], f"{sid} failed")
+
     def test_compare_scan_and_http_endpoints(self) -> None:
         fake_kd = {"code": "300059", "name": "东方财富", "is_etf": False, "bars": self.wave_bars, "source": "mock"}
         fake_snap = {
@@ -307,9 +372,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
              mock.patch("backend.market_snapshot.fetch_market_snapshot", side_effect=_fake_snap):
             cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
             self.assertTrue(cmp_res["ok"])
-            self.assertEqual(len(cmp_res["rows"]), 49)
+            self.assertEqual(len(cmp_res["rows"]), 60)
             preset_rows = [x for x in cmp_res["rows"] if x["category"] == "preset"]
-            self.assertEqual(len(preset_rows), 10)
+            self.assertEqual(len(preset_rows), 12)
             # 确认降序排列
             rets = [x["total_return_pct"] for x in cmp_res["rows"]]
             self.assertEqual(rets, sorted(rets, reverse=True))
@@ -345,9 +410,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/catalog", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(body["total_builtin"], 39)
-            self.assertEqual(body["total_preset"], 10)
-            self.assertEqual(len(body["preset_composites"]), 10)
+            self.assertEqual(body["total_builtin"], 48)
+            self.assertEqual(body["total_preset"], 12)
+            self.assertEqual(len(body["preset_composites"]), 12)
 
             with mock.patch("backend.server.fetch_intraday", return_value={"code": "300059", "points": []}):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/intraday/300059?lite=1", timeout=5) as r:

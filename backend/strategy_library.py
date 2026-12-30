@@ -948,6 +948,321 @@ def _s_t0_atr_grid(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, A
     return _pack(a, r, {f"ATR{an}": _last_valid(atr_s, 3), "EMA12中枢": _last_valid(ema12, 3)})
 
 
+# ==================== InStock 经典策略吸收（9 套 · Apache-2.0 原创重写） ====================
+
+def _bar_amount_yi(bar: dict[str, Any], close: float, vol: float) -> float:
+    raw_amt = float(bar.get("amount") or 0.0)
+    if raw_amt > 0:
+        return raw_amt / 1e8
+    return close * vol * 100.0 / 1e8
+
+
+def _pct_at(bars: list[dict[str, Any]], c: list[float], i: int) -> float:
+    if i <= 0 or c[i - 1] <= 0:
+        return 0.0
+    return (c[i] - c[i - 1]) / c[i - 1] * 100.0
+
+
+def _s_instock_vol_surge(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    min_pct = _p_num(p, "min_pct", 2.0, lo=0.5, hi=10.0)
+    vol_mult = _p_num(p, "vol_mult", 2.0, lo=1.1, hi=6.0)
+    min_amt_yi = _p_num(p, "min_amt_yi", 2.0, lo=0.0, hi=50.0)
+    vol_ma5 = ind.sma(v, 5)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    entry_low = 0.0
+    for i in range(6, n):
+        if vol_ma5[i - 1] is None or vol_ma5[i - 1] <= 0:
+            continue
+        pct = _pct_at(bars, c, i)
+        vr = v[i] / vol_ma5[i - 1]
+        amt_yi = _bar_amount_yi(bars[i], c[i], v[i])
+        if c[i] >= o[i] and pct >= min_pct and vr >= vol_mult and amt_yi >= min_amt_yi:
+            a[i], r[i] = 1, f"放量上涨：涨{pct:+.2f}%、量比{vr:.2f}、成交额{amt_yi:.1f}亿"
+            entry_low = l[i]
+        elif (
+            (entry_low > 0 and c[i] < entry_low)
+            or (ma10[i] is not None and ma10[i - 1] is not None and c[i - 1] >= ma10[i - 1] and c[i] < ma10[i])
+        ):
+            a[i], r[i] = -1, f"跌破MA10({(ma10[i] or 0):.2f})或放量阳线低点离场"
+            entry_low = 0.0
+    last_vr = round(v[-1] / vol_ma5[-2], 2) if (n >= 2 and vol_ma5[-2] and vol_ma5[-2] > 0) else None
+    last_amt = round(_bar_amount_yi(bars[-1], c[-1], v[-1]), 2) if n > 0 else None
+    return _pack(a, r, {"5日量比": last_vr, "成交额亿": last_amt, "MA10": _last_valid(ma10)})
+
+
+def _s_instock_climax_limitdown(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    drop_pct = _p_num(p, "drop_pct", 9.5, lo=5.0, hi=19.5)
+    vol_mult = _p_num(p, "vol_mult", 3.5, lo=1.5, hi=8.0)
+    hold_days = _p_num(p, "hold_days", 5, as_int=True, lo=2, hi=15)
+    vol_ma5 = ind.sma(v, 5)
+    ma5 = ind.sma(c, 5)
+    a, r = _blank(n)
+    entry_idx = -999
+    for i in range(6, n):
+        if vol_ma5[i - 1] is None or vol_ma5[i - 1] <= 0:
+            continue
+        pct = _pct_at(bars, c, i)
+        vr = v[i] / vol_ma5[i - 1]
+        if pct <= -drop_pct and vr >= vol_mult:
+            a[i], r[i] = 1, f"放量跌停宣泄：跌{pct:.2f}%、量比{vr:.2f}，博弈恐慌反抽"
+            entry_idx = i
+        elif entry_idx >= 0 and (
+            (i - entry_idx) >= hold_days
+            or (ma5[i] is not None and c[i] > ma5[i] and c[i] < c[i - 1])
+        ):
+            a[i], r[i] = -1, f"反抽持有{i - entry_idx}日或站上MA5后拐头离场"
+            entry_idx = -999
+    last_vr = round(v[-1] / vol_ma5[-2], 2) if (n >= 2 and vol_ma5[-2] and vol_ma5[-2] > 0) else None
+    return _pack(a, r, {"5日量比": last_vr, "MA5": _last_valid(ma5)})
+
+
+def _s_instock_low_atr(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    win = _p_num(p, "window", 10, as_int=True, lo=5, hi=30)
+    min_gain = _p_num(p, "min_gain_pct", 10.0, lo=3.0, hi=50.0)
+    max_avg_chg = _p_num(p, "max_avg_chg", 4.5, lo=1.5, hi=10.0)
+    ma20 = ind.sma(c, 20)
+    ma30 = ind.sma(c, 30)
+    a, r = _blank(n)
+    prev_ok = False
+    last_amp: float | None = None
+    last_avg: float | None = None
+    for i in range(max(win, 30), n):
+        seg = c[i - win + 1 : i + 1]
+        lo_c = min(seg)
+        hi_c = max(seg)
+        amp_pct = (hi_c - lo_c) / lo_c * 100.0 if lo_c > 0 else 0.0
+        avg_abs = sum(abs(_pct_at(bars, c, j)) for j in range(i - win + 1, i + 1)) / win
+        last_amp = round(amp_pct, 2)
+        last_avg = round(avg_abs, 2)
+        ok_now = (
+            amp_pct >= min_gain
+            and c[i] > c[i - win + 1]
+            and avg_abs <= max_avg_chg
+            and ma30[i] is not None
+            and c[i] > ma30[i]
+        )
+        if ok_now and not prev_ok:
+            a[i], r[i] = 1, f"低ATR稳健成长：{win}日波幅{amp_pct:.1f}%向上、日均波动{avg_abs:.2f}%"
+        elif (
+            (ma20[i] is not None and ma20[i - 1] is not None and c[i - 1] >= ma20[i - 1] and c[i] < ma20[i])
+            or _pct_at(bars, c, i) < -6.0
+        ):
+            a[i], r[i] = -1, f"跌破MA20({(ma20[i] or 0):.2f})或单日急跌离场"
+        prev_ok = ok_now
+    return _pack(a, r, {f"{win}日波幅%": last_amp, "日均波动%": last_avg, "MA30": _last_valid(ma30)})
+
+
+def _s_instock_backtrace_ma250(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    ma_n = _p_num(p, "ma_period", 250, as_int=True, lo=60, hi=250)
+    win = _p_num(p, "window", 60, as_int=True, lo=20, hi=120)
+    min_pull = _p_num(p, "min_pull_pct", 10.0, lo=3.0, hi=30.0)
+    vol_shrink = _p_num(p, "vol_shrink", 1.8, lo=1.1, hi=5.0)
+    eff_ma = min(ma_n, max(60, n - win - 5)) if n > 70 else min(ma_n, 60)
+    ma_line = ind.sma(c, eff_ma)
+    ma20 = ind.sma(c, 20)
+    a, r = _blank(n)
+    prev_ok = False
+    peak_after_buy = 0.0
+    for i in range(eff_ma + win, n):
+        start = i - win + 1
+        if ma_line[start] is None or ma_line[i] is None:
+            continue
+        hi_idx = max(range(start, i + 1), key=lambda k: c[k])
+        ok_now = False
+        if hi_idx > start and 5 <= (i - hi_idx) <= 50 and ma_line[hi_idx] is not None:
+            broke_up = c[start] < ma_line[start] and c[hi_idx] > ma_line[hi_idx]
+            above_all = all((ma_line[k] is not None and c[k] >= ma_line[k] * 0.995) for k in range(hi_idx, i + 1))
+            pull_pct = (c[hi_idx] - c[i]) / c[hi_idx] * 100.0 if c[hi_idx] > 0 else 0.0
+            v_ratio = v[hi_idx] / v[i] if v[i] > 0 else 0.0
+            if broke_up and above_all and pull_pct >= min_pull and v_ratio >= vol_shrink:
+                ok_now = True
+                if not prev_ok:
+                    a[i], r[i] = 1, f"回踩MA{eff_ma}：突破后回调{pull_pct:.1f}%、缩量{v_ratio:.1f}倍企稳"
+                    peak_after_buy = c[hi_idx]
+        if not ok_now:
+            if c[i] < ma_line[i] * 0.97:
+                a[i], r[i] = -1, f"有效跌破年线MA{eff_ma}({ma_line[i]:.2f})"
+                peak_after_buy = 0.0
+            elif peak_after_buy > 0 and c[i] > peak_after_buy and ma20[i] is not None and c[i] < ma20[i]:
+                a[i], r[i] = -1, f"突破前高后跌破MA20({ma20[i]:.2f})止盈"
+                peak_after_buy = 0.0
+        prev_ok = ok_now
+    return _pack(a, r, {f"MA{eff_ma}": _last_valid(ma_line), "MA20": _last_valid(ma20)})
+
+
+def _s_instock_platform_breakout(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    win = _p_num(p, "window", 40, as_int=True, lo=15, hi=90)
+    vol_mult = _p_num(p, "vol_mult", 1.8, lo=1.1, hi=5.0)
+    min_pct = _p_num(p, "min_pct", 2.0, lo=1.0, hi=8.0)
+    ma60 = ind.sma(c, 60)
+    ma10 = ind.sma(c, 10)
+    vol_ma5 = ind.sma(v, 5)
+    a, r = _blank(n)
+    for i in range(max(60, win + 5), n):
+        if ma60[i] is None or vol_ma5[i - 1] is None or vol_ma5[i - 1] <= 0:
+            continue
+        pct = _pct_at(bars, c, i)
+        vr = v[i] / vol_ma5[i - 1]
+        if o[i] < ma60[i] <= c[i] and pct >= min_pct and vr >= vol_mult:
+            start = max(60, i - win)
+            tight = True
+            for j in range(start, i):
+                if ma60[j] is None or ma60[j] <= 0:
+                    continue
+                dev = (ma60[j] - c[j]) / ma60[j]
+                if not (-0.05 <= dev <= 0.20):
+                    tight = False
+                    break
+            if tight:
+                a[i], r[i] = 1, f"MA60平台突破：整理后放量({vr:.2f}倍)涨{pct:+.2f}%上穿MA60({ma60[i]:.2f})"
+                continue
+        if c[i] < ma60[i] * 0.98 or (ma10[i] is not None and ma10[i - 1] is not None and c[i - 1] >= ma10[i - 1] and c[i] < ma10[i]):
+            a[i], r[i] = -1, f"跌破MA60支撑或下穿MA10({(ma10[i] or 0):.2f})离场"
+    return _pack(a, r, {"MA60": _last_valid(ma60), "MA10": _last_valid(ma10)})
+
+
+def _s_instock_parking_apron(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    surge_pct = _p_num(p, "surge_pct", 9.0, lo=5.0, hi=19.5)
+    max_body = _p_num(p, "max_body_pct", 3.5, lo=1.5, hi=6.0)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    floor_p = 0.0
+    for i in range(18, n):
+        k = i - 3
+        prev_hi15 = max(c[k - 14 : k + 1])
+        if _pct_at(bars, c, k) >= surge_pct and c[k] >= prev_hi15 * 0.999:
+            anchor = c[k]
+            ok = True
+            for j in (k + 1, k + 2, k + 3):
+                body = abs(c[j] - o[j]) / o[j] * 100.0 if o[j] > 0 else 99.0
+                if not (
+                    o[j] >= anchor * 0.99
+                    and c[j] >= anchor * 0.99
+                    and body <= max_body
+                    and abs(_pct_at(bars, c, j)) <= 5.5
+                ):
+                    ok = False
+                    break
+            if ok:
+                a[i], r[i] = 1, f"停机坪中继：涨停/大阳({anchor:.2f})后连续3日高位窄幅整理"
+                floor_p = anchor
+                continue
+        if (floor_p > 0 and c[i] < floor_p) or (
+            ma10[i] is not None and ma10[i - 1] is not None and c[i - 1] >= ma10[i - 1] and c[i] < ma10[i]
+        ):
+            a[i], r[i] = -1, f"跌破停机坪底({floor_p:.2f})或MA10离场"
+            floor_p = 0.0
+    return _pack(a, r, {"MA10": _last_valid(ma10), "停机坪支撑": round(floor_p, 2) if floor_p > 0 else None})
+
+
+def _s_instock_high_tight_flag(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    min_rally = _p_num(p, "min_rally_pct", 60.0, lo=30.0, hi=120.0)
+    surge_pct = _p_num(p, "surge_pct", 9.0, lo=5.0, hi=19.5)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    prev_ok = False
+    peak_c = 0.0
+    for i in range(25, n):
+        base_seg_h = h[i - 23 : i - 4]
+        base_seg_l = l[i - 23 : i - 4]
+        lo_p = min(base_seg_l)
+        hi_p = max(base_seg_h)
+        rally_pct = (hi_p / lo_p - 1.0) * 100.0 if lo_p > 0 else 0.0
+        has_double = any(
+            _pct_at(bars, c, j) >= surge_pct and _pct_at(bars, c, j - 1) >= surge_pct
+            for j in range(i - 22, i - 4)
+        )
+        tight_hold = all(c[j] >= hi_p * 0.82 for j in range(i - 4, i + 1))
+        ok_now = rally_pct >= min_rally and has_double and tight_hold
+        if ok_now and not prev_ok:
+            a[i], r[i] = 1, f"高而窄旗形：前段大涨{rally_pct:.0f}%含连阳加速后高位紧致整理"
+            peak_c = max(c[i - 4 : i + 1])
+        elif (
+            (peak_c > 0 and c[i] < peak_c * 0.88)
+            or (ma10[i] is not None and ma10[i - 1] is not None and c[i - 1] >= ma10[i - 1] and c[i] < ma10[i])
+        ):
+            a[i], r[i] = -1, f"高位旗形回撤超12%或跌破MA10({(ma10[i] or 0):.2f})"
+            peak_c = 0.0
+        prev_ok = ok_now
+    return _pack(a, r, {"MA10": _last_valid(ma10)})
+
+
+def _s_instock_keep_increasing(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    ma_n = _p_num(p, "ma_period", 30, as_int=True, lo=10, hi=60)
+    win = _p_num(p, "window", 30, as_int=True, lo=15, hi=60)
+    min_slope = _p_num(p, "min_slope_pct", 10.0, lo=3.0, hi=40.0)
+    ma = ind.sma(c, ma_n)
+    a, r = _blank(n)
+    step = max(1, win // 3)
+    prev_ok = False
+    last_slope: float | None = None
+    for i in range(ma_n + win, n):
+        m0, m1, m2, m3 = ma[i - win], ma[i - 2 * step], ma[i - step], ma[i]
+        if None in (m0, m1, m2, m3) or m0 <= 0:
+            continue
+        slope = (m3 / m0 - 1.0) * 100.0
+        last_slope = round(slope, 2)
+        ok_now = (m0 < m1 < m2 < m3) and slope >= min_slope
+        if ok_now and not prev_ok:
+            a[i], r[i] = 1, f"MA{ma_n}阶梯上行：{win}日斜率{slope:+.1f}%持续多头"
+        elif c[i] < m3 or (ma[i - 1] is not None and m3 < ma[i - 1]):
+            a[i], r[i] = -1, f"跌破MA{ma_n}({m3:.2f})或均线拐头向下"
+        prev_ok = ok_now
+    return _pack(a, r, {f"MA{ma_n}": _last_valid(ma), f"{win}日斜率%": last_slope})
+
+
+def _s_instock_low_drawdown_rise(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    win = _p_num(p, "window", 60, as_int=True, lo=20, hi=120)
+    min_gain = _p_num(p, "min_gain_pct", 25.0, lo=10.0, hi=80.0)
+    max_drop = _p_num(p, "max_day_drop", 7.0, lo=3.0, hi=12.0)
+    ma20 = ind.sma(c, 20)
+    a, r = _blank(n)
+    prev_ok = False
+    last_gain: float | None = None
+    for i in range(win, n):
+        start = i - win + 1
+        base_c = c[start]
+        if base_c <= 0:
+            continue
+        gain = (c[i] - base_c) / base_c * 100.0
+        last_gain = round(gain, 2)
+        bad = 0
+        for j in range(start + 1, i + 1):
+            pct = _pct_at(bars, c, j)
+            prev_pct = _pct_at(bars, c, j - 1)
+            intra = (c[j] - o[j]) / o[j] * 100.0 if o[j] > 0 else 0.0
+            if pct < -max_drop or intra < -max_drop or (pct + prev_pct) < -10.0:
+                bad += 1
+                if bad > 1:
+                    break
+        ok_now = gain >= min_gain and bad <= 1
+        if ok_now and not prev_ok:
+            a[i], r[i] = 1, f"无大幅回撤慢牛：{win}日累涨{gain:+.1f}%且期间急跌洗盘≤{bad}次"
+        elif (ma20[i] is not None and ma20[i - 1] is not None and c[i - 1] >= ma20[i - 1] and c[i] < ma20[i]) or _pct_at(bars, c, i) < -max_drop:
+            a[i], r[i] = -1, f"跌破MA20({(ma20[i] or 0):.2f})或出现超-{max_drop:.0f}%急跌"
+        prev_ok = ok_now
+    return _pack(a, r, {f"{win}日涨幅%": last_gain, "MA20": _last_valid(ma20)})
+
+
 def _spec(
     sid: str,
     name: str,
@@ -1537,6 +1852,142 @@ STRATEGY_LIST: list[dict[str, Any]] = [
         _s_t0_atr_grid,
         asset_scope="all", source_ref="ATR 自适应日内网格", default_period="15m",
     ),
+
+    # --- myhhub/stock (InStock) 经典策略吸收 (9) ---
+    _spec(
+        "instock_vol_surge", "放量上涨（InStock）", "volume",
+        "吸收自 InStock enter.py：单日收阳涨≥2%、成交额≥2亿且成交量达5日均量2倍以上，捕捉增量资金启动。",
+        "Close≥Open 且 涨幅≥min_pct% 且 量比≥vol_mult 且 成交额≥min_amt_yi亿",
+        "满足放量收阳与成交额门槛",
+        "跌破 MA10 或跌破放量阳线低点",
+        "主线启动与机构/游资放量进场", "高位天量长上影阳线需警惕派发",
+        [
+            {"key": "min_pct", "label": "最小涨幅%", "type": "float", "default": 2.0, "min": 0.5, "max": 10.0, "step": 0.5},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 2.0, "min": 1.1, "max": 6.0, "step": 0.1},
+            {"key": "min_amt_yi", "label": "成交额亿", "type": "float", "default": 2.0, "min": 0.0, "max": 50.0, "step": 0.5},
+        ],
+        _s_instock_vol_surge,
+        asset_scope="all", source_ref="myhhub/stock (InStock · enter.py)",
+    ),
+    _spec(
+        "instock_climax_limitdown", "放量跌停反抽（InStock）", "ashare",
+        "吸收自 InStock climax_limitdown.py：急跌超9.5%且成交量达5日均量3.5倍以上的恐慌宣泄信号，用于观察短线反抽。",
+        "涨幅≤-drop_pct% 且 量比≥vol_mult",
+        "放量跌停恐慌盘充分换手释放",
+        "持有 hold_days 日到期 或 反抽站上 MA5 后拐头",
+        "高辨识度活跃股恐慌错杀反抽", "基本面恶化/连续核按钮存在续跌风险",
+        [
+            {"key": "drop_pct", "label": "最小跌幅%", "type": "float", "default": 9.5, "min": 5.0, "max": 19.5, "step": 0.5},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 3.5, "min": 1.5, "max": 8.0, "step": 0.5},
+            {"key": "hold_days", "label": "持有天数", "type": "int", "default": 5, "min": 2, "max": 15},
+        ],
+        _s_instock_climax_limitdown,
+        asset_scope="ashare", source_ref="myhhub/stock (InStock · climax_limitdown.py)",
+    ),
+    _spec(
+        "instock_low_atr", "低 ATR 稳健成长（InStock）", "volatility",
+        "吸收自 InStock low_atr.py：区间波幅显著向上同时日均绝对涨跌幅温和，锁定稳步推升的成长标的。",
+        "window 日区间涨幅≥min_gain_pct% 且 日均|涨跌|≤max_avg_chg% 且 站上MA30",
+        "低波动温和推进并站上 MA30",
+        "跌破 MA20 或出现超 -6% 急跌",
+        "机构趋势成长股与慢牛行业龙头", "爆发力较题材连板股偏弱",
+        [
+            {"key": "window", "label": "观察窗口", "type": "int", "default": 10, "min": 5, "max": 30},
+            {"key": "min_gain_pct", "label": "最小波幅%", "type": "float", "default": 10.0, "min": 3.0, "max": 50.0, "step": 1.0},
+            {"key": "max_avg_chg", "label": "日均波动上限%", "type": "float", "default": 4.5, "min": 1.5, "max": 10.0, "step": 0.5},
+        ],
+        _s_instock_low_atr,
+        asset_scope="all", source_ref="myhhub/stock (InStock · low_atr.py)",
+    ),
+    _spec(
+        "instock_backtrace_ma250", "回踩年线 MA250（InStock）", "ashare",
+        "吸收自 InStock backtrace_ma250.py：先由年线下方突破走强，再缩量回调并守稳年线支撑（样本不足自动适配均线）。",
+        "前段突破 MA250 → 后段站稳 MA250 且回调≥min_pull_pct% 缩量≥vol_shrink",
+        "突破年线后缩量回踩年线不破",
+        "有效跌破年线 3% 或突破前高后破 MA20",
+        "困境反转与中长线大底部启动股", "需要较长 K 线历史（日K默认拉取 320 根）",
+        [
+            {"key": "ma_period", "label": "年线周期", "type": "int", "default": 250, "min": 60, "max": 250},
+            {"key": "window", "label": "形态窗口", "type": "int", "default": 60, "min": 20, "max": 120},
+            {"key": "min_pull_pct", "label": "最小回调%", "type": "float", "default": 10.0, "min": 3.0, "max": 30.0, "step": 1.0},
+            {"key": "vol_shrink", "label": "缩量倍数", "type": "float", "default": 1.8, "min": 1.1, "max": 5.0, "step": 0.1},
+        ],
+        _s_instock_backtrace_ma250,
+        asset_scope="ashare", source_ref="myhhub/stock (InStock · backtrace_ma250.py)",
+    ),
+    _spec(
+        "instock_platform_breakout", "MA60 平台突破（InStock）", "ashare",
+        "吸收自 InStock breakthrough_platform.py：股价长期贴近 MA60 窄幅盘整蓄势，随后放量阳线一举上穿季线。",
+        "前 window 日偏离 MA60 ∈ [-5%,20%] 且 当日 Open<MA60≤Close 放量上涨",
+        "平台蓄势后放量上穿 MA60",
+        "收盘跌破 MA60 2% 或下穿 MA10",
+        "横盘筑底充分后的二阶段突破", "市场弱势期季线反复缠绕易假突破",
+        [
+            {"key": "window", "label": "平台周期", "type": "int", "default": 40, "min": 15, "max": 90},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 1.8, "min": 1.1, "max": 5.0, "step": 0.1},
+            {"key": "min_pct", "label": "最小涨幅%", "type": "float", "default": 2.0, "min": 1.0, "max": 8.0, "step": 0.5},
+        ],
+        _s_instock_platform_breakout,
+        asset_scope="ashare", source_ref="myhhub/stock (InStock · breakthrough_platform.py)",
+    ),
+    _spec(
+        "instock_parking_apron", "停机坪连涨中继（InStock）", "ashare",
+        "吸收自 InStock parking_apron.py：放量大阳/涨停突破阶段新高后，连续 3 日高位小实体紧致横盘如停机坪。",
+        "T-3 日涨≥surge_pct%创15日新高，T-2~T 全收于锚点上方且实体≤max_body_pct%",
+        "大阳突破后完成 3 日高位强势整固",
+        "跌破锚点大阳收盘价或下穿 MA10",
+        "A 股强势主线龙头连涨二波前夕", "退潮期高位补跌易直接击穿停机坪底部",
+        [
+            {"key": "surge_pct", "label": "起飞涨幅%", "type": "float", "default": 9.0, "min": 5.0, "max": 19.5, "step": 0.5},
+            {"key": "max_body_pct", "label": "整理实体%", "type": "float", "default": 3.5, "min": 1.5, "max": 6.0, "step": 0.5},
+        ],
+        _s_instock_parking_apron,
+        asset_scope="ashare", source_ref="myhhub/stock (InStock · parking_apron.py)",
+    ),
+    _spec(
+        "instock_high_tight_flag", "高而窄的旗形（InStock）", "ashare",
+        "吸收自 InStock high_tight_flag.py（欧奈尔经典强牛形态）：前段连阳暴拉后高位窄幅拒绝深回撤。",
+        "前24~5日区间涨幅≥min_rally_pct%且含2连强阳 + 近5日守住高点82%以上",
+        "爆发后完成高位紧致旗形整理",
+        "较旗形高点回撤超 12% 或跌破 MA10",
+        "年度主线超级强势股与连板总龙", "绝对高位博弈波动剧烈，需严格控损",
+        [
+            {"key": "min_rally_pct", "label": "前段涨幅%", "type": "float", "default": 60.0, "min": 30.0, "max": 120.0, "step": 5.0},
+            {"key": "surge_pct", "label": "连阳阈值%", "type": "float", "default": 9.0, "min": 5.0, "max": 19.5, "step": 0.5},
+        ],
+        _s_instock_high_tight_flag,
+        asset_scope="ashare", source_ref="myhhub/stock (InStock · high_tight_flag.py)",
+    ),
+    _spec(
+        "instock_keep_increasing", "MA30 阶梯持续上涨（InStock）", "trend",
+        "吸收自 InStock keep_increasing.py：中期均线 MA30 在 4 个等距采样点严格阶梯抬头且斜率强劲。",
+        "MA30[t-win] < MA30[t-2s] < MA30[t-s] < MA30[t] 且 斜率≥min_slope_pct%",
+        "MA30 呈现严格加速阶梯多头",
+        "收盘跌破 MA30 或均线拐头向下",
+        "机构抱团与行业景气上行趋势", "入场位置偏右侧，急反转时回撤较快",
+        [
+            {"key": "ma_period", "label": "均线周期", "type": "int", "default": 30, "min": 10, "max": 60},
+            {"key": "window", "label": "阶梯跨度", "type": "int", "default": 30, "min": 15, "max": 60},
+            {"key": "min_slope_pct", "label": "最小斜率%", "type": "float", "default": 10.0, "min": 3.0, "max": 40.0, "step": 1.0},
+        ],
+        _s_instock_keep_increasing,
+        asset_scope="all", source_ref="myhhub/stock (InStock · keep_increasing.py)",
+    ),
+    _spec(
+        "instock_low_drawdown_rise", "无大幅回撤慢牛（InStock）", "trend",
+        "吸收自 InStock low_backtrace_increase.py：近 60 日稳步累积大涨且期间几乎无单日深跌/两日急杀。",
+        "window 日累涨≥min_gain_pct% 且 大阴急杀(<-max_drop%/两日<-10%)≤1次",
+        "趋势稳健且回撤受控的慢牛标的",
+        "跌破 MA20 或单日跌幅超阈值",
+        "低回撤趋势中军、红利成长与强势 ETF", "行情剧烈分化时慢牛股也可能补跌",
+        [
+            {"key": "window", "label": "回溯窗口", "type": "int", "default": 60, "min": 20, "max": 120},
+            {"key": "min_gain_pct", "label": "最小涨幅%", "type": "float", "default": 25.0, "min": 10.0, "max": 80.0, "step": 5.0},
+            {"key": "max_day_drop", "label": "急跌阈值%", "type": "float", "default": 7.0, "min": 3.0, "max": 12.0, "step": 0.5},
+        ],
+        _s_instock_low_drawdown_rise,
+        asset_scope="all", source_ref="myhhub/stock (InStock · low_backtrace_increase.py)",
+    ),
 ]
 
 STRATEGY_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in STRATEGY_LIST}
@@ -1697,6 +2148,30 @@ PRESET_COMPOSITES: list[dict[str, Any]] = [
         buy_strategy_id="t0_orb_box",
         sell_strategy_id="t0_vwap_reversion",
         default_period="15m",
+    ),
+    _preset_comp(
+        "preset_instock_platform_chandelier",
+        "平台突破 + 吊灯止损（InStock）",
+        "SPLIT",
+        ["instock_platform_breakout", "chandelier_exit"],
+        asset_scope="ashare",
+        summary="InStock MA60 窄幅平台放量突破捕捉起爆买点，持仓期交由 ATR 吊灯止损动态护航。",
+        best_for="底部/中继平台蓄势完成后的趋势个股",
+        risk_note="弱势市假突破易触发止损",
+        source_ref="InStock 平台突破 × 吊灯止损",
+        buy_strategy_id="instock_platform_breakout",
+        sell_strategy_id="chandelier_exit",
+    ),
+    _preset_comp(
+        "preset_instock_steady_bull_and",
+        "慢牛稳健共振（MA30阶梯 + 无大幅回撤）",
+        "AND",
+        ["instock_keep_increasing", "instock_low_drawdown_rise"],
+        asset_scope="all",
+        summary="双维度筛选 MA30 持续阶梯抬头且近 60 日无大幅回撤的稳健慢牛标的。",
+        best_for="趋势核心股、机构重仓与稳健行业 ETF",
+        risk_note="属于右侧强势确认，需防趋势末端加速补跌",
+        source_ref="InStock MA30阶梯 × 无大幅回撤共振",
     ),
 ]
 
@@ -2185,7 +2660,7 @@ def backtest_symbol(
     strategy_id: str,
     *,
     period: str = "1d",
-    limit: int = 240,
+    limit: int = 320,
     params: dict[str, Any] | None = None,
     composite: dict[str, Any] | None = None,
     execution_timing: str = "next_open",
@@ -2230,7 +2705,7 @@ def compare_strategies_for_symbol(
     code: str,
     *,
     period: str = "1d",
-    limit: int = 240,
+    limit: int = 320,
     execution_timing: str = "next_open",
     t_plus_1: bool = True,
 ) -> dict[str, Any]:

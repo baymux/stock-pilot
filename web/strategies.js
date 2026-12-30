@@ -774,7 +774,7 @@
     const metaMap = {
       backtest: ["单股回测验证", "次日开盘成交（无未来函数）· T+1 · 一字涨跌停过滤 · 扣除佣金与印花税"],
       scan: ["全市场透明扫描", "实时全市场快照 → 按成交额覆盖 → 逐只核算精确指标与触发明文"],
-      compare: ["单股全策略横向 PK", "同一份 K 线批量对比 39 套单策略 + 10 套精选组合及自定义组合（支持 5分/15分 做T）"],
+      compare: ["单股全策略横向 PK", "同一份 K 线批量对比 48 套单策略 + 12 套精选组合及自定义组合（含 InStock 与做T）"],
       composite: ["自由策略组合器", "支持 AND / OR / MAJORITY / SPLIT 四种透明共振与拆分逻辑"],
       ai_view: ["AI 策略提示词全文", "保留原始完整正文，零精简、零人工限制，可一键复制为自定义编辑"],
       ai_edit: ["编辑 AI 提示词策略", "自定义提示词保存在本机 SQLite，随时可多模型执行与复核"],
@@ -1338,7 +1338,7 @@
         code: slState.btCode,
         strategy_id: slState.btCustomComposite ? "tmp" : slState.btStrategyId,
         period: slState.btPeriod,
-        limit: 240,
+        limit: slState.btPeriod === "1d" ? 320 : 240,
         params: slState.btParams,
         execution_timing: slState.btTiming,
         t_plus_1: slState.btT1,
@@ -1625,7 +1625,7 @@
           <button type="button" id="slCmpRunBtn" class="btn btn-primary btn-sm">开始全策略 PK</button>
         </div>
       </div>
-      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比 39 套单策略 + 10 套精选组合及自定义组合。</div>'}</div>
+      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比 48 套单策略 + 12 套精选组合及自定义组合。</div>'}</div>
     `;
     body.querySelector("#slCmpWl").onchange = (e) => {
       body.querySelector("#slCmpCode").value = e.target.value;
@@ -1642,12 +1642,12 @@
   async function runCompare() {
     const out = document.getElementById("slCmpOutput");
     if (!out) return;
-    out.innerHTML = '<div class="sl-empty">正在批量计算 49+ 套策略与组合回测…</div>';
+    out.innerHTML = '<div class="sl-empty">正在批量计算 60+ 套策略与组合回测…</div>';
     try {
       const res = await apiPost("/api/strategies/compare", {
         code: slState.cmpCode,
         period: slState.cmpPeriod,
-        limit: 240,
+        limit: slState.cmpPeriod === "1d" ? 320 : 240,
         execution_timing: slState.cmpTiming,
         t_plus_1: true,
       });
