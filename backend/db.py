@@ -56,107 +56,119 @@ def _is_pid_alive(pid: int) -> bool:
         return True
 
 
-class _LockedCursor:
-    __slots__ = ("_cur", "_lock")
+class _ThreadLocalConnection:
+    """Thread-local sqlite3.Connection proxy: each live thread owns an exclusive C handle.
 
-    def __init__(self, cur: sqlite3.Cursor, lock: threading.RLock):
-        object.__setattr__(self, "_cur", cur)
-        object.__setattr__(self, "_lock", lock)
+    Prevents macOS libsqlite3 SIGSEGV (btreeEndTransaction / getAndInitPage) caused by
+    sharing one sqlite3* across threads or finalizing cursors on a foreign thread during GC.
+    Dead-thread connections are automatically pruned whenever a new thread connects.
+    """
 
-    def fetchone(self):
-        with self._lock:
-            return self._cur.fetchone()
+    __slots__ = ("_db_path", "_timeout", "_local", "_conns_lock", "_conns", "_closed")
 
-    def fetchall(self):
-        with self._lock:
-            return self._cur.fetchall()
+    def __init__(self, db_path: str, timeout: float = 15.0):
+        object.__setattr__(self, "_db_path", str(db_path))
+        object.__setattr__(self, "_timeout", float(timeout))
+        object.__setattr__(self, "_local", threading.local())
+        object.__setattr__(self, "_conns_lock", threading.Lock())
+        object.__setattr__(self, "_conns", {})
+        object.__setattr__(self, "_closed", False)
 
-    def fetchmany(self, size: int | None = None):
-        with self._lock:
-            return self._cur.fetchmany(size) if size is not None else self._cur.fetchmany()
+    def _prune_dead_locked(self) -> None:
+        conns = self._conns
+        dead_ids = [tid for tid, (_conn, th) in conns.items() if not th.is_alive()]
+        for tid in dead_ids:
+            conn, _th = conns.pop(tid)
+            try:
+                conn.close()
+            except Exception:
+                pass
 
-    def close(self):
-        with self._lock:
-            return self._cur.close()
+    def _get_raw(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
+        with self._conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            self._prune_dead_locked()
+            # check_same_thread=False is used solely so dead-thread cleanup / close() can
+            # safely close exited threads' handles; live threads never share a handle.
+            conn = sqlite3.connect(self._db_path, check_same_thread=False, timeout=self._timeout)
+            conn.row_factory = sqlite3.Row
+            busy_ms = max(1000, int(self._timeout * 1000))
+            conn.execute(f"PRAGMA busy_timeout={busy_ms};")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            self._local.conn = conn
+            self._conns[threading.get_ident()] = (conn, threading.current_thread())
+            return conn
 
-    def __iter__(self):
-        with self._lock:
-            rows = self._cur.fetchall()
-        return iter(rows)
-
-    def __getattr__(self, name: str):
-        with self._lock:
-            return getattr(self._cur, name)
-
-
-class _LockedConnection:
-    """Thread-safe proxy around sqlite3.Connection so all direct _conn calls hold db._lock."""
-    __slots__ = ("_raw", "_lock")
-
-    def __init__(self, raw: sqlite3.Connection, lock: threading.RLock):
-        object.__setattr__(self, "_raw", raw)
-        object.__setattr__(self, "_lock", lock)
+    def active_connection_count(self) -> int:
+        with self._conns_lock:
+            self._prune_dead_locked()
+            return len(self._conns)
 
     def execute(self, sql, parameters=()):
-        with self._lock:
-            return _LockedCursor(self._raw.execute(sql, parameters), self._lock)
+        return self._get_raw().execute(sql, parameters)
 
     def executemany(self, sql, seq_of_parameters):
-        with self._lock:
-            return _LockedCursor(self._raw.executemany(sql, seq_of_parameters), self._lock)
+        return self._get_raw().executemany(sql, seq_of_parameters)
 
     def executescript(self, sql_script):
-        with self._lock:
-            return _LockedCursor(self._raw.executescript(sql_script), self._lock)
+        return self._get_raw().executescript(sql_script)
 
     def cursor(self, *args, **kwargs):
-        with self._lock:
-            return _LockedCursor(self._raw.cursor(*args, **kwargs), self._lock)
+        return self._get_raw().cursor(*args, **kwargs)
 
     def commit(self):
-        with self._lock:
-            return self._raw.commit()
+        return self._get_raw().commit()
 
     def rollback(self):
-        with self._lock:
-            return self._raw.rollback()
+        return self._get_raw().rollback()
 
     def close(self):
-        with self._lock:
-            return self._raw.close()
+        cur_tid = threading.get_ident()
+        with self._conns_lock:
+            object.__setattr__(self, "_closed", True)
+            if hasattr(self._local, "conn"):
+                delattr(self._local, "conn")
+            to_close: list[sqlite3.Connection] = []
+            for tid in list(self._conns.keys()):
+                conn, th = self._conns[tid]
+                if tid == cur_tid or not th.is_alive():
+                    self._conns.pop(tid, None)
+                    to_close.append(conn)
+        for conn in to_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def backup(self, target, *args, **kwargs):
-        raw_target = target._raw if isinstance(target, _LockedConnection) else target
-        with self._lock:
-            return self._raw.backup(raw_target, *args, **kwargs)
+        raw_target = target._get_raw() if isinstance(target, _ThreadLocalConnection) else target
+        return self._get_raw().backup(raw_target, *args, **kwargs)
 
     @property
     def in_transaction(self) -> bool:
-        with self._lock:
-            return self._raw.in_transaction
+        return self._get_raw().in_transaction
 
     def __enter__(self):
-        self._lock.acquire()
-        try:
-            self._raw.__enter__()
-            return self
-        except BaseException:
-            self._lock.release()
-            raise
+        self._get_raw().__enter__()
+        return self
 
     def __exit__(self, exc_type, exc, tb):
-        try:
-            return self._raw.__exit__(exc_type, exc, tb)
-        finally:
-            self._lock.release()
+        return self._get_raw().__exit__(exc_type, exc, tb)
 
     def __getattr__(self, name: str):
-        with self._lock:
-            return getattr(self._raw, name)
+        return getattr(self._get_raw(), name)
 
     def __setattr__(self, name: str, value):
-        with self._lock:
-            setattr(self._raw, name, value)
+        if name in _ThreadLocalConnection.__slots__:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._get_raw(), name, value)
 
 
 class Database:
@@ -168,15 +180,27 @@ class Database:
         with _REGISTRY_LOCK:
             _ACTIVE_DB_INSTANCES.setdefault(self._resolved_path, set()).add(self._instance_id)
         self._lock = threading.RLock()
-        self._tx_depth = 0
+        self._tx_local = threading.local()
         try:
-            raw_conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=10.0)
-            raw_conn.row_factory = sqlite3.Row
-            self._conn = _LockedConnection(raw_conn, self._lock)
+            self._conn = _ThreadLocalConnection(str(self.db_path), timeout=15.0)
             self._init_schema()
         except BaseException:
             self._unregister_instance()
             raise
+
+    def _get_tx_depth(self) -> int:
+        return int(getattr(self._tx_local, "depth", 0))
+
+    def _set_tx_depth(self, val: int) -> None:
+        self._tx_local.depth = max(0, int(val))
+
+    @property
+    def _tx_depth(self) -> int:
+        return self._get_tx_depth()
+
+    @_tx_depth.setter
+    def _tx_depth(self, val: int) -> None:
+        self._set_tx_depth(val)
 
     def _unregister_instance(self) -> None:
         with _REGISTRY_LOCK:
@@ -187,26 +211,28 @@ class Database:
                     _ACTIVE_DB_INSTANCES.pop(self._resolved_path, None)
 
     def _commit_if_outer(self) -> None:
-        if self._tx_depth == 0:
-            self._conn.commit()
+        with self._lock:
+            if self._get_tx_depth() == 0:
+                self._conn.commit()
 
     @contextmanager
     def transaction(self, *, immediate=False) -> Iterator[None]:
         """原子事务上下文：支持可重入嵌套，异常时整笔回滚。"""
         with self._lock:
-            if immediate and not self._conn.in_transaction:
+            depth = self._get_tx_depth()
+            if immediate and depth == 0 and not self._conn.in_transaction:
                 self._conn.execute("BEGIN IMMEDIATE")
-            self._tx_depth += 1
+            self._set_tx_depth(depth + 1)
             try:
                 yield
             except BaseException:
-                self._tx_depth -= 1
-                if self._tx_depth == 0:
+                self._set_tx_depth(depth)
+                if depth == 0:
                     self._conn.rollback()
                 raise
             else:
-                self._tx_depth -= 1
-                if self._tx_depth == 0:
+                self._set_tx_depth(depth)
+                if depth == 0:
                     self._conn.commit()
 
     def _init_schema(self) -> None:
@@ -1583,20 +1609,21 @@ class Database:
 
     def _write_llm_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
         from .credentials import model_key
-        self._sync_active_model_top_level(cfg)
-        current = {m["id"]: model_key(m) for m in cfg.get("models", [])}
-        for old in self.get_llm_config().get("models", []):
-            if current.get(old["id"]) != model_key(old):
-                self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:model:"+old["id"],))
-        self._conn.execute(
-            """
-            INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value
-            """,
-            (json.dumps(cfg, ensure_ascii=False),),
-        )
-        self._conn.commit()
-        return cfg
+        with self._lock:
+            self._sync_active_model_top_level(cfg)
+            current = {m["id"]: model_key(m) for m in cfg.get("models", [])}
+            for old in self.get_llm_config().get("models", []):
+                if current.get(old["id"]) != model_key(old):
+                    self._conn.execute("DELETE FROM kv_settings WHERE key=?", ("health:model:"+old["id"],))
+            self._conn.execute(
+                """
+                INSERT INTO kv_settings(key, value) VALUES ('llm_config', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (json.dumps(cfg, ensure_ascii=False),),
+            )
+            self._conn.commit()
+            return cfg
 
     def save_llm_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
