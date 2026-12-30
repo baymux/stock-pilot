@@ -63,7 +63,7 @@ class TestV750AiStrategies(unittest.TestCase):
         raw_path = ROOT / "backend/ai_strategy_prompts.json"
         self.assertTrue(raw_path.exists())
         data = json.loads(raw_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(data), 45)
+        self.assertEqual(len(data), 48)
         total_chars = sum(len(pair[1]) for pair in data.values())
         self.assertGreater(total_chars, 130000)
 
@@ -80,12 +80,14 @@ class TestV750AiStrategies(unittest.TestCase):
     def test_catalog_and_custom_prompt_crud(self) -> None:
         cat = ais.get_ai_strategy_catalog(self.db)
         self.assertTrue(cat["ok"])
-        self.assertEqual(len(cat["categories"]), 12)
-        self.assertEqual(cat["total_builtin"], 45)
-        self.assertEqual(cat["raw_total"], 53)
-        self.assertEqual(len(cat["prompts"]), 45)
+        self.assertEqual(len(cat["categories"]), 13)
+        self.assertEqual(cat["total_builtin"], 48)
+        self.assertEqual(cat["raw_total"], 56)
+        self.assertEqual(len(cat["prompts"]), 48)
         single_cnt = sum(1 for p in cat["prompts"] if p["requires_symbol"])
-        self.assertEqual(single_cnt, 7)
+        self.assertEqual(single_cnt, 9)
+        t0_prompts = [p for p in cat["prompts"] if p["group"] == "intraday_t"]
+        self.assertEqual({p["orig_num"] for p in t0_prompts}, {54, 55, 56})
 
         saved = ais.save_custom_ai_prompt(
             self.db,
@@ -142,6 +144,31 @@ class TestV750AiStrategies(unittest.TestCase):
         md_plain = "重点关注 300059 东方财富与 600519 贵州茅台的表现。"
         _, fb_picks = ais._extract_picks(md_plain, pool_map, allow_fallback=True)
         self.assertEqual({x["code"] for x in fb_picks}, {"300059", "600519"})
+
+    def test_single_stock_context_includes_intraday_orderbook_ticks_and_15m(self) -> None:
+        bars_15m = [
+            {"time": f"2026-12-30 10:{i:02d}", "open": 18.0 + i * 0.01, "high": 18.1 + i * 0.01, "low": 17.9 + i * 0.01, "close": 18.05 + i * 0.01, "volume": 10000.0}
+            for i in range(20)
+        ]
+        fake_kd1d = {"name": "东方财富", "is_etf": False, "bars": bars_15m}
+        fake_intra = {"trade_date": "2026-12-30", "pre_close": 18.0, "points": [{"hm": "10:30", "price": 18.2, "avg_price": 18.05}, {"hm": "10:45", "price": 17.95, "avg_price": 18.04}]}
+        fake_ticks = {
+            "orderbook": {"bids": [{"price": 17.94, "volume": 200}], "asks": [{"price": 17.95, "volume": 150}], "weibi_pct": 14.2, "outer_vol": 5000, "inner_vol": 4200, "turnover_pct": 1.8, "vol_ratio": 1.3},
+            "summary": {"total_count": 40, "buy_ratio_pct": 58.0, "big_count": 5, "big_net_yuan": 1200000.0},
+        }
+        with mock.patch.object(ais.market, "fetch_klines", side_effect=lambda _db, _c, period="1d", limit=240: fake_kd1d if period == "1d" else {"bars": bars_15m}), \
+             mock.patch.object(ais.market, "fetch_intraday", return_value=fake_intra), \
+             mock.patch.object(ais.market, "fetch_stock_ticks", return_value=fake_ticks), \
+             mock.patch.object(ais, "fetch_enriched_stock_intel", return_value={}), \
+             mock.patch.object(ais.buyer_intel, "fetch_stock_buyer_audit", return_value={}), \
+             mock.patch.object(ais.notices, "fetch_stock_notices", return_value={"items": []}), \
+             mock.patch.object(ais.news_review, "fetch_stock_news", return_value={"items": []}):
+            md, _pm, summary = ais._collect_single_stock_context(self.db, "300059", "东方财富")
+        self.assertIn("分时均价线", md)
+        self.assertIn("五档盘口", md)
+        self.assertIn("分时逐笔", md)
+        self.assertIn("15分钟指标", md)
+        self.assertIn("15分 20 根", summary)
 
     def test_multi_model_job_and_http_endpoints(self) -> None:
         fake_market = (
@@ -209,7 +236,7 @@ class TestV750AiStrategies(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/ai/catalog", timeout=5) as r:
                 cat = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(cat["total_builtin"], 45)
+            self.assertEqual(cat["total_builtin"], 48)
             self.assertGreaterEqual(cat["picks_count"], 2)
             self.assertGreaterEqual(cat["records_count"], 2)
 

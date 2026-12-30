@@ -67,7 +67,7 @@
       models: [],
       activeModelId: "",
       currentSlot: null,
-      totalBuiltin: 45,
+      totalBuiltin: 48,
       totalCustom: 0,
       picksCount: 0,
       recordsCount: 0,
@@ -215,7 +215,7 @@
               AI 提示词策略 <em>${aiTotal}</em>
             </button>
           </div>
-          <span class="sl-mode-note">${isAi ? "45 套全量无精简提示词 · 无人工买卖禁令 · 仅客观公开数据驱动" : "纯本地白盒量化公式 · 点击操作在右侧抽屉打开 · 仅供参考"}</span>
+          <span class="sl-mode-note">${isAi ? "48 套全量无精简提示词（含日内做T）· 无人工买卖禁令 · 客观公开数据驱动" : "纯本地白盒量化公式（含 5分/15分 日内做T）· 点击操作在右侧抽屉打开 · 仅供参考"}</span>
         </div>
         <div id="slMainContent"></div>
       </div>
@@ -519,6 +519,13 @@
         slState.btCustomComposite = null;
         slState.btParams = {};
         const st = findAnyMeta(slState.btStrategyId);
+        if (st && (st.category === "intraday_t" || st.default_period === "15m" || st.default_period === "5m")) {
+          slState.btPeriod = st.default_period || "15m";
+          slState.btT1 = false;
+        } else if (slState.btPeriod === "15m" || slState.btPeriod === "5m") {
+          slState.btPeriod = "1d";
+          slState.btT1 = true;
+        }
         if (st && st.asset_scope === "etf" && !/^(51|56|58|15|16)/.test(slState.btCode)) {
           slState.btCode = "510300";
         }
@@ -766,7 +773,7 @@
     const metaMap = {
       backtest: ["单股回测验证", "次日开盘成交（无未来函数）· T+1 · 一字涨跌停过滤 · 扣除佣金与印花税"],
       scan: ["全市场透明扫描", "实时全市场快照 → 按成交额覆盖 → 逐只核算精确指标与触发明文"],
-      compare: ["单股全策略横向 PK", "同一份 K 线批量对比 35 套单策略 + 8 套精选组合及自定义组合"],
+      compare: ["单股全策略横向 PK", "同一份 K 线批量对比 39 套单策略 + 10 套精选组合及自定义组合（支持 5分/15分 做T）"],
       composite: ["自由策略组合器", "支持 AND / OR / MAJORITY / SPLIT 四种透明共振与拆分逻辑"],
       ai_view: ["AI 策略提示词全文", "保留原始完整正文，零精简、零人工限制，可一键复制为自定义编辑"],
       ai_edit: ["编辑 AI 提示词策略", "自定义提示词保存在本机 SQLite，随时可多模型执行与复核"],
@@ -1275,6 +1282,8 @@
               <option value="1w" ${slState.btPeriod === "1w" ? "selected" : ""}>周 K</option>
               <option value="60m" ${slState.btPeriod === "60m" ? "selected" : ""}>60 分</option>
               <option value="30m" ${slState.btPeriod === "30m" ? "selected" : ""}>30 分</option>
+              <option value="15m" ${slState.btPeriod === "15m" ? "selected" : ""}>15 分（做T）</option>
+              <option value="5m" ${slState.btPeriod === "5m" ? "selected" : ""}>5 分（超短做T）</option>
             </select>
           </label>
           <label><span>成交</span>
@@ -1283,7 +1292,7 @@
               <option value="close" ${slState.btTiming === "close" ? "selected" : ""}>当日收盘</option>
             </select>
           </label>
-          <label class="sl-chk"><input id="slBtT1" type="checkbox" ${slState.btT1 ? "checked" : ""} /><span>T+1</span></label>
+          <label class="sl-chk"><input id="slBtT1" type="checkbox" ${slState.btT1 ? "checked" : ""} /><span>T+1（做T取消）</span></label>
           <button type="button" id="slBtRunBtn" class="btn btn-primary btn-sm">运行回测</button>
         </div>
         <div id="slBtParams" class="sl-params-row">${slState.btCustomComposite ? "" : buildParamInputsHtml(slState.btStrategyId)}</div>
@@ -1370,7 +1379,7 @@
       <div class="sl-bt-head">
         <div>
           <strong>${esc(res.name)} (${esc(res.code)}) · ${esc(res.strategy_name)}</strong>
-          <div class="sl-muted">${esc(res.start_date)} ~ ${esc(res.end_date)} · ${Number(res.bar_count)} 根 · ${res.execution_timing === "next_open" ? "次日开盘成交" : "当日收盘成交"} · ${res.t_plus_1 ? "T+1" : "无T+1"}</div>
+          <div class="sl-muted">${esc(res.start_date)} ~ ${esc(res.end_date)} · ${Number(res.bar_count)} 根 · ${res.execution_timing === "next_open" ? "次日/下根开盘成交" : "当根收盘成交"} · ${res.t_plus_1 ? "T+1" : "T+0（做T当日回转）"}</div>
         </div>
         <div class="sl-latest-sig">
           <span class="sl-sig-badge ${m.current_signal === 1 ? "is-buy" : m.current_signal === -1 ? "is-sell" : "is-hold"}">
@@ -1608,11 +1617,13 @@
             <option value="1w" ${slState.cmpPeriod === "1w" ? "selected" : ""}>周 K</option>
             <option value="60m" ${slState.cmpPeriod === "60m" ? "selected" : ""}>60 分</option>
             <option value="30m" ${slState.cmpPeriod === "30m" ? "selected" : ""}>30 分</option>
+            <option value="15m" ${slState.cmpPeriod === "15m" ? "selected" : ""}>15 分（做T）</option>
+            <option value="5m" ${slState.cmpPeriod === "5m" ? "selected" : ""}>5 分（超短做T）</option>
           </select>
           <button type="button" id="slCmpRunBtn" class="btn btn-primary btn-sm">开始全策略 PK</button>
         </div>
       </div>
-      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比 35 套单策略 + 8 套精选组合及自定义组合。</div>'}</div>
+      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比 39 套单策略 + 10 套精选组合及自定义组合。</div>'}</div>
     `;
     body.querySelector("#slCmpWl").onchange = (e) => {
       body.querySelector("#slCmpCode").value = e.target.value;
@@ -1629,7 +1640,7 @@
   async function runCompare() {
     const out = document.getElementById("slCmpOutput");
     if (!out) return;
-    out.innerHTML = '<div class="sl-empty">正在批量计算 43+ 套策略与组合回测…</div>';
+    out.innerHTML = '<div class="sl-empty">正在批量计算 49+ 套策略与组合回测…</div>';
     try {
       const res = await apiPost("/api/strategies/compare", {
         code: slState.cmpCode,

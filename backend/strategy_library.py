@@ -29,11 +29,14 @@ COMPOSITES_STATE_KEY = "strategy_library:custom_composites"
 CATEGORIES: list[dict[str, str]] = [
     {"key": "ashare", "label": "A股特有"},
     {"key": "etf", "label": "A股ETF特有"},
+    {"key": "intraday_t", "label": "日内做T"},
     {"key": "trend", "label": "趋势跟踪"},
     {"key": "momentum", "label": "动量震荡"},
     {"key": "volatility", "label": "波动与通道"},
     {"key": "volume", "label": "量价与资金"},
 ]
+
+VALID_PERIODS: tuple[str, ...] = ("1d", "1w", "60m", "30m", "15m", "5m")
 
 CAT_LABEL_MAP = {c["key"]: c["label"] for c in CATEGORIES}
 
@@ -760,6 +763,191 @@ def _s_etf_low_vol_breakout(bars: list[dict[str, Any]], p: dict[str, Any]) -> di
     return _pack(a, r, {f"HV{hv_n}%": _last_valid(hv, 1), "MA20": _last_valid(ma20, 3)})
 
 
+# ==================== 日内做 T（4 套） ====================
+
+def _is_intraday_series(bars: list[dict[str, Any]]) -> bool:
+    for i in range(1, len(bars)):
+        if str(bars[i].get("time") or "")[:10] == str(bars[i - 1].get("time") or "")[:10]:
+            return True
+    return False
+
+
+def _s_t0_vwap_reversion(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, h, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    dev_pct = _p_num(p, "dev_pct", 0.4, lo=0.15, hi=4.0)
+    eod_close = str(p.get("eod_close") or "是") == "是"
+    intraday = _is_intraday_series(bars)
+    a, r = _blank(n)
+
+    if intraday:
+        vwap_vals: list[float | None] = [None] * n
+        cur_day = ""
+        cum_pv = 0.0
+        cum_v = 0.0
+        in_t = False
+        for i in range(n):
+            day = str(bars[i]["time"])[:10]
+            if day != cur_day:
+                cur_day = day
+                cum_pv = 0.0
+                cum_v = 0.0
+                in_t = False
+            tp = (h[i] + l[i] + c[i]) / 3.0
+            wt = v[i] if v[i] > 0 else 1.0
+            cum_pv += tp * wt
+            cum_v += wt
+            vw = cum_pv / cum_v if cum_v > 0 else c[i]
+            vwap_vals[i] = vw
+            if i == 0 or vw <= 0:
+                continue
+            is_eod = (i == n - 1) or (str(bars[i + 1]["time"])[:10] != day)
+            dev = (c[i] - vw) / vw * 100.0
+            if is_eod and eod_close and in_t:
+                a[i], r[i] = -1, f"尾盘平T仓还原底仓（均价{vw:.2f}，收盘偏离{dev:+.2f}%）"
+                in_t = False
+            elif not is_eod and dev <= -dev_pct and (c[i] >= c[i - 1] or c[i] > o[i]):
+                a[i], r[i] = 1, f"正T低吸：偏离日内均价线{dev:+.2f}%(≤-{dev_pct:.1f}%)企稳拐头"
+                in_t = True
+            elif dev >= dev_pct and (c[i] <= c[i - 1] or c[i] < o[i]):
+                a[i], r[i] = -1, f"高抛做T：偏离日内均价线{dev:+.2f}%(≥+{dev_pct:.1f}%)回落"
+                in_t = False
+        last_dev = round((c[-1] - vwap_vals[-1]) / vwap_vals[-1] * 100.0, 2) if (n > 0 and vwap_vals[-1]) else None
+        return _pack(a, r, {"日内均价": _last_valid(vwap_vals, 3), "偏离%": last_dev})
+
+    vwap_5 = ind.rolling_vwap(h, l, c, v, 5)
+    for i in range(1, n):
+        if vwap_5[i] is None or vwap_5[i] <= 0:
+            continue
+        dev = (c[i] - vwap_5[i]) / vwap_5[i] * 100.0
+        if dev <= -max(dev_pct, 1.5) and c[i] >= c[i - 1]:
+            a[i], r[i] = 1, f"低吸做T（日线回退）：偏离VWAP5达{dev:+.2f}%企稳"
+        elif dev >= max(dev_pct, 1.5) and c[i] <= c[i - 1]:
+            a[i], r[i] = -1, f"高抛做T（日线回退）：偏离VWAP5达{dev:+.2f}%回落"
+    last_dev = round((c[-1] - vwap_5[-1]) / vwap_5[-1] * 100.0, 2) if (n > 0 and vwap_5[-1]) else None
+    return _pack(a, r, {"VWAP5": _last_valid(vwap_5, 3), "偏离%": last_dev})
+
+
+def _s_t0_orb_box(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    orb_n = _p_num(p, "orb_bars", 2, as_int=True, lo=1, hi=12)
+    target_pct = _p_num(p, "target_pct", 0.9, lo=0.3, hi=4.0)
+    intraday = _is_intraday_series(bars)
+    a, r = _blank(n)
+
+    if intraday:
+        cur_day = ""
+        idx_in_day = 0
+        orb_hi = 0.0
+        orb_lo = 0.0
+        in_t = False
+        for i in range(n):
+            day = str(bars[i]["time"])[:10]
+            if day != cur_day:
+                cur_day = day
+                idx_in_day = 0
+                orb_hi = h[i]
+                orb_lo = l[i]
+                in_t = False
+            else:
+                idx_in_day += 1
+            if idx_in_day < orb_n:
+                orb_hi = max(orb_hi, h[i])
+                orb_lo = min(orb_lo, l[i])
+                continue
+            orb_mid = (orb_hi + orb_lo) / 2.0
+            is_eod = (i == n - 1) or (str(bars[i + 1]["time"])[:10] != day)
+            if is_eod and in_t:
+                a[i], r[i] = -1, f"尾盘平T仓还原底仓（早盘箱体[{orb_lo:.2f}, {orb_hi:.2f}]）"
+                in_t = False
+            elif not is_eod and (
+                (l[i] <= orb_lo * 1.002 and c[i] > orb_lo and c[i] >= o[i])
+                or (i > 0 and c[i - 1] <= orb_hi < c[i])
+            ):
+                kind = "早盘箱体下沿低吸" if l[i] <= orb_lo * 1.002 else "放量突破早盘高点"
+                a[i], r[i] = 1, f"{kind}：箱体[{orb_lo:.2f}, {orb_hi:.2f}]"
+                in_t = True
+            elif (
+                (c[i] >= orb_hi * (1.0 + target_pct / 100.0) and i > 0 and c[i] <= c[i - 1])
+                or (in_t and i > 0 and c[i - 1] >= orb_mid > c[i])
+            ):
+                a[i], r[i] = -1, f"箱体止盈/破中轴平T：中轴{orb_mid:.2f} / 上沿{orb_hi:.2f}"
+                in_t = False
+        return _pack(a, r, {"早盘高点": round(orb_hi, 3) if orb_hi > 0 else None, "早盘低点": round(orb_lo, 3) if orb_lo > 0 else None})
+
+    for i in range(5, n):
+        box_hi = max(h[i - 5 : i])
+        box_lo = min(l[i - 5 : i])
+        if l[i] <= box_lo * 1.005 and c[i] > box_lo and c[i] >= o[i]:
+            a[i], r[i] = 1, f"5日箱体下沿低吸（下沿{box_lo:.2f}）"
+        elif c[i] >= box_hi * (1.0 + target_pct / 100.0) and c[i] <= c[i - 1]:
+            a[i], r[i] = -1, f"突破5日箱体上沿({box_hi:.2f})后回落高抛"
+    return _pack(a, r, {"箱体高点": round(max(h[-5:]), 3) if n >= 5 else None, "箱体低点": round(min(l[-5:]), 3) if n >= 5 else None})
+
+
+def _s_t0_boll_rsi_scalp(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    bn = _p_num(p, "boll_period", 20, as_int=True, lo=8, hi=40)
+    bmult = _p_num(p, "boll_mult", 1.8, lo=1.0, hi=3.0)
+    rn = _p_num(p, "rsi_period", 6, as_int=True, lo=3, hi=20)
+    os_lv = _p_num(p, "os", 28.0, lo=10.0, hi=45.0)
+    ob_lv = _p_num(p, "ob", 72.0, lo=55.0, hi=90.0)
+    upper, _mid, lower, _bw, _pb = ind.bollinger_bands(c, bn, bmult)
+    rv = ind.rsi(c, rn)
+    intraday = _is_intraday_series(bars)
+    a, r = _blank(n)
+    in_t = False
+    for i in range(1, n):
+        if None in (upper[i], lower[i], lower[i - 1], rv[i], rv[i - 1]):
+            continue
+        day = str(bars[i]["time"])[:10]
+        is_eod = intraday and ((i == n - 1) or (str(bars[i + 1]["time"])[:10] != day))
+        if is_eod and in_t:
+            a[i], r[i] = -1, f"尾盘平T仓还原底仓（RSI{rn}={rv[i]:.1f}）"
+            in_t = False
+        elif not is_eod and (
+            ((c[i - 1] <= lower[i - 1] or c[i] <= lower[i] * 1.003) and rv[i] <= os_lv + 10.0 and c[i] > c[i - 1])
+            or (rv[i - 1] < os_lv <= rv[i])
+        ):
+            a[i], r[i] = 1, f"布林下轨+RSI{rn}({rv[i]:.1f})超卖回抽做T买入"
+            in_t = True
+        elif (c[i] >= upper[i] and rv[i] >= ob_lv - 8.0) or (rv[i - 1] > ob_lv >= rv[i]):
+            a[i], r[i] = -1, f"布林上轨+RSI{rn}({rv[i]:.1f})过热回落做T高抛"
+            in_t = False
+    return _pack(a, r, {f"RSI{rn}": _last_valid(rv, 1), "下轨": _last_valid(lower, 3), "上轨": _last_valid(upper, 3)})
+
+
+def _s_t0_atr_grid(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    an = _p_num(p, "atr_period", 14, as_int=True, lo=5, hi=40)
+    mult = _p_num(p, "mult", 0.9, lo=0.3, hi=3.0)
+    atr_s = ind.atr(h, l, c, an)
+    ema12 = ind.ema(c, 12)
+    intraday = _is_intraday_series(bars)
+    a, r = _blank(n)
+    in_t = False
+    for i in range(1, n):
+        if atr_s[i] is None or ema12[i] is None or atr_s[i] <= 0:
+            continue
+        day = str(bars[i]["time"])[:10]
+        is_eod = intraday and ((i == n - 1) or (str(bars[i + 1]["time"])[:10] != day))
+        step = mult * atr_s[i]
+        anchor = ema12[i]
+        if is_eod and in_t:
+            a[i], r[i] = -1, f"尾盘平T仓还原底仓（动态中枢{anchor:.2f}）"
+            in_t = False
+        elif not is_eod and c[i] <= anchor - step and (c[i] >= o[i] or c[i] > l[i] * 1.001):
+            a[i], r[i] = 1, f"ATR网格低吸：低于EMA12中枢({anchor:.2f})达{step:.3f}"
+            in_t = True
+        elif c[i] >= anchor + step:
+            a[i], r[i] = -1, f"ATR网格高抛：高于EMA12中枢({anchor:.2f})达{step:.3f}"
+            in_t = False
+    return _pack(a, r, {f"ATR{an}": _last_valid(atr_s, 3), "EMA12中枢": _last_valid(ema12, 3)})
+
+
 def _spec(
     sid: str,
     name: str,
@@ -775,6 +963,7 @@ def _spec(
     *,
     asset_scope: str = "all",
     source_ref: str = "经典技术分析 / cinar-indicator",
+    default_period: str = "1d",
 ) -> dict[str, Any]:
     return {
         "id": sid,
@@ -783,6 +972,7 @@ def _spec(
         "category_label": CAT_LABEL_MAP[cat],
         "asset_scope": asset_scope,
         "source_ref": source_ref,
+        "default_period": default_period,
         "summary": summary,
         "formula": formula,
         "buy_rule": buy_rule,
@@ -1286,6 +1476,67 @@ STRATEGY_LIST: list[dict[str, Any]] = [
         _s_etf_low_vol_breakout,
         asset_scope="etf", source_ref="波动率突破公开模型",
     ),
+
+    # --- 日内做 T (4) ---
+    _spec(
+        "t0_vwap_reversion", "分时均价线（VWAP）偏离做T", "intraday_t",
+        "以每日动态累计成交均价线（VWAP）为锚，急跌偏离企稳做正T、急拉偏离回落高抛，尾盘自动还原底仓。",
+        "Dev = (Close - VWAP_day) / VWAP_day × 100%",
+        "低于日内均价线达 -dev_pct% 且企稳拐头（正T低吸）",
+        "高于日内均价线达 +dev_pct% 且拐头回落 / 尾盘平T",
+        "宽幅震荡且有底仓的活跃A股与ETF（推荐15分/5分）", "单边强趋势日逆均价线易产生反复T飞或浮亏",
+        [
+            {"key": "dev_pct", "label": "偏离阈值%", "type": "float", "default": 0.4, "min": 0.15, "max": 4.0, "step": 0.05},
+            {"key": "eod_close", "label": "尾盘还原", "type": "select", "default": "是", "options": ["是", "否"]},
+        ],
+        _s_t0_vwap_reversion,
+        asset_scope="all", source_ref="机构日内VWAP均值回归", default_period="15m",
+    ),
+    _spec(
+        "t0_orb_box", "早盘区间（ORB）箱体做T", "intraday_t",
+        "以开盘前 N 根分钟 K 线高低点划定当日强弱箱体，下沿低吸/突破上沿做T、冲高或破中轴止盈平T。",
+        "ORB_Hi/Lo = 开盘前 orb_bars 根极值，Mid = (Hi+Lo)/2",
+        "触及早盘箱体下沿企稳收阳 或 向上突破早盘高点",
+        "超上沿 target_pct% 回落 / 跌破中轴 / 尾盘平T",
+        "早盘换手活跃、日内波动规律的龙头股与ETF（推荐15分）", "消息突变导致全天单边震荡破位需及时止损",
+        [
+            {"key": "orb_bars", "label": "早盘K线数", "type": "int", "default": 2, "min": 1, "max": 12},
+            {"key": "target_pct", "label": "上沿目标%", "type": "float", "default": 0.9, "min": 0.3, "max": 4.0, "step": 0.1},
+        ],
+        _s_t0_orb_box,
+        asset_scope="all", source_ref="Toby Crabel 开盘区间突破(ORB)", default_period="15m",
+    ),
+    _spec(
+        "t0_boll_rsi_scalp", "短周期布林 + RSI 极值做T", "intraday_t",
+        "利用短周期布林带上下轨叠加 RSI(6) 捕捉分钟级情绪过冷/过热差价，适合底仓高频波段做T。",
+        "BOLL(boll_period, boll_mult) + RSI(rsi_period)",
+        "触及/收回布林下轨且 RSI 超卖拐头向上",
+        "触及布林上轨或 RSI 超买回落 / 尾盘平T",
+        "震荡箱体个股与行业 ETF（推荐15分/5分）", "连续急跌或主升加速时指标容易钝化",
+        [
+            {"key": "boll_period", "label": "布林周期", "type": "int", "default": 20, "min": 8, "max": 40},
+            {"key": "boll_mult", "label": "标准差倍数", "type": "float", "default": 1.8, "min": 1.0, "max": 3.0, "step": 0.1},
+            {"key": "rsi_period", "label": "RSI周期", "type": "int", "default": 6, "min": 3, "max": 20},
+            {"key": "os", "label": "超卖线", "type": "float", "default": 28.0, "min": 10.0, "max": 45.0, "step": 2.0},
+            {"key": "ob", "label": "超买线", "type": "float", "default": 72.0, "min": 55.0, "max": 90.0, "step": 2.0},
+        ],
+        _s_t0_boll_rsi_scalp,
+        asset_scope="all", source_ref="短周期均值回归做T模型", default_period="15m",
+    ),
+    _spec(
+        "t0_atr_grid", "日内 ATR 动态网格做T", "intraday_t",
+        "以分钟级 EMA12 为动态中枢、ATR 自适应波动率作为网格步长，波动大时自动放宽间距、波动小时收窄。",
+        "Band = EMA12 ± mult × ATR(atr_period)",
+        "价格跌破动态下轨且企稳（低吸网格买）",
+        "价格升破动态上轨（高抛网格卖）/ 尾盘平T",
+        "高换手个股及免印花税场内 ETF（推荐15分/5分）", "低波动窄幅行情振幅难以覆盖交易摩擦成本",
+        [
+            {"key": "atr_period", "label": "ATR周期", "type": "int", "default": 14, "min": 5, "max": 40},
+            {"key": "mult", "label": "ATR步长倍", "type": "float", "default": 0.9, "min": 0.3, "max": 3.0, "step": 0.1},
+        ],
+        _s_t0_atr_grid,
+        asset_scope="all", source_ref="ATR 自适应日内网格", default_period="15m",
+    ),
 ]
 
 STRATEGY_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in STRATEGY_LIST}
@@ -1304,12 +1555,14 @@ def _preset_comp(
     source_ref: str,
     buy_strategy_id: str = "",
     sell_strategy_id: str = "",
+    default_period: str = "1d",
 ) -> dict[str, Any]:
     return {
         "id": pid,
         "name": name,
         "mode": mode,
         "asset_scope": asset_scope,
+        "default_period": default_period,
         "strategy_ids": strategy_ids,
         "buy_strategy_id": buy_strategy_id,
         "sell_strategy_id": sell_strategy_id,
@@ -1418,6 +1671,32 @@ PRESET_COMPOSITES: list[dict[str, Any]] = [
         best_for="全市场个股与 ETF 均衡波段交易",
         risk_note="极端快涨快跌时投票确认略有延迟",
         source_ref="趋势+动量+量价三因子多数投票",
+    ),
+    _preset_comp(
+        "preset_t0_vwap_boll_majority",
+        "日内做T · 均价线 + 布林RSI + 网格共振",
+        "MAJORITY",
+        ["t0_vwap_reversion", "t0_boll_rsi_scalp", "t0_atr_grid"],
+        asset_scope="all",
+        summary="三套分钟级均值回归做T策略多数表决（≥2/3共振），过滤单次毛刺噪声，默认15分底仓T+0验证。",
+        best_for="流动性充裕、振幅规律的底仓个股/ETF（15分/5分）",
+        risk_note="单边行情下仍需控制T仓比例并结合盘面趋势",
+        source_ref="VWAP × BOLL+RSI × ATR 日内做T共振",
+        default_period="15m",
+    ),
+    _preset_comp(
+        "preset_t0_orb_vwap_split",
+        "日内做T · 早盘箱体低吸 + 均价线高抛",
+        "SPLIT",
+        ["t0_orb_box", "t0_vwap_reversion"],
+        asset_scope="all",
+        summary="以早盘区间箱体识别日内强弱买点，以日内均价线偏离回落或尾盘规则执行高抛平T。",
+        best_for="早盘波动明确、成交活跃的A股与ETF（15分/5分）",
+        risk_note="低波动缩量日可能难以触发有效差价",
+        source_ref="早盘ORB箱体 × VWAP高抛做T",
+        buy_strategy_id="t0_orb_box",
+        sell_strategy_id="t0_vwap_reversion",
+        default_period="15m",
     ),
 ]
 
@@ -1693,7 +1972,7 @@ def run_backtest_on_bars(
         nonlocal cash, shares, entry_price, entry_idx, entry_date, entry_reason
         if shares > 0 or price <= 0 or cash <= 0:
             return
-        if check_limit_board and i > 0:
+        if check_limit_board and is_daily and i > 0:
             up_lim, _ = _is_limit_board(bars[i], float(bars[i - 1]["close"]), is_etf)
             if up_lim:
                 return
@@ -1724,9 +2003,9 @@ def run_backtest_on_bars(
         if shares <= 0 or price <= 0:
             return
         cur_day = str(bars[i]["time"])[:10]
-        if t_plus_1 and is_daily and cur_day <= entry_date[:10]:
+        if t_plus_1 and cur_day <= entry_date[:10]:
             return
-        if check_limit_board and i > 0:
+        if check_limit_board and is_daily and i > 0:
             _, dn_lim = _is_limit_board(bars[i], float(bars[i - 1]["close"]), is_etf)
             if dn_lim:
                 return
@@ -1840,7 +2119,7 @@ def run_backtest_on_bars(
     avg_hold = round(sum(t["hold_bars"] for t in closed) / len(closed), 1) if closed else 0.0
 
     # Sharpe / Sortino（年化因子）
-    ann_factor = {"1d": 252.0, "1w": 52.0, "60m": 252.0 * 4.0, "30m": 252.0 * 8.0}.get(period, 252.0)
+    ann_factor = {"1d": 252.0, "1w": 52.0, "60m": 252.0 * 4.0, "30m": 252.0 * 8.0, "15m": 252.0 * 16.0, "5m": 252.0 * 48.0}.get(period, 252.0)
     eq_vals = [x["equity"] for x in equity_curve]
     rets = [(eq_vals[i] / eq_vals[i - 1] - 1.0) for i in range(1, len(eq_vals)) if eq_vals[i - 1] > 0]
     if len(rets) >= 5:
@@ -1914,7 +2193,7 @@ def backtest_symbol(
     initial_cash: float = 100_000.0,
 ) -> dict[str, Any]:
     norm_code = normalize_code(code)
-    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+    p = period if period in VALID_PERIODS else "1d"
     safe_lim = max(60, min(int(limit or 240), 480))
     kd = fetch_klines(db, norm_code, period=p, limit=safe_lim)
     bars = kd.get("bars") or []
@@ -1956,7 +2235,7 @@ def compare_strategies_for_symbol(
     t_plus_1: bool = True,
 ) -> dict[str, Any]:
     norm_code = normalize_code(code)
-    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+    p = period if period in VALID_PERIODS else "1d"
     kd = fetch_klines(db, norm_code, period=p, limit=max(80, min(int(limit or 240), 480)))
     bars = kd.get("bars") or []
     if len(bars) < 20:
@@ -2112,7 +2391,7 @@ def scan_market_with_strategy(
         return {"ok": False, "error": f"{u_label} 暂无可用标的，请稍后重试或切换扫描范围"}
 
     safe_lb = max(1, min(int(lookback_days or 5), 30))
-    p = period if period in ("1d", "1w", "60m", "30m") else "1d"
+    p = period if period in VALID_PERIODS else "1d"
 
     custom_map = {str(c.get("id")): c for c in list_custom_composites(db)}
     if not composite and strategy_id not in STRATEGY_MAP and strategy_id not in PRESET_COMPOSITE_MAP and strategy_id not in custom_map:

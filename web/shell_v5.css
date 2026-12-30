@@ -3826,6 +3826,7 @@ html, body {
 .sl-cat-pill.is-volume { background: #ecfdf5; color: #047857; }
 .sl-cat-pill.is-ashare { background: #fffbeb; color: #b45309; }
 .sl-cat-pill.is-etf { background: #ecfeff; color: #0e7490; }
+.sl-cat-pill.is-intraday_t { background: #ccfbf1; color: #0f766e; }
 .sl-cat-pill.is-preset { background: #e0e7ff; color: #3730a3; }
 .sl-cat-pill.is-custom { background: #f1f5f9; color: #334155; }
 .sl-scope-pill { display: inline-block; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; border: 1px solid #e2e8f0; color: #475569; background: #fff; }

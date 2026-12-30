@@ -27,9 +27,10 @@ from .db import Database
 PROMPTS_JSON_PATH = Path(__file__).resolve().with_name("ai_strategy_prompts.json")
 JOBS_STATE_KEY = "ai_strategy:jobs"
 KEEP_JOBS = 30
-RAW_TOTAL_ROWS = 53
+RAW_TOTAL_ROWS = 56
 
 AI_CATEGORIES: list[tuple[str, str, list[int], str]] = [
+    ("intraday_t", "日内做T", [54, 55, 56], "面向 A 股底仓与 ETF 的日内正 T / 反 T、分时均价线、盘口逐笔与高弹性做 T 标的筛选。"),
     ("value", "价值与财务", [1, 16, 32, 33, 45], "围绕 PE、ROE、扣非盈利、现金流与基本面质量的估值及财务分析。"),
     ("trend", "中线趋势", [8, 18, 39, 42], "关注中期均线结构、高流动性趋势回踩与波段持有节奏。"),
     ("pullback", "回踩与低吸", [9, 28, 49], "聚焦趋势确认后的回踩低吸、圆弧底与均线承接形态。"),
@@ -52,7 +53,7 @@ GROUP_ORDER: dict[str, int] = {key: idx + 1 for idx, (key, _, _, _) in enumerate
 
 STYLE_MAP: dict[int, str] = {
     **{n: "pullback" for n in (8, 9, 15, 28, 49)},
-    **{n: "short" for n in (2, 4, 11, 22, 25, 31, 35, 36, 41, 47, 51)},
+    **{n: "short" for n in (2, 4, 11, 22, 25, 31, 35, 36, 41, 47, 51, 56)},
     **{n: "mid" for n in (18, 27, 39, 42)},
     **{n: "long" for n in (1, 32)},
     24: "etf",
@@ -71,7 +72,7 @@ TITLES: dict[int, str] = {
     36: "短线量价与风险监测",
     47: "板块资金与六维选股",
 }
-SINGLE_STOCK_IDS: frozenset[int] = frozenset({16, 32, 33, 34, 41, 42, 45})
+SINGLE_STOCK_IDS: frozenset[int] = frozenset({16, 32, 33, 34, 41, 42, 45, 54, 55})
 SCOPE_LABELS: dict[str, str] = {
     "single_stock": "需指定个股",
     "market_pick": "全市场选股",
@@ -131,6 +132,9 @@ PURPOSES: dict[int, str] = {
     51: "综合个股、概念与板块涨幅前 30 异动数据，快速锁定今日主线",
     52: "按步骤研判今日 A 股市场主线题材、龙头梯队与分歧风险",
     53: "深度拆解重大会议与政策新闻对行业及个股的传导逻辑",
+    54: "自动结合分时均价线、五档盘口、逐笔大单与 15 分 K 线，给出 A 股底仓正 T / 反 T 方案",
+    55: "适配 ETF 免印花税与 0.001 最小价差，基于分时均价线与 15 分 ATR 生成日内网格与正反 T 方案",
+    56: "筛选全市场流动性充足、振幅适中偏高、适合底仓日内正反 T 或 ETF 网格 T 的活跃标的",
 }
 
 _SINGLE_SYS = """你是 Stock Pilot 的 A 股投研分析助手。
@@ -178,7 +182,7 @@ def classify_time_slot(label: str, category: str = "") -> str:
         return "morning"
     if "尾盘" in txt:
         return "tail"
-    if any(k in txt for k in ("盘前/盘中", "超短线", "大游资", "打板", "短线量价")):
+    if any(k in txt for k in ("盘前/盘中", "超短线", "大游资", "打板", "短线量价", "做T", "做 T", "正T", "反T")):
         return "intraday"
     return "anytime"
 
@@ -436,13 +440,19 @@ def _last_valid(arr: Any) -> Any:
 
 
 def _collect_single_stock_context(db: Database, code: str, name_hint: str) -> tuple[str, dict[str, Any], str]:
-    with ThreadPoolExecutor(max_workers=5) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         f_kd = ex.submit(_safe, lambda: market.fetch_klines(db, code, period="1d", limit=240), {})
+        f_kd15 = ex.submit(_safe, lambda: market.fetch_klines(db, code, period="15m", limit=48), {})
+        f_intra = ex.submit(_safe, lambda: market.fetch_intraday(db, code), {})
+        f_ticks = ex.submit(_safe, lambda: market.fetch_stock_ticks(db, code, limit=60), {})
         f_intel = ex.submit(_safe, lambda: fetch_enriched_stock_intel(db, code, name_hint, limit=6), {})
         f_ba = ex.submit(_safe, lambda: buyer_intel.fetch_stock_buyer_audit(db, code, force_refresh=False), {})
         f_nt = ex.submit(_safe, lambda: notices.fetch_stock_notices(db, stock_list=code, scope="all", page_size=5), {})
         f_nw = ex.submit(_safe, lambda: news_review.fetch_stock_news(db, code, name_hint, limit=5), {})
         kd = f_kd.result() or {}
+        kd15 = f_kd15.result() or {}
+        intra = f_intra.result() or {}
+        tk = f_ticks.result() or {}
         intel = f_intel.result() or {}
         ba = f_ba.result() or {}
         nt_res = f_nt.result() or {}
@@ -524,8 +534,66 @@ def _collect_single_stock_context(db: Database, code: str, name_hint: str) -> tu
         for it in nw_items[:5]:
             lines.append(f"- [{str(it.get('time') or it.get('date') or '')[:16]}] {str(it.get('title') or '')[:90]}")
 
+    # 实时分时均价线 / 五档盘口 / 分时逐笔 / 15分钟 K 线（做T核心参考）
+    t0_lines: list[str] = []
+    pts = intra.get("points") or []
+    if pts:
+        last_pt = pts[-1]
+        ip = float(last_pt.get("price") or 0.0)
+        avg_p = float(last_pt.get("avg_price") or 0.0)
+        pre_c = float(intra.get("pre_close") or 0.0)
+        hi_day = max((float(x.get("price") or 0.0) for x in pts), default=0.0)
+        lo_day = min((float(x.get("price") or 0.0) for x in pts if float(x.get("price") or 0.0) > 0), default=0.0)
+        amp_pct = round((hi_day - lo_day) / pre_c * 100.0, 2) if pre_c > 0 and hi_day >= lo_day > 0 else 0.0
+        dev_pct = round((ip - avg_p) / avg_p * 100.0, 2) if avg_p > 0 else 0.0
+        t0_lines.append(
+            f"- 分时均价线（{intra.get('trade_date', '')} {last_pt.get('hm', '')}）："
+            f"现价 {ip} / 均价 {avg_p:.3f}（偏离 {dev_pct:+.2f}%）｜"
+            f"日内区间 [{lo_day}, {hi_day}]｜振幅 {amp_pct:.2f}%"
+        )
+
+    ob = tk.get("orderbook") or {}
+    if ob:
+        bids = ob.get("bids") or []
+        asks = ob.get("asks") or []
+        b1 = f"{bids[0].get('price')}({bids[0].get('volume')}手)" if bids else "--"
+        a1 = f"{asks[0].get('price')}({asks[0].get('volume')}手)" if asks else "--"
+        t0_lines.append(
+            f"- 五档盘口：买1 {b1} / 卖1 {a1}｜委比 {ob.get('weibi_pct', '--')}%｜"
+            f"外盘 {ob.get('outer_vol', '--')} / 内盘 {ob.get('inner_vol', '--')}｜"
+            f"换手 {ob.get('turnover_pct', '--')}% · 量比 {ob.get('vol_ratio', '--')}"
+        )
+
+    tsum = tk.get("summary") or {}
+    if tsum.get("total_count"):
+        big_net_wan = round(float(tsum.get("big_net_yuan") or 0.0) / 10000.0, 1)
+        t0_lines.append(
+            f"- 分时逐笔（近 {tsum.get('total_count')} 笔）：主动买占比 {tsum.get('buy_ratio_pct', '--')}%｜"
+            f"大单 {tsum.get('big_count', 0)} 笔 · 大单净额 {big_net_wan:+.1f} 万"
+        )
+
+    bars15 = kd15.get("bars") or []
+    if len(bars15) >= 15:
+        ind15 = _safe(lambda: indicators.compute_indicators(bars15), {})
+        atr15 = _last_valid(ind15.get("atr14"))
+        boll15 = ind15.get("boll") if isinstance(ind15.get("boll"), dict) else {}
+        t0_lines.append(
+            f"- 15分钟指标（{len(bars15)} 根）：ATR14={atr15}｜"
+            f"BOLL 上 {_last_valid(boll15.get('upper'))} / 中 {_last_valid(boll15.get('mid'))} / 下 {_last_valid(boll15.get('lower'))}"
+        )
+        tail_txt = "；".join(
+            f"{str(b.get('time', ''))[-5:]} O{b.get('open')} H{b.get('high')} L{b.get('low')} C{b.get('close')}"
+            for b in bars15[-6:]
+        )
+        t0_lines.append(f"- 近 6 根 15 分钟 K 线：{tail_txt}")
+
+    if t0_lines:
+        lines.extend(["", "## 实时分时、五档盘口、逐笔与 15 分钟结构（做T核心参考）"])
+        lines.extend(t0_lines)
+
     pool_map = {code: {"code": code, "name": name, "price": round(last_close, 3 if etf else 2), "pct": pct, "is_etf": etf}}
-    summary = f"{name}({code}) · 日K {len(bars)} 根 · 公告 {len(nt_items)} 条 · 新闻 {len(nw_items)} 条"
+    t0_tag = f" · 15分 {len(bars15)} 根" if bars15 else ""
+    summary = f"{name}({code}) · 日K {len(bars)} 根{t0_tag} · 公告 {len(nt_items)} 条 · 新闻 {len(nw_items)} 条"
     return "\n".join(lines), pool_map, summary
 
 

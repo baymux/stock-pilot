@@ -68,13 +68,15 @@ class TestV740StrategyLibrary(unittest.TestCase):
     def test_all_35_strategies_registered_and_run_cleanly(self) -> None:
         cat = sl.get_public_catalog(self.db)
         self.assertTrue(cat["ok"])
-        self.assertEqual(len(cat["categories"]), 6)
-        self.assertEqual(cat["total_builtin"], 35)
-        self.assertEqual(len(sl.STRATEGY_LIST), 35)
+        self.assertEqual(len(cat["categories"]), 7)
+        self.assertEqual(cat["total_builtin"], 39)
+        self.assertEqual(len(sl.STRATEGY_LIST), 39)
         ashare_cnt = sum(1 for x in cat["strategies"] if x["category"] == "ashare")
         etf_cnt = sum(1 for x in cat["strategies"] if x["category"] == "etf")
+        t0_cnt = sum(1 for x in cat["strategies"] if x["category"] == "intraday_t")
         self.assertEqual(ashare_cnt, 8)
         self.assertEqual(etf_cnt, 5)
+        self.assertEqual(t0_cnt, 4)
 
         seen: set[str] = set()
         for spec in cat["strategies"]:
@@ -214,9 +216,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
 
     def test_preset_composites_registered_and_run_cleanly(self) -> None:
         cat = sl.get_public_catalog(self.db)
-        self.assertEqual(cat["total_preset"], 8)
+        self.assertEqual(cat["total_preset"], 10)
         presets = cat["preset_composites"]
-        self.assertEqual(len(presets), 8)
+        self.assertEqual(len(presets), 10)
         seen: set[str] = set()
         for p in presets:
             pid = p["id"]
@@ -238,6 +240,48 @@ class TestV740StrategyLibrary(unittest.TestCase):
                 self.assertTrue(bt["ok"])
                 self.assertIn("total_return_pct", bt["metrics"])
 
+    def test_intraday_t0_strategies_and_t1_vs_t0_semantics(self) -> None:
+        bars_15m = []
+        d = date(2026, 12, 1)
+        slots = [
+            "09:45", "10:00", "10:15", "10:30", "10:45", "11:00", "11:15", "11:30",
+            "13:15", "13:30", "13:45", "14:00", "14:15", "14:30", "14:45", "15:00",
+        ]
+        for day_i in range(10):
+            while d.weekday() >= 5:
+                d += timedelta(days=1)
+            base = 20.0 + day_i * 0.05
+            day_wave = [0.20, 0.32, 0.10, -0.15, -0.45, -0.75, -0.90, -0.55, -0.10, 0.25, 0.48, 0.35, 0.05, -0.35, 0.10, 0.22]
+            for j, hm in enumerate(slots):
+                wave = day_wave[j]
+                c = round(base + wave, 2)
+                o = round(base + (day_wave[j - 1] if j > 0 else wave - 0.05), 2)
+                h = round(max(o, c) + 0.06, 2)
+                l = round(min(o, c) - 0.06, 2)
+                bars_15m.append({"time": f"{d.isoformat()} {hm}", "open": o, "high": h, "low": l, "close": c, "volume": 12000.0})
+            d += timedelta(days=1)
+
+        for sid in ("t0_vwap_reversion", "t0_orb_box", "t0_boll_rsi_scalp", "t0_atr_grid"):
+            ev = sl.evaluate_strategy(bars_15m, sid, {})
+            bt = sl.run_backtest_on_bars(bars_15m, ev, period="15m", execution_timing="close", t_plus_1=False)
+            self.assertTrue(bt["ok"])
+            self.assertGreaterEqual(bt["metrics"]["trade_count"], 1, f"{sid} produced 0 trades on oscillating 15m bars")
+
+        for pid in ("preset_t0_vwap_boll_majority", "preset_t0_orb_vwap_split"):
+            ev = sl.evaluate_composite(bars_15m, sl.PRESET_COMPOSITE_MAP[pid])
+            bt = sl.run_backtest_on_bars(bars_15m, ev, period="15m", execution_timing="close", t_plus_1=False)
+            self.assertTrue(bt["ok"])
+            self.assertGreaterEqual(bt["metrics"]["trade_count"], 1, f"{pid} produced 0 trades on oscillating 15m bars")
+
+        # 严格校验当日 T+1 拦截 vs T+0 放行
+        one_day = bars_15m[:6]
+        acts = [1, 0, 0, -1, 0, 0]
+        ev_one = {"strategy_id": "t", "strategy_name": "t", "actions": acts, "reasons": ["b", "", "", "s", "", ""], "latest_metrics": {}}
+        bt_t1 = sl.run_backtest_on_bars(one_day, ev_one, period="15m", execution_timing="close", t_plus_1=True)
+        bt_t0 = sl.run_backtest_on_bars(one_day, ev_one, period="15m", execution_timing="close", t_plus_1=False)
+        self.assertEqual(bt_t1["metrics"]["trade_count"], 0)
+        self.assertEqual(bt_t0["metrics"]["trade_count"], 1)
+
     def test_compare_scan_and_http_endpoints(self) -> None:
         fake_kd = {"code": "300059", "name": "东方财富", "is_etf": False, "bars": self.wave_bars, "source": "mock"}
         fake_snap = {
@@ -252,9 +296,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
              mock.patch("backend.market_snapshot.fetch_market_snapshot", return_value=fake_snap):
             cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
             self.assertTrue(cmp_res["ok"])
-            self.assertEqual(len(cmp_res["rows"]), 43)
+            self.assertEqual(len(cmp_res["rows"]), 49)
             preset_rows = [x for x in cmp_res["rows"] if x["category"] == "preset"]
-            self.assertEqual(len(preset_rows), 8)
+            self.assertEqual(len(preset_rows), 10)
             # 确认降序排列
             rets = [x["total_return_pct"] for x in cmp_res["rows"]]
             self.assertEqual(rets, sorted(rets, reverse=True))
@@ -282,9 +326,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/catalog", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(body["total_builtin"], 35)
-            self.assertEqual(body["total_preset"], 8)
-            self.assertEqual(len(body["preset_composites"]), 8)
+            self.assertEqual(body["total_builtin"], 39)
+            self.assertEqual(body["total_preset"], 10)
+            self.assertEqual(len(body["preset_composites"]), 10)
 
             with mock.patch("backend.server.fetch_intraday", return_value={"code": "300059", "points": []}):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/intraday/300059?lite=1", timeout=5) as r:
