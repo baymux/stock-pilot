@@ -76,6 +76,70 @@ def calc_fees(amount: float, side: str, is_etf: bool) -> dict[str, float]:
     }
 
 
+SLOT_LABELS: dict[str, str] = {
+    "pre_open": "盘前预选",
+    "morning": "早盘确认",
+    "midday": "午盘扫强",
+    "tail": "尾盘潜伏",
+    "post_close": "盘后复盘",
+    "overnight": "隔夜单",
+    "manual": "手动选股",
+}
+
+
+def resolve_slot_metadata(
+    trigger_source: str = "manual",
+    now: datetime | None = None,
+    *,
+    execution_mode_override: str = "",
+) -> dict[str, str]:
+    """根据触发源与当前北京时间解析时段类型、执行模式与有效交易日。"""
+    t = now or cal.now_cn()
+    d = t.date()
+    hm = t.strftime("%H:%M")
+    ts = str(trigger_source or "manual").strip()
+
+    slot_type = ""
+    if ts.startswith("timer:"):
+        parts = ts.split(":")
+        if len(parts) >= 2 and parts[1] in SLOT_LABELS:
+            slot_type = parts[1]
+    elif ts in SLOT_LABELS:
+        slot_type = ts
+
+    if not slot_type:
+        if ts.startswith("timer:") and hm >= "19:30":
+            slot_type = "overnight"
+        elif hm < "09:30":
+            slot_type = "pre_open"
+        elif hm < "11:30":
+            slot_type = "morning"
+        elif hm < "14:20":
+            slot_type = "midday"
+        elif hm < "15:00":
+            slot_type = "tail"
+        else:
+            slot_type = "post_close"
+
+    exec_mode = str(execution_mode_override or "").strip().upper()
+    if exec_mode not in ("SIGNAL_WATCH", "OVERNIGHT_OPEN"):
+        exec_mode = "OVERNIGHT_OPEN" if slot_type == "overnight" else "SIGNAL_WATCH"
+
+    is_td = cal.is_trading_day(d)
+    if slot_type in ("post_close", "overnight") or hm >= "15:00" or not is_td:
+        nxt = cal.next_trading_day(d)
+        valid_until = nxt.strftime("%Y-%m-%d") if nxt else d.strftime("%Y-%m-%d")
+    else:
+        valid_until = d.strftime("%Y-%m-%d")
+
+    return {
+        "slot_type": slot_type,
+        "slot_label": SLOT_LABELS.get(slot_type, "手动选股"),
+        "execution_mode": exec_mode,
+        "valid_until_date": valid_until,
+    }
+
+
 def _ensure_watch_columns(db: Database) -> None:
     try:
         cols = {str(r[1]) for r in db._conn.execute("PRAGMA table_info(sim_watch_queue)").fetchall()}
@@ -91,6 +155,10 @@ def _ensure_watch_columns(db: Database) -> None:
         ("ai_logic", "TEXT DEFAULT ''"),
         ("last_signal_state", "TEXT DEFAULT ''"),
         ("last_checked_at", "TEXT DEFAULT ''"),
+        ("slot_type", "TEXT DEFAULT 'manual'"),
+        ("execution_mode", "TEXT DEFAULT 'SIGNAL_WATCH'"),
+        ("valid_until_date", "TEXT DEFAULT ''"),
+        ("max_open_gap_pct", "REAL DEFAULT 5.0"),
     )
     for col, col_def in migrations:
         if col not in cols:
@@ -313,14 +381,34 @@ def _resolve_live_price(db: Database, code: str) -> tuple[float, str, bool]:
 
 # ==================== 待买实时信号监控池 ====================
 
-def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, run_id: str = "") -> dict[str, Any]:
+def enqueue_watch_candidates(
+    db: Database,
+    sim_picks: list[dict[str, Any]],
+    *,
+    run_id: str = "",
+    trigger_source: str = "manual",
+    execution_mode: str = "",
+    max_open_gap_pct: float = 5.0,
+    now: datetime | None = None,
+) -> dict[str, Any]:
     """将智能选股第四步入选标的写入待买实时监控池（跳过已在持仓中的标的）。"""
     ensure_tables(db)
-    now_s = _now_str()
+    now_s = _now_str(now)
+    meta = resolve_slot_metadata(trigger_source, now, execution_mode_override=execution_mode)
+    gap_cap = max(1.0, min(15.0, _safe_float(max_open_gap_pct, 5.0)))
     held_rows = db._conn.execute("SELECT code FROM sim_positions").fetchall()
     held_codes = {str(r["code"]) for r in held_rows}
     enqueued: list[str] = []
     skipped_held: list[str] = []
+
+    if meta["execution_mode"] == "OVERNIGHT_OPEN":
+        init_state = f"隔夜单已预埋：将于 {meta['valid_until_date']} 09:30 开盘撮合（高开保护 ≤+{gap_cap:.1f}%）"
+    elif meta["slot_type"] == "pre_open":
+        init_state = f"盘前预选已入监控池：{meta['valid_until_date']} 09:30 开盘后实时监测买入信号"
+    elif meta["slot_type"] == "post_close":
+        init_state = f"盘后预选已入监控池：下一交易日 {meta['valid_until_date']} 09:30 自动监测买入信号"
+    else:
+        init_state = "已纳入盘中实时监控池，等待买入信号触发"
 
     with db.transaction(immediate=True):
         for pick in (sim_picks or []):
@@ -344,7 +432,6 @@ def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, r
             ai_verdict = str(pick.get("ai_verdict") or "")
             ai_score = round(_safe_float(pick.get("ai_score"), 0.0), 1)
             ai_logic = str(pick.get("ai_logic") or "")[:220]
-            init_state = "已加入待买实时监控池，等待开盘后买入信号触发"
 
             db._conn.execute(
                 """
@@ -352,8 +439,9 @@ def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, r
                     code, name, is_etf, target_shares, target_weight_pct, position_tier, sizing_reason,
                     signal_price, ref_entry, ref_stop, last_price, last_pct,
                     source_strategy, strategies_summary, ai_verdict, ai_score, ai_logic,
+                    slot_type, execution_mode, valid_until_date, max_open_gap_pct,
                     run_id, status, last_signal_state, last_checked_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'WATCHING', ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'WATCHING', ?, ?, ?, ?)
                 ON CONFLICT(code) DO UPDATE SET
                     name=excluded.name,
                     is_etf=excluded.is_etf,
@@ -370,6 +458,10 @@ def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, r
                     ai_verdict=excluded.ai_verdict,
                     ai_score=excluded.ai_score,
                     ai_logic=excluded.ai_logic,
+                    slot_type=excluded.slot_type,
+                    execution_mode=excluded.execution_mode,
+                    valid_until_date=excluded.valid_until_date,
+                    max_open_gap_pct=excluded.max_open_gap_pct,
                     run_id=excluded.run_id,
                     status='WATCHING',
                     last_signal_state=excluded.last_signal_state,
@@ -379,21 +471,28 @@ def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, r
                     code, name, etf, target_sh, target_wt, tier, sizing_rsn,
                     sig_p, ref_entry, ref_stop, sig_p,
                     src_strat, strats_sum, ai_verdict, ai_score, ai_logic,
+                    meta["slot_type"], meta["execution_mode"], meta["valid_until_date"], gap_cap,
                     str(run_id or ""), init_state, now_s, now_s, now_s,
                 ),
             )
             enqueued.append(code)
 
     if enqueued:
-        log_action(
-            db,
-            "WATCH_ENQUEUED",
-            status="ok",
-            summary=f"已将 {len(enqueued)} 只智能选股标的加入待买实时监控池（开盘有买入信号后按动态仓位执行）",
-            detail={"codes": enqueued, "skipped_held": skipped_held},
-            run_id=run_id,
-        )
-    return {"ok": True, "enqueued_count": len(enqueued), "codes": enqueued, "skipped_held": skipped_held}
+        if meta["execution_mode"] == "OVERNIGHT_OPEN":
+            log_action(
+                db, "OVERNIGHT_QUEUED", status="ok",
+                summary=f"隔夜单已预埋 {len(enqueued)} 只标的，将于 {meta['valid_until_date']} 09:30 开盘校验高开上限(≤+{gap_cap:.1f}%)后按动态仓位撮合",
+                detail={"codes": enqueued, "skipped_held": skipped_held, "slot_meta": meta},
+                run_id=run_id,
+            )
+        else:
+            log_action(
+                db, "WATCH_ENQUEUED", status="ok",
+                summary=f"[{meta['slot_label']}] 已将 {len(enqueued)} 只标的纳入实时监控池（有效至 {meta['valid_until_date']}）",
+                detail={"codes": enqueued, "skipped_held": skipped_held, "slot_meta": meta},
+                run_id=run_id,
+            )
+    return {"ok": True, "enqueued_count": len(enqueued), "codes": enqueued, "skipped_held": skipped_held, "slot_meta": meta}
 
 
 def add_watch_candidate(
@@ -408,6 +507,9 @@ def add_watch_candidate(
     ref_entry: float = 0.0,
     ref_stop: float = 0.0,
     source_strategy: str = "",
+    execution_mode: str = "",
+    slot_type: str = "manual",
+    max_open_gap_pct: float = 5.0,
 ) -> dict[str, Any]:
     ensure_tables(db)
     norm = normalize_code(str(code or ""))
@@ -427,7 +529,12 @@ def add_watch_candidate(
         "sizing_reason": sizing_reason,
         "primary_strategy_id": source_strategy,
     }
-    res = enqueue_watch_candidates(db, [pick], run_id="manual_watch")
+    res = enqueue_watch_candidates(
+        db, [pick], run_id="manual_watch",
+        trigger_source=slot_type or "manual",
+        execution_mode=execution_mode,
+        max_open_gap_pct=max_open_gap_pct,
+    )
     return {
         "ok": True,
         "code": norm,
@@ -479,6 +586,11 @@ def list_watch_queue(db: Database, *, include_done: bool = True) -> list[dict[st
             "ai_verdict": str(r["ai_verdict"] or ""),
             "ai_score": _safe_float(r["ai_score"]),
             "ai_logic": str(r["ai_logic"] or ""),
+            "slot_type": str(r["slot_type"] or "manual"),
+            "slot_label": SLOT_LABELS.get(str(r["slot_type"] or "manual"), "手动选股"),
+            "execution_mode": str(r["execution_mode"] or "SIGNAL_WATCH"),
+            "valid_until_date": str(r["valid_until_date"] or ""),
+            "max_open_gap_pct": round(_safe_float(r["max_open_gap_pct"], 5.0), 1),
             "run_id": str(r["run_id"] or ""),
             "status": str(r["status"]),
             "last_signal_state": str(r["last_signal_state"] or ""),
@@ -651,7 +763,11 @@ def execute_buy(
             ),
         )
         delivery_id = int(cur.lastrowid or 0)
-        act_type = "AUTO_SIGNAL_BUY" if str(trigger_type) == "AUTO_SIGNAL_BUY" else "BUY_FILLED"
+        act_type = (
+            "AUTO_OVERNIGHT_BUY"
+            if str(trigger_type) == "AUTO_OVERNIGHT_BUY"
+            else ("AUTO_SIGNAL_BUY" if str(trigger_type) == "AUTO_SIGNAL_BUY" else "BUY_FILLED")
+        )
         summary = f"买入 {resolved_name}({norm}) {lot_shares} 股 @ ¥{exec_price:.{3 if etf_flag else 2}f}，费用 ¥{fees['total_fee']:.2f}"
         if reason:
             summary += f" · {reason[:80]}"
@@ -1429,62 +1545,98 @@ def run_realtime_watch_tick(
     avail_cash = _safe_float(acc.get("cash"), 0.0)
     total_equity = max(avail_cash, _safe_float(acc.get("total_equity"), 0.0))
 
+    today_s = _today_str(now)
     buys: list[dict[str, Any]] = []
     skipped_buys: list[dict[str, Any]] = []
+
+    def _try_dynamic_buy(item: dict[str, Any], live_price: float, trigger_type: str, reason_text: str) -> tuple[str, str, dict[str, Any] | None]:
+        nonlocal avail_cash
+        code = item["code"]
+        wt_pct = _safe_float(item.get("target_weight_pct"), 0.0)
+        eff_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
+        target_budget = min(avail_cash, total_equity * eff_wt / 100.0)
+        lots = int(target_budget // (live_price * 100.0)) if live_price > 0 else 0
+        buy_sh = lots * 100 if lots >= 1 else int(_safe_float(item.get("target_shares"), 0))
+        if buy_sh < 100 or (buy_sh * live_price > avail_cash * 1.001):
+            msg = f"已出买入条件，但可用现金 ¥{avail_cash:,.0f} 不足以按 {eff_wt:.1f}% 建仓"
+            return "WATCHING", msg, None
+        b_res = execute_buy(
+            db, code, buy_sh, price=live_price, name=item["name"], is_etf=item["is_etf"],
+            trigger_type=trigger_type,
+            reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%) · {reason_text}"[:200],
+            source_strategy=item.get("source_strategy", ""),
+            run_id=run_id or item.get("run_id", ""),
+            stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
+            take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
+            require_market_open=require_open,
+            now=now,
+        )
+        if b_res.get("ok"):
+            avail_cash = _safe_float(b_res.get("cash_after"), avail_cash)
+            held_codes.add(code)
+            return "TRIGGERED_BOUGHT", f"已买入 {b_res['shares']}股 @ ¥{b_res['price']}（{reason_text}）", b_res
+        return "WATCHING", str(b_res.get("error") or reason_text), None
 
     for item in watch_items:
         code = item["code"]
         q = live_map.get(code) or {}
         live_price = _safe_float(q.get("price"), _safe_float(item.get("last_price"), _safe_float(item.get("signal_price"), 0.0)))
         live_pct = _safe_float(q.get("pct"), item["last_pct"]) if (q.get("pct") is not None or item.get("last_pct") is not None) else None
+        exec_mode = str(item.get("execution_mode") or "SIGNAL_WATCH")
+        valid_until = str(item.get("valid_until_date") or "")
+        gap_cap = max(1.0, _safe_float(item.get("max_open_gap_pct"), 5.0))
 
         new_status = "WATCHING"
         sig_state = ""
 
-        if code in held_codes:
+        if valid_until and valid_until < today_s:
+            new_status = "EXPIRED"
+            sig_state = f"已超过有效交易日 {valid_until}，自动过期移出监控"
+            log_action(db, "WATCH_EXPIRED", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+        elif code in held_codes:
             new_status = "TRIGGERED_BOUGHT"
             sig_state = "已在模拟盘持仓中"
+        elif valid_until and valid_until > today_s:
+            if exec_mode == "OVERNIGHT_OPEN":
+                sig_state = f"隔夜单已预埋：等待 {valid_until} 09:30 开盘撮合（高开保护 ≤+{gap_cap:.1f}%）"
+            else:
+                sig_state = f"等待 {valid_until} 09:30 开盘实时监测买入信号"
         elif not can_trade:
-            sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
+            if exec_mode == "OVERNIGHT_OPEN":
+                sig_state = f"隔夜单等待开盘（{sess['phase_label']}），09:30 自动校验高开保护并撮合"
+            else:
+                sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
         elif len(held_codes) >= max_positions:
             sig_state = f"已达最大持仓数 {max_positions} 只，等待腾出仓位"
+        elif exec_mode == "OVERNIGHT_OPEN":
+            if live_pct is not None and live_pct > gap_cap:
+                exec_mode = "SIGNAL_WATCH"
+                sig_state = f"隔夜单开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，已转为盘中信号监控等待回踩"
+                log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+            elif live_pct is not None and live_pct <= -9.5:
+                exec_mode = "SIGNAL_WATCH"
+                sig_state = f"隔夜单开盘跌停异常（{live_pct:+.2f}%），暂停开盘买入并转入观察"
+                log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
+            elif auto_on and live_price > 0:
+                new_status, sig_state, b_res = _try_dynamic_buy(
+                    item, live_price, "AUTO_OVERNIGHT_BUY",
+                    f"隔夜单开盘撮合（涨跌 {live_pct:+.2f}% ≤ +{gap_cap:.1f}%）" if live_pct is not None else "隔夜单开盘撮合",
+                )
+                if b_res:
+                    buys.append(b_res)
+                elif new_status == "WATCHING":
+                    skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+            else:
+                sig_state = "隔夜单已达开盘窗口（自动交易已关闭，请手动确认）"
+        elif str(item.get("slot_type") or "") == "pre_open" and live_pct is not None and live_pct > gap_cap:
+            sig_state = f"盘前预选开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，等待回踩信号"
         else:
             triggered, sig_reason = _evaluate_realtime_buy_signal(db, item, live_price, live_pct, cfg)
             if triggered and auto_on:
-                # 动态目标仓位：按 target_weight_pct 对实时总资产动态折算手数（绝不固定只买 1 手）
-                wt_pct = _safe_float(item.get("target_weight_pct"), 0.0)
-                eff_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
-                target_budget = min(avail_cash, total_equity * eff_wt / 100.0)
-                lots = int(target_budget // (live_price * 100.0)) if live_price > 0 else 0
-                buy_sh = lots * 100 if lots >= 1 else int(_safe_float(item.get("target_shares"), 0))
-                if buy_sh >= 100 and (buy_sh * live_price <= avail_cash * 1.001):
-                    b_res = execute_buy(
-                        db,
-                        code,
-                        buy_sh,
-                        price=live_price,
-                        name=item["name"],
-                        is_etf=item["is_etf"],
-                        trigger_type="AUTO_SIGNAL_BUY",
-                        reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%) · {sig_reason}"[:200],
-                        source_strategy=item.get("source_strategy", ""),
-                        run_id=run_id or item.get("run_id", ""),
-                        stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
-                        take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
-                        require_market_open=require_open,
-                        now=now,
-                    )
-                    if b_res.get("ok"):
-                        new_status = "TRIGGERED_BOUGHT"
-                        sig_state = f"已触发买入 {b_res['shares']}股 @ ¥{b_res['price']}（{sig_reason}）"
-                        avail_cash = _safe_float(b_res.get("cash_after"), avail_cash)
-                        held_codes.add(code)
-                        buys.append(b_res)
-                    else:
-                        sig_state = str(b_res.get("error") or sig_reason)
-                        skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
-                else:
-                    sig_state = f"已出买入信号，但可用现金 ¥{avail_cash:,.0f} 不足以按 {eff_wt:.1f}% 建仓"
+                new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, "AUTO_SIGNAL_BUY", sig_reason)
+                if b_res:
+                    buys.append(b_res)
+                elif new_status == "WATCHING":
                     skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
             elif triggered:
                 sig_state = f"已触发买入信号（自动交易已关闭，请手动确认）：{sig_reason}"
@@ -1495,12 +1647,13 @@ def run_realtime_watch_tick(
             db._conn.execute(
                 """
                 UPDATE sim_watch_queue
-                SET last_price=?, last_pct=?, status=?, last_signal_state=?, last_checked_at=?, updated_at=?
+                SET last_price=?, last_pct=?, execution_mode=?, status=?, last_signal_state=?, last_checked_at=?, updated_at=?
                 WHERE code=?
                 """,
                 (
                     round(live_price, 3 if item["is_etf"] else 2),
                     round(live_pct, 2) if live_pct is not None else None,
+                    exec_mode,
                     new_status,
                     sig_state[:220],
                     now_s,
@@ -1579,30 +1732,56 @@ def auto_trade_from_smart_pick(
     cfg: dict[str, Any],
     *,
     run_id: str = "",
+    trigger_source: str = "manual",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """智能选股完成后：
-    1. 不再固定时间盲买！先按动态目标仓位全部加入待买实时监控池（sim_watch_queue）。
-    2. 仅在 A 股开盘时段（或关闭了开盘限制）立即执行一次双轨信号检测：有买入信号且资金够则按动态仓位买入，无信号继续等待盘中监控；
-    3. 非开盘时段绝不成交，明确提示已入池等待开盘实时监控。
+    1. 所有入选标的 100% 自动纳入实时监控池（sim_watch_queue），附带时段标签与有效期。
+    2. 隔夜单 / 非开盘时段绝不盲目成交，保留在监控池等待下一交易日 09:30 开盘撮合或实时盯信号；
+    3. 开盘时段立即执行一次双轨信号检测：有买入信号且资金够则按动态仓位买入。
     """
     ensure_tables(db)
     cap_cfg = (cfg or {}).get("capital") or {}
     require_open = bool(cap_cfg.get("sim_trading_hours_only", True))
+    gap_cap = _safe_float(cap_cfg.get("overnight_max_gap_pct"), 5.0)
     sess = get_market_session_state(now)
+    today_s = _today_str(now)
 
-    enq = enqueue_watch_candidates(db, sim_picks, run_id=run_id)
-    if require_open and not sess["in_trading_session"]:
+    enq = enqueue_watch_candidates(
+        db, sim_picks, run_id=run_id, trigger_source=trigger_source,
+        max_open_gap_pct=gap_cap, now=now,
+    )
+    meta = enq.get("slot_meta") or {}
+    if meta.get("execution_mode") == "OVERNIGHT_OPEN" and meta.get("valid_until_date", "") > today_s:
         msg = (
-            f"当前为{sess['phase_label']}（非 A 股开盘时段不成交），"
-            f"已将 {enq['enqueued_count']} 只标的按分析动态仓位加入待买实时监控池，"
-            "开盘后有买入信号自动执行"
+            f"隔夜单已预埋 {enq['enqueued_count']} 只标的，"
+            f"将于下一交易日 {meta['valid_until_date']} 09:30 开盘校验高开上限(≤+{gap_cap:.1f}%)后按动态仓位自动撮合"
         )
-        log_action(db, "BUY_DEFERRED", status="skipped", summary=msg, detail={"codes": enq["codes"], "phase": sess["phase"]}, run_id=run_id)
         return {
             "ok": True,
             "run_id": run_id,
             "deferred_after_hours": True,
+            "slot_meta": meta,
+            "enqueued": enq["enqueued_count"],
+            "sells": [],
+            "buys": [],
+            "skipped": [{"code": c, "name": c, "reason": "已在持仓中"} for c in enq["skipped_held"]],
+            "summary": msg,
+            "executed_at": _now_str(now),
+        }
+
+    if require_open and not sess["in_trading_session"]:
+        msg = (
+            f"[{meta.get('slot_label', '选股')}] 当前为{sess['phase_label']}（非 A 股开盘时段不成交），"
+            f"已将 {enq['enqueued_count']} 只标的纳入待买实时监控池（有效至 {meta.get('valid_until_date', today_s)}），"
+            "开盘后有买入信号自动执行"
+        )
+        log_action(db, "BUY_DEFERRED", status="skipped", summary=msg, detail={"codes": enq["codes"], "phase": sess["phase"], "slot_meta": meta}, run_id=run_id)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "deferred_after_hours": True,
+            "slot_meta": meta,
             "enqueued": enq["enqueued_count"],
             "sells": [],
             "buys": [],
@@ -1616,12 +1795,13 @@ def auto_trade_from_smart_pick(
         "ok": True,
         "run_id": run_id,
         "deferred_after_hours": False,
+        "slot_meta": meta,
         "enqueued": enq["enqueued_count"],
         "sells": tick_res.get("sells") or [],
         "buys": tick_res.get("buys") or [],
         "skipped": tick_res.get("skipped") or [],
         "summary": (
-            f"已入待买监控池 {enq['enqueued_count']} 只 · "
+            f"[{meta.get('slot_label', '选股')}] 已入实时监控池 {enq['enqueued_count']} 只 · "
             f"立即信号买入 {len(tick_res.get('buys') or [])} 笔 · "
             f"自动卖出 {len(tick_res.get('sells') or [])} 笔"
         ),

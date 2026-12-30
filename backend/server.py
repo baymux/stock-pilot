@@ -1270,7 +1270,8 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/paper-sim/watch/add":
-                    from . import paper_sim
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
                     res = paper_sim.add_watch_candidate(
                         ctx.db,
                         str(body.get("code") or ""),
@@ -1282,6 +1283,9 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         ref_entry=float(body.get("ref_entry") or 0.0),
                         ref_stop=float(body.get("ref_stop") or 0.0),
                         source_strategy=str(body.get("source_strategy") or ""),
+                        execution_mode=str(body.get("execution_mode") or ""),
+                        slot_type=str(body.get("slot_type") or "manual"),
+                        max_open_gap_pct=float(body.get("max_open_gap_pct") or sp_cfg["capital"].get("overnight_max_gap_pct", 5.0)),
                     )
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return

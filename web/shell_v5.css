@@ -4114,7 +4114,7 @@ html, body {
 .sp-pick-ai-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; background: #f8fafc; }
 .sp-pick-ai-card-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
 
-.sp-pick-dual { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.sp-pick-dual { display: grid; grid-template-columns: 1fr; gap: 14px; }
 .sp-pick-dual-box { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; min-width: 0; background: #fcfdff; }
 .sp-pick-dual-box h4 { margin: 0 0 8px; font-size: 13px; color: #0f172a; }
 .sp-pick-details { margin-top: 12px; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 12px; background: #f8fafc; }
@@ -4128,6 +4128,39 @@ html, body {
 .btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
 
 /* Settings tab #ctab-smartpick */
+.sp-pick-slot-list { display: flex; flex-direction: column; gap: 6px; }
+.sp-pick-slot-row { display: grid; grid-template-columns: 120px 76px 104px 1fr; gap: 8px; align-items: center; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 6px 10px; }
+.sp-pick-slot-chk { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12.5px; color: #0f172a; }
+.sp-pick-slot-row input.cfg-slot-time { border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 6px; font-size: 12.5px; text-align: center; width: 72px; }
+.sp-pick-slot-desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-pick-mode-badge { display: inline-flex; align-items: center; justify-content: center; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; white-space: nowrap; }
+.sp-pick-mode-badge.overnight { background: #fff7ed; color: #c2410c; border-color: #fed7aa; }
+
+/* Step 1 按标的合并视图 */
+.sp-pick-inline-sub { font-size: 12px; font-weight: 500; color: #64748b; display: inline !important; }
+.sp-pick-s1-right { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sp-pick-table-grp td { vertical-align: top; }
+.sp-pick-table-grp th:nth-child(1), .sp-pick-table-grp td:nth-child(1) { width: 102px; white-space: nowrap; }
+.sp-pick-table-grp th:nth-child(2), .sp-pick-table-grp td:nth-child(2) { width: 174px; white-space: nowrap; }
+.sp-pick-table-grp th:nth-child(3), .sp-pick-table-grp td:nth-child(3) { width: 116px; white-space: nowrap; }
+.sp-pick-table-grp th:nth-child(4), .sp-pick-table-grp td:nth-child(4) { width: 132px; white-space: nowrap; }
+.sp-pick-grp-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.sp-pick-grp-details { margin-top: 5px; }
+.sp-pick-grp-details summary { cursor: pointer; font-size: 11.5px; color: #2563eb; user-select: none; }
+.sp-pick-grp-list { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 7px 9px; }
+.sp-pick-grp-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; line-height: 1.45; }
+
+/* 选股历史原地详情抽屉 */
+.sp-pick-drawer-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.42); z-index: 950; display: flex; justify-content: flex-end; }
+.sp-pick-drawer { width: min(1060px, 92vw); height: 100%; background: #fff; box-shadow: -12px 0 36px rgba(15, 23, 42, 0.16); display: flex; flex-direction: column; overflow: hidden; }
+.sp-pick-drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #e2e8f0; background: #f8fafc; }
+.sp-pick-drawer-head h3 { margin: 0 0 3px; font-size: 15px; color: #0f172a; }
+.sp-pick-drawer-actions { display: flex; gap: 8px; flex-shrink: 0; }
+.sp-pick-drawer-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 18px; border-bottom: 1px solid #e2e8f0; background: #fff; }
+.sp-pick-drawer-body { flex: 1; overflow-y: auto; padding: 14px 18px; }
+.sp-pick-drawer .sp-pick-dual { grid-template-columns: 1fr; }
+.sp-pick-drawer .sp-pick-dual-box .sp-pick-table th.nowrap,
+.sp-pick-drawer .sp-pick-dual-box .sp-pick-link { white-space: nowrap; }
 .sp-pick-cfg { display: flex; flex-direction: column; gap: 12px; }
 .sp-pick-cfg-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; background: #f8fafc; }
 .sp-pick-cfg-card h4 { margin: 0 0 10px; font-size: 13.5px; color: #0f172a; }

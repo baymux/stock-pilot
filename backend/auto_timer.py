@@ -32,22 +32,49 @@ def _hm_to_minutes(hm: str) -> int | None:
     return None
 
 
+def _build_trigger_entries(timer_cfg: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """返回 [(time_str, slot_key, slot_label), ...]，兼容旧版仅配置 run_times 的情况。"""
+    if timer_cfg.get("_legacy_run_times"):
+        return [(rt, "", "") for rt in sorted(timer_cfg.get("run_times") or [])]
+    slots = timer_cfg.get("session_slots")
+    if isinstance(slots, list) and slots:
+        entries: list[tuple[str, str, str]] = []
+        seen_t: set[str] = set()
+        for s in slots:
+            if not isinstance(s, dict) or not s.get("enabled"):
+                continue
+            rt = str(s.get("time") or "").strip()
+            if _hm_to_minutes(rt) is not None and rt not in seen_t:
+                seen_t.add(rt)
+                entries.append((rt, str(s.get("key") or ""), str(s.get("label") or "")))
+        for ct in (timer_cfg.get("custom_times") or []):
+            rt = str(ct).strip()
+            if _hm_to_minutes(rt) is not None and rt not in seen_t:
+                seen_t.add(rt)
+                entries.append((rt, "", "自定义"))
+        entries.sort(key=lambda x: x[0])
+        if entries:
+            return entries
+    return [(rt, "", "") for rt in sorted(timer_cfg.get("run_times") or [])]
+
+
 def compute_next_run_hint(timer_cfg: dict[str, Any], now: datetime | None = None) -> str:
     if not timer_cfg.get("enabled"):
         return "已关闭"
-    run_times = list(timer_cfg.get("run_times") or [])
-    if not run_times:
+    entries = _build_trigger_entries(timer_cfg)
+    if not entries:
         return "未设置触发时间"
     t = now or cal.now_cn()
     cur_min = t.hour * 60 + t.minute
     td_only = bool(timer_cfg.get("trading_days_only", True))
     is_td = cal.is_trading_day(t.date())
     if not td_only or is_td:
-        for rt in sorted(run_times):
+        for rt, _sk, slbl in entries:
             m = _hm_to_minutes(rt)
             if m is not None and m > cur_min:
-                return f"今日 {rt}"
-    return f"下一{'交易日' if td_only else '日'} {sorted(run_times)[0]}"
+                return f"今日 {rt}" + (f"（{slbl}）" if slbl else "")
+    first_rt, _sk, first_lbl = entries[0]
+    return f"下一{'交易日' if td_only else '日'} {first_rt}" + (f"（{first_lbl}）" if first_lbl else "")
 
 
 class SmartPickTimer:
@@ -117,23 +144,25 @@ class SmartPickTimer:
         # 1. 智能选股定时触发（需开启 timer.enabled，允许 0~2 分钟窗口并按日期+时间去重）
         if tcfg.get("enabled") and (not tcfg.get("trading_days_only", True) or cal.is_trading_day(t.date())):
             fired = set(str(x) for x in (state.get("fired_slots") or []))
-            for rt in (tcfg.get("run_times") or []):
+            for rt, slot_key, _slot_lbl in _build_trigger_entries(tcfg):
                 target_min = _hm_to_minutes(rt)
                 if target_min is None:
                     continue
-                slot_key = f"{today_s}:{rt}"
-                if slot_key in fired:
+                slot_key_dedup = f"{today_s}:{slot_key}:{rt}" if slot_key else f"{today_s}:{rt}"
+                if slot_key_dedup in fired:
                     continue
                 if 0 <= (cur_min - target_min) <= 2:
-                    fired.add(slot_key)
+                    fired.add(slot_key_dedup)
                     state["fired_slots"] = sorted(fired)
                     state["last_run_at"] = t.strftime("%Y-%m-%d %H:%M:%S")
                     self._last_run_at = state["last_run_at"]
                     self._save_state(state)
+                    src = f"timer:{slot_key}:{rt}" if slot_key else f"timer:{rt}"
                     run_fn = runner or smart_pick.run_smart_pick_pipeline
-                    run_fn(self.db, trigger_source=f"timer:{rt}")
+                    run_fn(self.db, trigger_source=src)
                     result["ran_pick"] = True
                     result["slot"] = rt
+                    result["slot_key"] = slot_key
                     break
 
         # 2. 盘中双轨实时监控（只要开了自动交易+实时监控且处于 A 股开盘时段即持续监控，不依赖定时选股开关）

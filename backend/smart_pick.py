@@ -41,6 +41,15 @@ from .db import Database
 CONFIG_KV_KEY = "smart_pick:config"
 JOBS_KV_KEY = "smart_pick:active_job"
 
+DEFAULT_SESSION_SLOTS: list[dict[str, Any]] = [
+    {"key": "pre_open",   "label": "盘前预选",     "time": "09:15", "enabled": True,  "mode": "SIGNAL_WATCH",   "desc": "盘前选股入监控池，09:30 开盘后实时盯买入信号"},
+    {"key": "morning",    "label": "早盘确认",     "time": "09:45", "enabled": True,  "mode": "SIGNAL_WATCH",   "desc": "开盘 15 分钟确认强弱，有信号按动态仓位买"},
+    {"key": "midday",     "label": "午盘扫强",     "time": "13:15", "enabled": False, "mode": "SIGNAL_WATCH",   "desc": "午后开盘扫描接力与突破信号"},
+    {"key": "tail",       "label": "尾盘潜伏",     "time": "14:35", "enabled": True,  "mode": "SIGNAL_WATCH",   "desc": "尾盘 25 分钟确认全天走势，规避日内跳水"},
+    {"key": "post_close", "label": "盘后复盘预选", "time": "18:30", "enabled": False, "mode": "SIGNAL_WATCH",   "desc": "盘后全量复盘入监控池，次日开盘盯买入信号"},
+    {"key": "overnight",  "label": "隔夜单预埋",   "time": "20:30", "enabled": False, "mode": "OVERNIGHT_OPEN", "desc": "晚间预埋隔夜单，次日 09:30 开盘校验高开后撮合"},
+]
+
 DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
     "capital": {
         "real_capital": 100000.0,
@@ -53,6 +62,7 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "sim_enforce_t1": True,
         "sim_trading_hours_only": True,
         "sim_realtime_watch": True,
+        "overnight_max_gap_pct": 5.0,
     },
     "scan": {
         "universe": "all_market",
@@ -89,7 +99,9 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
     "timer": {
         "enabled": False,
         "trading_days_only": True,
-        "run_times": ["09:40", "14:35"],
+        "run_times": ["09:15", "09:45", "14:35"],
+        "session_slots": deepcopy(DEFAULT_SESSION_SLOTS),
+        "custom_times": [],
         "auto_sell_check_interval_min": 15,
         "watch_interval_sec": 30,
     },
@@ -214,7 +226,30 @@ def _normalize_run_times(raw: Any) -> list[str]:
     return valid
 
 
-def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_session_slots(raw: Any) -> list[dict[str, Any]]:
+    by_key: dict[str, dict[str, Any]] = {}
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("key"):
+                by_key[str(item["key"])] = item
+    out: list[dict[str, Any]] = []
+    for dflt in DEFAULT_SESSION_SLOTS:
+        k = dflt["key"]
+        patch = by_key.get(k) or {}
+        norm_t = _normalize_run_times([str(patch.get("time") or dflt["time"])])
+        slot_time = norm_t[0] if norm_t else dflt["time"]
+        out.append({
+            "key": k,
+            "label": dflt["label"],
+            "time": slot_time,
+            "enabled": bool(patch["enabled"]) if "enabled" in patch else bool(dflt["enabled"]),
+            "mode": dflt["mode"],
+            "desc": dflt["desc"],
+        })
+    return out
+
+
+def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -> dict[str, Any]:
     out = _deep_merge(DEFAULT_SMART_PICK_CONFIG, cfg)
     c = out["capital"]
     c["real_capital"] = max(1000.0, _safe_float(c.get("real_capital"), 100000.0))
@@ -227,6 +262,7 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     c["sim_enforce_t1"] = bool(c.get("sim_enforce_t1", True))
     c["sim_trading_hours_only"] = bool(c.get("sim_trading_hours_only", True))
     c["sim_realtime_watch"] = bool(c.get("sim_realtime_watch", True))
+    c["overnight_max_gap_pct"] = max(1.0, min(15.0, _safe_float(c.get("overnight_max_gap_pct"), 5.0)))
 
     s = out["scan"]
     if s.get("universe") not in ("all_market", "all_ashare", "all_etf", "watchlist"):
@@ -266,7 +302,13 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     t = out["timer"]
     t["enabled"] = bool(t.get("enabled", False))
     t["trading_days_only"] = bool(t.get("trading_days_only", True))
-    t["run_times"] = _normalize_run_times(t.get("run_times"))
+    t["session_slots"] = _sanitize_session_slots(t.get("session_slots"))
+    t["custom_times"] = _normalize_run_times(t.get("custom_times") or []) if (t.get("custom_times") not in (None, "", [])) else []
+    if explicit_run_times or bool(t.get("_legacy_run_times")):
+        t["run_times"] = _normalize_run_times(t.get("run_times"))
+    else:
+        combined = [s["time"] for s in t["session_slots"] if s.get("enabled")] + list(t["custom_times"])
+        t["run_times"] = _normalize_run_times(combined) if combined else _normalize_run_times(t.get("run_times"))
     t["auto_sell_check_interval_min"] = max(0, min(240, int(_safe_float(t.get("auto_sell_check_interval_min"), 15))))
     t["watch_interval_sec"] = max(10, min(300, int(_safe_float(t.get("watch_interval_sec"), 30))))
     return out
@@ -283,7 +325,14 @@ def get_smart_pick_config(db: Database) -> dict[str, Any]:
 def save_smart_pick_config(db: Database, payload: dict[str, Any]) -> dict[str, Any]:
     ensure_tables(db)
     current = get_smart_pick_config(db)
-    merged = _sanitize_config(_deep_merge(current, payload or {}))
+    t_patch = (payload or {}).get("timer") if isinstance(payload, dict) else None
+    has_explicit_rt = bool(isinstance(t_patch, dict) and "run_times" in t_patch and "session_slots" not in t_patch and "custom_times" not in t_patch)
+    merged = _sanitize_config(_deep_merge(current, payload or {}), explicit_run_times=has_explicit_rt)
+    if isinstance(t_patch, dict) and "session_slots" not in t_patch and "custom_times" not in t_patch and has_explicit_rt:
+        merged["timer"]["run_times"] = _normalize_run_times(t_patch.get("run_times"))
+        merged["timer"]["_legacy_run_times"] = True
+    else:
+        merged["timer"].pop("_legacy_run_times", None)
     with db.transaction(immediate=True):
         db._conn.execute(
             "INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1543,12 +1592,28 @@ def run_smart_pick_pipeline(
         step3 = _run_step3_ai_analysis(db, step2_cands, cfg, progress_cb=progress_cb)
         step4 = _run_step4_filter_and_size(db, step2_cands, step3, cfg, progress_cb=progress_cb)
 
-        sim_trade_result: dict[str, Any] = {"ok": True, "enabled": False, "sells": [], "buys": [], "skipped": [], "summary": "未开启模拟盘自动交易"}
         if cfg["capital"].get("sim_auto_trade", True):
             if progress_cb:
-                progress_cb(94, "正在同步执行模拟盘自动买卖…")
-            sim_trade_result = paper_sim.auto_trade_from_smart_pick(db, step4["sim_picks"], cfg, run_id=run_id)
+                progress_cb(94, "正在同步纳入实时监控池并校验模拟盘交易…")
+            sim_trade_result = paper_sim.auto_trade_from_smart_pick(
+                db, step4["sim_picks"], cfg, run_id=run_id, trigger_source=trigger_source,
+            )
             sim_trade_result["enabled"] = True
+        else:
+            enq = paper_sim.enqueue_watch_candidates(
+                db, step4["sim_picks"], run_id=run_id, trigger_source=trigger_source,
+                max_open_gap_pct=_safe_float(cfg["capital"].get("overnight_max_gap_pct"), 5.0),
+            )
+            sim_trade_result = {
+                "ok": True,
+                "enabled": False,
+                "enqueued": enq["enqueued_count"],
+                "slot_meta": enq.get("slot_meta"),
+                "sells": [],
+                "buys": [],
+                "skipped": [],
+                "summary": f"自动交易已关闭，已将 {enq['enqueued_count']} 只选股标的纳入实时监控池（仅监控预警不自动下单）",
+            }
 
     created_at = _now_str()
     elapsed_ms = int((time.monotonic() - t_all) * 1000)

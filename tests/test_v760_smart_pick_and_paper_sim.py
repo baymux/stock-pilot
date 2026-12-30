@@ -473,8 +473,8 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertEqual(len(at_closed["buys"]), 0)
         self.assertEqual(len(paper_sim.list_watch_queue(self.db, include_done=False)), 2)
 
-        # 3. During trading hours (10:15): only stock with live buy signal executes, other keeps WATCHING
-        dt_open = datetime(2026, 12, 29, 10, 15, 0)
+        # 3. Next trading day open (2026-12-30 10:15): only stock with live buy signal executes, other keeps WATCHING
+        dt_open = datetime(2026, 12, 30, 10, 15, 0)
         def fake_signal(db, item, lp, lpct, c):
             if item["code"] == "600036":
                 return True, "盘中 15 分钟策略触发买入信号"
@@ -507,6 +507,77 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             r_off = timer.check_once(now=dt_closed, watch_runner=lambda db, c, now=None: watched.append("tick2"))
         self.assertFalse(r_off["ran_watch"])
         self.assertEqual(watched, ["tick"])
+
+    def test_multi_session_slots_overnight_orders_and_expiry(self) -> None:
+        # 1. Config persistence & auto-sync of session_slots + custom_times -> run_times
+        saved = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"overnight_max_gap_pct": 4.5, "sim_auto_trade": True, "sim_trading_hours_only": True},
+            "timer": {
+                "enabled": True,
+                "session_slots": [
+                    {"key": "pre_open", "enabled": True, "time": "09:15"},
+                    {"key": "morning", "enabled": False, "time": "09:45"},
+                    {"key": "midday", "enabled": False, "time": "13:15"},
+                    {"key": "tail", "enabled": True, "time": "14:35"},
+                    {"key": "post_close", "enabled": True, "time": "18:30"},
+                    {"key": "overnight", "enabled": True, "time": "20:30"},
+                ],
+                "custom_times": ["10:30"],
+            },
+        })
+        cfg = saved["config"]
+        self.assertEqual(cfg["capital"]["overnight_max_gap_pct"], 4.5)
+        self.assertEqual(cfg["timer"]["run_times"], ["09:15", "10:30", "14:35", "18:30", "20:30"])
+
+        # 2. Pre-open (2026-12-29 09:15) -> SIGNAL_WATCH valid today, does NOT buy before open
+        dt_pre = datetime(2026, 12, 29, 9, 15, 0)
+        p_pre = [{"code": "600036", "name": "招商银行", "is_etf": False, "price": 30.0, "suggested_shares": 500, "target_weight_pct": 20.0, "position_tier": "标准主仓"}]
+        r_pre = paper_sim.auto_trade_from_smart_pick(self.db, p_pre, cfg, run_id="r_pre", trigger_source="timer:pre_open:09:15", now=dt_pre)
+        self.assertTrue(r_pre["deferred_after_hours"])
+        self.assertEqual(r_pre["slot_meta"]["slot_type"], "pre_open")
+        self.assertEqual(r_pre["slot_meta"]["execution_mode"], "SIGNAL_WATCH")
+        self.assertEqual(r_pre["slot_meta"]["valid_until_date"], "2026-12-29")
+
+        # 3. Overnight (2026-12-29 20:30) -> OVERNIGHT_OPEN valid next trading day (2026-12-30), does NOT execute at 20:30
+        dt_on = datetime(2026, 12, 29, 20, 30, 0)
+        p_on = [
+            {"code": "000001", "name": "平安银行", "is_etf": False, "price": 10.0, "suggested_shares": 1000, "target_weight_pct": 20.0, "position_tier": "标准主仓"},
+            {"code": "601318", "name": "中国平安", "is_etf": False, "price": 50.0, "suggested_shares": 300, "target_weight_pct": 18.0, "position_tier": "轻仓试探"},
+        ]
+        r_on = paper_sim.auto_trade_from_smart_pick(self.db, p_on, cfg, run_id="r_on", trigger_source="timer:overnight:20:30", now=dt_on)
+        self.assertTrue(r_on["deferred_after_hours"])
+        self.assertEqual(r_on["slot_meta"]["execution_mode"], "OVERNIGHT_OPEN")
+        self.assertEqual(r_on["slot_meta"]["valid_until_date"], "2026-12-30")
+        self.assertEqual(len(r_on["buys"]), 0)
+
+        # 4. Next trading day open (2026-12-30 09:31):
+        #    - 000001 opens at +2.0% (<= 4.5%) -> AUTO_OVERNIGHT_BUY fills!
+        #    - 601318 opens at +7.5% (> 4.5%) -> gap-protected, downgraded to SIGNAL_WATCH!
+        #    - 600036 (valid 2026-12-29 < 2026-12-30) -> auto-EXPIRED!
+        dt_nxt_open = datetime(2026, 12, 30, 9, 31, 0)
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={
+            "000001": {"price": 10.2, "pct": 2.0, "name": "平安银行"},
+            "601318": {"price": 53.75, "pct": 7.5, "name": "中国平安"},
+            "600036": {"price": 30.1, "pct": 0.3, "name": "招商银行"},
+        }):
+            tick = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_nxt_open, refresh_quotes=True)
+            self.assertEqual(len(tick["buys"]), 1)
+            self.assertEqual(tick["buys"][0]["code"], "000001")
+            self.assertEqual(tick["buys"][0]["trigger_type"], "AUTO_OVERNIGHT_BUY")
+            self.assertGreater(tick["buys"][0]["shares"], 100)
+
+        wq = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq["000001"]["status"], "TRIGGERED_BOUGHT")
+        self.assertEqual(wq["601318"]["status"], "WATCHING")
+        self.assertEqual(wq["601318"]["execution_mode"], "SIGNAL_WATCH")
+        self.assertIn("超过保护上限", wq["601318"]["last_signal_state"])
+        self.assertEqual(wq["600036"]["status"], "EXPIRED")
+
+        act_types = {a["action_type"] for a in paper_sim.list_action_logs(self.db)["items"]}
+        self.assertIn("OVERNIGHT_QUEUED", act_types)
+        self.assertIn("AUTO_OVERNIGHT_BUY", act_types)
+        self.assertIn("WATCH_ALERT", act_types)
+        self.assertIn("WATCH_EXPIRED", act_types)
 
 
 if __name__ == "__main__":
