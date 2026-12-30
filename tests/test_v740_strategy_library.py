@@ -142,14 +142,39 @@ class TestV740StrategyLibrary(unittest.TestCase):
             self.assertEqual(r_or["actions"][15], -1)  # 2/3 卖
 
             r_maj = sl.evaluate_composite(fake_bars, {"name": "t_maj", "mode": "MAJORITY", "strategy_ids": ["ma_cross", "macd_cross", "rsi_reversion"]})
-            self.assertEqual(r_maj["actions"][10], 1)  # 2/3 买
+            self.assertEqual(r_maj["actions"][5], 1)   # 三票齐买进入多头共振
+            self.assertEqual(r_maj["actions"][10], 0)  # 已处于多头共振状态不重复触发
             self.assertEqual(r_maj["actions"][12], 0)  # 1/3 卖不够过半
-            self.assertEqual(r_maj["actions"][15], -1) # 2/3 卖
+            self.assertEqual(r_maj["actions"][15], -1) # 3/3 转空过半卖出
 
             r_split = sl.evaluate_composite(fake_bars, {"name": "t_sp", "mode": "SPLIT", "buy_strategy_id": "ma_cross", "sell_strategy_id": "macd_cross"})
             self.assertEqual(r_split["actions"][10], 1)
             self.assertEqual(r_split["actions"][12], -1)
             self.assertEqual(r_split["actions"][15], 0)  # macd_cross 在 15 没卖
+
+        # 验证错峰触发时的状态型共振（真实策略极少在同一根 K 线同时金叉）
+        def _staggered_eval(_bars, sid, _params=None):
+            acts = [0] * 20
+            if sid == "ma_cross":
+                acts[3], acts[12] = 1, -1
+            elif sid == "macd_cross":
+                acts[6], acts[14] = 1, -1
+            elif sid == "rsi_reversion":
+                acts[8], acts[15] = 1, -1
+            return {"strategy_id": sid, "strategy_name": sid, "actions": acts, "reasons": [f"r_{sid}"] * 20, "latest_metrics": {}}
+
+        with mock.patch.object(sl, "evaluate_strategy", side_effect=_staggered_eval):
+            r_and_st = sl.evaluate_composite(fake_bars, {"name": "s_and", "mode": "AND", "strategy_ids": ["ma_cross", "macd_cross"]})
+            self.assertEqual(r_and_st["actions"][3], 0)   # 仅 ma_cross 转多
+            self.assertEqual(r_and_st["actions"][6], 1)   # macd_cross 跟进，双多共振
+            self.assertEqual(r_and_st["actions"][12], -1) # ma_cross 率先转空
+
+            r_maj_st = sl.evaluate_composite(fake_bars, {"name": "s_maj", "mode": "MAJORITY", "strategy_ids": ["ma_cross", "macd_cross", "rsi_reversion"]})
+            self.assertEqual(r_maj_st["actions"][3], 0)   # 1/3 多
+            self.assertEqual(r_maj_st["actions"][6], 1)   # 2/3 多，过半共振买
+            self.assertEqual(r_maj_st["actions"][8], 0)   # 3/3 多，不重复触发
+            self.assertEqual(r_maj_st["actions"][12], 0)  # 1/3 空
+            self.assertEqual(r_maj_st["actions"][14], -1) # 2/3 空，过半共振卖
 
         saved = sl.save_custom_composite(self.db, {"name": "双趋势确认", "mode": "AND", "strategy_ids": ["ma_cross", "macd_cross"]})
         self.assertTrue(saved["ok"])
@@ -187,6 +212,32 @@ class TestV740StrategyLibrary(unittest.TestCase):
         self.assertLess(tr["pnl_yuan"], gross)
         self.assertGreater(tr["pnl_yuan"], 0)
 
+    def test_preset_composites_registered_and_run_cleanly(self) -> None:
+        cat = sl.get_public_catalog(self.db)
+        self.assertEqual(cat["total_preset"], 8)
+        presets = cat["preset_composites"]
+        self.assertEqual(len(presets), 8)
+        seen: set[str] = set()
+        for p in presets:
+            pid = p["id"]
+            self.assertNotIn(pid, seen)
+            seen.add(pid)
+            self.assertTrue(p["is_preset"])
+            for k in ("name", "mode", "asset_scope", "summary", "best_for", "risk_note", "source_ref", "strategy_ids"):
+                self.assertTrue(p.get(k), f"{pid} missing {k}")
+            for sid in p["strategy_ids"]:
+                self.assertIn(sid, sl.STRATEGY_MAP)
+            if p["mode"] == "SPLIT":
+                self.assertIn(p["buy_strategy_id"], sl.STRATEGY_MAP)
+                self.assertIn(p["sell_strategy_id"], sl.STRATEGY_MAP)
+            for bars in (self.wave_bars, self.up_bars, self.down_bars):
+                ev = sl.evaluate_composite(bars, p)
+                self.assertEqual(len(ev["actions"]), len(bars))
+                self.assertTrue(set(ev["actions"]).issubset({-1, 0, 1}))
+                bt = sl.run_backtest_on_bars(bars, ev, is_etf=(p["asset_scope"] == "etf"), period="1d")
+                self.assertTrue(bt["ok"])
+                self.assertIn("total_return_pct", bt["metrics"])
+
     def test_compare_scan_and_http_endpoints(self) -> None:
         fake_kd = {"code": "300059", "name": "东方财富", "is_etf": False, "bars": self.wave_bars, "source": "mock"}
         fake_snap = {
@@ -201,7 +252,9 @@ class TestV740StrategyLibrary(unittest.TestCase):
              mock.patch("backend.market_snapshot.fetch_market_snapshot", return_value=fake_snap):
             cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
             self.assertTrue(cmp_res["ok"])
-            self.assertEqual(len(cmp_res["rows"]), 35)
+            self.assertEqual(len(cmp_res["rows"]), 43)
+            preset_rows = [x for x in cmp_res["rows"] if x["category"] == "preset"]
+            self.assertEqual(len(preset_rows), 8)
             # 确认降序排列
             rets = [x["total_return_pct"] for x in cmp_res["rows"]]
             self.assertEqual(rets, sorted(rets, reverse=True))
@@ -211,6 +264,11 @@ class TestV740StrategyLibrary(unittest.TestCase):
             self.assertEqual(scan_all["funnel"]["market_total"], 3)
             self.assertEqual(scan_all["funnel"]["total_candidates"], 2)  # ST 被过滤
             self.assertEqual(scan_all["funnel"]["valid_bars"], 2)
+
+            scan_preset = sl.scan_market_with_strategy(self.db, "preset_trend_momentum_and", universe="custom", custom_codes=["300059"], lookback_days=20)
+            self.assertTrue(scan_preset["ok"])
+            self.assertEqual(scan_preset["strategy_name"], "趋势动量双确认")
+            self.assertEqual(scan_preset["funnel"]["valid_bars"], 1)
 
             scan_res = sl.scan_market_with_strategy(self.db, "ma_cross", universe="custom", custom_codes=["300059", "600519"], lookback_days=20)
             self.assertTrue(scan_res["ok"])
@@ -225,6 +283,8 @@ class TestV740StrategyLibrary(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/catalog", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
             self.assertEqual(body["total_builtin"], 35)
+            self.assertEqual(body["total_preset"], 8)
+            self.assertEqual(len(body["preset_composites"]), 8)
 
             with mock.patch("backend.server.fetch_intraday", return_value={"code": "300059", "points": []}):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/intraday/300059?lite=1", timeout=5) as r:
@@ -249,16 +309,17 @@ class TestV740StrategyLibrary(unittest.TestCase):
             self.assertTrue(deleted["ok"])
 
             with mock.patch.object(sl, "fetch_klines", return_value=fake_kd):
-                req_bt = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/strategies/backtest",
-                    data=json.dumps({"code": "300059", "strategy_id": "ma_cross", "period": "1d"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_bt, timeout=5) as r:
-                    bt_body = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(bt_body["ok"])
-                self.assertIn("equity_curve", bt_body)
+                for sid in ("ma_cross", "preset_pullback_chandelier_split", "preset_trend_momentum_and"):
+                    req_bt = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/strategies/backtest",
+                        data=json.dumps({"code": "300059", "strategy_id": sid, "period": "1d"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_bt, timeout=5) as r:
+                        bt_body = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(bt_body["ok"])
+                    self.assertIn("equity_curve", bt_body)
         finally:
             srv.shutdown()
             srv.server_close()

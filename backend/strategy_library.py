@@ -670,9 +670,11 @@ def _s_etf_r2_momentum(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[st
     ]
     a, r = _blank(n)
     for i in range(1, n):
-        if scores[i] is None or scores[i - 1] is None or r2s[i] is None:
+        if scores[i] is None or scores[i - 1] is None or r2s[i] is None or r2s[i - 1] is None:
             continue
-        if scores[i - 1] <= buy_score < scores[i] and r2s[i] >= r2_min:
+        bull_now = (scores[i] > buy_score) and (r2s[i] >= r2_min)
+        bull_prev = (scores[i - 1] > buy_score) and (r2s[i - 1] >= r2_min)
+        if bull_now and not bull_prev:
             a[i], r[i] = 1, f"ETF动量得分({scores[i]:.1f})突破{buy_score:.0f}且拟合R²={r2s[i]:.2f}"
         elif scores[i - 1] >= 0 > scores[i]:
             a[i], r[i] = -1, f"ETF动量得分转负({scores[i]:.1f})趋势走弱"
@@ -1289,17 +1291,153 @@ STRATEGY_LIST: list[dict[str, Any]] = [
 STRATEGY_MAP: dict[str, dict[str, Any]] = {s["id"]: s for s in STRATEGY_LIST}
 
 
+def _preset_comp(
+    pid: str,
+    name: str,
+    mode: str,
+    strategy_ids: list[str],
+    *,
+    asset_scope: str,
+    summary: str,
+    best_for: str,
+    risk_note: str,
+    source_ref: str,
+    buy_strategy_id: str = "",
+    sell_strategy_id: str = "",
+) -> dict[str, Any]:
+    return {
+        "id": pid,
+        "name": name,
+        "mode": mode,
+        "asset_scope": asset_scope,
+        "strategy_ids": strategy_ids,
+        "buy_strategy_id": buy_strategy_id,
+        "sell_strategy_id": sell_strategy_id,
+        "params_map": {},
+        "summary": summary,
+        "best_for": best_for,
+        "risk_note": risk_note,
+        "source_ref": source_ref,
+        "is_preset": True,
+    }
+
+
+PRESET_COMPOSITES: list[dict[str, Any]] = [
+    _preset_comp(
+        "preset_trend_momentum_and",
+        "趋势动量双确认",
+        "AND",
+        ["macd_cross", "supertrend"],
+        asset_scope="all",
+        summary="MACD 与 SuperTrend 双向共振，过滤单指标震荡假信号，兼顾趋势延续与动态止损。",
+        best_for="中线波段主升行情（个股/ETF 通用）",
+        risk_note="双确认入场略晚于单指标，急跌反弹初期易踏空",
+        source_ref="经典趋势+ATR双过滤组合",
+    ),
+    _preset_comp(
+        "preset_rsrs_macd_ashare",
+        "A股 RSRS + MACD 择时共振",
+        "AND",
+        ["rsrs_timing", "macd_cross"],
+        asset_scope="ashare",
+        summary="光大金工 RSRS 支撑阻力择时叠加 MACD 动能金叉，显著收敛 A 股下跌周期回撤。",
+        best_for="A 股核心蓝筹、指数成分股与趋势中军",
+        risk_note="窄幅横盘阶段信号偏少",
+        source_ref="光大金工 RSRS × MACD 经典共振",
+    ),
+    _preset_comp(
+        "preset_pullback_chandelier_split",
+        "多头低吸 + 吊灯止损",
+        "SPLIT",
+        ["ma_pullback", "chandelier_exit"],
+        asset_scope="ashare",
+        summary="上升趋势缩量回踩均线精准低吸，入场后交由 ATR 吊灯止损动态护住主升利润。",
+        best_for="A 股高辨识度趋势股回调买点",
+        risk_note="趋势末端假企稳可能触发快速止损",
+        source_ref="趋势回踩低吸 × ATR 动态跟踪止损",
+        buy_strategy_id="ma_pullback",
+        sell_strategy_id="chandelier_exit",
+    ),
+    _preset_comp(
+        "preset_breakout_supertrend_split",
+        "放量突破 + SuperTrend 持有",
+        "SPLIT",
+        ["volume_breakout", "supertrend"],
+        asset_scope="ashare",
+        summary="放量突破前高捕捉起爆点，持有阶段改用 SuperTrend 自适应带宽跟踪，避免过早卖飞。",
+        best_for="情绪活跃期主线突破与成长股",
+        risk_note="高位放巨量诱多突破存在回撤风险",
+        source_ref="放量突破 × SuperTrend 趋势持有",
+        buy_strategy_id="volume_breakout",
+        sell_strategy_id="supertrend",
+    ),
+    _preset_comp(
+        "preset_limitup_trailing_split",
+        "龙回头低吸 + 吊灯防守",
+        "SPLIT",
+        ["limit_up_pullback", "chandelier_exit"],
+        asset_scope="ashare",
+        summary="A 股特色涨停首阴/龙回头低吸博弈反抽二波，配合吊灯止损严格截断退潮亏损。",
+        best_for="A 股题材核心股短线反抽与二波",
+        risk_note="退潮期核按钮或连续一字跌停时风险较大",
+        source_ref="A股涨停回调 × 吊灯止损组合",
+        buy_strategy_id="limit_up_pullback",
+        sell_strategy_id="chandelier_exit",
+    ),
+    _preset_comp(
+        "preset_etf_r2_rsrs_split",
+        "ETF 质量动量 + RSRS 防护",
+        "SPLIT",
+        ["etf_r2_momentum", "etf_rsrs_ma_guard"],
+        asset_scope="etf",
+        summary="以斜率×R² 筛选走势平滑的强势 ETF 切入，跌破均线且 RSRS 转负时果断空仓避险。",
+        best_for="宽基/行业/跨境 ETF 中线趋势配置",
+        risk_note="急速 V 型反转初期入场可能略滞后",
+        source_ref="聚宽 ETF 质量动量 × RSRS 双护盾",
+        buy_strategy_id="etf_r2_momentum",
+        sell_strategy_id="etf_rsrs_ma_guard",
+    ),
+    _preset_comp(
+        "preset_etf_reversion_majority",
+        "ETF 超跌均值回归投票",
+        "MAJORITY",
+        ["etf_bias_reversion", "boll_reversion", "rsi_reversion"],
+        asset_scope="etf",
+        summary="ETF 乖离率、布林带与 RSI 三重超跌指标多数表决（≥2/3 共振），适配无暴雷风险的场内 ETF 低吸高抛。",
+        best_for="沪深300/中证500/红利/消费等震荡 ETF",
+        risk_note="单边熊市左侧接飞刀需控制仓位与分批节奏",
+        source_ref="BIAS + BOLL + RSI 多数表决均值回归",
+    ),
+    _preset_comp(
+        "preset_triple_vote_majority",
+        "三维度多数表决（趋势+动量+量价）",
+        "MAJORITY",
+        ["ma_cross", "kdj_cross", "obv_trend"],
+        asset_scope="all",
+        summary="横跨趋势（双均线）、动量（KDJ）、资金量能（OBV）三个正交维度，≥2/3 共振才触发买卖。",
+        best_for="全市场个股与 ETF 均衡波段交易",
+        risk_note="极端快涨快跌时投票确认略有延迟",
+        source_ref="趋势+动量+量价三因子多数投票",
+    ),
+]
+
+PRESET_COMPOSITE_MAP: dict[str, dict[str, Any]] = {c["id"]: c for c in PRESET_COMPOSITES}
+
+
 def get_public_catalog(db: Database | None = None) -> dict[str, Any]:
     items = []
     for s in STRATEGY_LIST:
         items.append({k: v for k, v in s.items() if k != "fn"})
     customs = list_custom_composites(db) if db is not None else []
+    presets = [dict(p) for p in PRESET_COMPOSITES]
     return {
         "ok": True,
         "categories": list(CATEGORIES),
         "strategies": items,
+        "preset_composites": presets,
         "custom_composites": customs,
         "total_builtin": len(items),
+        "total_preset": len(presets),
         "total_custom": len(customs),
     }
 
@@ -1410,30 +1548,45 @@ def evaluate_composite(bars: list[dict[str, Any]], comp: dict[str, Any]) -> dict
                 actions[i] = -1
                 reasons[i] = f"卖出条件({ssr['strategy_name']})：{ssr['reasons'][i]}"
     else:
+        states = [0] * m
         for i in range(n):
+            prev_bull = sum(1 for x in states if x == 1)
+            prev_bear = sum(1 for x in states if x == -1)
+            for k, sr in enumerate(sub_results):
+                act = sr["actions"][i]
+                if act != 0:
+                    states[k] = act
+            cur_bull = sum(1 for x in states if x == 1)
+            cur_bear = sum(1 for x in states if x == -1)
             buy_hits = [sr for sr in sub_results if sr["actions"][i] == 1]
             sell_hits = [sr for sr in sub_results if sr["actions"][i] == -1]
             if mode == "AND":
-                if len(buy_hits) == m:
+                if cur_bull == m and prev_bull < m:
                     actions[i] = 1
-                    reasons[i] = f"AND 全票买入({m}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
+                    names = "；".join(x["strategy_name"] for x in sub_results)
+                    reasons[i] = f"AND 全票共振买入({m}/{m})：{names}"
                 elif sell_hits:
                     actions[i] = -1
-                    reasons[i] = f"AND 任一卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+                    names = "；".join(x["strategy_name"] for x in sell_hits)
+                    reasons[i] = f"AND 任一转空卖出({len(sell_hits)}/{m})：{names}"
             elif mode == "OR":
                 if buy_hits:
                     actions[i] = 1
-                    reasons[i] = f"OR 触发买入({len(buy_hits)}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
-                elif len(sell_hits) * 2 >= m:
+                    names = "；".join(x["strategy_name"] for x in buy_hits)
+                    reasons[i] = f"OR 触发买入({len(buy_hits)}/{m})：{names}"
+                elif sell_hits and cur_bear * 2 >= m:
                     actions[i] = -1
-                    reasons[i] = f"OR 触发卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+                    names = "；".join(x["strategy_name"] for x in sell_hits)
+                    reasons[i] = f"OR 触发卖出({cur_bear}/{m})：{names}"
             elif mode == "MAJORITY":
-                if len(buy_hits) > m / 2.0:
+                if cur_bull > m / 2.0 and prev_bull <= m / 2.0:
                     actions[i] = 1
-                    reasons[i] = f"多数投票买入({len(buy_hits)}/{m})：" + "；".join(x["strategy_name"] for x in buy_hits)
-                elif len(sell_hits) > m / 2.0:
+                    names = "；".join(sub_results[k]["strategy_name"] for k in range(m) if states[k] == 1)
+                    reasons[i] = f"多数投票共振买入({cur_bull}/{m})：{names}"
+                elif cur_bear > m / 2.0 and prev_bear <= m / 2.0:
                     actions[i] = -1
-                    reasons[i] = f"多数投票卖出({len(sell_hits)}/{m})：" + "；".join(x["strategy_name"] for x in sell_hits)
+                    names = "；".join(sub_results[k]["strategy_name"] for k in range(m) if states[k] == -1)
+                    reasons[i] = f"多数投票共振卖出({cur_bear}/{m})：{names}"
 
     merged_metrics: dict[str, Any] = {}
     for sr in sub_results:
@@ -1469,6 +1622,8 @@ def _resolve_and_eval(
         return evaluate_composite(bars, composite)
     if strategy_id in STRATEGY_MAP:
         return evaluate_strategy(bars, strategy_id, params)
+    if strategy_id in PRESET_COMPOSITE_MAP:
+        return evaluate_composite(bars, PRESET_COMPOSITE_MAP[strategy_id])
     if db is not None:
         for c in list_custom_composites(db):
             if c.get("id") == strategy_id:
@@ -1825,6 +1980,25 @@ def compare_strategies_for_symbol(
                 **m,
             }
         )
+    for c in PRESET_COMPOSITES:
+        try:
+            er = evaluate_composite(bars, c)
+            bt = run_backtest_on_bars(bars, er, is_etf=etf, period=p, execution_timing=execution_timing, t_plus_1=t_plus_1)
+            if not bt.get("ok"):
+                continue
+            rows.append(
+                {
+                    "id": c["id"],
+                    "name": f"[精选] {c['name']}",
+                    "category": "preset",
+                    "category_label": f"精选组合 · {c['mode']}",
+                    "is_preset": True,
+                    "is_custom": False,
+                    **bt["metrics"],
+                }
+            )
+        except Exception:
+            continue
     for c in list_custom_composites(db):
         try:
             er = evaluate_composite(bars, c)
@@ -1940,9 +2114,9 @@ def scan_market_with_strategy(
     safe_lb = max(1, min(int(lookback_days or 5), 30))
     p = period if period in ("1d", "1w", "60m", "30m") else "1d"
 
-    if not composite and strategy_id not in STRATEGY_MAP:
-        if not any(c.get("id") == strategy_id for c in list_custom_composites(db)):
-            return {"ok": False, "error": f"未找到策略：{strategy_id}"}
+    custom_map = {str(c.get("id")): c for c in list_custom_composites(db)}
+    if not composite and strategy_id not in STRATEGY_MAP and strategy_id not in PRESET_COMPOSITE_MAP and strategy_id not in custom_map:
+        return {"ok": False, "error": f"未找到策略：{strategy_id}"}
 
     def _scan_one(item: dict[str, str]) -> dict[str, Any] | None:
         code = item["code"]
@@ -2005,7 +2179,13 @@ def scan_market_with_strategy(
         filtered = list(scanned_all)
     filtered.sort(key=lambda x: (0 if x["signal"] == 1 else (1 if x["signal"] == -1 else 2), -float(x["bt_return_pct"] or 0.0)))
 
-    st_name = (composite.get("name") if composite else None) or (STRATEGY_MAP.get(strategy_id) or {}).get("name") or strategy_id
+    st_name = (
+        (composite.get("name") if composite else None)
+        or (STRATEGY_MAP.get(strategy_id) or {}).get("name")
+        or (PRESET_COMPOSITE_MAP.get(strategy_id) or {}).get("name")
+        or (custom_map.get(strategy_id) or {}).get("name")
+        or strategy_id
+    )
     return {
         "ok": True,
         "strategy_id": strategy_id,

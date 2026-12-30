@@ -19,6 +19,7 @@
     loaded: false,
     categories: [],
     strategies: [],
+    presets: [],
     composites: [],
     catFilter: "all",
     scopeFilter: "all",
@@ -76,6 +77,14 @@
     return slState.strategies.find((s) => s.id === id) || null;
   }
 
+  function findPreset(id) {
+    return slState.presets.find((p) => p.id === id) || null;
+  }
+
+  function findAnyMeta(id) {
+    return findStrategy(id) || findPreset(id) || slState.composites.find((c) => c.id === id) || null;
+  }
+
   function destroyCharts() {
     if (slState.kChart) {
       try { slState.kChart.remove(); } catch (_e) {}
@@ -101,19 +110,26 @@
     return `<span class="${cls}">${n > 0 ? "+" : ""}${n.toFixed(2)}${suffix}</span>`;
   }
 
-  function strategyOptionsHtml(selectedId) {
+  function strategyOptionsHtml(selectedId, opts = {}) {
+    const includeComposites = opts.includeComposites !== false;
     const groups = slState.categories.map((cat) => {
-      const opts = slState.strategies
+      const optsHtml = slState.strategies
         .filter((s) => s.category === cat.key)
         .map((s) => `<option value="${esc(s.id)}" ${s.id === selectedId ? "selected" : ""}>${esc(s.name)}</option>`)
         .join("");
-      return `<optgroup label="${esc(cat.label)}">${opts}</optgroup>`;
+      return `<optgroup label="${esc(cat.label)}">${optsHtml}</optgroup>`;
     });
-    if (slState.composites.length) {
+    if (includeComposites && slState.presets.length) {
+      const pOpts = slState.presets
+        .map((p) => `<option value="${esc(p.id)}" ${p.id === selectedId ? "selected" : ""}>[${esc(p.mode)}] ${esc(p.name)}</option>`)
+        .join("");
+      groups.unshift(`<optgroup label="精选组合 (${slState.presets.length})">${pOpts}</optgroup>`);
+    }
+    if (includeComposites && slState.composites.length) {
       const cOpts = slState.composites
         .map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? "selected" : ""}>[${esc(c.mode)}] ${esc(c.name)}</option>`)
         .join("");
-      groups.unshift(`<optgroup label="我的组合">${cOpts}</optgroup>`);
+      groups.unshift(`<optgroup label="我的组合 (${slState.composites.length})">${cOpts}</optgroup>`);
     }
     return groups.join("");
   }
@@ -152,7 +168,7 @@
                   <th style="width:20%">买卖规则</th>
                   <th style="width:16%">适用与风险</th>
                   <th style="width:68px" class="sl-num">参数</th>
-                  <th style="width:164px" class="sl-act-col">操作</th>
+                  <th style="width:188px" class="sl-act-col">操作</th>
                 </tr>
               </thead>
               <tbody id="slCatalogBody"></tbody>
@@ -213,8 +229,10 @@
   function renderCatalogPills() {
     const pillsEl = document.getElementById("slCatPills");
     if (!pillsEl) return;
+    const totalCount = slState.strategies.length + slState.presets.length + slState.composites.length;
     const catButtons = [
-      { key: "all", label: `全部 ${slState.strategies.length + slState.composites.length}` },
+      { key: "all", label: `全部 ${totalCount}` },
+      { key: "preset", label: `精选组合 ${slState.presets.length}` },
       ...slState.categories.map((c) => ({
         key: c.key,
         label: `${c.label} ${slState.strategies.filter((s) => s.category === c.key).length}`,
@@ -244,7 +262,19 @@
       ? slState.composites.filter((c) => !kw || `${c.name} ${c.mode} ${(c.strategy_ids || []).join(" ")}`.toLowerCase().includes(kw))
       : [];
 
-    const builtRows = slState.catFilter === "custom"
+    const presetRows = (slState.catFilter === "all" || slState.catFilter === "preset")
+      ? slState.presets.filter((p) => {
+          const sc = p.asset_scope || "all";
+          if (sf === "ashare" && sc !== "ashare") return false;
+          if (sf === "etf" && sc !== "etf") return false;
+          if (sf === "general" && sc !== "all") return false;
+          if (!kw) return true;
+          const subNames = (p.strategy_ids || []).map((id) => findStrategy(id)?.name || id).join(" ");
+          return `${p.name} ${p.mode} ${p.summary || ""} ${p.best_for || ""} ${p.risk_note || ""} ${p.source_ref || ""} ${subNames}`.toLowerCase().includes(kw);
+        })
+      : [];
+
+    const builtRows = (slState.catFilter === "custom" || slState.catFilter === "preset")
       ? []
       : slState.strategies.filter((s) => {
           if (slState.catFilter !== "all" && s.category !== slState.catFilter) return false;
@@ -257,8 +287,48 @@
         });
 
     if (meta) {
-      meta.textContent = `显示 ${compRows.length + builtRows.length} / ${slState.strategies.length + slState.composites.length} 条策略（内置 ${slState.strategies.length} · 自定义组合 ${slState.composites.length}）`;
+      const total = slState.strategies.length + slState.presets.length + slState.composites.length;
+      meta.textContent = `显示 ${compRows.length + presetRows.length + builtRows.length} / ${total} 条策略（内置 ${slState.strategies.length} · 精选组合 ${slState.presets.length} · 我的组合 ${slState.composites.length}）`;
     }
+
+    const presetHtml = presetRows.map((p) => {
+      const sc = p.asset_scope || "all";
+      const scLabel = SCOPE_LABEL[sc] || "通用";
+      const subNames = (p.strategy_ids || []).map((id) => findStrategy(id)?.name || id).join(" + ");
+      const ruleTxt = p.mode === "SPLIT"
+        ? `<div><em class="sl-tag-buy">买</em> ${esc(findStrategy(p.buy_strategy_id)?.name || p.buy_strategy_id)}</div><div><em class="sl-tag-sell">卖</em> ${esc(findStrategy(p.sell_strategy_id)?.name || p.sell_strategy_id)}</div>`
+        : p.mode === "AND"
+          ? `<div><em class="sl-tag-buy">买</em> 全部子策略多头共振</div><div><em class="sl-tag-sell">卖</em> 任一子策略触发卖出</div>`
+          : `<div><em class="sl-tag-buy">买</em> ≥半数子策略多头共振</div><div><em class="sl-tag-sell">卖</em> ≥半数子策略转空共振</div>`;
+      return `
+        <tr class="sl-row-preset">
+          <td>
+            <div class="sl-name-cell"><b>${esc(p.name)}</b></div>
+            <div class="sl-tags-row">
+              <span class="sl-cat-pill is-preset">精选 · ${esc(p.mode)}</span>
+              <span class="sl-scope-pill is-${esc(sc)}">${esc(scLabel)}</span>
+            </div>
+            ${p.source_ref ? `<div class="sl-ref-txt">出处：${esc(p.source_ref)}</div>` : ""}
+          </td>
+          <td class="sl-desc-cell">
+            <div>${esc(p.summary)}</div>
+            <code class="sl-inline-formula">${esc(p.mode)}：${esc(subNames)}</code>
+          </td>
+          <td class="sl-rule-cell">${ruleTxt}</td>
+          <td class="sl-fit-cell">
+            <div>${esc(p.best_for)}</div>
+            <div class="sl-risk">⚠ ${esc(p.risk_note)}</div>
+          </td>
+          <td class="sl-num sl-muted">${(p.strategy_ids || []).length} 子策略</td>
+          <td class="sl-act-col">
+            <div class="sl-acts">
+              <button type="button" class="btn btn-primary btn-sm" data-bt-id="${esc(p.id)}">回测</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-scan-id="${esc(p.id)}">扫描</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-clone-preset="${esc(p.id)}" title="复制到组合器编辑">复制</button>
+            </div>
+          </td>
+        </tr>`;
+    }).join("");
 
     const compHtml = compRows.map((c) => {
       const names = (c.strategy_ids || []).map((id) => findStrategy(id)?.name || id).join(" · ");
@@ -322,15 +392,29 @@
         </tr>`;
     }).join("");
 
-    tbody.innerHTML = compHtml + builtHtml || '<tr><td colspan="6" class="sl-empty">没有匹配当前筛选条件的策略</td></tr>';
+    tbody.innerHTML = compHtml + presetHtml + builtHtml || '<tr><td colspan="6" class="sl-empty">没有匹配当前筛选条件的策略</td></tr>';
 
     tbody.onclick = async (e) => {
+      const cloneBtn = e.target.closest("[data-clone-preset]");
+      if (cloneBtn) {
+        const p = findPreset(cloneBtn.dataset.clonePreset);
+        if (!p) return;
+        slState.compMode = p.mode || "AND";
+        slState.compName = `${p.name} (副本)`;
+        slState.compSelected = Array.isArray(p.strategy_ids) ? p.strategy_ids.slice() : ["rsrs_timing", "macd_cross"];
+        if (p.mode === "SPLIT") {
+          slState.compBuyId = p.buy_strategy_id || p.strategy_ids?.[0] || "ma_pullback";
+          slState.compSellId = p.sell_strategy_id || p.strategy_ids?.[1] || "chandelier_exit";
+        }
+        openDrawer("composite", { resetStack: true });
+        return;
+      }
       const btBtn = e.target.closest("[data-bt-id]");
       if (btBtn) {
         slState.btStrategyId = btBtn.dataset.btId;
         slState.btCustomComposite = null;
         slState.btParams = {};
-        const st = findStrategy(slState.btStrategyId);
+        const st = findAnyMeta(slState.btStrategyId);
         if (st && st.asset_scope === "etf" && !/^(51|56|58|15|16)/.test(slState.btCode)) {
           slState.btCode = "510300";
         }
@@ -341,7 +425,7 @@
       const scBtn = e.target.closest("[data-scan-id]");
       if (scBtn) {
         slState.scanStrategyId = scBtn.dataset.scanId;
-        const st = findStrategy(slState.scanStrategyId);
+        const st = findAnyMeta(slState.scanStrategyId);
         if (st && st.asset_scope === "etf") slState.scanUniverse = "all_etf";
         else if (st && st.asset_scope === "ashare") slState.scanUniverse = "all_ashare";
         openDrawer("scan", { resetStack: true });
@@ -384,8 +468,8 @@
     const metaMap = {
       backtest: ["单股回测验证", "次日开盘成交（无未来函数）· T+1 · 一字涨跌停过滤 · 扣除佣金与印花税"],
       scan: ["全市场透明扫描", "实时全市场快照 → 按成交额覆盖 → 逐只核算精确指标与触发明文"],
-      compare: ["单股 35+ 策略横向 PK", "同一份 K 线批量对比全部内置与已保存策略，点击任意行查看明细回测"],
-      composite: ["自由策略组合器", "支持 AND / OR / MAJORITY / SPLIT 四种透明投票逻辑"],
+      compare: ["单股全策略横向 PK", "同一份 K 线批量对比 35 套单策略 + 8 套精选组合及自定义组合"],
+      composite: ["自由策略组合器", "支持 AND / OR / MAJORITY / SPLIT 四种透明共振与拆分逻辑"],
     };
     const [t, s] = metaMap[mode] || ["策略工具", ""];
     titleEl.textContent = t;
@@ -783,7 +867,7 @@
           <button type="button" id="slCmpRunBtn" class="btn btn-primary btn-sm">开始全策略 PK</button>
         </div>
       </div>
-      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比全部 35+ 套策略。</div>'}</div>
+      <div id="slCmpOutput">${slState.cmpResult ? "" : '<div class="sl-empty">点击「开始全策略 PK」横向对比 35 套单策略 + 8 套精选组合及自定义组合。</div>'}</div>
     `;
     body.querySelector("#slCmpWl").onchange = (e) => {
       body.querySelector("#slCmpCode").value = e.target.value;
@@ -800,7 +884,7 @@
   async function runCompare() {
     const out = document.getElementById("slCmpOutput");
     if (!out) return;
-    out.innerHTML = '<div class="sl-empty">正在批量计算 35+ 套策略回测…</div>';
+    out.innerHTML = '<div class="sl-empty">正在批量计算 43+ 套策略与组合回测…</div>';
     try {
       const res = await apiPost("/api/strategies/compare", {
         code: slState.cmpCode,
@@ -887,15 +971,15 @@
   // ==================== 抽屉 4：自由策略组合器 ====================
   function renderCompositeDrawer(body) {
     const modeHints = {
-      AND: "全部子策略同时触发买入才买；任一触发卖出即卖（最严谨，信号少）",
-      OR: "任一子策略触发买入即买；半数以上触发卖出则卖（较积极）",
-      MAJORITY: "超过半数子策略投票买入/卖出才执行（均衡过滤噪音）",
+      AND: "全部子策略均处于多头共振时买入；任一子策略触发卖出即卖（严格过滤震荡噪音）",
+      OR: "任一子策略触发买入即买；过半子策略处于空头状态且有卖出信号时卖出（较积极）",
+      MAJORITY: "超过半数子策略处于多头/空头共振时触发买卖（均衡过滤假信号）",
       SPLIT: "买卖拆分：用 A 策略找买点、用 B 策略管止盈/止损卖点",
     };
     const pickerHtml = slState.compMode === "SPLIT"
       ? `<div class="sl-split-row">
-           <label><span>买入策略</span><select id="slCompBuy">${strategyOptionsHtml(slState.compBuyId).replace(/<optgroup label="我的组合">[\s\S]*?<\/optgroup>/, "")}</select></label>
-           <label><span>卖出策略</span><select id="slCompSell">${strategyOptionsHtml(slState.compSellId).replace(/<optgroup label="我的组合">[\s\S]*?<\/optgroup>/, "")}</select></label>
+           <label><span>买入策略</span><select id="slCompBuy">${strategyOptionsHtml(slState.compBuyId, { includeComposites: false })}</select></label>
+           <label><span>卖出策略</span><select id="slCompSell">${strategyOptionsHtml(slState.compSellId, { includeComposites: false })}</select></label>
          </div>`
       : `<div class="sl-comp-pills" id="slCompPills">
            ${slState.strategies.map((s) => `<button type="button" class="chip ${slState.compSelected.includes(s.id) ? "active" : ""}" data-csid="${esc(s.id)}">${esc(s.name)}</button>`).join("")}
@@ -986,6 +1070,7 @@
         const data = await apiGet("/api/strategies/catalog");
         slState.categories = data.categories || [];
         slState.strategies = data.strategies || [];
+        slState.presets = data.preset_composites || [];
         slState.composites = data.custom_composites || [];
         slState.loaded = true;
       } catch (err) {
