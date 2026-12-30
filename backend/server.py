@@ -602,7 +602,11 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 if m_intra:
                     code = normalize_code(m_intra.group(1))
                     refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    lite = (qs.get("lite", ["0"])[0]) in ("1", "true", "yes")
                     intra = fetch_intraday(ctx.db, code, force_refresh=refresh)
+                    if lite:
+                        self._send_json({"ok": True, "data": intra})
+                        return
                     daily_dec = None
                     pos_metrics = None
                     try:
@@ -1029,13 +1033,14 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     res = strategy_library.scan_market_with_strategy(
                         ctx.db,
                         str(body.get("strategy_id") or ""),
-                        universe=str(body.get("universe") or "watchlist"),
+                        universe=str(body.get("universe") or "all_ashare"),
                         custom_codes=custom_codes,
                         params=body.get("params") if isinstance(body.get("params"), dict) else None,
                         composite=body.get("composite") if isinstance(body.get("composite"), dict) else None,
                         signal_filter=str(body.get("signal_filter") or "all"),
                         lookback_days=int(body.get("lookback_days") or 5),
                         period=str(body.get("period") or "1d"),
+                        scan_limit=int(body.get("scan_limit") or 80),
                     )
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return

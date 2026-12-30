@@ -651,8 +651,8 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
     {
         "id": "strategy_library",
         "category": "optional_ai",
-        "name": "策略库计算、组合与回测引擎",
-        "desc": "内置 5 大类 25 套白盒策略（纯本地公式计算），支持 AND/OR/Majority/Split 组合、A 股回测（NextOpen/T+1/佣金印花税）与透明选股扫描。",
+        "name": "策略库计算、组合与全市场扫描引擎",
+        "desc": "内置 6 大类 35 套白盒策略（含 8 套 A 股特有与 5 套 A 股 ETF 特有），支持 AND/OR/Majority/Split 组合、A 股回测与全市场 A股/ETF 透明扫描。",
         "modules": ["策略库"],
         "local_apis": [
             {"method": "GET", "path": "/api/strategies/catalog"},

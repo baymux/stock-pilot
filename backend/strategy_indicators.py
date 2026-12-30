@@ -645,3 +645,104 @@ def cmf(
         vs = sum(vols[i - p + 1 : i + 1])
         out[i] = sum(mfv[i - p + 1 : i + 1]) / vs if vs > 0 else 0.0
     return out
+
+
+# ==================== 6. A 股 / ETF 专属统计指标 ====================
+
+def ols_slope_r2(values: list[float], period: int = 20) -> tuple[list[float | None], list[float | None]]:
+    """对 log(price) 做滚动 OLS 线性回归，返回 (年化近似斜率, 决定系数 R²)。"""
+    p = max(5, int(period))
+    n = len(values)
+    slopes: list[float | None] = [None] * n
+    r2s: list[float | None] = [None] * n
+    if n < p:
+        return slopes, r2s
+    xs = [float(j) for j in range(p)]
+    x_mean = (p - 1) / 2.0
+    sxx = sum((x - x_mean) ** 2 for x in xs)
+    for i in range(p - 1, n):
+        win = values[i - p + 1 : i + 1]
+        if any(v <= 0 for v in win):
+            continue
+        ys = [math.log(v) for v in win]
+        y_mean = sum(ys) / p
+        sxy = sum((xs[j] - x_mean) * (ys[j] - y_mean) for j in range(p))
+        syy = sum((ys[j] - y_mean) ** 2 for j in range(p))
+        slope = sxy / sxx if sxx > 0 else 0.0
+        r2 = (sxy * sxy) / (sxx * syy) if (sxx > 0 and syy > 1e-18) else 0.0
+        # 转为近似年化斜率百分比
+        slopes[i] = (math.exp(slope * 250.0) - 1.0) * 100.0
+        r2s[i] = max(0.0, min(1.0, r2))
+    return slopes, r2s
+
+
+def rsrs_series(
+    highs: list[float],
+    lows: list[float],
+    reg_n: int = 18,
+    z_window: int = 120,
+) -> tuple[list[float | None], list[float | None], list[float | None]]:
+    """阻力支撑相对强度（RSRS）：High 对 Low 回归斜率 β、标准化 Z 值与 R² 修正右偏分。"""
+    p = max(5, int(reg_n))
+    zw = max(20, int(z_window))
+    n = len(highs)
+    betas: list[float | None] = [None] * n
+    r2s: list[float | None] = [None] * n
+    zscores: list[float | None] = [None] * n
+    mod_scores: list[float | None] = [None] * n
+    if n < p:
+        return betas, zscores, mod_scores
+
+    for i in range(p - 1, n):
+        hs = highs[i - p + 1 : i + 1]
+        ls = lows[i - p + 1 : i + 1]
+        lx = sum(ls) / p
+        hy = sum(hs) / p
+        sxx = sum((ls[j] - lx) ** 2 for j in range(p))
+        sxy = sum((ls[j] - lx) * (hs[j] - hy) for j in range(p))
+        syy = sum((hs[j] - hy) ** 2 for j in range(p))
+        if sxx <= 1e-12:
+            continue
+        b = sxy / sxx
+        r2 = (sxy * sxy) / (sxx * syy) if syy > 1e-12 else 0.0
+        betas[i] = b
+        r2s[i] = max(0.0, min(1.0, r2))
+
+    for i in range(n):
+        if betas[i] is None:
+            continue
+        start = max(0, i - zw + 1)
+        hist = [betas[j] for j in range(start, i + 1) if betas[j] is not None]
+        if len(hist) < min(20, zw):
+            continue
+        mean_b = sum(hist) / len(hist)
+        var_b = sum((x - mean_b) ** 2 for x in hist) / len(hist)
+        std_b = math.sqrt(var_b)
+        if std_b <= 1e-9:
+            z = 0.0
+        else:
+            z = (betas[i] - mean_b) / std_b
+        zscores[i] = z
+        mod_scores[i] = z * (r2s[i] or 0.0)
+    return betas, zscores, mod_scores
+
+
+def historical_volatility(closes: list[float], period: int = 20) -> list[float | None]:
+    """滚动对数收益率年化历史波动率（%）。"""
+    p = max(5, int(period))
+    n = len(closes)
+    out: list[float | None] = [None] * n
+    if n <= p:
+        return out
+    rets: list[float | None] = [None] * n
+    for i in range(1, n):
+        if closes[i] > 0 and closes[i - 1] > 0:
+            rets[i] = math.log(closes[i] / closes[i - 1])
+    for i in range(p, n):
+        win = [rets[j] for j in range(i - p + 1, i + 1) if rets[j] is not None]
+        if len(win) < p:
+            continue
+        m = sum(win) / p
+        var = sum((x - m) ** 2 for x in win) / p
+        out[i] = math.sqrt(max(0.0, var)) * math.sqrt(252.0) * 100.0
+    return out

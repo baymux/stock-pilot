@@ -20,18 +20,19 @@ from typing import Any, Callable
 import uuid
 
 from . import strategy_indicators as ind
-from .config import CORE_ETF_POOL, DEFAULT_WATCHLIST, is_etf_code, normalize_code
+from .config import DEFAULT_WATCHLIST, is_etf_code, normalize_code
 from .db import Database
 from .market import fetch_klines
 
 COMPOSITES_STATE_KEY = "strategy_library:custom_composites"
 
 CATEGORIES: list[dict[str, str]] = [
+    {"key": "ashare", "label": "A股特有"},
+    {"key": "etf", "label": "A股ETF特有"},
     {"key": "trend", "label": "趋势跟踪"},
     {"key": "momentum", "label": "动量震荡"},
     {"key": "volatility", "label": "波动与通道"},
     {"key": "volume", "label": "量价与资金"},
-    {"key": "ashare", "label": "A股特色"},
 ]
 
 CAT_LABEL_MAP = {c["key"]: c["label"] for c in CATEGORIES}
@@ -532,6 +533,231 @@ def _s_chanlun_macd(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, 
     return _pack(a, r, {"DIF": _last_valid(dif, 3), "MACD柱": _last_valid(hist, 3)})
 
 
+# ==================== A 股特有（新增 5 套） ====================
+
+def _s_rsrs_timing(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, _, _ = ind.extract_ohlcv(bars)
+    n = len(h)
+    reg_n = _p_num(p, "reg_n", 18, as_int=True, lo=8, hi=40)
+    z_win = _p_num(p, "z_window", 100, as_int=True, lo=30, hi=240)
+    buy_th = _p_num(p, "buy_th", 0.7, lo=0.2, hi=2.0)
+    sell_th = _p_num(p, "sell_th", -0.7, lo=-2.0, hi=-0.2)
+    betas, _zs, mod_s = ind.rsrs_series(h, l, reg_n, z_win)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if mod_s[i] is None or mod_s[i - 1] is None:
+            continue
+        if mod_s[i - 1] < buy_th <= mod_s[i]:
+            a[i], r[i] = 1, f"RSRS修正分({mod_s[i]:+.2f})上穿+{buy_th:.2f} 支撑强于阻力"
+        elif mod_s[i - 1] > sell_th >= mod_s[i]:
+            a[i], r[i] = -1, f"RSRS修正分({mod_s[i]:+.2f})跌破{sell_th:.2f} 阻力压制转强"
+    return _pack(a, r, {"RSRS修正分": _last_valid(mod_s, 2), "β斜率": _last_valid(betas, 2)})
+
+
+def _s_ma_adhesion(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    tight_pct = _p_num(p, "tight_pct", 3.5, lo=1.0, hi=10.0)
+    vr_min = _p_num(p, "vol_mult", 1.3, lo=1.0, hi=4.0)
+    m5, m10, m20 = ind.sma(c, 5), ind.sma(c, 10), ind.sma(c, 20)
+    vma5 = ind.sma(v, 5)
+    a, r = _blank(n)
+    for i in range(2, n):
+        if None in (m5[i], m10[i], m20[i], m5[i - 1], m10[i - 1], m20[i - 1], vma5[i]) or c[i - 1] <= 0 or vma5[i] <= 0:
+            continue
+        prev_vals = (m5[i - 1], m10[i - 1], m20[i - 1])
+        spread = (max(prev_vals) - min(prev_vals)) / c[i - 1] * 100.0
+        vr = v[i] / vma5[i]
+        if spread <= tight_pct and c[i] > max(m5[i], m10[i], m20[i]) and c[i] > c[i - 1] and vr >= vr_min:
+            a[i], r[i] = 1, f"三线粘合(极差{spread:.1f}%≤{tight_pct:.1f}%)放量{vr:.2f}倍向上发散"
+        elif c[i] < min(m5[i], m10[i], m20[i]) and m5[i] < m10[i]:
+            a[i], r[i] = -1, f"跌破粘合均线簇下沿({min(m5[i], m10[i], m20[i]):.2f})"
+    last_sp = None
+    if n > 0 and None not in (m5[-1], m10[-1], m20[-1]) and c[-1] > 0:
+        last_sp = round((max(m5[-1], m10[-1], m20[-1]) - min(m5[-1], m10[-1], m20[-1])) / c[-1] * 100.0, 2)
+    return _pack(a, r, {"均线极差%": last_sp, "MA20": _last_valid(m20)})
+
+
+def _s_limit_up_pullback(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, l, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    lookback = _p_num(p, "lookback", 12, as_int=True, lo=5, hi=30)
+    lu_pct = _p_num(p, "limit_pct", 9.5, lo=6.0, hi=19.5)
+    vol_shrink = _p_num(p, "vol_shrink", 0.65, lo=0.25, hi=0.95)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    last_lu_idx = -999
+    last_lu_vol = 0.0
+    last_lu_low = 0.0
+    for i in range(1, n):
+        prev_c = c[i - 1]
+        if prev_c > 0 and (c[i] - prev_c) / prev_c * 100.0 >= lu_pct:
+            last_lu_idx = i
+            last_lu_vol = max(v[i], 1.0)
+            last_lu_low = l[i]
+            continue
+        bars_ago = i - last_lu_idx
+        if 2 <= bars_ago <= lookback and ma10[i] is not None:
+            near_sup = (l[i] <= ma10[i] * 1.02) and (c[i] >= last_lu_low * 0.97)
+            shrink = v[i] <= last_lu_vol * vol_shrink
+            if near_sup and shrink and c[i] >= o[i]:
+                a[i], r[i] = 1, f"涨停基因({bars_ago}日前)缩量({v[i]/last_lu_vol*100:.0f}%)回踩MA10({ma10[i]:.2f})企稳"
+        if last_lu_idx >= 0 and bars_ago >= 2 and bars_ago <= lookback * 2 and c[i] < last_lu_low * 0.95:
+            a[i], r[i] = -1, f"跌破涨停启动K低点({last_lu_low:.2f})龙头结构失效"
+    return _pack(a, r, {"MA10": _last_valid(ma10), "距涨停日数": (n - 1 - last_lu_idx) if last_lu_idx >= 0 else None})
+
+
+def _s_one_yang_three_lines(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, _, _, c, v = ind.extract_ohlcv(bars)
+    n = len(c)
+    min_body = _p_num(p, "min_body_pct", 3.0, lo=1.5, hi=9.0)
+    vr_min = _p_num(p, "vol_mult", 1.3, lo=0.9, hi=4.0)
+    m5, m10, m20 = ind.sma(c, 5), ind.sma(c, 10), ind.sma(c, 20)
+    vma5 = ind.sma(v, 5)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (m5[i], m10[i], m20[i], vma5[i]) or o[i] <= 0 or vma5[i] <= 0:
+            continue
+        hi_ma = max(m5[i], m10[i], m20[i])
+        lo_ma = min(m5[i], m10[i], m20[i])
+        body_pct = (c[i] - o[i]) / o[i] * 100.0
+        vr = v[i] / vma5[i]
+        if o[i] <= lo_ma * 1.005 and c[i] >= hi_ma * 1.002 and body_pct >= min_body and vr >= vr_min:
+            a[i], r[i] = 1, f"出水芙蓉：实体+{body_pct:.1f}%一阳穿MA5/10/20 量比{vr:.2f}"
+        elif m10[i - 1] is not None and c[i - 1] >= m10[i - 1] and c[i] < m10[i]:
+            a[i], r[i] = -1, f"收盘跌破MA10({m10[i]:.2f})短线转弱"
+    return _pack(a, r, {"MA5": _last_valid(m5), "MA10": _last_valid(m10), "MA20": _last_valid(m20)})
+
+
+def _s_n_pattern_rebound(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, o, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    surge_pct = _p_num(p, "surge_pct", 7.0, lo=4.0, hi=15.0)
+    pull_max = _p_num(p, "pull_days", 6, as_int=True, lo=2, hi=15)
+    ma10 = ind.sma(c, 10)
+    a, r = _blank(n)
+    anchor_idx = -999
+    anchor_high = 0.0
+    anchor_low = 0.0
+    for i in range(1, n):
+        if c[i - 1] > 0 and (c[i] - c[i - 1]) / c[i - 1] * 100.0 >= surge_pct:
+            anchor_idx = i
+            anchor_high = h[i]
+            anchor_low = l[i]
+            continue
+        gap = i - anchor_idx
+        if 2 <= gap <= pull_max:
+            had_pull = any(c[j] < anchor_high * 0.99 for j in range(anchor_idx + 1, i))
+            no_break = all(l[j] >= anchor_low * 0.98 for j in range(anchor_idx + 1, i + 1))
+            if had_pull and no_break and c[i] > anchor_high and c[i] > o[i]:
+                a[i], r[i] = 1, f"N字反包二波：突破{gap}日前大阳高点({anchor_high:.2f})"
+        if anchor_idx >= 0 and gap > 1 and ma10[i] is not None and c[i] < ma10[i] and c[i - 1] >= (ma10[i - 1] or c[i - 1]):
+            a[i], r[i] = -1, f"跌破MA10({ma10[i]:.2f})二波转弱"
+    return _pack(a, r, {"MA10": _last_valid(ma10), "锚点高点": round(anchor_high, 2) if anchor_high > 0 else None})
+
+
+# ==================== A 股 ETF 特有（5 套） ====================
+
+def _s_etf_r2_momentum(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 25, as_int=True, lo=10, hi=60)
+    r2_min = _p_num(p, "r2_min", 0.55, lo=0.2, hi=0.95)
+    buy_score = _p_num(p, "buy_score", 8.0, lo=0.0, hi=50.0)
+    slopes, r2s = ind.ols_slope_r2(c, period)
+    scores: list[float | None] = [
+        (slopes[i] * r2s[i]) if (slopes[i] is not None and r2s[i] is not None) else None for i in range(n)
+    ]
+    a, r = _blank(n)
+    for i in range(1, n):
+        if scores[i] is None or scores[i - 1] is None or r2s[i] is None:
+            continue
+        if scores[i - 1] <= buy_score < scores[i] and r2s[i] >= r2_min:
+            a[i], r[i] = 1, f"ETF动量得分({scores[i]:.1f})突破{buy_score:.0f}且拟合R²={r2s[i]:.2f}"
+        elif scores[i - 1] >= 0 > scores[i]:
+            a[i], r[i] = -1, f"ETF动量得分转负({scores[i]:.1f})趋势走弱"
+    return _pack(a, r, {"斜率×R²": _last_valid(scores, 1), "R²": _last_valid(r2s, 2), "年化斜率%": _last_valid(slopes, 1)})
+
+
+def _s_etf_grid_dynamic(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    mid_n = _p_num(p, "mid_period", 20, as_int=True, lo=10, hi=60)
+    step_pct = _p_num(p, "step_pct", 3.5, lo=1.5, hi=10.0)
+    ma = ind.sma(c, mid_n)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if ma[i] is None or ma[i] <= 0:
+            continue
+        dev = (c[i] - ma[i]) / ma[i] * 100.0
+        prev_dev = (c[i - 1] - ma[i - 1]) / ma[i - 1] * 100.0 if (ma[i - 1] and ma[i - 1] > 0) else 0.0
+        if prev_dev > -step_pct >= dev:
+            a[i], r[i] = 1, f"ETF网格低吸：偏离中枢MA{mid_n}达{dev:+.2f}%(≤-{step_pct:.1f}%)"
+        elif prev_dev < step_pct <= dev:
+            a[i], r[i] = -1, f"ETF网格高抛：偏离中枢MA{mid_n}达{dev:+.2f}%(≥+{step_pct:.1f}%)"
+    last_dev = round((c[-1] - ma[-1]) / ma[-1] * 100.0, 2) if (n > 0 and ma[-1] and ma[-1] > 0) else None
+    return _pack(a, r, {f"MA{mid_n}": _last_valid(ma, 3), "中枢偏离%": last_dev})
+
+
+def _s_etf_bias_reversion(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, _, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    period = _p_num(p, "period", 20, as_int=True, lo=5, hi=60)
+    os_bias = _p_num(p, "oversold_pct", -5.0, lo=-15.0, hi=-1.5)
+    ob_bias = _p_num(p, "overbought_pct", 5.0, lo=1.5, hi=15.0)
+    ma = ind.sma(c, period)
+    bias: list[float | None] = [((c[i] - ma[i]) / ma[i] * 100.0) if (ma[i] and ma[i] > 0) else None for i in range(n)]
+    a, r = _blank(n)
+    for i in range(1, n):
+        if bias[i] is None or bias[i - 1] is None:
+            continue
+        if bias[i - 1] < os_bias <= bias[i]:
+            a[i], r[i] = 1, f"ETF乖离率({bias[i]:+.2f}%)从超跌区({os_bias:.1f}%)拐头修复"
+        elif bias[i - 1] > ob_bias >= bias[i]:
+            a[i], r[i] = -1, f"ETF乖离率({bias[i]:+.2f}%)自高位({ob_bias:.1f}%)回落"
+    return _pack(a, r, {f"BIAS{period}%": _last_valid(bias, 2)})
+
+
+def _s_etf_rsrs_ma_guard(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, l, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    reg_n = _p_num(p, "reg_n", 18, as_int=True, lo=8, hi=40)
+    ma_n = _p_num(p, "ma_period", 20, as_int=True, lo=10, hi=60)
+    _b, _z, mod_s = ind.rsrs_series(h, l, reg_n, 100)
+    ma = ind.sma(c, ma_n)
+    a, r = _blank(n)
+    for i in range(1, n):
+        if None in (mod_s[i], mod_s[i - 1], ma[i], ma[i - 1]):
+            continue
+        bull_now = (c[i] > ma[i]) and (mod_s[i] > 0.3)
+        bull_prev = (c[i - 1] > ma[i - 1]) and (mod_s[i - 1] > 0.3)
+        if bull_now and not bull_prev:
+            a[i], r[i] = 1, f"双护盾转多：站上MA{ma_n}({ma[i]:.3f})且RSRS({mod_s[i]:+.2f})>0.3"
+        elif c[i] < ma[i] and mod_s[i] < -0.3:
+            a[i], r[i] = -1, f"双护盾防守：破MA{ma_n}({ma[i]:.3f})且RSRS({mod_s[i]:+.2f})<-0.3"
+    return _pack(a, r, {"RSRS分": _last_valid(mod_s, 2), f"MA{ma_n}": _last_valid(ma, 3)})
+
+
+def _s_etf_low_vol_breakout(bars: list[dict[str, Any]], p: dict[str, Any]) -> dict[str, Any]:
+    _, _, h, _, c, _ = ind.extract_ohlcv(bars)
+    n = len(c)
+    hv_n = _p_num(p, "hv_period", 20, as_int=True, lo=10, hi=60)
+    hv_max = _p_num(p, "hv_max_pct", 22.0, lo=8.0, hi=60.0)
+    brk_n = _p_num(p, "breakout_n", 15, as_int=True, lo=5, hi=40)
+    hv = ind.historical_volatility(c, hv_n)
+    ma20 = ind.sma(c, 20)
+    a, r = _blank(n)
+    for i in range(max(hv_n, brk_n), n):
+        if hv[i] is None:
+            continue
+        prev_hi = max(h[i - brk_n : i])
+        if hv[i] <= hv_max and c[i] > prev_hi:
+            a[i], r[i] = 1, f"ETF低波突破：HV{hv_n}={hv[i]:.1f}%≤{hv_max:.0f}%且破前{brk_n}日高({prev_hi:.3f})"
+        elif ma20[i] is not None and ma20[i - 1] is not None and c[i - 1] >= ma20[i - 1] and c[i] < ma20[i]:
+            a[i], r[i] = -1, f"ETF收盘跌破MA20({ma20[i]:.3f})回撤离场"
+    return _pack(a, r, {f"HV{hv_n}%": _last_valid(hv, 1), "MA20": _last_valid(ma20, 3)})
+
+
 def _spec(
     sid: str,
     name: str,
@@ -544,12 +770,17 @@ def _spec(
     risk_note: str,
     params: list[dict[str, Any]],
     fn: StrategyFn,
+    *,
+    asset_scope: str = "all",
+    source_ref: str = "经典技术分析 / cinar-indicator",
 ) -> dict[str, Any]:
     return {
         "id": sid,
         "name": name,
         "category": cat,
         "category_label": CAT_LABEL_MAP[cat],
+        "asset_scope": asset_scope,
+        "source_ref": source_ref,
         "summary": summary,
         "formula": formula,
         "buy_rule": buy_rule,
@@ -862,7 +1093,80 @@ STRATEGY_LIST: list[dict[str, Any]] = [
         _s_cmf_flow,
     ),
 
-    # --- A 股特色 (3) ---
+    # --- A 股特有 (8) ---
+    _spec(
+        "rsrs_timing", "RSRS 阻力支撑相对强度", "ashare",
+        "光大金工经典择时：用最高价对最低价 OLS 回归斜率 β 及 R² 修正分衡量多空支撑/阻力失衡。",
+        "High = α + β·Low，RSRS_mod = ZScore(β) × R²",
+        "修正分自下而上突破 +buy_th",
+        "修正分自上而下跌破 sell_th",
+        "A股趋势波段择时", "震荡窄幅期 β 回归拟合 R² 偏低信号较少",
+        [
+            {"key": "reg_n", "label": "回归窗口", "type": "int", "default": 18, "min": 8, "max": 40},
+            {"key": "z_window", "label": "标准化窗", "type": "int", "default": 100, "min": 30, "max": 240},
+            {"key": "buy_th", "label": "买入阈值", "type": "float", "default": 0.7, "min": 0.2, "max": 2.0, "step": 0.1},
+            {"key": "sell_th", "label": "卖出阈值", "type": "float", "default": -0.7, "min": -2.0, "max": -0.2, "step": 0.1},
+        ],
+        _s_rsrs_timing,
+        asset_scope="ashare", source_ref="光大金工 / hugo2046/QuantsPlaybook",
+    ),
+    _spec(
+        "ma_adhesion", "均线粘合放量发散", "ashare",
+        "A股变盘经典战法：短中均线极度收敛后放量站上均线簇上方，捕捉向上启动点。",
+        "(max(MA5,10,20)-min)/Close ≤ tight_pct 且放量突破",
+        "粘合后放量收于三线之上",
+        "跌破均线簇下沿且 MA5<MA10",
+        "低位横盘蓄势股启动", "假突破回落时需果断执行跌破离场",
+        [
+            {"key": "tight_pct", "label": "粘合极差%", "type": "float", "default": 3.5, "min": 1.0, "max": 10.0, "step": 0.5},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 1.3, "min": 1.0, "max": 4.0, "step": 0.1},
+        ],
+        _s_ma_adhesion,
+        asset_scope="ashare", source_ref="WyckoffTradingAgent / A股形态战法",
+    ),
+    _spec(
+        "limit_up_pullback", "涨停基因缩量回踩（龙回头）", "ashare",
+        "捕捉强势涨停启动股回调期间缩量回踩 MA10 不破启动低点的低吸机会。",
+        "近 N 日有涨停基因 + 缩量 ≤ vol_shrink×涨停量 + 回踩 MA10 收阳",
+        "涨停后 2~N 日缩量回踩 MA10 企稳",
+        "有效跌破涨停启动K低点 5%",
+        "A股主线活跃股分歧低吸", "退潮期强股可能补跌，严控止损",
+        [
+            {"key": "lookback", "label": "涨停回溯", "type": "int", "default": 12, "min": 5, "max": 30},
+            {"key": "limit_pct", "label": "涨停阈值%", "type": "float", "default": 9.5, "min": 6.0, "max": 19.5, "step": 0.5},
+            {"key": "vol_shrink", "label": "缩量比例", "type": "float", "default": 0.65, "min": 0.25, "max": 0.95, "step": 0.05},
+        ],
+        _s_limit_up_pullback,
+        asset_scope="ashare", source_ref="wxhui1024 / KHunter",
+    ),
+    _spec(
+        "one_yang_three_lines", "一阳穿三线（出水芙蓉）", "ashare",
+        "一根放量实体大阳线同时上穿 MA5/MA10/MA20 三条均线，标志筹码由空转多。",
+        "Open ≤ min(MA5,10,20) 且 Close ≥ max(MA5,10,20) 且实体≥阈值",
+        "放量大阳同时上穿三均线",
+        "收盘跌破 MA10 短线转弱",
+        "底部区域或箱体上沿突破", "高位出现的放量大阳警惕诱多派发",
+        [
+            {"key": "min_body_pct", "label": "最小实体%", "type": "float", "default": 3.0, "min": 1.5, "max": 9.0, "step": 0.5},
+            {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 1.3, "min": 0.9, "max": 4.0, "step": 0.1},
+        ],
+        _s_one_yang_three_lines,
+        asset_scope="ashare", source_ref="KHunter / A股经典K线",
+    ),
+    _spec(
+        "n_pattern_rebound", "N 字反包二波启动", "ashare",
+        "大阳启动后良性洗盘不破阳线底部，再次放阳突破前高确认二波主升。",
+        "大阳(≥surge_pct)后洗盘 2~pull_days 日不破底且反包阳线高点",
+        "反包突破首根大阳最高价",
+        "跌破 MA10 二波动能转弱",
+        "题材龙头与趋势中军二波", "高位双头假突破容易被套",
+        [
+            {"key": "surge_pct", "label": "首阳涨幅%", "type": "float", "default": 7.0, "min": 4.0, "max": 15.0, "step": 0.5},
+            {"key": "pull_days", "label": "最多洗盘日", "type": "int", "default": 6, "min": 2, "max": 15},
+        ],
+        _s_n_pattern_rebound,
+        asset_scope="ashare", source_ref="A股短线二波模型 / KHunter",
+    ),
     _spec(
         "ma_pullback", "均线多头缩量回踩", "ashare",
         "A 股经典低吸思路：上升趋势中缩量回踩中期均线且当日企稳。",
@@ -876,6 +1180,7 @@ STRATEGY_LIST: list[dict[str, Any]] = [
             {"key": "vol_max", "label": "最大量比", "type": "float", "default": 0.9, "min": 0.3, "max": 1.5, "step": 0.05},
         ],
         _s_ma_pullback,
+        asset_scope="ashare", source_ref="KHunter / 趋势回调缩量",
     ),
     _spec(
         "volume_breakout", "放量突破前高", "ashare",
@@ -889,6 +1194,7 @@ STRATEGY_LIST: list[dict[str, Any]] = [
             {"key": "vol_mult", "label": "最小量比", "type": "float", "default": 1.5, "min": 1.0, "max": 5.0, "step": 0.1},
         ],
         _s_volume_breakout,
+        asset_scope="ashare", source_ref="WAYLON/ashare-quant-strategies",
     ),
     _spec(
         "chanlun_macd", "MACD 底背驰反转", "ashare",
@@ -901,6 +1207,82 @@ STRATEGY_LIST: list[dict[str, Any]] = [
             {"key": "window", "label": "比较窗口", "type": "int", "default": 20, "min": 10, "max": 60},
         ],
         _s_chanlun_macd,
+        asset_scope="ashare", source_ref="缠论公开理论",
+    ),
+
+    # --- A 股 ETF 特有 (5) ---
+    _spec(
+        "etf_r2_momentum", "ETF 斜率×R² 质量动量", "etf",
+        "GitHub 最高星 ETF 轮动核心因子：用对数价格斜率乘以拟合优度 R² 剔除上蹿下跳伪强势。",
+        "Score = AnnualSlope(log(Close), N) × R²",
+        "得分突破 buy_score 且 R² ≥ r2_min",
+        "得分跌破 0 转负",
+        "宽基/行业/跨境 ETF 趋势轮动", "急速V型反转初期评分略滞后",
+        [
+            {"key": "period", "label": "回归周期", "type": "int", "default": 25, "min": 10, "max": 60},
+            {"key": "r2_min", "label": "最小R²", "type": "float", "default": 0.55, "min": 0.2, "max": 0.95, "step": 0.05},
+            {"key": "buy_score", "label": "买入得分", "type": "float", "default": 8.0, "min": 0.0, "max": 50.0, "step": 2.0},
+        ],
+        _s_etf_r2_momentum,
+        asset_scope="etf", source_ref="WAYLON / 聚宽 ETF 动量轮动",
+    ),
+    _spec(
+        "etf_grid_dynamic", "ETF 区间动态网格", "etf",
+        "以中期均线为动态中枢，跌出网格步长低吸、涨出步长高抛，适配 ETF 低印花税优势。",
+        "Dev = (Close - MA(mid_period)) / MA(mid_period) × 100%",
+        "偏离中枢下穿 -step_pct%",
+        "偏离中枢上穿 +step_pct%",
+        "宽基/红利/消费等震荡 ETF", "单边长熊中低吸需防持续回撤",
+        [
+            {"key": "mid_period", "label": "中枢均线", "type": "int", "default": 20, "min": 10, "max": 60},
+            {"key": "step_pct", "label": "网格步长%", "type": "float", "default": 3.5, "min": 1.5, "max": 10.0, "step": 0.5},
+        ],
+        _s_etf_grid_dynamic,
+        asset_scope="etf", source_ref="A股 ETF 免印花税网格模型",
+    ),
+    _spec(
+        "etf_bias_reversion", "ETF 乖离率超跌回归", "etf",
+        "场内 ETF 无个股暴雷风险，跌破均线较大乖离率后具备更稳健的均值回归弹性。",
+        "BIAS = (Close - MA(N)) / MA(N) × 100%",
+        "乖离率自 oversold_pct% 下方拐头上穿",
+        "乖离率自 overbought_pct% 上方拐头下穿",
+        "沪深300/中证500/红利等 ETF", "系统性下跌阶段应配合仓位分散",
+        [
+            {"key": "period", "label": "均线周期", "type": "int", "default": 20, "min": 5, "max": 60},
+            {"key": "oversold_pct", "label": "超跌阈值%", "type": "float", "default": -5.0, "min": -15.0, "max": -1.5, "step": 0.5},
+            {"key": "overbought_pct", "label": "过热阈值%", "type": "float", "default": 5.0, "min": 1.5, "max": 15.0, "step": 0.5},
+        ],
+        _s_etf_bias_reversion,
+        asset_scope="etf", source_ref="yingxincui/moment · BIAS均值回归",
+    ),
+    _spec(
+        "etf_rsrs_ma_guard", "ETF RSRS + 均线双重防护", "etf",
+        "结合光大 RSRS 支撑阻力与均线方向，在下跌周期果断空仓避险、回撤大幅收敛。",
+        "Close > MA(N) 且 RSRS_mod > 0.3",
+        "同时满足站上均线且 RSRS > 0.3",
+        "同时跌破均线且 RSRS < -0.3",
+        "宽基 ETF 稳健波段配置", "宽幅横盘区间可能出现反复空仓踏空",
+        [
+            {"key": "reg_n", "label": "RSRS窗口", "type": "int", "default": 18, "min": 8, "max": 40},
+            {"key": "ma_period", "label": "保护均线", "type": "int", "default": 20, "min": 10, "max": 60},
+        ],
+        _s_etf_rsrs_ma_guard,
+        asset_scope="etf", source_ref="光大金工 / QuantsPlaybook",
+    ),
+    _spec(
+        "etf_low_vol_breakout", "ETF 低波收缩突破", "etf",
+        "ETF 经历低波动蓄势期（年化 HV 处于低位）后向上突破前高，胜率与盈亏比更佳。",
+        "HV(N) ≤ hv_max_pct% 且 Close > 前 breakout_n 日高点",
+        "低波动状态下突破区间高点",
+        "收盘跌破 MA20 保护净值",
+        "行业/主题 ETF 启动前夕", "高弹性科技 ETF 需适度放宽 HV 上限",
+        [
+            {"key": "hv_period", "label": "波动率窗", "type": "int", "default": 20, "min": 10, "max": 60},
+            {"key": "hv_max_pct", "label": "HV上限%", "type": "float", "default": 22.0, "min": 8.0, "max": 60.0, "step": 2.0},
+            {"key": "breakout_n", "label": "突破周期", "type": "int", "default": 15, "min": 5, "max": 40},
+        ],
+        _s_etf_low_vol_breakout,
+        asset_scope="etf", source_ref="波动率突破公开模型",
     ),
 ]
 
@@ -1479,55 +1861,85 @@ def compare_strategies_for_symbol(
     }
 
 
-def _resolve_scan_universe(db: Database, universe: str, custom_codes: list[str] | None = None, limit: int = 30) -> tuple[str, list[dict[str, str]]]:
-    u = str(universe or "watchlist").lower()
-    if u == "core_etf":
-        return "核心 ETF 池 (19)", [{"code": x["code"], "name": x["name"]} for x in CORE_ETF_POOL]
-    if u == "hot_stocks":
-        try:
-            from .hot_center import fetch_hot_stocks_cn
-            hc = fetch_hot_stocks_cn(limit=max(10, min(int(limit or 30), 50)))
-            items = [{"code": x["code"], "name": x["name"]} for x in (hc.get("items") or []) if x.get("code")]
-            if items:
-                return f"沪深热股 Top {len(items)}", items
-        except Exception:
-            pass
-        return "默认龙头股池", [{"code": x["code"], "name": x["name"]} for x in DEFAULT_WATCHLIST]
+def _resolve_scan_universe(
+    db: Database,
+    universe: str,
+    custom_codes: list[str] | None = None,
+    scan_limit: int = 80,
+) -> tuple[str, list[dict[str, str]], int]:
+    """解析真实扫描范围（彻底移除硬编码核心 ETF 与热股预设）。
+
+    返回 (范围标签, 待扫描目标列表, 全市场快照原始总数)。
+    """
+    u = str(universe or "all_ashare").lower()
+    cap = max(10, min(int(scan_limit or 80), 240))
+
+    if u in ("all_ashare", "all_etf"):
+        scope = "etf" if u == "all_etf" else "ashare"
+        scope_label = "全市场 ETF" if scope == "etf" else "全市场 A 股"
+        from . import market_snapshot as ms
+        snap = ms.fetch_market_snapshot(db, scope=scope, force_refresh=False)
+        rows = snap.get("rows") or []
+        if not rows and snap.get("last_complete_meta"):
+            cached = db.get_kline_cache(ms._COMPLETE_KEY.format(scope=scope))
+            if cached and isinstance(cached[0], dict):
+                rows = cached[0].get("rows") or []
+        market_total = len(rows)
+        valid: list[dict[str, Any]] = []
+        for r in rows:
+            code = normalize_code(str(r.get("code") or ""))
+            name = str(r.get("name") or code).strip()
+            price = float(r.get("price") or 0.0)
+            vol = r.get("volume")
+            if len(code) != 6 or not code.isdigit() or price <= 0:
+                continue
+            if r.get("suspended") or (vol is not None and float(vol) <= 0):
+                continue
+            if scope == "ashare" and ("ST" in name.upper() or "退" in name):
+                continue
+            valid.append({"code": code, "name": name, "amount": float(r.get("amount") or 0.0)})
+        valid.sort(key=lambda x: x["amount"], reverse=True)
+        chosen = [{"code": x["code"], "name": x["name"]} for x in valid[:cap]]
+        label = f"{scope_label} · 成交额前 {len(chosen)} / {market_total}" if market_total else f"{scope_label}（暂无快照）"
+        return label, chosen, market_total
+
     if u == "custom":
-        cleaned = []
-        seen = set()
+        cleaned: list[dict[str, str]] = []
+        seen: set[str] = set()
         for raw in (custom_codes or []):
             c = normalize_code(raw)
             if len(c) == 6 and c.isdigit() and c not in seen:
                 seen.add(c)
                 cleaned.append({"code": c, "name": c})
-        return f"自定义代码 ({len(cleaned)})", cleaned[:50]
+        return f"自定义代码 ({len(cleaned)})", cleaned[:cap], len(cleaned)
+
     wl = db.list_watchlist()
     if not wl:
         wl = list(DEFAULT_WATCHLIST)
-    return f"我的自选 ({len(wl)})", [{"code": x["code"], "name": x["name"]} for x in wl]
+    targets = [{"code": x["code"], "name": x["name"]} for x in wl]
+    return f"我的自选 ({len(targets)})", targets, len(targets)
 
 
 def scan_market_with_strategy(
     db: Database,
     strategy_id: str,
     *,
-    universe: str = "watchlist",
+    universe: str = "all_ashare",
     custom_codes: list[str] | None = None,
     params: dict[str, Any] | None = None,
     composite: dict[str, Any] | None = None,
     signal_filter: str = "all",
     lookback_days: int = 5,
     period: str = "1d",
+    scan_limit: int = 80,
 ) -> dict[str, Any]:
-    u_label, targets = _resolve_scan_universe(db, universe, custom_codes)
+    u_label, targets, market_total = _resolve_scan_universe(db, universe, custom_codes, scan_limit=scan_limit)
     if not targets:
-        return {"ok": False, "error": "扫描候选池为空，请先添加自选或输入有效代码"}
+        return {"ok": False, "error": f"{u_label} 暂无可用标的，请稍后重试或切换扫描范围"}
 
     safe_lb = max(1, min(int(lookback_days or 5), 30))
     p = period if period in ("1d", "1w", "60m", "30m") else "1d"
 
-    # 验证策略存在
     if not composite and strategy_id not in STRATEGY_MAP:
         if not any(c.get("id") == strategy_id for c in list_custom_composites(db)):
             return {"ok": False, "error": f"未找到策略：{strategy_id}"}
@@ -1575,7 +1987,7 @@ def scan_market_with_strategy(
             return None
 
     scanned_all: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=10) as ex:
         for res in ex.map(_scan_one, targets):
             if res is not None:
                 scanned_all.append(res)
@@ -1604,6 +2016,7 @@ def scan_market_with_strategy(
         "lookback_days": safe_lb,
         "signal_filter": sf,
         "funnel": {
+            "market_total": market_total,
             "total_candidates": len(targets),
             "valid_bars": len(scanned_all),
             "buy_count": buy_cnt,

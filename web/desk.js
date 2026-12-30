@@ -1,5 +1,5 @@
 /* 行情看板。行情请求与本地账户独立加载，旧请求不得覆盖新选择。 */
-const desk = {watch: [], quotes: {}, holdings: [], period: "intraday", sequence: 0, revision: 0, sort: 0, tickSeq: 0, tickFilter: "all", tickData: null};
+const desk = {watch: [], quotes: {}, holdings: [], period: "intraday", sequence: 0, revision: 0, sort: 0, tickSeq: 0, tickFilter: "all", tickData: null, autoRefresh: true, tickTimer: null, chartTimer: null};
 
 // 依据服务端核验时刻计算剩余展示时间，避免浏览器时区或设备时钟偏差。
 const expiryTimers = new Map();
@@ -251,23 +251,30 @@ function renderOrderbook(ob, isEtfFallback=false, decFallback=2) {
     `<span>内盘<b class="dt-down">${Number(ob.inner_vol || 0).toLocaleString("zh-CN")}</b></span>`;
 }
 
-async function selectSymbol(code, refresh=false, reloadTicks=true) {
+async function selectSymbol(code, refresh=false, reloadTicks=true, opts={}) {
+  const silent = !!opts.silent;
   const request = ++desk.sequence;
   state.currentCode = code;
-  desk.data = null;
-  desk.chart?.remove();
-  desk.chart = null;
-  drawWatch();
-  if (reloadTicks) loadStockTicks(code, refresh);
-  $("deskName").textContent = desk.watch.find(w => w.code === code)?.name || "证券行情";
-  $("deskCode").textContent = code;
-  $("deskPrice").textContent = $("deskChange").textContent = "--";
-  $("deskAsOf").textContent = $("deskOhlc").textContent = "";
-  $("deskPlot").innerHTML = '<div class="plot-empty">加载行情中…</div>';
+  if (!silent) {
+    desk.data = null;
+    desk.chart?.remove();
+    desk.chart = null;
+    drawWatch();
+    $("deskName").textContent = desk.watch.find(w => w.code === code)?.name || "证券行情";
+    $("deskCode").textContent = code;
+    $("deskPrice").textContent = $("deskChange").textContent = "--";
+    $("deskAsOf").textContent = $("deskOhlc").textContent = "";
+    $("deskPlot").innerHTML = '<div class="plot-empty">加载行情中…</div>';
+  }
+  if (reloadTicks) loadStockTicks(code, refresh, {silent});
   try {
     if (desk.period === "intraday") {
-      const {data} = await apiGet(`/api/intraday/${code}?refresh=${Number(refresh)}`);
+      const {data} = await apiGet(`/api/intraday/${code}?lite=1&refresh=${Number(refresh)}`);
       if (request !== desk.sequence || state.activeTab !== "desk") return;
+      if (silent && desk.chart) {
+        try { desk.chart.remove(); } catch (_e) {}
+        desk.chart = null;
+      }
       drawIntradayChart(data);
       desk.data = data;
       const pts = data.points || [];
@@ -284,6 +291,10 @@ async function selectSymbol(code, refresh=false, reloadTicks=true) {
     }
     const {data} = await apiGet(`/api/analyze/${code}?period=${desk.period}&refresh=${Number(refresh)}`);
     if (request !== desk.sequence || state.activeTab !== "desk") return;
+    if (silent && desk.chart) {
+      try { desk.chart.remove(); } catch (_e) {}
+      desk.chart = null;
+    }
     drawDeskChart(data);
     desk.data = data;
     const q = data.quote_freshness;
@@ -296,7 +307,7 @@ async function selectSymbol(code, refresh=false, reloadTicks=true) {
       if (request === desk.sequence) $("deskAsOf").textContent = "报价已过期，请刷新行情";
     });
   } catch (err) {
-    if (request !== desk.sequence) return;
+    if (request !== desk.sequence || silent) return;
     $("deskPlot").innerHTML = '<div class="plot-empty"><strong>暂时没有行情</strong><span>检查网络或切换标的，恢复后重新加载。</span><button class="btn btn-secondary" id="retryPlot">重新加载</button></div>';
     $("retryPlot").onclick = () => selectSymbol(code, true, false);
     $("deskAsOf").textContent = err.message;
@@ -366,14 +377,17 @@ function renderStockTicks() {
   }).join("");
 }
 
-async function loadStockTicks(code, refresh=false) {
+async function loadStockTicks(code, refresh=false, opts={}) {
+  const silent = !!opts.silent;
   const card = $("deskTicksCard");
   if (!card || !code) return;
   const seq = ++desk.tickSeq;
   const symName = desk.watch.find(w => w.code === code)?.name || code;
-  $("dtSymbolTag").textContent = symName === code ? code : `${symName}`;
-  $("dtMeta").textContent = "五档与逐笔加载中…";
-  $("dtTableBody").innerHTML = '<tr><td colspan="4" class="dt-empty">加载逐笔明细…</td></tr>';
+  if (!silent) {
+    $("dtSymbolTag").textContent = symName === code ? code : `${symName}`;
+    $("dtMeta").textContent = "五档与逐笔加载中…";
+    $("dtTableBody").innerHTML = '<tr><td colspan="4" class="dt-empty">加载逐笔明细…</td></tr>';
+  }
   try {
     const resp = await apiGet(`/api/ticks/${encodeURIComponent(code)}?limit=120&refresh=${Number(refresh)}`);
     if (seq !== desk.tickSeq || state.currentCode !== code) return;
@@ -387,13 +401,35 @@ async function loadStockTicks(code, refresh=false) {
     renderOrderbook(d.orderbook || null, d.is_etf, d.decimal);
     renderStockTicks();
   } catch (err) {
-    if (seq !== desk.tickSeq) return;
+    if (seq !== desk.tickSeq || silent) return;
     desk.tickData = null;
     renderOrderbook(null);
     $("dtMeta").textContent = "逐笔拉取失败";
     $("dtSummary").innerHTML = "";
     $("dtTableBody").innerHTML = `<tr><td colspan="4" class="dt-empty">${escapeHtml(err.message || "暂时无法获取逐笔明细")}</td></tr>`;
   }
+}
+
+function isWatchActive() {
+  return !document.hidden && state.activeTab === "desk" && $("mtab-watch")?.classList.contains("active");
+}
+
+function stopDeskAutoRefresh() {
+  if (desk.tickTimer) { clearInterval(desk.tickTimer); desk.tickTimer = null; }
+  if (desk.chartTimer) { clearInterval(desk.chartTimer); desk.chartTimer = null; }
+}
+
+function startDeskAutoRefresh() {
+  stopDeskAutoRefresh();
+  if (!desk.autoRefresh) return;
+  desk.tickTimer = setInterval(() => {
+    if (!isWatchActive() || !state.currentCode) return;
+    loadStockTicks(state.currentCode, false, {silent: true});
+  }, 10000);
+  desk.chartTimer = setInterval(() => {
+    if (!isWatchActive() || !state.currentCode) return;
+    selectSymbol(state.currentCode, false, false, {silent: true});
+  }, 15000);
 }
 
 async function loadDesk(refresh=false, focusCode="") {
@@ -505,6 +541,17 @@ document.addEventListener("pilot-ready", () => {
       if (state.currentCode) loadStockTicks(state.currentCode, true);
     };
   }
+  if ($("deskAutoRefresh")) {
+    $("deskAutoRefresh").onclick = () => {
+      desk.autoRefresh = !desk.autoRefresh;
+      const btn = $("deskAutoRefresh");
+      btn.classList.toggle("is-on", desk.autoRefresh);
+      btn.textContent = desk.autoRefresh ? "● 自动刷新" : "○ 已暂停";
+      if (desk.autoRefresh) startDeskAutoRefresh();
+      else stopDeskAutoRefresh();
+    };
+  }
+  startDeskAutoRefresh();
   if ($("deskDetail")) $("deskDetail").onclick = () => switchTab("desk", "watch");
   $("deskStar").onclick = async () => {
     if (desk.watch.some(w => w.code === state.currentCode)) { $("watchEdit").click(); return; }

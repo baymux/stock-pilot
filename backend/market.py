@@ -1813,12 +1813,16 @@ BIG_TICK_AMOUNT_YUAN = 200_000.0
 BIG_TICK_VOL_LOTS = 500
 _TICKS_CACHE_LOCK = threading.RLock()
 _TICKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_EM_TICKS_COOLDOWN_UNTIL = 0.0
+_EM_TICKS_COOLDOWN_SEC = 120.0
 
 
 def clear_ticks_cache() -> None:
-    """清空分时逐笔成交内存缓存（便于测试或手动复位）。"""
+    """清空分时逐笔成交内存缓存与东财冷却（便于测试或手动复位）。"""
+    global _EM_TICKS_COOLDOWN_UNTIL
     with _TICKS_CACHE_LOCK:
         _TICKS_CACHE.clear()
+        _EM_TICKS_COOLDOWN_UNTIL = 0.0
 
 
 def _ticks_ttl_sec() -> float:
@@ -1826,12 +1830,13 @@ def _ticks_ttl_sec() -> float:
     return 10.0 if market_open(now_cn()) else 300.0
 
 
-def _http_get_text(url: str, *, referer: str = "", timeout: int = 8) -> str:
+def _http_get_text(url: str, *, referer: str = "", timeout: int = 6, retries: int = 1) -> str:
     hdrs = dict(HEADERS)
     if referer:
         hdrs["Referer"] = referer
     last_exc: Exception | None = None
-    for attempt in range(2):
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -1844,8 +1849,8 @@ def _http_get_text(url: str, *, referer: str = "", timeout: int = 8) -> str:
             return raw.decode("utf-8", errors="replace")
         except Exception as exc:
             last_exc = exc
-            if attempt == 0:
-                time.sleep(0.25)
+            if attempt + 1 < attempts:
+                time.sleep(0.15)
     raise last_exc or RuntimeError("HTTP text request failed")
 
 
@@ -2050,7 +2055,9 @@ def _fetch_eastmoney_ticks(code: str, limit: int) -> dict[str, Any]:
         "https://push2.eastmoney.com/api/qt/stock/details/get"
         f"?fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-{safe_limit}&secid={secid}"
     )
-    payload = _http_get_json(url, timeout=8)
+    req = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     return _parse_em_ticks(payload, norm_code, safe_limit)
 
 
@@ -2114,16 +2121,26 @@ def _fetch_tencent_ticks(code: str, limit: int) -> dict[str, Any]:
     if not segs:
         raise RuntimeError(f"腾讯 {norm_code} 逐笔时间段为空")
 
-    collected: list[dict[str, Any]] = []
+    from concurrent.futures import ThreadPoolExecutor
+
     last_idx = len(segs) - 1
-    for p in range(last_idx, max(-1, last_idx - 2), -1):
+    page_indices = list(range(last_idx, max(-1, last_idx - 2), -1))
+
+    def _get_page(p: int) -> list[dict[str, Any]]:
         data_url = f"https://stock.gtimg.cn/data/index.php?appn=detail&action=data&c={tx_sym}&p={p}"
-        page_text = _http_get_text(data_url, referer="https://gu.qq.com/", timeout=8)
-        rows = _parse_qq_ticks_page(page_text, pre_close=0.0, dec=dec)
-        if rows:
-            collected = rows + collected
-        if len(collected) >= safe_limit:
-            break
+        page_text = _http_get_text(data_url, referer="https://gu.qq.com/", timeout=5)
+        return _parse_qq_ticks_page(page_text, pre_close=0.0, dec=dec)
+
+    collected: list[dict[str, Any]] = []
+    if len(page_indices) == 1:
+        collected = _get_page(page_indices[0])
+    else:
+        with ThreadPoolExecutor(max_workers=len(page_indices)) as ex:
+            pages = list(ex.map(_get_page, page_indices))
+        # page_indices 是降序 [last, last-1, ...]，拼回升序时间序列
+        for rows in reversed(pages):
+            if rows:
+                collected.extend(rows)
     if not collected:
         raise RuntimeError(f"腾讯未返回 {norm_code} 逐笔成交明细")
     ticks = collected[-safe_limit:]
@@ -2165,16 +2182,36 @@ def fetch_stock_ticks(
             hit["market_open"] = is_open
             return hit
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    global _EM_TICKS_COOLDOWN_UNTIL
     errors: list[str] = []
     result: dict[str, Any] | None = None
-    for src_name, fn in (("eastmoney", _fetch_eastmoney_ticks), ("tencent", _fetch_tencent_ticks)):
-        try:
-            cand = fn(norm_code, safe_limit)
-            if cand and cand.get("ticks"):
-                result = cand
-                break
-        except Exception as exc:
-            errors.append(f"{src_name}: {exc}")
+
+    def _load_ticks() -> dict[str, Any] | None:
+        global _EM_TICKS_COOLDOWN_UNTIL
+        sources: list[tuple[str, Any]] = []
+        if time.monotonic() >= _EM_TICKS_COOLDOWN_UNTIL:
+            sources.append(("eastmoney", _fetch_eastmoney_ticks))
+        sources.append(("tencent", _fetch_tencent_ticks))
+        for src_name, fn in sources:
+            try:
+                cand = fn(norm_code, safe_limit)
+                if cand and cand.get("ticks"):
+                    if src_name == "eastmoney":
+                        _EM_TICKS_COOLDOWN_UNTIL = 0.0
+                    return cand
+            except Exception as exc:
+                if src_name == "eastmoney":
+                    _EM_TICKS_COOLDOWN_UNTIL = time.monotonic() + _EM_TICKS_COOLDOWN_SEC
+                errors.append(f"{src_name}: {exc}")
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_ticks = ex.submit(_load_ticks)
+        f_ob = ex.submit(_fetch_tencent_orderbook, norm_code)
+        result = f_ticks.result()
+        orderbook = f_ob.result()
 
     if result is None:
         if cached_entry:
@@ -2184,6 +2221,8 @@ def fetch_stock_ticks(
             stale["ttl_sec"] = int(ttl)
             stale["market_open"] = is_open
             stale["source_label"] = f"{stale.get('source_label') or '缓存'}(旧缓存)"
+            if orderbook:
+                stale["orderbook"] = orderbook
             record_data_capability(
                 "stock_ticks",
                 status="degraded",
@@ -2204,7 +2243,6 @@ def fetch_stock_ticks(
         raise RuntimeError(f"无法获取 {norm_code} 分时逐笔明细：{'；'.join(errors)[:160]}")
 
     wl_item = db.get_watchlist_item(norm_code) if hasattr(db, "get_watchlist_item") else None
-    orderbook = _fetch_tencent_orderbook(norm_code)
     if orderbook:
         result["orderbook"] = orderbook
         if (not result.get("name") or result.get("name") == norm_code) and orderbook.get("name"):

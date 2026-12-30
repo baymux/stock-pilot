@@ -65,26 +65,30 @@ class TestV740StrategyLibrary(unittest.TestCase):
         self.db.close()
         self._tmp.cleanup()
 
-    def test_all_25_strategies_registered_and_run_cleanly(self) -> None:
+    def test_all_35_strategies_registered_and_run_cleanly(self) -> None:
         cat = sl.get_public_catalog(self.db)
         self.assertTrue(cat["ok"])
-        self.assertEqual(len(cat["categories"]), 5)
-        self.assertEqual(cat["total_builtin"], 25)
-        self.assertEqual(len(sl.STRATEGY_LIST), 25)
+        self.assertEqual(len(cat["categories"]), 6)
+        self.assertEqual(cat["total_builtin"], 35)
+        self.assertEqual(len(sl.STRATEGY_LIST), 35)
+        ashare_cnt = sum(1 for x in cat["strategies"] if x["category"] == "ashare")
+        etf_cnt = sum(1 for x in cat["strategies"] if x["category"] == "etf")
+        self.assertEqual(ashare_cnt, 8)
+        self.assertEqual(etf_cnt, 5)
 
         seen: set[str] = set()
         for spec in cat["strategies"]:
             sid = spec["id"]
             self.assertNotIn(sid, seen)
             seen.add(sid)
-            for k in ("name", "category", "category_label", "summary", "formula", "buy_rule", "sell_rule", "best_for", "risk_note", "params"):
+            for k in ("name", "category", "category_label", "asset_scope", "source_ref", "summary", "formula", "buy_rule", "sell_rule", "best_for", "risk_note", "params"):
                 self.assertIn(k, spec)
             for bars in (self.wave_bars, self.up_bars, self.down_bars):
                 ev = sl.evaluate_strategy(bars, sid, {})
                 self.assertEqual(len(ev["actions"]), len(bars))
                 self.assertEqual(len(ev["reasons"]), len(bars))
                 self.assertTrue(set(ev["actions"]).issubset({-1, 0, 1}))
-                bt = sl.run_backtest_on_bars(bars, ev, is_etf=False, period="1d")
+                bt = sl.run_backtest_on_bars(bars, ev, is_etf=(spec["asset_scope"] == "etf"), period="1d")
                 self.assertTrue(bt["ok"])
                 self.assertIn("sharpe_ratio", bt["metrics"])
                 self.assertIn("sortino_ratio", bt["metrics"])
@@ -104,6 +108,15 @@ class TestV740StrategyLibrary(unittest.TestCase):
         self.assertTrue(all(-1.01 <= x <= 1.01 for x in cm))
         wr = [x for x in ind.williams_r(h, l, c, 14) if x is not None]
         self.assertTrue(all(-100.0 <= x <= 0.0 for x in wr))
+        slopes, r2s = ind.ols_slope_r2(c, 20)
+        self.assertEqual(len(slopes), n)
+        valid_r2 = [x for x in r2s if x is not None]
+        self.assertTrue(valid_r2 and all(0.0 <= x <= 1.0 for x in valid_r2))
+        betas, zs, mods = ind.rsrs_series(h, l, 18, 60)
+        self.assertEqual(len(betas), n)
+        self.assertTrue(any(x is not None for x in mods))
+        hvs = [x for x in ind.historical_volatility(c, 20) if x is not None]
+        self.assertTrue(hvs and all(x >= 0.0 for x in hvs))
 
     def test_composite_modes_and_persistence(self) -> None:
         fake_bars = self.wave_bars[:20]
@@ -176,13 +189,28 @@ class TestV740StrategyLibrary(unittest.TestCase):
 
     def test_compare_scan_and_http_endpoints(self) -> None:
         fake_kd = {"code": "300059", "name": "东方财富", "is_etf": False, "bars": self.wave_bars, "source": "mock"}
-        with mock.patch.object(sl, "fetch_klines", return_value=fake_kd):
+        fake_snap = {
+            "ok": True,
+            "rows": [
+                {"code": "300059", "name": "东方财富", "price": 18.0, "volume": 100000, "amount": 5e8, "suspended": False},
+                {"code": "600519", "name": "贵州茅台", "price": 1500.0, "volume": 50000, "amount": 8e8, "suspended": False},
+                {"code": "000002", "name": "ST测试", "price": 5.0, "volume": 1000, "amount": 1e6, "suspended": False},
+            ],
+        }
+        with mock.patch.object(sl, "fetch_klines", return_value=fake_kd), \
+             mock.patch("backend.market_snapshot.fetch_market_snapshot", return_value=fake_snap):
             cmp_res = sl.compare_strategies_for_symbol(self.db, "300059", period="1d")
             self.assertTrue(cmp_res["ok"])
-            self.assertEqual(len(cmp_res["rows"]), 25)
+            self.assertEqual(len(cmp_res["rows"]), 35)
             # 确认降序排列
             rets = [x["total_return_pct"] for x in cmp_res["rows"]]
             self.assertEqual(rets, sorted(rets, reverse=True))
+
+            scan_all = sl.scan_market_with_strategy(self.db, "rsrs_timing", universe="all_ashare", scan_limit=10, lookback_days=20)
+            self.assertTrue(scan_all["ok"])
+            self.assertEqual(scan_all["funnel"]["market_total"], 3)
+            self.assertEqual(scan_all["funnel"]["total_candidates"], 2)  # ST 被过滤
+            self.assertEqual(scan_all["funnel"]["valid_bars"], 2)
 
             scan_res = sl.scan_market_with_strategy(self.db, "ma_cross", universe="custom", custom_codes=["300059", "600519"], lookback_days=20)
             self.assertTrue(scan_res["ok"])
@@ -196,7 +224,13 @@ class TestV740StrategyLibrary(unittest.TestCase):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/strategies/catalog", timeout=5) as r:
                 body = json.loads(r.read().decode("utf-8"))
-            self.assertEqual(body["total_builtin"], 25)
+            self.assertEqual(body["total_builtin"], 35)
+
+            with mock.patch("backend.server.fetch_intraday", return_value={"code": "300059", "points": []}):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/intraday/300059?lite=1", timeout=5) as r:
+                    lite_body = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(lite_body["ok"])
+                self.assertEqual(lite_body["data"]["code"], "300059")
 
             req_save = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/strategies/composites",
@@ -230,9 +264,17 @@ class TestV740StrategyLibrary(unittest.TestCase):
             srv.server_close()
 
         html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+        st_js = (ROOT / "web/strategies.js").read_text(encoding="utf-8")
         self.assertIn('data-tab="strategies"', html)
         self.assertIn('id="tab-strategies"', html)
         self.assertIn('/strategies.js', html)
+        self.assertIn('id="deskAutoRefresh"', html)
+        self.assertIn("sl-catalog-table", st_js)
+        self.assertIn('id="slDrawer"', st_js)
+        self.assertNotIn("core_etf", st_js)
+        self.assertNotIn("hot_stocks", st_js)
+        self.assertIn("all_ashare", st_js)
+        self.assertIn("all_etf", st_js)
 
 
 if __name__ == "__main__":
