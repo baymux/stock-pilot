@@ -249,7 +249,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "boards", "themes", "desk", "chat", "strategies", "data"]);
+const VALID_TABS = new Set(["hub", "boards", "themes", "desk", "chat", "strategies", "smartpick", "data"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
 };
@@ -358,6 +358,9 @@ function switchTab(tab, subtab = "") {
   } else if (tab === "strategies") {
     persistRoute("strategies", subtab || "catalog");
     if (window.strategyLib && typeof window.strategyLib.load === "function") window.strategyLib.load(subtab || "");
+  } else if (tab === "smartpick") {
+    persistRoute("smartpick", subtab || "pipeline");
+    if (window.smartPick && typeof window.smartPick.activate === "function") window.smartPick.activate(subtab || "pipeline");
   } else if (tab === "data") {
     persistRoute("data", "");
     if (window.dataCatalog && typeof window.dataCatalog.load === "function") window.dataCatalog.load(false);
@@ -660,6 +663,9 @@ function resizeActiveCharts() {
 function switchConfigSubtab(ctab) {
   state.activeCfgTab = ctab;
   if (ctab === "health") refreshHealth();
+  if (ctab === "smartpick" && window.smartPick && typeof window.smartPick.loadSettingsPanel === "function") {
+    window.smartPick.loadSettingsPanel();
+  }
   document.querySelectorAll("#cfgSubtabs .cfg-subtab").forEach((b) => b.classList.toggle("active", b.dataset.ctab === ctab));
   document.querySelectorAll(".cfg-panel").forEach((p) => p.classList.toggle("active", p.id === "ctab-" + ctab));
 }
@@ -956,7 +962,7 @@ async function refreshHealth() {
 }
 
 async function openConfigCenter(defaultTab = "llm") {
-  if (!["llm", "sources", "notify", "health"].includes(defaultTab)) defaultTab = "llm";
+  if (!["llm", "sources", "notify", "health", "smartpick"].includes(defaultTab)) defaultTab = "llm";
   try {
     const [llmR, dsR] = await Promise.all([
       apiGet("/api/llm/config"),

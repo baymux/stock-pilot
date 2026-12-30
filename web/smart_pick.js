@@ -1,0 +1,1053 @@
+/* Stock Pilot - 智能选股 4 步流水线 + 模拟盘全功能看板 + 定时配置 */
+(function () {
+  "use strict";
+
+  const st = {
+    view: "pipeline", // pipeline | paper | history
+    stepView: 3,      // 1 | 2 | 3 | 4
+    paperSub: "positions", // positions | deliveries | actions
+    s1Filter: "all",  // all | buy | sell
+    s1TypeFilter: "all",
+    delSideFilter: "",
+    actTypeFilter: "",
+    config: null,
+    timerStatus: null,
+    activeRun: null,
+    runs: [],
+    paperDash: null,
+    deliveries: [],
+    actions: [],
+    runningJobId: "",
+    pollTimer: null,
+    initialized: false,
+    modalMode: "", // "" | "buy" | "sell"
+    modalSellPos: null,
+  };
+
+  function esc(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function fmtNum(v, d = 2) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "--";
+  }
+
+  function fmtPct(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return "--";
+    return (n > 0 ? "+" : "") + n.toFixed(2) + "%";
+  }
+
+  function pctCls(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n === 0) return "";
+    return n > 0 ? "sp-pick-up" : "sp-pick-down";
+  }
+
+  function toast(msg, isErr) {
+    if (typeof window.showToast === "function") {
+      window.showToast(msg, isErr ? "error" : "info");
+    }
+  }
+
+  async function reqGet(url) {
+    if (typeof window.apiGet === "function") return await window.apiGet(url);
+    const r = await fetch(url);
+    return await r.json();
+  }
+
+  async function reqPost(url, body) {
+    if (typeof window.apiPost === "function") return await window.apiPost(url, body || {});
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return await r.json();
+  }
+
+  async function reqDel(url) {
+    const r = await fetch(url, { method: "DELETE" });
+    return await r.json();
+  }
+
+  function renderMd(md) {
+    if (typeof window.renderCoachMarkdown === "function") {
+      return window.renderCoachMarkdown(String(md || ""));
+    }
+    return `<pre class="sp-pick-md-pre">${esc(md || "")}</pre>`;
+  }
+
+  function openSettings() {
+    if (typeof window.openConfigCenter === "function") {
+      window.openConfigCenter("smartpick");
+      return;
+    }
+    document.getElementById("btnConfigCenter")?.click();
+    setTimeout(() => {
+      document.querySelector('#cfgSubtabs .cfg-subtab[data-ctab="smartpick"]')?.click();
+    }, 100);
+  }
+
+  function jumpToChart(code) {
+    if (!code) return;
+    if (window.state) window.state.currentCode = code;
+    if (typeof window.switchTab === "function") window.switchTab("desk", "watch");
+    setTimeout(() => {
+      if (typeof window.loadDesk === "function") window.loadDesk(false, code);
+    }, 120);
+  }
+
+  async function fetchConfig() {
+    try {
+      const res = await reqGet("/api/smart-pick/config");
+      if (res && res.ok) {
+        st.config = res.config;
+        st.timerStatus = res.timer_status || null;
+      }
+    } catch (_) {}
+  }
+
+  async function fetchRuns() {
+    try {
+      const res = await reqGet("/api/smart-pick/runs?limit=30");
+      if (res && res.ok) {
+        st.runs = res.items || [];
+      }
+    } catch (_) {}
+  }
+
+  async function fetchRunDetail(runId) {
+    if (!runId) return;
+    try {
+      const res = await reqGet(`/api/smart-pick/runs/${encodeURIComponent(runId)}`);
+      if (res && res.ok && res.run) {
+        st.activeRun = res.run;
+      }
+    } catch (_) {}
+  }
+
+  async function fetchPaperData(refreshQuotes) {
+    try {
+      const [dRes, delRes, actRes] = await Promise.all([
+        reqGet(`/api/paper-sim/dashboard?refresh=${refreshQuotes ? 1 : 0}`),
+        reqGet(`/api/paper-sim/deliveries?limit=200${st.delSideFilter ? "&side=" + encodeURIComponent(st.delSideFilter) : ""}`),
+        reqGet(`/api/paper-sim/actions?limit=200${st.actTypeFilter ? "&action_type=" + encodeURIComponent(st.actTypeFilter) : ""}`),
+      ]);
+      if (dRes && dRes.ok) st.paperDash = dRes;
+      if (delRes && delRes.ok) st.deliveries = delRes.items || [];
+      if (actRes && actRes.ok) st.actions = actRes.items || [];
+    } catch (_) {}
+  }
+
+  async function activate(subtab) {
+    if (subtab === "paper" || subtab === "history" || subtab === "pipeline") {
+      st.view = subtab;
+    }
+    const host = document.getElementById("tab-smartpick");
+    if (!host) return;
+    if (!st.initialized) {
+      st.initialized = true;
+      host.innerHTML = `<div class="sp-pick-loading">正在加载智能选股工作台与模拟盘看板…</div>`;
+    }
+    await Promise.all([fetchConfig(), fetchRuns(), fetchPaperData(false)]);
+    if (!st.activeRun && st.runs.length > 0) {
+      await fetchRunDetail(st.runs[0].id);
+    }
+    renderMain();
+  }
+
+  async function startPipelineRun() {
+    if (st.runningJobId) {
+      toast("智能选股流水线正在运行中，请稍候…");
+      return;
+    }
+    try {
+      const res = await reqPost("/api/smart-pick/run", {});
+      if (!res || !res.ok) {
+        toast((res && res.error) || "启动智能选股失败", true);
+        return;
+      }
+      st.runningJobId = res.job_id;
+      st.view = "pipeline";
+      renderMain();
+      pollJob();
+    } catch (e) {
+      toast("启动失败：" + e.message, true);
+    }
+  }
+
+  function pollJob() {
+    if (st.pollTimer) clearTimeout(st.pollTimer);
+    if (!st.runningJobId) return;
+    st.pollTimer = setTimeout(async () => {
+      try {
+        const j = await reqGet(`/api/smart-pick/jobs/${encodeURIComponent(st.runningJobId)}`);
+        if (!j || !j.ok) {
+          st.runningJobId = "";
+          renderMain();
+          return;
+        }
+        const bar = document.getElementById("spJobProgBar");
+        const txt = document.getElementById("spJobProgText");
+        if (bar) bar.style.width = `${Math.max(4, Number(j.progress || 0))}%`;
+        if (txt) txt.textContent = `${j.progress || 0}% · ${j.message || "执行中…"}`;
+
+        if (j.status === "completed") {
+          const doneRunId = j.run_id;
+          st.runningJobId = "";
+          toast("智能选股四步流水线执行完成！");
+          await Promise.all([fetchRuns(), fetchPaperData(false)]);
+          if (doneRunId) await fetchRunDetail(doneRunId);
+          st.stepView = 4;
+          renderMain();
+          return;
+        }
+        if (j.status === "error") {
+          st.runningJobId = "";
+          toast("智能选股执行出错：" + (j.error || j.message || "未知错误"), true);
+          renderMain();
+          return;
+        }
+      } catch (_) {}
+      pollJob();
+    }, 1000);
+  }
+
+  const DEFAULT_MANIFEST = [
+    { key: "desk:overview", module: "行情总览", label: "行情总览", status: "pending", item_count: 0, digest: "指数 / 广度 / 两融 / ETF份额" },
+    { key: "desk:watch", module: "行情总览", label: "我的自选", status: "pending", item_count: 0, digest: "自选实时涨跌与备注" },
+    { key: "desk:boards", module: "行情总览", label: "涨停与板块", status: "pending", item_count: 0, digest: "涨停池分布与概念/行业排行" },
+    { key: "desk:fundflow", module: "行情总览", label: "资金流向", status: "pending", item_count: 0, digest: "行业/概念主力净流入流出" },
+    { key: "desk:lhb", module: "行情总览", label: "龙虎榜", status: "pending", item_count: 0, digest: "机构/游资净买与上榜原因" },
+    { key: "desk:hot", module: "行情总览", label: "当前热门", status: "pending", item_count: 0, digest: "热股 / 热议话题 / 事件 / 催化日历" },
+    { key: "desk:notices", module: "行情总览", label: "公司公告", status: "pending", item_count: 0, digest: "最新公告与候选股命中标注" },
+    { key: "desk:policy", module: "行情总览", label: "政策新闻", status: "pending", item_count: 0, digest: "部委政策与行业传导标签" },
+    { key: "boards", module: "短线连板", label: "短线连板情绪与梯队", status: "pending", item_count: 0, digest: "10日情绪曲线 / 昨日涨停溢价 / 连板梯队" },
+    { key: "themes", module: "趋势题材", label: "趋势题材与龙头梯队", status: "pending", item_count: 0, digest: "主线题材热度 / 主力净额 / 核心龙头" },
+  ];
+
+  function renderMain() {
+    const host = document.getElementById("tab-smartpick");
+    if (!host) return;
+
+    const timer = st.timerStatus || {};
+    const cfg = st.config || {};
+    const cap = cfg.capital || {};
+    const acc = (st.paperDash && st.paperDash.account) || {};
+    const timerChip = timer.enabled
+      ? `<span class="sp-pick-chip is-on">⏱ 定时已开启 · 下次 ${esc(timer.next_run_hint || "--")}</span>`
+      : `<span class="sp-pick-chip">⏱ 定时未开启</span>`;
+
+    host.innerHTML = `
+      <div class="sp-pick-wrap">
+        <div class="sp-pick-topbar">
+          <div class="sp-pick-tabs" role="tablist">
+            <button type="button" class="sp-pick-tab ${st.view === "pipeline" ? "active" : ""}" data-sp-view="pipeline">四步智能选股</button>
+            <button type="button" class="sp-pick-tab ${st.view === "paper" ? "active" : ""}" data-sp-view="paper">模拟盘看板 <small>${acc.position_count || 0}</small></button>
+            <button type="button" class="sp-pick-tab ${st.view === "history" ? "active" : ""}" data-sp-view="history">选股历史 <small>${st.runs.length}</small></button>
+          </div>
+          <div class="sp-pick-actions">
+            ${timerChip}
+            <button type="button" class="btn btn-secondary btn-sm" id="spBtnSettings">⚙ 资金与策略设置</button>
+            <button type="button" class="btn btn-primary btn-sm" id="spBtnRun" ${st.runningJobId ? "disabled" : ""}>${st.runningJobId ? "执行中…" : "▶ 一键执行智能选股"}</button>
+          </div>
+        </div>
+        ${st.runningJobId ? `
+          <div class="sp-pick-job-banner">
+            <div class="sp-pick-job-track"><div id="spJobProgBar" class="sp-pick-job-fill" style="width:8%"></div></div>
+            <div id="spJobProgText" class="small muted">正在启动智能选股四步流水线…</div>
+          </div>
+        ` : ""}
+        <div class="sp-pick-cap-strip">
+          <span>实盘资金：<b>¥${fmtNum(cap.real_capital || 100000, 0)}</b>（单票上限 ${cap.real_max_single_pct || 20}% · 最多 ${cap.real_max_positions || 5} 只）</span>
+          <span>模拟盘总资产：<b>¥${fmtNum(acc.total_equity || cap.sim_capital || 100000, 2)}</b>（可用 ¥${fmtNum(acc.cash || cap.sim_capital || 100000, 2)} · ${cap.sim_auto_trade !== false ? "已开自动买卖" : "手动模式"}）</span>
+        </div>
+        <div id="spViewBody">
+          ${st.view === "pipeline" ? renderPipelineView() : (st.view === "paper" ? renderPaperView() : renderHistoryView())}
+        </div>
+      </div>
+      ${renderTradeModal()}
+    `;
+
+    bindMainEvents(host);
+  }
+
+  function renderPipelineView() {
+    const run = st.activeRun;
+    const s1 = (run && run.step1) || { summary: {}, records: [] };
+    const s2 = (run && run.step2) || { summary: {}, candidates: [] };
+    const s3 = (run && run.step3) || {};
+    const s4 = (run && run.step4) || {};
+    const simTrade = (run && run.sim_trade_result) || null;
+    const manifest = (s3.context_manifest && s3.context_manifest.length) ? s3.context_manifest : DEFAULT_MANIFEST;
+
+    const stepperHtml = `
+      <div class="sp-pick-stepper">
+        <button type="button" class="sp-pick-step ${st.stepView === 1 ? "active" : ""}" data-sp-step="1">
+          <span class="num">1</span>
+          <div><b>全量策略扫描</b><small>${run ? `${s1.summary.total_strategies_run || 0} 策略 · 买${s1.summary.buy_records_count || 0}` : "量化+组合+AI"}</small></div>
+        </button>
+        <button type="button" class="sp-pick-step ${st.stepView === 2 ? "active" : ""}" data-sp-step="2">
+          <span class="num">2</span>
+          <div><b>买入信号交叉验证</b><small>${run ? `${s2.summary.candidates_count || 0} 只 · A级${s2.summary.grade_a || 0}` : "共振/回测/量价/基本面"}</small></div>
+        </button>
+        <button type="button" class="sp-pick-step ${st.stepView === 3 ? "active" : ""}" data-sp-step="3">
+          <span class="num">3</span>
+          <div><b>市场全维度 AI 分析</b><small>${run ? `${s3.market_stance || s3.ai_status || "已采集"} · ${manifest.length} 子页签` : "3大模块全部子页签"}</small></div>
+        </button>
+        <button type="button" class="sp-pick-step ${st.stepView === 4 ? "active" : ""}" data-sp-step="4">
+          <span class="num">4</span>
+          <div><b>特殊筛选与双资金方案</b><small>${run ? `实盘${(s4.real_picks || []).length} / 模拟${(s4.sim_picks || []).length}` : "实盘 + 模拟盘自动交易"}</small></div>
+        </button>
+      </div>
+    `;
+
+    const metaBanner = run
+      ? `<div class="sp-pick-run-meta">批次 <code>${esc(run.id)}</code> · 时间 <b>${esc(run.created_at)}</b> · 触发方式 <span>${esc(run.trigger_source === "manual" ? "手动执行" : run.trigger_source)}</span> · 扫描范围 <span>${esc(s1.summary.universe_label || "")}</span> · 耗时 <span>${((run.summary && run.summary.elapsed_ms) || 0) / 1000}s</span></div>`
+      : `<div class="sp-pick-empty-guide">尚未执行过智能选股。点击右上角 <b>「▶ 一键执行智能选股」</b>，系统将自动完成：① 全量策略库扫描 → ② 买入信号多维交叉验证 → ③ 融合「行情总览（8个子页签）+ 短线连板 + 趋势题材」提交 AI 分析 → ④ 特殊策略筛选与实盘/模拟盘分仓并联动模拟盘自动交易。</div>`;
+
+    let bodyHtml = "";
+    if (st.stepView === 1) bodyHtml = renderStep1(s1);
+    else if (st.stepView === 2) bodyHtml = renderStep2(s2);
+    else if (st.stepView === 3) bodyHtml = renderStep3(s3, manifest);
+    else bodyHtml = renderStep4(s4, simTrade);
+
+    return `${stepperHtml}${metaBanner}<div class="sp-pick-card">${bodyHtml}</div>`;
+  }
+
+  function renderStep1(s1) {
+    const sum = s1.summary || {};
+    const allRecs = s1.records || [];
+    const filtered = allRecs.filter((r) => {
+      if (st.s1Filter === "buy" && Number(r.signal) !== 1) return false;
+      if (st.s1Filter === "sell" && Number(r.signal) !== -1) return false;
+      if (st.s1TypeFilter !== "all" && r.strategy_type !== st.s1TypeFilter) return false;
+      return true;
+    });
+    const rowsHtml = filtered.slice(0, 300).map((r) => {
+      const sigBadge = Number(r.signal) === 1
+        ? `<span class="sp-pick-badge buy">买入</span>`
+        : `<span class="sp-pick-badge sell">卖出</span>`;
+      const typeMap = { quant: "量化策略", preset_composite: "精选组合", custom_composite: "我的组合", ai_prompt: "AI提示词" };
+      return `
+        <tr>
+          <td class="mono small">${esc(r.signal_time || r.time || "")}</td>
+          <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(r.code)}"><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span></button></td>
+          <td>${esc(r.strategy_name)}</td>
+          <td><span class="sp-pick-tag">${esc(typeMap[r.strategy_type] || r.strategy_type)}</span></td>
+          <td>${sigBadge}</td>
+          <td class="num">${fmtNum(r.price, r.is_etf ? 3 : 2)} <span class="${pctCls(r.pct)}">${fmtPct(r.pct)}</span></td>
+          <td class="small muted">${esc(r.reason || "")}</td>
+        </tr>`;
+    }).join("");
+
+    return `
+      <div class="sp-pick-kpi-row">
+        <div class="sp-pick-kpi"><span>执行策略总数</span><b>${sum.total_strategies_run || 0}</b><small>量化${sum.quant_strategies_count || 0} / 精选${sum.preset_composites_count || 0} / 自建${sum.custom_composites_count || 0} / AI ${sum.ai_prompts_count || 0}</small></div>
+        <div class="sp-pick-kpi"><span>有效扫描标的</span><b>${sum.scanned_symbols || 0}</b><small>${esc(sum.universe_label || "--")}</small></div>
+        <div class="sp-pick-kpi"><span>买入信号记录</span><b class="sp-pick-up">${sum.buy_records_count || 0}</b><small>去重 ${sum.unique_buy_codes_count || 0} 只进入第二步</small></div>
+        <div class="sp-pick-kpi"><span>卖出信号记录</span><b class="sp-pick-down">${sum.sell_records_count || 0}</b><small>用于第二步冲突核查</small></div>
+      </div>
+      ${sum.ai_prompts_skipped_reason ? `<div class="sp-pick-note">${esc(sum.ai_prompts_skipped_reason)}</div>` : ""}
+      <div class="sp-pick-filter-bar">
+        <div class="btn-group">
+          <button type="button" class="chip ${st.s1Filter === "all" ? "active" : ""}" data-s1-sig="all">全部 (${allRecs.length})</button>
+          <button type="button" class="chip ${st.s1Filter === "buy" ? "active" : ""}" data-s1-sig="buy">买入 (${allRecs.filter((x) => Number(x.signal) === 1).length})</button>
+          <button type="button" class="chip ${st.s1Filter === "sell" ? "active" : ""}" data-s1-sig="sell">卖出 (${allRecs.filter((x) => Number(x.signal) === -1).length})</button>
+        </div>
+        <select id="spS1TypeSelect" class="sp-pick-select">
+          <option value="all" ${st.s1TypeFilter === "all" ? "selected" : ""}>全部策略类型</option>
+          <option value="quant" ${st.s1TypeFilter === "quant" ? "selected" : ""}>量化单策略</option>
+          <option value="preset_composite" ${st.s1TypeFilter === "preset_composite" ? "selected" : ""}>精选组合</option>
+          <option value="custom_composite" ${st.s1TypeFilter === "custom_composite" ? "selected" : ""}>自定义组合</option>
+          <option value="ai_prompt" ${st.s1TypeFilter === "ai_prompt" ? "selected" : ""}>AI 提示词</option>
+        </select>
+      </div>
+      <div class="sp-pick-table-wrap">
+        <table class="sp-pick-table">
+          <thead><tr><th>信号时间</th><th>标的</th><th>所属策略</th><th>类型</th><th>信号</th><th>价格 / 涨跌</th><th>触发依据</th></tr></thead>
+          <tbody>${rowsHtml || `<tr><td colspan="7" class="sp-pick-empty">暂无信号记录</td></tr>`}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderStep2(s2) {
+    const sum = s2.summary || {};
+    const cands = s2.candidates || [];
+    const rowsHtml = cands.map((c) => {
+      const f = c.fundamental || {};
+      const stNames = (c.buy_strategies || []).slice(0, 4).map((x) => esc(x.name)).join("、");
+      const gradeCls = String(c.cv_grade || "").startsWith("A") ? "a" : (String(c.cv_grade || "").startsWith("B") ? "b" : "c");
+      return `
+        <tr>
+          <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(c.code)}"><b>${esc(c.name)}</b> <span class="muted">${esc(c.code)}</span></button>${c.quant_ai_resonance ? ` <span class="sp-pick-tag is-hi">量化+AI共振</span>` : ""}</td>
+          <td><span class="sp-pick-grade ${gradeCls}">${fmtNum(c.cv_score, 1)} · ${esc(c.cv_grade)}</span></td>
+          <td><b>${c.buy_strategy_count}</b> 策略 / ${(c.categories || []).length} 类<div class="small muted">${stNames}${(c.buy_strategies || []).length > 4 ? "…" : ""}</div></td>
+          <td class="num">${fmtNum(c.avg_bt_win_rate_pct, 1)}%<div class="small ${pctCls(c.avg_bt_return_pct)}">收益 ${fmtPct(c.avg_bt_return_pct)}</div></td>
+          <td class="num"><span class="${pctCls(c.pct_1d)}">${fmtPct(c.pct_1d)}</span><div class="small ${pctCls(c.pct_5d)}">5日 ${fmtPct(c.pct_5d)}</div></td>
+          <td>${c.above_ma20 ? `<span class="sp-pick-badge buy">MA20上</span>` : `<span class="sp-pick-badge">MA20下</span>`}<div class="small muted">量比 ${fmtNum(c.vol_ratio_5d, 2)} · ${fmtNum(c.amount_yi, 1)}亿</div></td>
+          <td class="small">${esc(f.inflection_label || "待核")}<div class="muted">PE ${f.pe_ttm != null ? fmtNum(f.pe_ttm, 1) : "--"} / ROE ${f.roe != null ? fmtNum(f.roe, 1) + "%" : "--"}</div></td>
+          <td class="num">${c.sell_conflict_count > 0 ? `<span class="sp-pick-down">${c.sell_conflict_count} 卖点</span>` : `<span class="muted">0</span>`}</td>
+        </tr>`;
+    }).join("");
+
+    return `
+      <div class="sp-pick-kpi-row">
+        <div class="sp-pick-kpi"><span>交叉验证标的</span><b>${sum.candidates_count || 0}</b><small>全部源自第一步买入信号</small></div>
+        <div class="sp-pick-kpi"><span>A 级强共振</span><b class="sp-pick-up">${sum.grade_a || 0}</b><small>综合分 ≥ 75</small></div>
+        <div class="sp-pick-kpi"><span>B 级良好</span><b>${sum.grade_b || 0}</b><small>55 ≤ 综合分 &lt; 75</small></div>
+        <div class="sp-pick-kpi"><span>量化+AI 双共振</span><b>${sum.quant_ai_resonance_count || 0}</b><small>多引擎同时看多</small></div>
+      </div>
+      <div class="sp-pick-table-wrap">
+        <table class="sp-pick-table">
+          <thead><tr><th>标的</th><th>交叉验证分</th><th>策略共振</th><th>回测均胜率/收益</th><th>1日 / 5日涨幅</th><th>均线 / 量能</th><th>基本面与估值</th><th>卖点冲突</th></tr></thead>
+          <tbody>${rowsHtml || `<tr><td colspan="8" class="sp-pick-empty">暂无交叉验证结果</td></tr>`}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderStep3(s3, manifest) {
+    const groups = { "行情总览": [], "短线连板": [], "趋势题材": [] };
+    manifest.forEach((m) => {
+      if (!groups[m.module]) groups[m.module] = [];
+      groups[m.module].push(m);
+    });
+    const manifestHtml = Object.entries(groups).map(([modName, items]) => `
+      <div class="sp-pick-manifest-group">
+        <div class="sp-pick-manifest-title">${esc(modName)} <span>(${items.length} 项)</span></div>
+        <div class="sp-pick-manifest-chips">
+          ${items.map((it) => `
+            <div class="sp-pick-mchip ${it.status === "ok" ? "ok" : ""}" title="${esc(it.digest || "")}">
+              <i class="dot"></i><b>${esc(it.label)}</b>
+              <span>${it.status === "pending" ? "待执行" : (it.item_count > 0 ? `${it.item_count} 条` : "无数据")}</span>
+              <small>${esc(it.digest || "")}</small>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `).join("");
+
+    const themesHtml = (s3.main_themes || []).map((t) => `<span class="sp-pick-tag is-hi">${esc(t)}</span>`).join(" ");
+    const cands = ((st.activeRun && st.activeRun.step4 && st.activeRun.step4.passed_candidates) || []).concat(
+      (st.activeRun && st.activeRun.step4 && st.activeRun.step4.rejected_candidates) || []
+    ).slice(0, 20);
+
+    const cardsHtml = cands.filter((c) => c.ai_logic || c.ai_verdict).map((c) => {
+      const vCls = c.ai_verdict === "推荐" ? "buy" : (c.ai_verdict === "放弃" ? "sell" : "");
+      return `
+        <div class="sp-pick-ai-card">
+          <div class="sp-pick-ai-card-head">
+            <button type="button" class="sp-pick-link" data-sp-chart="${esc(c.code)}"><b>${esc(c.name)}</b> <span class="muted">${esc(c.code)}</span></button>
+            <span class="sp-pick-badge ${vCls}">${esc(c.ai_verdict || "待复核")} · ${fmtNum(c.ai_score, 0)}分</span>
+          </div>
+          <div class="small">${esc(c.ai_logic || "结合市场全维度情报综合研判。")}</div>
+          ${c.ai_risk ? `<div class="small sp-pick-down">风险：${esc(c.ai_risk)}</div>` : ""}
+          <div class="small muted">参考入场 ¥${fmtNum(c.ref_entry || c.price, 2)}${c.ref_stop > 0 ? ` · 参考止损 ¥${fmtNum(c.ref_stop, 2)}` : ""}</div>
+        </div>
+      `;
+    }).join("");
+
+    return `
+      <div class="sp-pick-manifest-box">
+        <div class="sp-pick-sec-head">
+          <h3>已提交 AI 分析的「市场行情」三大模块与全部子页签清单</h3>
+          <span class="small muted">${s3.model_used ? `模型：${esc(s3.model_used)}` : "行情总览(8子页签) + 短线连板 + 趋势题材 全量融合"}</span>
+        </div>
+        ${manifestHtml}
+      </div>
+      <div class="sp-pick-stance-bar">
+        <span>市场定调：<b>${esc(s3.market_stance || "等待执行")}</b></span>
+        <span>AI 主线题材：${themesHtml || `<span class="muted small">--</span>`}</span>
+      </div>
+      ${s3.report_md ? `<div class="sp-pick-md-box">${renderMd(s3.report_md)}</div>` : ""}
+      ${cardsHtml ? `<h4 class="sp-pick-h4">AI 候选标的逐只研判</h4><div class="sp-pick-ai-grid">${cardsHtml}</div>` : ""}
+    `;
+  }
+
+  function renderStep4(s4, simTrade) {
+    const flt = s4.applied_filters || (st.config && st.config.special_filters) || {};
+    const chips = [];
+    if (flt.exclude_st !== false) chips.push("排除 ST/退市");
+    if (flt.no_chase_high_enabled !== false) chips.push(`不追高(1日≤${flt.max_daily_pct || 6}% / 5日≤${flt.max_5d_pct || 18}%)`);
+    if (flt.no_bottom_fish_enabled) chips.push("不抄底(需MA20之上)");
+    if (flt.min_amount_yi_enabled !== false) chips.push(`成交额≥${flt.min_amount_yi || 1}亿`);
+    if (flt.max_pe_enabled) chips.push(`PE≤${flt.max_pe || 80}`);
+    if ((flt.min_strategy_hits || 1) > 1) chips.push(`共振≥${flt.min_strategy_hits}策略`);
+    if (flt.require_ai_recommend) chips.push("仅保留AI推荐");
+
+    const buildPickRows = (picks, isSim) => (picks || []).map((p) => `
+      <tr>
+        <td class="mono small">${esc((p.time || "").slice(5, 16))}</td>
+        <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button></td>
+        <td class="num">${fmtNum(p.price, p.is_etf ? 3 : 2)} <span class="${pctCls(p.pct_1d)}">${fmtPct(p.pct_1d)}</span></td>
+        <td class="num"><b>${p.suggested_shares}</b> 股<div class="small muted">${p.suggested_lots} 手 · ${fmtNum(p.weight_pct, 1)}%</div></td>
+        <td class="num">¥${fmtNum(p.estimated_cost, 0)}</td>
+        <td><span class="sp-pick-badge ${p.ai_verdict === "推荐" ? "buy" : ""}">${esc(p.ai_verdict)}</span> <span class="small">${fmtNum(p.final_score, 1)}分</span></td>
+        <td class="small">${esc(p.ai_logic || p.strategies_summary || "")}</td>
+        ${isSim ? `<td><button type="button" class="btn btn-secondary btn-xs" data-sp-quickbuy="${esc(p.code)}" data-sp-qbname="${esc(p.name)}" data-sp-qbshares="${p.suggested_shares}" data-sp-qbprice="${p.price}" data-sp-qbstrat="${esc(p.primary_strategy_id || "")}">模拟买入</button></td>` : ""}
+      </tr>
+    `).join("");
+
+    const rejRows = (s4.rejected_candidates || []).map((r) => `
+      <tr>
+        <td><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span></td>
+        <td class="num"><span class="${pctCls(r.pct_1d)}">${fmtPct(r.pct_1d)}</span> / <span class="${pctCls(r.pct_5d)}">${fmtPct(r.pct_5d)}</span></td>
+        <td class="num">${fmtNum(r.cv_score, 1)} / ${fmtNum(r.ai_score, 1)}</td>
+        <td class="small sp-pick-down">${esc((r.failed_rules || []).join("；"))}</td>
+      </tr>
+    `).join("");
+
+    return `
+      <div class="sp-pick-filter-chips">
+        <span class="small muted">生效的特殊策略：</span>
+        ${chips.map((c) => `<span class="sp-pick-tag">${esc(c)}</span>`).join(" ")}
+        <span class="small muted">（通过 ${s4.passed_count || 0} 只 · 筛除 ${s4.rejected_count || 0} 只）</span>
+      </div>
+      ${simTrade && simTrade.enabled ? `<div class="sp-pick-note is-ok">🤖 模拟盘自动交易联动：<b>${esc(simTrade.summary || "")}</b> <button type="button" class="sp-pick-link" data-sp-view="paper">查看模拟盘看板 →</button></div>` : ""}
+      <div class="sp-pick-dual">
+        <section class="sp-pick-dual-box">
+          <h4>实盘资金方案（预算 ¥${fmtNum(s4.real_capital || (st.config && st.config.capital && st.config.capital.real_capital) || 100000, 0)}）</h4>
+          <div class="sp-pick-table-wrap">
+            <table class="sp-pick-table compact">
+              <thead><tr><th>时间</th><th>标的</th><th>现价/涨跌</th><th>建议股数</th><th>预计金额</th><th>综合评分</th><th>分析摘要</th></tr></thead>
+              <tbody>${buildPickRows(s4.real_picks, false) || `<tr><td colspan="7" class="sp-pick-empty">暂无符合实盘资金与特殊策略的标的</td></tr>`}</tbody>
+            </table>
+          </div>
+          ${(s4.real_skipped || []).length ? `<div class="small muted sp-pick-mt6">未入实盘原因：${esc(s4.real_skipped.slice(0, 5).map((x) => `${x.name}(${x.reason})`).join("；"))}</div>` : ""}
+        </section>
+        <section class="sp-pick-dual-box">
+          <h4>模拟盘资金方案（总资产 ¥${fmtNum(s4.sim_total_equity || (st.paperDash && st.paperDash.account && st.paperDash.account.total_equity) || (st.config && st.config.capital && st.config.capital.sim_capital) || 100000, 0)} · 可用 ¥${fmtNum(s4.sim_available_cash || (st.paperDash && st.paperDash.account && st.paperDash.account.cash) || (st.config && st.config.capital && st.config.capital.sim_capital) || 100000, 0)}）</h4>
+          <div class="sp-pick-table-wrap">
+            <table class="sp-pick-table compact">
+              <thead><tr><th>时间</th><th>标的</th><th>现价/涨跌</th><th>建议股数</th><th>预计金额</th><th>综合评分</th><th>分析摘要</th><th>操作</th></tr></thead>
+              <tbody>${buildPickRows(s4.sim_picks, true) || `<tr><td colspan="8" class="sp-pick-empty">暂无符合模拟盘资金与特殊策略的标的</td></tr>`}</tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+      ${rejRows ? `
+        <details class="sp-pick-details">
+          <summary>查看被特殊策略筛除的 ${(s4.rejected_candidates || []).length} 只标的及原因</summary>
+          <div class="sp-pick-table-wrap">
+            <table class="sp-pick-table compact">
+              <thead><tr><th>标的</th><th>1日 / 5日涨幅</th><th>交叉验证 / AI分</th><th>未通过原因</th></tr></thead>
+              <tbody>${rejRows}</tbody>
+            </table>
+          </div>
+        </details>
+      ` : ""}
+    `;
+  }
+
+  function renderPaperView() {
+    const dash = st.paperDash || { account: {}, positions: [] };
+    const acc = dash.account || {};
+    const pos = dash.positions || [];
+
+    const kpis = `
+      <div class="sp-pick-kpi-row cols-6">
+        <div class="sp-pick-kpi"><span>总资产</span><b>¥${fmtNum(acc.total_equity || 0, 2)}</b><small>初始 ¥${fmtNum(acc.initial_cash || 0, 0)}</small></div>
+        <div class="sp-pick-kpi"><span>可用现金</span><b>¥${fmtNum(acc.cash || 0, 2)}</b><small>仓位 ${fmtNum(acc.position_ratio_pct || 0, 1)}%</small></div>
+        <div class="sp-pick-kpi"><span>持仓市值</span><b>¥${fmtNum(acc.market_value || 0, 2)}</b><small>${acc.position_count || 0} 只持仓</small></div>
+        <div class="sp-pick-kpi"><span>总盈亏</span><b class="${pctCls(acc.total_pnl)}">${(acc.total_pnl || 0) >= 0 ? "+" : ""}¥${fmtNum(acc.total_pnl || 0, 2)}</b><small class="${pctCls(acc.total_pnl_pct)}">${fmtPct(acc.total_pnl_pct || 0)}</small></div>
+        <div class="sp-pick-kpi"><span>已实现盈亏</span><b class="${pctCls(acc.realized_pnl)}">${(acc.realized_pnl || 0) >= 0 ? "+" : ""}¥${fmtNum(acc.realized_pnl || 0, 2)}</b><small>胜率 ${fmtNum(acc.win_rate_pct || 0, 1)}%（${acc.win_count || 0}/${acc.sell_trade_count || 0}）</small></div>
+        <div class="sp-pick-kpi"><span>累计手续费</span><b>¥${fmtNum(acc.total_fees || 0, 2)}</b><small>交割 ${acc.delivery_count || 0} 笔</small></div>
+      </div>
+    `;
+
+    const toolbar = `
+      <div class="sp-pick-paper-bar">
+        <div class="btn-group">
+          <button type="button" class="chip ${st.paperSub === "positions" ? "active" : ""}" data-paper-sub="positions">持仓看板 (${pos.length})</button>
+          <button type="button" class="chip ${st.paperSub === "deliveries" ? "active" : ""}" data-paper-sub="deliveries">交割单 (${acc.delivery_count || st.deliveries.length})</button>
+          <button type="button" class="chip ${st.paperSub === "actions" ? "active" : ""}" data-paper-sub="actions">交易动作记录 (${acc.action_count || st.actions.length})</button>
+        </div>
+        <div class="sp-pick-paper-btns">
+          <button type="button" class="btn btn-secondary btn-sm" id="spPaperRefresh">↻ 刷新行情</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="spPaperCheckExits">⚡ 检查止盈止损</button>
+          <button type="button" class="btn btn-primary btn-sm" id="spPaperOpenBuy">＋ 手动买入</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="spPaperReset">↺ 重置账户</button>
+        </div>
+      </div>
+    `;
+
+    let inner = "";
+    if (st.paperSub === "positions") {
+      const pRows = pos.map((p) => `
+        <tr>
+          <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button>${p.source_strategy ? `<div class="small muted">来源: ${esc(p.source_strategy)}</div>` : ""}</td>
+          <td class="num"><b>${p.shares}</b> 股<div class="small muted">可卖 ${p.sellable_shares}${p.locked_t1_shares > 0 ? ` (T+1锁${p.locked_t1_shares})` : ""}</div></td>
+          <td class="num">¥${fmtNum(p.avg_cost, p.is_etf ? 3 : 2)}<div class="small muted">现价 ¥${fmtNum(p.last_price, p.is_etf ? 3 : 2)}</div></td>
+          <td class="num">¥${fmtNum(p.peak_price, p.is_etf ? 3 : 2)}<div class="small muted">回撤 ${fmtNum(p.drawdown_from_peak_pct, 2)}%</div></td>
+          <td class="num">¥${fmtNum(p.market_value, 2)}<div class="small muted">${fmtNum(p.position_weight_pct, 1)}%</div></td>
+          <td class="num"><b class="${pctCls(p.unrealized_pnl)}">${p.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(p.unrealized_pnl, 2)}</b><div class="small ${pctCls(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</div></td>
+          <td class="small muted">${p.holding_days} 天</td>
+          <td><button type="button" class="btn btn-secondary btn-xs" data-sp-sell="${esc(p.code)}">卖出</button></td>
+        </tr>
+      `).join("");
+      inner = `<div class="sp-pick-table-wrap"><table class="sp-pick-table">
+        <thead><tr><th>标的 / 来源策略</th><th>持仓 / 可卖</th><th>成本 / 现价</th><th>最高价 / 回撤</th><th>市值 / 占比</th><th>浮动盈亏</th><th>天数</th><th>操作</th></tr></thead>
+        <tbody>${pRows || `<tr><td colspan="8" class="sp-pick-empty">当前模拟盘空仓。可通过「一键执行智能选股」自动买入，或点击「＋ 手动买入」下单。</td></tr>`}</tbody>
+      </table></div>`;
+    } else if (st.paperSub === "deliveries") {
+      const dRows = st.deliveries.map((d) => `
+        <tr>
+          <td class="mono small">${esc(d.created_at)}</td>
+          <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(d.code)}"><b>${esc(d.name)}</b> <span class="muted">${esc(d.code)}</span></button></td>
+          <td><span class="sp-pick-badge ${d.side === "BUY" ? "buy" : "sell"}">${d.side === "BUY" ? "买入" : "卖出"}</span></td>
+          <td class="num">${d.shares}</td>
+          <td class="num">¥${fmtNum(d.price, d.is_etf ? 3 : 2)}</td>
+          <td class="num">¥${fmtNum(d.amount, 2)}</td>
+          <td class="num small muted">佣¥${fmtNum(d.commission, 2)}${d.stamp_duty > 0 ? ` / 税¥${fmtNum(d.stamp_duty, 2)}` : ""}</td>
+          <td class="num">${d.side === "SELL" ? `<span class="${pctCls(d.realized_pnl)}">${d.realized_pnl >= 0 ? "+" : ""}¥${fmtNum(d.realized_pnl, 2)} (${fmtPct(d.realized_pnl_pct)})</span>` : "--"}</td>
+          <td><span class="sp-pick-tag">${esc(d.trigger_type)}</span></td>
+          <td class="small muted">${esc(d.reason || "")}</td>
+        </tr>
+      `).join("");
+      inner = `
+        <div class="sp-pick-filter-bar">
+          <div class="btn-group">
+            <button type="button" class="chip ${st.delSideFilter === "" ? "active" : ""}" data-del-side="">全部</button>
+            <button type="button" class="chip ${st.delSideFilter === "BUY" ? "active" : ""}" data-del-side="BUY">仅买入</button>
+            <button type="button" class="chip ${st.delSideFilter === "SELL" ? "active" : ""}" data-del-side="SELL">仅卖出</button>
+          </div>
+          <a class="btn btn-secondary btn-sm" href="/api/paper-sim/deliveries.csv" download="paper_sim_deliveries.csv">⬇ 导出交割单 CSV</a>
+        </div>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table">
+          <thead><tr><th>成交时间</th><th>标的</th><th>方向</th><th>股数</th><th>成交价</th><th>成交额</th><th>手续费</th><th>已实现盈亏</th><th>触发类型</th><th>备注</th></tr></thead>
+          <tbody>${dRows || `<tr><td colspan="10" class="sp-pick-empty">暂无交割单记录</td></tr>`}</tbody>
+        </table></div>`;
+    } else {
+      const aRows = st.actions.map((a) => `
+        <tr>
+          <td class="mono small">${esc(a.created_at)}</td>
+          <td><span class="sp-pick-tag ${a.status === "skipped" ? "is-warn" : (a.status === "ok" ? "is-hi" : "")}">${esc(a.action_type)}</span></td>
+          <td>${a.code ? `<b>${esc(a.name)}</b> <span class="muted">${esc(a.code)}</span>` : "--"}</td>
+          <td class="small">${esc(a.summary)}</td>
+          <td class="mono small muted">${esc(a.run_id || "--")}</td>
+        </tr>
+      `).join("");
+      inner = `
+        <div class="sp-pick-filter-bar">
+          <select id="spActTypeSelect" class="sp-pick-select">
+            <option value="">全部动作类型</option>
+            ${["BUY_FILLED", "BUY_SKIPPED", "SELL_FILLED", "SELL_SKIPPED", "AUTO_STOP_LOSS", "AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL", "EXIT_CHECK", "ACCOUNT_RESET"].map((k) => `<option value="${k}" ${st.actTypeFilter === k ? "selected" : ""}>${k}</option>`).join("")}
+          </select>
+        </div>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table">
+          <thead><tr><th>时间</th><th>动作类型</th><th>标的</th><th>摘要说明</th><th>关联批次</th></tr></thead>
+          <tbody>${aRows || `<tr><td colspan="5" class="sp-pick-empty">暂无交易动作记录</td></tr>`}</tbody>
+        </table></div>`;
+    }
+
+    return `${kpis}<div class="sp-pick-card">${toolbar}${inner}</div>`;
+  }
+
+  function renderHistoryView() {
+    const rows = st.runs.map((r) => `
+      <tr>
+        <td class="mono small">${esc(r.created_at)}</td>
+        <td><span class="sp-pick-tag">${esc(r.trigger_source === "manual" ? "手动" : r.trigger_source)}</span></td>
+        <td class="small">${esc(r.universe_label || "")}</td>
+        <td class="num">${r.total_strategies_run || 0} 策略 / 买${r.step1_buy_count || 0}</td>
+        <td class="num">${r.step2_candidates || 0} 只</td>
+        <td class="small">${esc(r.step3_market_stance || r.step3_ai_status || "")} · 推荐${r.step3_ai_recommended || 0} · 清单${r.step3_manifest_ok || 0}/${r.step3_manifest_total || 10}</td>
+        <td class="num">实盘 ${r.real_picks_count || 0} / 模拟 ${r.sim_picks_count || 0}</td>
+        <td>
+          <button type="button" class="btn btn-secondary btn-xs" data-sp-open-run="${esc(r.id)}">查看</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-sp-del-run="${esc(r.id)}">删除</button>
+        </td>
+      </tr>
+    `).join("");
+
+    return `
+      <div class="sp-pick-card">
+        <div class="sp-pick-sec-head">
+          <h3>智能选股历史批次（共 ${st.runs.length} 条）</h3>
+          <button type="button" class="btn btn-secondary btn-sm" id="spHistRefresh">↻ 刷新</button>
+        </div>
+        <div class="sp-pick-table-wrap">
+          <table class="sp-pick-table">
+            <thead><tr><th>执行时间</th><th>触发方式</th><th>扫描范围</th><th>第一步</th><th>第二步</th><th>第三步 AI 与清单</th><th>第四步方案</th><th>操作</th></tr></thead>
+            <tbody>${rows || `<tr><td colspan="8" class="sp-pick-empty">暂无历史选股记录</td></tr>`}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderTradeModal() {
+    if (!st.modalMode) return "";
+    const isBuy = st.modalMode === "buy";
+    const p = st.modalSellPos || {};
+    return `
+      <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+        <div class="modal-backdrop" data-sp-mclose="1"></div>
+        <div class="modal-dialog" style="max-width:440px">
+          <div class="modal-head">
+            <h3>${isBuy ? "模拟盘手动买入" : `模拟盘卖出 · ${esc(p.name || p.code)}`}</h3>
+            <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+          </div>
+          <div class="modal-body">
+            <label class="sp-pick-field"><span>证券代码</span><input id="spModalCode" type="text" value="${esc(p.code || "")}" ${isBuy ? "" : "readonly"} placeholder="如 600519 或 510300" /></label>
+            <label class="sp-pick-field"><span>股数（100 股整数倍）</span><input id="spModalShares" type="number" step="100" min="100" value="${isBuy ? 100 : (p.sellable_shares || 100)}" /></label>
+            <label class="sp-pick-field"><span>成交价格（留空自动取最新价）</span><input id="spModalPrice" type="number" step="0.001" value="${isBuy ? "" : (p.last_price || "")}" placeholder="可选" /></label>
+            <label class="sp-pick-field"><span>备注原因</span><input id="spModalReason" type="text" placeholder="手动交易" /></label>
+            <div class="sp-pick-modal-foot">
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+              <button type="button" class="btn btn-primary btn-sm" id="spModalSubmit">${isBuy ? "确认买入" : "确认卖出"}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindMainEvents(host) {
+    host.querySelectorAll("[data-sp-view]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        st.view = el.dataset.spView;
+        if (st.view === "paper") await fetchPaperData(false);
+        if (st.view === "history") await fetchRuns();
+        renderMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-step]").forEach((el) => {
+      el.addEventListener("click", () => {
+        st.stepView = Number(el.dataset.spStep) || 1;
+        renderMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-chart]").forEach((el) => {
+      el.addEventListener("click", () => jumpToChart(el.dataset.spChart));
+    });
+    host.querySelector("#spBtnSettings")?.addEventListener("click", openSettings);
+    host.querySelector("#spBtnRun")?.addEventListener("click", startPipelineRun);
+
+    // Step 1 filters
+    host.querySelectorAll("[data-s1-sig]").forEach((el) => {
+      el.addEventListener("click", () => {
+        st.s1Filter = el.dataset.s1Sig;
+        renderMain();
+      });
+    });
+    host.querySelector("#spS1TypeSelect")?.addEventListener("change", (e) => {
+      st.s1TypeFilter = e.target.value;
+      renderMain();
+    });
+
+    // Step 4 quick sim buy
+    host.querySelectorAll("[data-sp-quickbuy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const res = await reqPost("/api/paper-sim/buy", {
+          code: btn.dataset.spQuickbuy,
+          name: btn.dataset.spQbname,
+          shares: Number(btn.dataset.spQbshares || 100),
+          price: Number(btn.dataset.spQbprice || 0),
+          source_strategy: btn.dataset.spQbstrat || "",
+          trigger_type: "MANUAL",
+          reason: "从智能选股第四步方案买入",
+        });
+        toast(res.message || res.error || "操作完成", !res.ok);
+        await fetchPaperData(false);
+        renderMain();
+      });
+    });
+
+    // Paper Sim subtabs & actions
+    host.querySelectorAll("[data-paper-sub]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        st.paperSub = el.dataset.paperSub;
+        await fetchPaperData(false);
+        renderMain();
+      });
+    });
+    host.querySelector("#spPaperRefresh")?.addEventListener("click", async () => {
+      await fetchPaperData(true);
+      toast("模拟盘实时行情已刷新");
+      renderMain();
+    });
+    host.querySelector("#spPaperCheckExits")?.addEventListener("click", async () => {
+      const res = await reqPost("/api/paper-sim/check-exits", { refresh_quotes: true });
+      toast(`风控检查完成：检查 ${res.checked || 0} 只，自动卖出 ${res.sold_count || 0} 只`);
+      await fetchPaperData(false);
+      renderMain();
+    });
+    host.querySelector("#spPaperOpenBuy")?.addEventListener("click", () => {
+      st.modalMode = "buy";
+      st.modalSellPos = null;
+      renderMain();
+    });
+    host.querySelector("#spPaperReset")?.addEventListener("click", async () => {
+      if (!confirm("确认清空模拟盘持仓、交割单与动作日志并重置初始资金吗？")) return;
+      const res = await reqPost("/api/paper-sim/reset", {});
+      toast(res.message || res.error || "已重置", !res.ok);
+      await fetchPaperData(false);
+      renderMain();
+    });
+    host.querySelectorAll("[data-sp-sell]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.spSell;
+        const pos = ((st.paperDash && st.paperDash.positions) || []).find((x) => x.code === code);
+        if (!pos) return;
+        st.modalMode = "sell";
+        st.modalSellPos = pos;
+        renderMain();
+      });
+    });
+    host.querySelectorAll("[data-del-side]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        st.delSideFilter = btn.dataset.delSide;
+        await fetchPaperData(false);
+        renderMain();
+      });
+    });
+    host.querySelector("#spActTypeSelect")?.addEventListener("change", async (e) => {
+      st.actTypeFilter = e.target.value;
+      await fetchPaperData(false);
+      renderMain();
+    });
+
+    // History
+    host.querySelector("#spHistRefresh")?.addEventListener("click", async () => {
+      await fetchRuns();
+      renderMain();
+    });
+    host.querySelectorAll("[data-sp-open-run]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await fetchRunDetail(btn.dataset.spOpenRun);
+        st.view = "pipeline";
+        st.stepView = 3;
+        renderMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-del-run]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm("确认删除这条选股历史记录？")) return;
+        const res = await reqDel(`/api/smart-pick/runs/${encodeURIComponent(btn.dataset.spDelRun)}`);
+        toast(res.message || res.error || "已删除", !res.ok);
+        await fetchRuns();
+        renderMain();
+      });
+    });
+
+    // Modal
+    host.querySelectorAll("[data-sp-mclose]").forEach((el) => {
+      el.addEventListener("click", () => {
+        st.modalMode = "";
+        st.modalSellPos = null;
+        renderMain();
+      });
+    });
+    host.querySelector("#spModalSubmit")?.addEventListener("click", async () => {
+      const code = document.getElementById("spModalCode").value.trim();
+      const shares = Number(document.getElementById("spModalShares").value || 0);
+      const price = Number(document.getElementById("spModalPrice").value || 0);
+      const reason = document.getElementById("spModalReason").value.trim();
+      const endpoint = st.modalMode === "buy" ? "/api/paper-sim/buy" : "/api/paper-sim/sell";
+      const res = await reqPost(endpoint, { code, shares, price, reason, trigger_type: "MANUAL" });
+      toast(res.message || res.error || "已提交", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalSellPos = null;
+        await fetchPaperData(false);
+        renderMain();
+      }
+    });
+  }
+
+  /* ---------- 设置中心面板（#ctab-smartpick） ---------- */
+  async function loadSettingsPanel() {
+    const panel = document.getElementById("ctab-smartpick");
+    if (!panel) return;
+    panel.innerHTML = `<div class="muted small">读取智能选股与资金配置…</div>`;
+    await fetchConfig();
+    renderSettingsPanel(panel);
+  }
+
+  function renderSettingsPanel(panel) {
+    const cfg = st.config || {};
+    const cap = cfg.capital || {};
+    const sc = cfg.scan || {};
+    const flt = cfg.special_filters || {};
+    const ex = cfg.sim_exit_rules || {};
+    const tm = cfg.timer || {};
+    const ts = st.timerStatus || {};
+
+    panel.innerHTML = `
+      <div class="sp-pick-cfg">
+        <div class="sp-pick-cfg-card">
+          <h4>💰 实盘与模拟盘资金配置</h4>
+          <div class="sp-pick-cfg-grid">
+            <label><span>实盘资金 (元)</span><input id="cfgRealCap" type="number" min="1000" step="1000" value="${cap.real_capital ?? 100000}" /></label>
+            <label><span>实盘单票上限 (%)</span><input id="cfgRealMaxPct" type="number" min="1" max="100" value="${cap.real_max_single_pct ?? 20}" /></label>
+            <label><span>实盘最大持仓 (只)</span><input id="cfgRealMaxPos" type="number" min="1" max="50" value="${cap.real_max_positions ?? 5}" /></label>
+            <label><span>模拟盘初始资金 (元)</span><input id="cfgSimCap" type="number" min="1000" step="1000" value="${cap.sim_capital ?? 100000}" /></label>
+            <label><span>模拟盘单票上限 (%)</span><input id="cfgSimMaxPct" type="number" min="1" max="100" value="${cap.sim_max_single_pct ?? 20}" /></label>
+            <label><span>模拟盘最大持仓 (只)</span><input id="cfgSimMaxPos" type="number" min="1" max="50" value="${cap.sim_max_positions ?? 5}" /></label>
+          </div>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgSimAutoTrade" type="checkbox" ${cap.sim_auto_trade !== false ? "checked" : ""} /> 选股完成后自动在模拟盘执行买卖</label>
+            <label><input id="cfgSimT1" type="checkbox" ${cap.sim_enforce_t1 !== false ? "checked" : ""} /> 模拟盘严格遵守 A 股 T+1 卖出限制</label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
+          <h4>🔍 扫描范围与 AI 提示词策略</h4>
+          <div class="sp-pick-cfg-grid">
+            <label><span>扫描范围</span>
+              <select id="cfgUniverse">
+                <option value="all_market" ${sc.universe === "all_market" ? "selected" : ""}>全部（A股 + ETF）</option>
+                <option value="all_ashare" ${sc.universe === "all_ashare" ? "selected" : ""}>全市场 A 股</option>
+                <option value="all_etf" ${sc.universe === "all_etf" ? "selected" : ""}>全市场 ETF</option>
+                <option value="watchlist" ${sc.universe === "watchlist" ? "selected" : ""}>我的自选</option>
+              </select>
+            </label>
+            <label><span>单次扫描活跃标的数</span><input id="cfgScanLimit" type="number" min="5" max="200" value="${sc.scan_limit ?? 60}" /></label>
+            <label><span>近几根 K 线内触发</span><input id="cfgLookback" type="number" min="1" max="20" value="${sc.lookback_days ?? 3}" /></label>
+            <label><span>AI 提示词策略模式</span>
+              <select id="cfgAiMode">
+                <option value="selected" ${sc.ai_prompt_mode === "selected" ? "selected" : ""}>精选常用选股提示词</option>
+                <option value="all_market_pick" ${sc.ai_prompt_mode === "all_market_pick" ? "selected" : ""}>全部全市场选股提示词</option>
+                <option value="none" ${sc.ai_prompt_mode === "none" ? "selected" : ""}>跳过 AI 提示词</option>
+              </select>
+            </label>
+            <label><span>第三步送入 AI 标的上限</span><input id="cfgStep3TopN" type="number" min="3" max="30" value="${sc.step3_ai_top_n ?? 15}" /></label>
+          </div>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgIncQuant" type="checkbox" ${sc.include_quant !== false ? "checked" : ""} /> 启用 48 套量化策略 + 12 套精选组合 + 自定义组合</label>
+            <label><input id="cfgIncAi" type="checkbox" ${sc.include_ai_prompts !== false ? "checked" : ""} /> 启用 AI 提示词选股策略</label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
+          <h4>🛡 第四步特殊筛选策略（完全可开关配置）</h4>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgNoChase" type="checkbox" ${flt.no_chase_high_enabled !== false ? "checked" : ""} /> 启用不追高过滤</label>
+            <label><input id="cfgNoBottom" type="checkbox" ${flt.no_bottom_fish_enabled ? "checked" : ""} /> 启用不抄底（需收于 MA20 之上）</label>
+            <label><input id="cfgMinAmtOn" type="checkbox" ${flt.min_amount_yi_enabled !== false ? "checked" : ""} /> 启用最低成交额过滤</label>
+            <label><input id="cfgExcludeSt" type="checkbox" ${flt.exclude_st !== false ? "checked" : ""} /> 排除 ST / 退市风险股</label>
+            <label><input id="cfgMaxPeOn" type="checkbox" ${flt.max_pe_enabled ? "checked" : ""} /> 启用 PE(TTM) 上限过滤</label>
+            <label><input id="cfgReqAiRec" type="checkbox" ${flt.require_ai_recommend ? "checked" : ""} /> 仅保留 AI 评级为「推荐」的标的</label>
+          </div>
+          <div class="sp-pick-cfg-grid sp-pick-mt8">
+            <label><span>不追高：单日涨幅上限 (%)</span><input id="cfgMaxDayPct" type="number" step="0.5" value="${flt.max_daily_pct ?? 6}" /></label>
+            <label><span>不追高：5 日涨幅上限 (%)</span><input id="cfgMax5dPct" type="number" step="1" value="${flt.max_5d_pct ?? 18}" /></label>
+            <label><span>最低成交额 (亿元)</span><input id="cfgMinAmt" type="number" step="0.1" value="${flt.min_amount_yi ?? 1}" /></label>
+            <label><span>PE(TTM) 上限</span><input id="cfgMaxPe" type="number" step="5" value="${flt.max_pe ?? 80}" /></label>
+            <label><span>最少策略共振数</span><input id="cfgMinHits" type="number" min="1" max="20" value="${flt.min_strategy_hits ?? 1}" /></label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
+          <h4>⚙ 模拟盘自动卖出风控规则</h4>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgSlOn" type="checkbox" ${ex.stop_loss_enabled !== false ? "checked" : ""} /> 启用固定止损</label>
+            <label><input id="cfgTpOn" type="checkbox" ${ex.take_profit_enabled !== false ? "checked" : ""} /> 启用目标止盈</label>
+            <label><input id="cfgTsOn" type="checkbox" ${ex.trailing_stop_enabled !== false ? "checked" : ""} /> 启用移动止盈/回撤保护</label>
+            <label><input id="cfgStratSell" type="checkbox" ${ex.strategy_sell_enabled !== false ? "checked" : ""} /> 启用来源策略卖出信号退出</label>
+          </div>
+          <div class="sp-pick-cfg-grid sp-pick-mt8">
+            <label><span>止损线 (%)</span><input id="cfgSlPct" type="number" step="0.5" value="${ex.stop_loss_pct ?? 6}" /></label>
+            <label><span>止盈线 (%)</span><input id="cfgTpPct" type="number" step="0.5" value="${ex.take_profit_pct ?? 15}" /></label>
+            <label><span>高点回撤卖出线 (%)</span><input id="cfgTsPct" type="number" step="0.5" value="${ex.trailing_stop_pct ?? 5}" /></label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
+          <h4>⏱ 定时自动运行配置 <span class="small muted">（下次运行：${esc(ts.next_run_hint || "已关闭")}）</span></h4>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgTimerOn" type="checkbox" ${tm.enabled ? "checked" : ""} /> 启用智能选股定时自动运行</label>
+            <label><input id="cfgTimerTd" type="checkbox" ${tm.trading_days_only !== false ? "checked" : ""} /> 仅在 A 股交易日执行</label>
+          </div>
+          <div class="sp-pick-cfg-grid sp-pick-mt8">
+            <label><span>每日触发时间点（逗号分隔，HH:MM）</span><input id="cfgRunTimes" type="text" value="${esc((tm.run_times || ["09:40", "14:35"]).join(", "))}" placeholder="09:40, 14:35" /></label>
+            <label><span>盘中自动卖出检查间隔（分钟，0=关闭）</span><input id="cfgExitInterval" type="number" min="0" max="240" value="${tm.auto_sell_check_interval_min ?? 15}" /></label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-foot">
+          <button type="button" class="btn btn-primary" id="cfgSpSaveBtn">保存智能选股与资金设置</button>
+        </div>
+      </div>
+    `;
+
+    panel.querySelector("#cfgSpSaveBtn")?.addEventListener("click", async () => {
+      const payload = {
+        capital: {
+          real_capital: Number(document.getElementById("cfgRealCap").value || 100000),
+          real_max_single_pct: Number(document.getElementById("cfgRealMaxPct").value || 20),
+          real_max_positions: Number(document.getElementById("cfgRealMaxPos").value || 5),
+          sim_capital: Number(document.getElementById("cfgSimCap").value || 100000),
+          sim_max_single_pct: Number(document.getElementById("cfgSimMaxPct").value || 20),
+          sim_max_positions: Number(document.getElementById("cfgSimMaxPos").value || 5),
+          sim_auto_trade: document.getElementById("cfgSimAutoTrade").checked,
+          sim_enforce_t1: document.getElementById("cfgSimT1").checked,
+        },
+        scan: {
+          universe: document.getElementById("cfgUniverse").value,
+          scan_limit: Number(document.getElementById("cfgScanLimit").value || 60),
+          lookback_days: Number(document.getElementById("cfgLookback").value || 3),
+          include_quant: document.getElementById("cfgIncQuant").checked,
+          include_ai_prompts: document.getElementById("cfgIncAi").checked,
+          ai_prompt_mode: document.getElementById("cfgAiMode").value,
+          step3_ai_top_n: Number(document.getElementById("cfgStep3TopN").value || 15),
+        },
+        special_filters: {
+          no_chase_high_enabled: document.getElementById("cfgNoChase").checked,
+          max_daily_pct: Number(document.getElementById("cfgMaxDayPct").value || 6),
+          max_5d_pct: Number(document.getElementById("cfgMax5dPct").value || 18),
+          no_bottom_fish_enabled: document.getElementById("cfgNoBottom").checked,
+          min_amount_yi_enabled: document.getElementById("cfgMinAmtOn").checked,
+          min_amount_yi: Number(document.getElementById("cfgMinAmt").value || 1),
+          exclude_st: document.getElementById("cfgExcludeSt").checked,
+          max_pe_enabled: document.getElementById("cfgMaxPeOn").checked,
+          max_pe: Number(document.getElementById("cfgMaxPe").value || 80),
+          min_strategy_hits: Number(document.getElementById("cfgMinHits").value || 1),
+          require_ai_recommend: document.getElementById("cfgReqAiRec").checked,
+        },
+        sim_exit_rules: {
+          stop_loss_enabled: document.getElementById("cfgSlOn").checked,
+          stop_loss_pct: Number(document.getElementById("cfgSlPct").value || 6),
+          take_profit_enabled: document.getElementById("cfgTpOn").checked,
+          take_profit_pct: Number(document.getElementById("cfgTpPct").value || 15),
+          trailing_stop_enabled: document.getElementById("cfgTsOn").checked,
+          trailing_stop_pct: Number(document.getElementById("cfgTsPct").value || 5),
+          strategy_sell_enabled: document.getElementById("cfgStratSell").checked,
+        },
+        timer: {
+          enabled: document.getElementById("cfgTimerOn").checked,
+          trading_days_only: document.getElementById("cfgTimerTd").checked,
+          run_times: document.getElementById("cfgRunTimes").value,
+          auto_sell_check_interval_min: Number(document.getElementById("cfgExitInterval").value || 15),
+        },
+      };
+      const res = await reqPost("/api/smart-pick/config", payload);
+      toast(res.message || res.error || "已保存", !res.ok);
+      if (res.ok) {
+        st.config = res.config;
+        if (res.timer_status) st.timerStatus = res.timer_status;
+        renderSettingsPanel(panel);
+        if (window.state && window.state.activeTab === "smartpick") {
+          await fetchPaperData(false);
+          renderMain();
+        }
+      }
+    });
+  }
+
+  window.smartPick = {
+    activate,
+    loadSettingsPanel,
+    refreshPaper: () => fetchPaperData(true).then(renderMain),
+  };
+})();

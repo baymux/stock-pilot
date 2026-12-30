@@ -407,6 +407,95 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     )
                     return
 
+                if path == "/api/smart-pick/config":
+                    from . import smart_pick
+                    cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    timer_obj = getattr(ctx, "smart_pick_timer", None)
+                    t_status = timer_obj.get_status() if timer_obj else {
+                        "running": False,
+                        "enabled": bool(cfg["timer"].get("enabled", False)),
+                        "trading_days_only": bool(cfg["timer"].get("trading_days_only", True)),
+                        "run_times": list(cfg["timer"].get("run_times") or []),
+                        "auto_sell_check_interval_min": int(cfg["timer"].get("auto_sell_check_interval_min") or 0),
+                        "next_run_hint": "已关闭" if not cfg["timer"].get("enabled") else "待启动",
+                        "last_run_at": "",
+                        "last_exit_check_at": "",
+                    }
+                    self._send_json({"ok": True, "config": cfg, "timer_status": t_status})
+                    return
+
+                m_sp_job = re.fullmatch(r"/api/smart-pick/jobs/([0-9a-zA-Z_-]+)", path)
+                if m_sp_job:
+                    from . import smart_pick
+                    res = smart_pick.get_smart_pick_job(m_sp_job.group(1))
+                    self._send_json(res, status=(200 if res.get("ok") else 404))
+                    return
+
+                if path == "/api/smart-pick/runs":
+                    from . import smart_pick
+                    try:
+                        lim = int(qs.get("limit", ["30"])[0])
+                    except ValueError:
+                        lim = 30
+                    self._send_json(smart_pick.list_smart_pick_runs(ctx.db, limit=lim))
+                    return
+
+                m_sp_run = re.fullmatch(r"/api/smart-pick/runs/([0-9a-zA-Z_-]+)", path)
+                if m_sp_run:
+                    from . import smart_pick
+                    res = smart_pick.get_smart_pick_run(ctx.db, m_sp_run.group(1))
+                    self._send_json(res, status=(200 if res.get("ok") else 404))
+                    return
+
+                if path == "/api/paper-sim/dashboard":
+                    from . import paper_sim
+                    ref = (qs.get("refresh", ["1"])[0]) not in ("0", "false", "no")
+                    self._send_json(paper_sim.get_dashboard(ctx.db, refresh_quotes=ref))
+                    return
+
+                if path == "/api/paper-sim/deliveries":
+                    from . import paper_sim
+                    try:
+                        lim = int(qs.get("limit", ["200"])[0])
+                    except ValueError:
+                        lim = 200
+                    self._send_json(
+                        paper_sim.list_deliveries(
+                            ctx.db,
+                            side=str(qs.get("side", [""])[0] or ""),
+                            code=str(qs.get("code", [""])[0] or ""),
+                            limit=lim,
+                        )
+                    )
+                    return
+
+                if path == "/api/paper-sim/deliveries.csv":
+                    from . import paper_sim
+                    csv_bytes = paper_sim.export_deliveries_csv(ctx.db).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/csv; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="paper_sim_deliveries.csv"')
+                    self.send_header("Content-Length", str(len(csv_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(csv_bytes)
+                    return
+
+                if path == "/api/paper-sim/actions":
+                    from . import paper_sim
+                    try:
+                        lim = int(qs.get("limit", ["200"])[0])
+                    except ValueError:
+                        lim = 200
+                    self._send_json(
+                        paper_sim.list_action_logs(
+                            ctx.db,
+                            action_type=str(qs.get("action_type", [""])[0] or ""),
+                            limit=lim,
+                        )
+                    )
+                    return
+
                 if path == "/api/system/capabilities":
                     self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db),
                                      "snapshots": operations.snapshot_status(ctx.db),
@@ -1109,6 +1198,79 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
 
+                if path == "/api/smart-pick/config":
+                    from . import smart_pick
+                    res = smart_pick.save_smart_pick_config(ctx.db, body if isinstance(body, dict) else {})
+                    timer_obj = getattr(ctx, "smart_pick_timer", None)
+                    if timer_obj:
+                        res["timer_status"] = timer_obj.get_status()
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/smart-pick/run":
+                    from . import smart_pick
+                    overrides = body if isinstance(body, dict) and body else None
+                    res = smart_pick.start_smart_pick_job(ctx.db, trigger_source="manual", overrides=overrides)
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/paper-sim/buy":
+                    from . import paper_sim
+                    res = paper_sim.execute_buy(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        int(float(body.get("shares") or 0)),
+                        price=float(body.get("price") or 0.0),
+                        name=str(body.get("name") or ""),
+                        trigger_type=str(body.get("trigger_type") or "MANUAL"),
+                        reason=str(body.get("reason") or ""),
+                        source_strategy=str(body.get("source_strategy") or ""),
+                        run_id=str(body.get("run_id") or ""),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/paper-sim/sell":
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    enforce_t1 = bool(body["enforce_t1"]) if "enforce_t1" in body else bool(sp_cfg["capital"].get("sim_enforce_t1", True))
+                    res = paper_sim.execute_sell(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        int(float(body.get("shares") or 0)),
+                        price=float(body.get("price") or 0.0),
+                        trigger_type=str(body.get("trigger_type") or "MANUAL"),
+                        reason=str(body.get("reason") or ""),
+                        run_id=str(body.get("run_id") or ""),
+                        enforce_t1=enforce_t1,
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/paper-sim/check-exits":
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    res = paper_sim.check_positions_for_auto_sell(
+                        ctx.db,
+                        sp_cfg.get("sim_exit_rules") or {},
+                        enforce_t1=bool(sp_cfg["capital"].get("sim_enforce_t1", True)),
+                        refresh_quotes=bool(body.get("refresh_quotes", True)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/paper-sim/reset":
+                    from . import paper_sim, smart_pick
+                    raw_cash = body.get("initial_cash")
+                    if raw_cash is None or raw_cash == "":
+                        sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                        init_cash = float(sp_cfg["capital"].get("sim_capital") or 100000.0)
+                    else:
+                        init_cash = float(raw_cash)
+                    res = paper_sim.reset_account(ctx.db, initial_cash=init_cash)
+                    self._send_json(res)
+                    return
+
                 self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -1152,6 +1314,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                 res = ai_strategies.delete_ai_record(ctx.db, int(m_ai_rec_del.group(1)))
                 self._send_json(res, status=(200 if res.get("ok") else 404))
                 return
+            m_sp_del = re.fullmatch(r"/api/smart-pick/runs/([0-9a-zA-Z_-]+)", path)
+            if m_sp_del:
+                from . import smart_pick
+                res = smart_pick.delete_smart_pick_run(ctx.db, m_sp_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)
             if m_llm_del:
                 removed = ctx.db.delete_llm_model(urllib.parse.unquote(m_llm_del.group(1)))
@@ -1177,6 +1345,17 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 class LocalServer(ThreadingHTTPServer):
     # 浏览器并发加载样式和脚本，默认 5 个待连接槽位可能在重载时丢请求。
     request_queue_size = 64
+    smart_pick_timer: Any = None
+
+    def server_close(self) -> None:
+        timer_obj = getattr(self, "smart_pick_timer", None)
+        if timer_obj is not None:
+            try:
+                timer_obj.stop()
+            except Exception:
+                pass
+            self.smart_pick_timer = None
+        super().server_close()
 
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, db: Database | None = None) -> ThreadingHTTPServer:
@@ -1187,4 +1366,10 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, db: Database | None
     handler = make_handler(ctx, WEB_DIR)
     server = LocalServer((host, port), handler)
     server.daemon_threads = True
+    if port != 0:
+        from .auto_timer import SmartPickTimer
+        timer_obj = SmartPickTimer(database)
+        timer_obj.start()
+        ctx.smart_pick_timer = timer_obj
+        server.smart_pick_timer = timer_obj
     return server

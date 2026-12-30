@@ -1,0 +1,351 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""Stock Pilot v7.6 专项离线测试：
+1. 模拟盘引擎（账户、持仓看板、T+1、佣金/印花税、交割单 CSV、动作日志、自动止盈止损/移动回撤、自动买卖）。
+2. 智能选股 4 步流水线（全量策略扫描、交叉验证、Step 3 行情总览8子页签+短线连板+趋势题材全量融合提交AI、特殊策略筛选与双资金方案）。
+3. 定时自动运行器（交易日过滤、时段匹配、同日去重、启停）。
+4. 全套新增 HTTP API 端点与 CSV 下载校验。
+"""
+
+from contextlib import ExitStack
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import urllib.request
+
+from backend import auto_timer, paper_sim, smart_pick
+from backend.db import Database
+from backend.server import create_server
+
+
+def _make_bars(prices: list[float], *, vol: float = 2000000.0) -> list[dict]:
+    out = []
+    for i, c in enumerate(prices):
+        prev = prices[i - 1] if i > 0 else c
+        amt = c * vol
+        out.append(
+            {
+                "time": f"2026-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}",
+                "open": round(prev, 2),
+                "high": round(max(prev, c) * 1.01, 2),
+                "low": round(min(prev, c) * 0.99, 2),
+                "close": round(c, 2),
+                "volume": vol,
+                "amount": amt,
+                "pct": round(((c - prev) / prev * 100.0), 2) if prev > 0 else 0.0,
+            }
+        )
+    return out
+
+
+class TestV760SmartPickAndPaperSim(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "v760.db")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_paper_sim_lifecycle_t1_fees_and_auto_exits(self) -> None:
+        paper_sim.sync_initial_cash_if_unused(self.db, 50000.0)
+        d0 = paper_sim.get_dashboard(self.db, refresh_quotes=False)
+        self.assertEqual(d0["account"]["initial_cash"], 50000.0)
+
+        # Fee checks
+        f_buy_a = paper_sim.calc_fees(10000.0, "BUY", is_etf=False)
+        self.assertEqual(f_buy_a["commission"], 5.0)
+        self.assertEqual(f_buy_a["stamp_duty"], 0.0)
+        f_sell_a = paper_sim.calc_fees(10000.0, "SELL", is_etf=False)
+        self.assertEqual(f_sell_a["stamp_duty"], 5.0)
+        f_sell_etf = paper_sim.calc_fees(10000.0, "SELL", is_etf=True)
+        self.assertEqual(f_sell_etf["stamp_duty"], 0.0)
+        self.assertEqual(f_sell_etf["commission"], 1.0)
+
+        # Buy 200 shares A-share (rounds down 250 -> 200)
+        b_res = paper_sim.execute_buy(self.db, "600519", 250, price=100.0, name="贵州茅台", is_etf=False, source_strategy="ma_cross")
+        self.assertTrue(b_res["ok"])
+        self.assertEqual(b_res["shares"], 200)
+        self.assertEqual(b_res["fees"]["commission"], 5.0)
+
+        # Same-day T+1 sell blocked
+        s_blocked = paper_sim.execute_sell(self.db, "600519", 100, price=105.0, enforce_t1=True)
+        self.assertFalse(s_blocked["ok"])
+        self.assertEqual(s_blocked.get("reason_code"), "T_PLUS_1_LOCKED")
+
+        # Move last_buy_date to yesterday to simulate next trading day
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE sim_positions SET last_buy_date = '2026-01-01', today_bought_shares = 0 WHERE code = '600519'")
+
+        # Check trailing stop / take profit
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={"600519": {"price": 120.0, "pct": 5.0}}):
+            dash = paper_sim.get_dashboard(self.db, refresh_quotes=True)
+            self.assertEqual(dash["positions"][0]["peak_price"], 120.0)
+            self.assertGreater(dash["positions"][0]["unrealized_pnl_pct"], 15.0)
+            exit_res = paper_sim.check_positions_for_auto_sell(
+                self.db,
+                {"stop_loss_enabled": True, "stop_loss_pct": 6.0, "take_profit_enabled": True, "take_profit_pct": 15.0, "trailing_stop_enabled": True, "trailing_stop_pct": 5.0, "strategy_sell_enabled": False},
+                enforce_t1=True,
+                refresh_quotes=True,
+            )
+            self.assertEqual(exit_res["sold_count"], 1)
+            self.assertEqual(exit_res["sold"][0]["trigger_type"], "AUTO_TAKE_PROFIT")
+            self.assertGreater(exit_res["sold"][0]["realized_pnl"], 0)
+
+        # Deliveries + CSV + action logs
+        dels = paper_sim.list_deliveries(self.db)
+        self.assertEqual(dels["count"], 2)
+        csv_txt = paper_sim.export_deliveries_csv(self.db)
+        self.assertIn("交割单ID", csv_txt)
+        self.assertIn("600519", csv_txt)
+        acts = paper_sim.list_action_logs(self.db)
+        act_types = {a["action_type"] for a in acts["items"]}
+        self.assertIn("BUY_FILLED", act_types)
+        self.assertIn("SELL_SKIPPED", act_types)
+        self.assertIn("AUTO_TAKE_PROFIT", act_types)
+
+        # Stop-loss test
+        paper_sim.execute_buy(self.db, "000001", 500, price=10.0, name="平安银行", is_etf=False)
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE sim_positions SET last_buy_date = '2026-01-01', today_bought_shares = 0 WHERE code = '000001'")
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={"000001": {"price": 9.0, "pct": -5.0}}):
+            sl_res = paper_sim.check_positions_for_auto_sell(
+                self.db,
+                {"stop_loss_enabled": True, "stop_loss_pct": 6.0, "take_profit_enabled": False, "trailing_stop_enabled": False, "strategy_sell_enabled": False},
+            )
+            self.assertEqual(sl_res["sold_count"], 1)
+            self.assertEqual(sl_res["sold"][0]["trigger_type"], "AUTO_STOP_LOSS")
+
+        # Reset
+        rst = paper_sim.reset_account(self.db, initial_cash=80000.0)
+        self.assertTrue(rst["ok"])
+        self.assertEqual(rst["dashboard"]["account"]["cash"], 80000.0)
+        self.assertEqual(rst["dashboard"]["account"]["position_count"], 0)
+
+    def test_smart_pick_full_4_steps_and_step3_all_market_subtabs(self) -> None:
+        # Configure DB with a dummy LLM model & watchlist
+        self.db.upsert_llm_model({
+            "id": "m_sp", "alias": "测试大模型", "provider": "openai", "model": "gpt-test",
+            "api_key": "sk-test-123", "base_url": "https://example.com/v1", "make_default": True,
+        })
+        self.db.add_watchlist("600036", "招商银行", False, "核心底仓关注")
+
+        saved = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"real_capital": 50000.0, "real_max_single_pct": 40.0, "sim_capital": 100000.0, "sim_max_single_pct": 30.0, "sim_auto_trade": True},
+            "scan": {"universe": "watchlist", "scan_limit": 10, "lookback_days": 5, "include_quant": True, "include_ai_prompts": True, "ai_prompt_mode": "selected", "ai_prompt_keys": ["ai_1"]},
+            "special_filters": {"no_chase_high_enabled": True, "max_daily_pct": 6.0, "max_5d_pct": 25.0, "min_amount_yi_enabled": False, "exclude_st": True},
+        })
+        self.assertTrue(saved["ok"])
+        self.assertTrue(saved["sim_cash_synced"])
+
+        # Two stocks: 600036 (+2.0% normal buy), 300750 (+8.5% surge -> rejected by no_chase_high)
+        bars_ok = _make_bars([30.0 + i * 0.05 for i in range(60)] + [33.0, 33.66], vol=5000000.0)
+        bars_hot = _make_bars([10.0 + i * 0.02 for i in range(60)] + [11.2, 12.15], vol=5000000.0)
+
+        def fake_universe(db, u, custom_codes=None, scan_limit=80):
+            return "测试池(2)", [{"code": "600036", "name": "招商银行"}, {"code": "300750", "name": "宁德时代"}], 2
+
+        def fake_klines(db, code, period="1d", limit=320):
+            if code == "300750":
+                return {"code": "300750", "name": "宁德时代", "is_etf": False, "bars": bars_hot}
+            return {"code": "600036", "name": "招商银行", "is_etf": False, "bars": bars_ok}
+
+        def fake_eval_strategy(bars, strategy_id, params=None):
+            acts = [0] * len(bars)
+            if strategy_id in ("ma_cross", "macd_cross"):
+                acts[-1] = 1
+            return {"actions": acts, "reasons": ["测试买入"] * len(bars), "latest_metrics": {}}
+
+        captured_prompts: list[str] = []
+
+        def fake_call_llm(db, prompt_key, user_content, **kwargs):
+            captured_prompts.append(user_content)
+            if prompt_key == "smart_pick":
+                return {
+                    "ok": True,
+                    "model": "gpt-test",
+                    "content": (
+                        "### 市场全景研判\n结合行情总览8子页签、短线连板与趋势题材，当前中性偏多。\n"
+                        '```json\n{"market_stance":"偏多","main_themes":["AI算力","高股息"],'
+                        '"items":[{"code":"600036","verdict":"推荐","ai_score":86,"logic":"政策催化+银行资金回流","risk":"利率波动","ref_entry":33.5,"ref_stop":31.5},'
+                        '{"code":"300750","verdict":"推荐","ai_score":80,"logic":"锂电龙头放量","risk":"短线偏热","ref_entry":12.0,"ref_stop":11.0}]}\n```'
+                    ),
+                }
+            return {
+                "ok": True,
+                "model": "gpt-test",
+                "content": 'AI初筛\n```json\n{"picks":[{"code":"600036","name":"招商银行","reason":"AI策略共振","risk":"波动"}]}\n```',
+            }
+
+        patches = [
+            patch("backend.strategy_library._resolve_scan_universe", side_effect=fake_universe),
+            patch("backend.smart_pick.market.fetch_klines", side_effect=fake_klines),
+            patch("backend.strategy_library.evaluate_strategy", side_effect=fake_eval_strategy),
+            patch("backend.strategy_library.evaluate_composite", return_value={"actions": [0] * 62, "reasons": [""] * 62}),
+            patch("backend.smart_pick.ai_strategies._collect_market_context", return_value=("## mock ctx", {"600036": {"code": "600036", "name": "招商银行", "price": 33.66, "pct": 2.0}}, "mock")),
+            patch("backend.smart_pick.llm.call_llm", side_effect=fake_call_llm),
+            patch("backend.smart_pick.buyer_intel.fetch_stock_buyer_audit", return_value={"ok": True, "grade": "pass", "inflection_label": "稳健增长", "valuation": {"pe_ttm": 6.5, "pb": 0.9}, "quarters": [{"roe": 14.2}], "red_flags": [], "yellow_flags": [], "green_highlights": ["ROE高"]}),
+            patch("backend.smart_pick.news_review.fetch_market_overview", return_value={"indices": [{"name": "上证指数", "code": "000001", "price": 3400, "pct": 0.8}], "breadth": {"breadth_available": True, "up": 3200, "down": 1800, "flat": 100}, "top_sectors": [{"name": "银行", "pct": 2.1}], "worst_sectors": [{"name": "煤炭", "pct": -0.5}]}),
+            patch("backend.smart_pick.buyer_intel.fetch_market_macro_pulse", return_value={"margin": {"ok": True, "date": "2026-12-29", "balance_yi": 18000, "net_buy_yi": 50, "trend_5d_yi": 120}, "etf_shares": {"ok": True, "items": [{"name": "沪深300ETF", "shares_yi": 300}]}, "emotion": {"ok": True, "latest": {"limit_up": 68, "streak": 12, "max_height": 5, "yday_premium_pct": 2.3}, "days": [{"date": "2026-12-29", "limit_up": 68, "max_height": 5}]}}),
+            patch("backend.smart_pick.market.fetch_batch_quotes", return_value={"600036": {"price": 33.66, "pct": 2.0, "name": "招商银行"}}),
+            patch("backend.smart_pick.radar.view", return_value={"day": "2026-12-30", "quotes": [{"code": "002001", "name": "连板龙头", "height": 4, "concepts": ["AI算力"], "industry": "计算机"}]}),
+            patch("backend.smart_pick.radar.groups", return_value={"concept": [{"name": "AI算力", "count": 9}], "industry": [{"name": "计算机", "count": 5}]}),
+            patch("backend.smart_pick.fund_flow.get_fund_flow_overview", return_value={"date": "2026-12-30", "industry": {"top_inflow": [{"name": "银行", "net_inflow_yi": 18.5}], "top_outflow": []}, "concept": {"top_inflow": [{"name": "AI算力", "net_inflow_yi": 32.1}], "top_outflow": []}}),
+            patch("backend.smart_pick.lhb.fetch_lhb_daily", return_value={"date": "2026-12-30", "items": [{"code": "600036", "name": "招商银行", "pct": 2.0, "net_buy_wan": 5000, "reason": "机构大买"}]}),
+            patch("backend.smart_pick.hot_center.fetch_hot_stocks_cn", return_value={"items": [{"code": "600036", "name": "招商银行"}]}),
+            patch("backend.smart_pick.hot_center.fetch_hot_topics", return_value={"items": [{"title": "高股息重估"}]}),
+            patch("backend.smart_pick.hot_center.fetch_concept_events", return_value={"items": [{"title": "算力中心扩建事件"}]}),
+            patch("backend.smart_pick.hot_center.get_upcoming_timeline_context", return_value={"items": [{"date": "2027-01-05", "title": "科技大会"}]}),
+            patch("backend.smart_pick.notices.fetch_stock_notices", return_value={"items": [{"code": "600036", "name": "招商银行", "title": "招商银行增持公告", "category": "利好"}]}),
+            patch("backend.smart_pick.policy_news.get_policy_news_view", return_value={"items": [{"dept": "证监会", "sectors": ["金融"], "title": "鼓励中长期资金入市政策"}]}),
+            patch("backend.smart_pick.theme_radar.build_theme_radar", return_value={"themes": [{"name": "AI算力", "kind": "概念", "today_limit_up": 9, "count_5d": 22, "net_inflow_yi": 32.1, "leaders": [{"name": "连板龙头", "pattern": "4连板"}]}]}),
+        ]
+        with ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+
+            res = smart_pick.run_smart_pick_pipeline(self.db, trigger_source="unit_test")
+            self.assertTrue(res["ok"])
+            run = res["run"]
+
+            # Step 1 verification
+            self.assertGreater(run["step1"]["summary"]["buy_records_count"], 0)
+            s1_types = {r["strategy_type"] for r in run["step1"]["records"]}
+            self.assertIn("quant", s1_types)
+            self.assertIn("ai_prompt", s1_types)
+
+            # Step 2 verification
+            self.assertEqual(run["step2"]["summary"]["candidates_count"], 2)
+            c_map = {c["code"]: c for c in run["step2"]["candidates"]}
+            self.assertTrue(c_map["600036"]["quant_ai_resonance"])
+
+            # Step 3 verification: ALL 10 manifest entries ok + present in LLM prompt
+            manifest = run["step3"]["context_manifest"]
+            expected_keys = {
+                "desk:overview", "desk:watch", "desk:boards", "desk:fundflow",
+                "desk:lhb", "desk:hot", "desk:notices", "desk:policy",
+                "boards", "themes",
+            }
+            self.assertEqual({m["key"] for m in manifest}, expected_keys)
+            for m in manifest:
+                self.assertEqual(m["status"], "ok", f"Manifest {m['key']} should be ok: {m}")
+            self.assertEqual(run["step3"]["market_stance"], "偏多")
+            step3_prompt = captured_prompts[-1]
+            for marker in (
+                "【行情总览 · overview】", "【行情总览 · watch】", "【行情总览 · boards】",
+                "【行情总览 · fundflow】", "【行情总览 · lhb】", "【行情总览 · hot】",
+                "【行情总览 · notices】", "【行情总览 · policy】",
+                "【短线连板 · boards】", "【趋势题材 · themes】",
+                "核心底仓关注", "AI算力", "鼓励中长期资金入市政策", "招商银行增持公告", "连板龙头",
+            ):
+                self.assertIn(marker, step3_prompt, f"Step 3 AI prompt missing: {marker}")
+
+            # Step 4 verification: no_chase_high rejects 300750 (+8.5%), passes 600036 (+2.0%)
+            self.assertEqual([p["code"] for p in run["step4"]["real_picks"]], ["600036"])
+            self.assertEqual([p["code"] for p in run["step4"]["sim_picks"]], ["600036"])
+            rej_codes = {r["code"]: r["failed_rules"] for r in run["step4"]["rejected_candidates"]}
+            self.assertIn("300750", rej_codes)
+            self.assertTrue(any("不追高" in x for x in rej_codes["300750"]))
+
+            # Different capitals yield different lot sizes
+            real_sh = run["step4"]["real_picks"][0]["suggested_shares"]   # 20000 / 3366 = 500
+            sim_sh = run["step4"]["sim_picks"][0]["suggested_shares"]     # 30000 / 3366 = 800
+            self.assertLess(real_sh, sim_sh)
+
+            # Step 5 auto-trade bought 600036 into paper_sim
+            self.assertEqual(len(run["sim_trade_result"]["buys"]), 1)
+            dash = paper_sim.get_dashboard(self.db, refresh_quotes=False)
+            self.assertEqual([p["code"] for p in dash["positions"]], ["600036"])
+            self.assertEqual(dash["positions"][0]["shares"], sim_sh)
+
+            # Toggle no_chase_high OFF -> 300750 passes!
+            res2 = smart_pick.run_smart_pick_pipeline(
+                self.db,
+                trigger_source="unit_test_no_filter",
+                overrides={"special_filters": {"no_chase_high_enabled": False}, "capital": {"sim_auto_trade": False}},
+            )
+            passed_codes = {p["code"] for p in res2["run"]["step4"]["passed_candidates"]}
+            self.assertIn("300750", passed_codes)
+
+    def test_auto_timer_matching_and_dedup(self) -> None:
+        smart_pick.save_smart_pick_config(self.db, {
+            "timer": {"enabled": True, "trading_days_only": True, "run_times": ["09:40", "14:35"], "auto_sell_check_interval_min": 0},
+        })
+        timer = auto_timer.SmartPickTimer(self.db, poll_interval_sec=10.0)
+        called: list[str] = []
+
+        def fake_runner(db, trigger_source=""):
+            called.append(trigger_source)
+            return {"ok": True}
+
+        # Trading day Tuesday 2026-12-29 09:41
+        dt = datetime(2026, 12, 29, 9, 41, 0)
+        with patch("backend.auto_timer.cal.is_trading_day", return_value=True):
+            r1 = timer.check_once(now=dt, runner=fake_runner)
+            r2 = timer.check_once(now=dt, runner=fake_runner)
+        self.assertTrue(r1["ran_pick"])
+        self.assertEqual(r1["slot"], "09:40")
+        self.assertFalse(r2["ran_pick"])  # deduplicated
+        self.assertEqual(called, ["timer:09:40"])
+
+        hint = auto_timer.compute_next_run_hint({"enabled": True, "trading_days_only": True, "run_times": ["09:40", "14:35"]}, now=dt)
+        self.assertEqual(hint, "今日 14:35")
+
+    def test_http_endpoints_and_csv(self) -> None:
+        srv = create_server(host="127.0.0.1", port=0, db=self.db)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            def _get(path: str):
+                with urllib.request.urlopen(base + path, timeout=5) as r:
+                    return r.status, r.headers.get("Content-Type", ""), r.read()
+
+            def _post(path: str, data: dict):
+                req = urllib.request.Request(
+                    base + path,
+                    data=json.dumps(data).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            st, _, raw = _get("/api/smart-pick/config")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+
+            st, body = _post("/api/paper-sim/buy", {"code": "510300", "name": "沪深300ETF", "shares": 1000, "price": 4.0})
+            self.assertEqual(st, 200)
+            self.assertTrue(body["ok"])
+
+            st, _, raw = _get("/api/paper-sim/dashboard?refresh=0")
+            self.assertEqual(st, 200)
+            dash = json.loads(raw)
+            self.assertEqual(dash["account"]["position_count"], 1)
+
+            st, ct, raw = _get("/api/paper-sim/deliveries.csv")
+            self.assertEqual(st, 200)
+            self.assertIn("text/csv", ct)
+            self.assertIn("510300", raw.decode("utf-8"))
+
+            st, _, raw = _get("/api/paper-sim/actions")
+            self.assertEqual(st, 200)
+            self.assertGreaterEqual(json.loads(raw)["count"], 1)
+
+            st, _, raw = _get("/api/smart-pick/runs")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

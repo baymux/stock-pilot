@@ -1,0 +1,1582 @@
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+"""智能选股 4 步流水线引擎：
+1. 一键全量执行策略库（48 套量化单策略 + 12 套精选组合 + 自定义组合 + AI 提示词策略）并落库记录。
+2. 提取买入信号标的，进行多维度交叉验证（策略共振、历史回测、量价趋势、基本面/资金面）。
+3. 融合「市场行情」三大模块及全部子页签（行情总览 8 个子页签 + 短线连板 + 趋势题材）提交 AI 综合分析，并记录透明采集清单。
+4. 执行可配置的特殊策略筛选（不追高、成交额、ST、PE、共振数等），分别按实盘资金与模拟盘资金给出可执行方案，并联动模拟盘自动买卖。
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import json
+import math
+import re
+import threading
+import time
+from typing import Any, Callable
+from uuid import uuid4
+
+from . import (
+    ai_strategies,
+    buyer_intel,
+    calendar_cn as cal,
+    fund_flow,
+    hot_center,
+    lhb,
+    llm,
+    market,
+    news_review,
+    notices,
+    paper_sim,
+    policy_news,
+    radar,
+    strategy_library,
+    theme_radar,
+)
+from .config import is_etf_code, normalize_code
+from .db import Database
+
+CONFIG_KV_KEY = "smart_pick:config"
+
+DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
+    "capital": {
+        "real_capital": 100000.0,
+        "real_max_single_pct": 20.0,
+        "real_max_positions": 5,
+        "sim_capital": 100000.0,
+        "sim_max_single_pct": 20.0,
+        "sim_max_positions": 5,
+        "sim_auto_trade": True,
+        "sim_enforce_t1": True,
+    },
+    "scan": {
+        "universe": "all_market",
+        "scan_limit": 60,
+        "lookback_days": 3,
+        "include_quant": True,
+        "include_ai_prompts": True,
+        "ai_prompt_mode": "selected",  # selected / all_market_pick / none
+        "ai_prompt_keys": ["ai_1", "ai_11", "ai_25", "ai_46", "ai_49"],
+        "step3_ai_top_n": 15,
+    },
+    "special_filters": {
+        "no_chase_high_enabled": True,
+        "max_daily_pct": 6.0,
+        "max_5d_pct": 18.0,
+        "no_bottom_fish_enabled": False,
+        "min_amount_yi_enabled": True,
+        "min_amount_yi": 1.0,
+        "exclude_st": True,
+        "max_pe_enabled": False,
+        "max_pe": 80.0,
+        "min_strategy_hits": 1,
+        "require_ai_recommend": False,
+    },
+    "sim_exit_rules": {
+        "stop_loss_enabled": True,
+        "stop_loss_pct": 6.0,
+        "take_profit_enabled": True,
+        "take_profit_pct": 15.0,
+        "trailing_stop_enabled": True,
+        "trailing_stop_pct": 5.0,
+        "strategy_sell_enabled": True,
+    },
+    "timer": {
+        "enabled": False,
+        "trading_days_only": True,
+        "run_times": ["09:40", "14:35"],
+        "auto_sell_check_interval_min": 15,
+    },
+}
+
+_STEP3_SYSTEM_PROMPT = """你是 Stock Pilot 的 A 股智能选股首席投研分析师。
+现在系统已经完成了：
+1. 第一步：策略库全量策略扫描（量化单策略 + 组合策略 + AI 提示词策略）；
+2. 第二步：买入信号多维度交叉验证（策略共振、历史回测胜率/收益、量价趋势、基本面/风险提示）；
+3. 市场行情三大模块及全部子页签的实时情报采集：
+   - 行情总览（含：行情总览、我的自选、涨停与板块、资金流向、龙虎榜、当前热门、公司公告、政策新闻 8 个子页签）
+   - 短线连板（近 10 日情绪曲线、昨日涨停溢价、连板梯队）
+   - 趋势题材（趋势主线、热度评分、领涨龙头梯队）
+
+请严格基于提供的客观公开数据进行综合研判：
+1. 只引用下方提供的真实数据，未提供的字段标注「待核」，绝不编造数字。
+2. 先给出一段结构清晰的中文 Markdown 市场环境与候选池综合研判（涵盖大盘情绪与温度、主线题材与资金流向、龙虎榜与公告/政策催化、短线连板溢价、候选股逐只点评与风险提示）。
+3. 在回答的**最末尾**务必附带一个 ```json 代码块（严格合法 JSON）：
+```json
+{
+  "market_stance": "偏多|中性震荡|偏谨慎",
+  "main_themes": ["主线题材1", "主线题材2"],
+  "items": [
+    {
+      "code": "600519",
+      "verdict": "推荐|观察|放弃",
+      "ai_score": 82,
+      "logic": "结合行情总览/短线连板/趋势题材/资金/公告的核心理由",
+      "risk": "主要风险点",
+      "ref_entry": 1500.0,
+      "ref_stop": 1420.0
+    }
+  ]
+}
+```
+结尾附简短免责声明（仅供研究，不构成投资建议）。"""
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_DBS: set[int] = set()
+_JOBS_LOCK = threading.Lock()
+_JOBS: dict[str, dict[str, Any]] = {}
+_PIPELINE_RUN_LOCK = threading.Lock()
+
+
+def _now_str() -> str:
+    return cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe(fn: Callable[[], Any], default: Any) -> Any:
+    try:
+        res = fn()
+        return default if res is None else res
+    except Exception:
+        return default
+
+
+def _safe_float(v: Any, default: float = 0.0) -> float:
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    out = deepcopy(base)
+    for k, v in (patch or {}).items():
+        if k in out and isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = deepcopy(v)
+    return out
+
+
+def ensure_tables(db: Database) -> None:
+    key = id(db)
+    if key in _INITIALIZED_DBS:
+        try:
+            db._conn.execute("SELECT 1 FROM smart_pick_runs LIMIT 1").fetchone()
+            return
+        except Exception:
+            pass
+    with _INIT_LOCK:
+        with db.transaction(immediate=True):
+            db._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS smart_pick_runs (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_smart_pick_runs_time ON smart_pick_runs(created_at DESC);
+                """
+            )
+        _INITIALIZED_DBS.add(key)
+
+
+def _normalize_run_times(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        parts = re.split(r"[\s,;，；]+", raw.strip())
+    elif isinstance(raw, list):
+        parts = [str(x).strip() for x in raw]
+    else:
+        return list(DEFAULT_SMART_PICK_CONFIG["timer"]["run_times"])
+    valid: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", p)
+        if not m:
+            continue
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            fmt = f"{hh:02d}:{mm:02d}"
+            if fmt not in seen:
+                seen.add(fmt)
+                valid.append(fmt)
+    valid.sort()
+    return valid
+
+
+def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    out = _deep_merge(DEFAULT_SMART_PICK_CONFIG, cfg)
+    c = out["capital"]
+    c["real_capital"] = max(1000.0, _safe_float(c.get("real_capital"), 100000.0))
+    c["real_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("real_max_single_pct"), 20.0)))
+    c["real_max_positions"] = max(1, min(50, int(_safe_float(c.get("real_max_positions"), 5))))
+    c["sim_capital"] = max(1000.0, _safe_float(c.get("sim_capital"), 100000.0))
+    c["sim_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("sim_max_single_pct"), 20.0)))
+    c["sim_max_positions"] = max(1, min(50, int(_safe_float(c.get("sim_max_positions"), 5))))
+    c["sim_auto_trade"] = bool(c.get("sim_auto_trade", True))
+    c["sim_enforce_t1"] = bool(c.get("sim_enforce_t1", True))
+
+    s = out["scan"]
+    if s.get("universe") not in ("all_market", "all_ashare", "all_etf", "watchlist"):
+        s["universe"] = "all_market"
+    s["scan_limit"] = max(5, min(200, int(_safe_float(s.get("scan_limit"), 60))))
+    s["lookback_days"] = max(1, min(20, int(_safe_float(s.get("lookback_days"), 3))))
+    s["include_quant"] = bool(s.get("include_quant", True))
+    s["include_ai_prompts"] = bool(s.get("include_ai_prompts", True))
+    if s.get("ai_prompt_mode") not in ("selected", "all_market_pick", "none"):
+        s["ai_prompt_mode"] = "selected"
+    if not isinstance(s.get("ai_prompt_keys"), list):
+        s["ai_prompt_keys"] = list(DEFAULT_SMART_PICK_CONFIG["scan"]["ai_prompt_keys"])
+    s["step3_ai_top_n"] = max(3, min(30, int(_safe_float(s.get("step3_ai_top_n"), 15))))
+
+    f = out["special_filters"]
+    f["no_chase_high_enabled"] = bool(f.get("no_chase_high_enabled", True))
+    f["max_daily_pct"] = max(0.5, min(30.0, _safe_float(f.get("max_daily_pct"), 6.0)))
+    f["max_5d_pct"] = max(1.0, min(100.0, _safe_float(f.get("max_5d_pct"), 18.0)))
+    f["no_bottom_fish_enabled"] = bool(f.get("no_bottom_fish_enabled", False))
+    f["min_amount_yi_enabled"] = bool(f.get("min_amount_yi_enabled", True))
+    f["min_amount_yi"] = max(0.0, _safe_float(f.get("min_amount_yi"), 1.0))
+    f["exclude_st"] = bool(f.get("exclude_st", True))
+    f["max_pe_enabled"] = bool(f.get("max_pe_enabled", False))
+    f["max_pe"] = max(1.0, _safe_float(f.get("max_pe"), 80.0))
+    f["min_strategy_hits"] = max(1, min(20, int(_safe_float(f.get("min_strategy_hits"), 1))))
+    f["require_ai_recommend"] = bool(f.get("require_ai_recommend", False))
+
+    e = out["sim_exit_rules"]
+    e["stop_loss_enabled"] = bool(e.get("stop_loss_enabled", True))
+    e["stop_loss_pct"] = max(0.5, min(50.0, _safe_float(e.get("stop_loss_pct"), 6.0)))
+    e["take_profit_enabled"] = bool(e.get("take_profit_enabled", True))
+    e["take_profit_pct"] = max(0.5, min(200.0, _safe_float(e.get("take_profit_pct"), 15.0)))
+    e["trailing_stop_enabled"] = bool(e.get("trailing_stop_enabled", True))
+    e["trailing_stop_pct"] = max(0.5, min(50.0, _safe_float(e.get("trailing_stop_pct"), 5.0)))
+    e["strategy_sell_enabled"] = bool(e.get("strategy_sell_enabled", True))
+
+    t = out["timer"]
+    t["enabled"] = bool(t.get("enabled", False))
+    t["trading_days_only"] = bool(t.get("trading_days_only", True))
+    t["run_times"] = _normalize_run_times(t.get("run_times"))
+    t["auto_sell_check_interval_min"] = max(0, min(240, int(_safe_float(t.get("auto_sell_check_interval_min"), 15))))
+    return out
+
+
+def get_smart_pick_config(db: Database) -> dict[str, Any]:
+    ensure_tables(db)
+    raw = db.read_state(CONFIG_KV_KEY)
+    if isinstance(raw, dict):
+        return _sanitize_config(raw)
+    return _sanitize_config({})
+
+
+def save_smart_pick_config(db: Database, payload: dict[str, Any]) -> dict[str, Any]:
+    ensure_tables(db)
+    current = get_smart_pick_config(db)
+    merged = _sanitize_config(_deep_merge(current, payload or {}))
+    with db.transaction(immediate=True):
+        db._conn.execute(
+            "INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (CONFIG_KV_KEY, json.dumps(merged, ensure_ascii=False)),
+        )
+    synced = paper_sim.sync_initial_cash_if_unused(db, merged["capital"]["sim_capital"])
+    return {
+        "ok": True,
+        "config": merged,
+        "sim_cash_synced": synced,
+        "message": "智能选股、资金与定时配置已保存" + ("（已同步模拟盘初始资金）" if synced else ""),
+    }
+
+
+# ==================== Step 1: 全量策略库一键执行 ====================
+
+def _run_step1(
+    db: Database,
+    cfg: dict[str, Any],
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]]:
+    t0 = time.monotonic()
+    scan_cfg = cfg["scan"]
+    universe = str(scan_cfg.get("universe") or "all_market")
+    scan_limit = int(scan_cfg.get("scan_limit") or 60)
+    lookback_days = int(scan_cfg.get("lookback_days") or 3)
+    include_quant = bool(scan_cfg.get("include_quant", True))
+    include_ai = bool(scan_cfg.get("include_ai_prompts", True))
+    ai_mode = str(scan_cfg.get("ai_prompt_mode") or "selected")
+    ai_keys = [str(k) for k in (scan_cfg.get("ai_prompt_keys") or [])]
+
+    now_s = _now_str()
+    records: list[dict[str, Any]] = []
+    bars_cache: dict[str, dict[str, Any]] = {}
+
+    u_label, targets, market_total = ("跳过量化扫描", [], 0)
+    quant_count = 0
+    preset_count = 0
+    custom_count = 0
+
+    if include_quant:
+        if progress_cb:
+            progress_cb(12, "第一步：正在拉取扫描池行情并全量运行量化策略与组合策略…")
+        u_label, targets, market_total = strategy_library._resolve_scan_universe(
+            db, universe, scan_limit=scan_limit
+        )
+        custom_comps = strategy_library.list_custom_composites(db)
+        quant_list = list(strategy_library.STRATEGY_LIST)
+        preset_list = list(strategy_library.PRESET_COMPOSITES)
+        quant_count = len(quant_list)
+        preset_count = len(preset_list)
+        custom_count = len(custom_comps)
+
+        def _scan_symbol(item: dict[str, str]) -> tuple[str, dict[str, Any] | None, list[dict[str, Any]]]:
+            code = item["code"]
+            try:
+                kd = market.fetch_klines(db, code, period="1d", limit=320)
+                bars = kd.get("bars") or []
+                if len(bars) < 35:
+                    return code, None, []
+                etf = bool(kd.get("is_etf", is_etf_code(code)))
+                name = str(kd.get("name") or item.get("name") or code)
+                last_c = _safe_float(bars[-1].get("close"))
+                prev_c = _safe_float(bars[-2].get("close")) if len(bars) >= 2 else last_c
+                pct_1d = round((last_c - prev_c) / prev_c * 100.0, 2) if prev_c > 0 else 0.0
+                sym_cache = {
+                    "code": code,
+                    "name": name,
+                    "is_etf": etf,
+                    "price": round(last_c, 3 if etf else 2),
+                    "pct_1d": pct_1d,
+                    "bars": bars,
+                }
+                hits: list[dict[str, Any]] = []
+
+                def _check_ev(strat_id: str, strat_name: str, strat_type: str, category: str, ev: dict[str, Any]) -> None:
+                    acts = ev.get("actions") or []
+                    rsns = ev.get("reasons") or []
+                    if not acts:
+                        return
+                    for idx in range(len(acts) - 1, max(-1, len(acts) - 1 - lookback_days), -1):
+                        sig = int(acts[idx])
+                        if sig in (1, -1):
+                            hits.append(
+                                {
+                                    "time": now_s,
+                                    "code": code,
+                                    "name": name,
+                                    "is_etf": etf,
+                                    "price": sym_cache["price"],
+                                    "pct": pct_1d,
+                                    "strategy_id": strat_id,
+                                    "strategy_name": strat_name,
+                                    "strategy_type": strat_type,
+                                    "category": category,
+                                    "signal": sig,
+                                    "signal_label": "买入信号" if sig == 1 else "卖出信号",
+                                    "signal_time": str(bars[idx].get("time") or ""),
+                                    "reason": str(rsns[idx] if idx < len(rsns) else ""),
+                                }
+                            )
+                            break
+
+                for s in quant_list:
+                    try:
+                        ev = strategy_library.evaluate_strategy(bars, s["id"])
+                        _check_ev(s["id"], s["name"], "quant", str(s.get("category_label") or s.get("category") or "量化"), ev)
+                    except Exception:
+                        continue
+
+                for comp in preset_list:
+                    try:
+                        ev = strategy_library.evaluate_composite(bars, comp)
+                        _check_ev(comp["id"], comp["name"], "preset_composite", "精选组合", ev)
+                    except Exception:
+                        continue
+
+                for comp in custom_comps:
+                    try:
+                        ev = strategy_library.evaluate_composite(bars, comp)
+                        _check_ev(str(comp.get("id") or "custom"), str(comp.get("name") or "自定义组合"), "custom_composite", "我的组合", ev)
+                    except Exception:
+                        continue
+
+                return code, sym_cache, hits
+            except Exception:
+                return code, None, []
+
+        if targets:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for code, sym_cache, hits in ex.map(_scan_symbol, targets):
+                    if sym_cache is not None:
+                        bars_cache[code] = sym_cache
+                    if hits:
+                        records.extend(hits)
+
+    # AI 提示词策略
+    ai_prompts_run = 0
+    ai_prompts_skipped_reason = ""
+    if include_ai and ai_mode != "none":
+        llm_cfg = db.get_llm_config() or {}
+        has_llm = any(isinstance(m, dict) and str(m.get("model") or "").strip() for m in (llm_cfg.get("models") or []))
+        if not has_llm:
+            ai_prompts_skipped_reason = "未配置 AI 大模型，已跳过 AI 提示词策略"
+        else:
+            if progress_cb:
+                progress_cb(32, "第一步：正在并发执行 AI 提示词选股策略…")
+            cat = _safe(lambda: ai_strategies.get_ai_strategy_catalog(db), {})
+            all_pick_prompts = [
+                p for p in (cat.get("prompts") or cat.get("items") or [])
+                if p.get("scope") == "market_pick"
+            ]
+            if ai_mode == "selected" and ai_keys:
+                key_set = set(ai_keys)
+                chosen_prompts = [p for p in all_pick_prompts if p.get("key") in key_set]
+            else:
+                chosen_prompts = all_pick_prompts
+
+            if chosen_prompts:
+                mkt_ctx, pool_map, _mkt_sum = _safe(
+                    lambda: ai_strategies._collect_market_context(db),
+                    ("", {}, ""),
+                )
+
+                def _run_one_ai(p: dict[str, Any]) -> list[dict[str, Any]]:
+                    prompt_body = f"## 用户策略提示词：{p.get('label', '')}\n{p.get('guide', '')}\n\n{mkt_ctx}"
+                    try:
+                        resp = llm.call_llm(
+                            db,
+                            str(p.get("key") or "smart_pick_s1"),
+                            prompt_body,
+                            role="fast",
+                            system_override=ai_strategies._MARKET_PICK_SYS,
+                            max_tokens=1600,
+                            timeout_limit=45.0,
+                        )
+                        if not resp or not resp.get("ok"):
+                            return []
+                        _md, picks = ai_strategies._extract_picks(str(resp.get("content") or ""), pool_map, allow_fallback=False)
+                        out: list[dict[str, Any]] = []
+                        for pk in picks:
+                            c = normalize_code(str(pk.get("code") or ""))
+                            if len(c) != 6 or not c.isdigit():
+                                continue
+                            out.append(
+                                {
+                                    "time": now_s,
+                                    "code": c,
+                                    "name": str(pk.get("name") or c),
+                                    "is_etf": is_etf_code(c),
+                                    "price": round(_safe_float(pk.get("price")), 3 if is_etf_code(c) else 2),
+                                    "pct": round(_safe_float(pk.get("pct")), 2),
+                                    "strategy_id": str(p.get("key") or ""),
+                                    "strategy_name": str(p.get("label") or ""),
+                                    "strategy_type": "ai_prompt",
+                                    "category": f"AI·{p.get('category', '提示词')}",
+                                    "signal": 1,
+                                    "signal_label": "买入信号",
+                                    "signal_time": now_s[:10],
+                                    "reason": str(pk.get("reason") or "AI 提示词策略入选")[:160],
+                                }
+                            )
+                        return out
+                    except Exception:
+                        return []
+
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    for ai_hits in ex.map(_run_one_ai, chosen_prompts):
+                        ai_prompts_run += 1
+                        if ai_hits:
+                            records.extend(ai_hits)
+
+    buy_records = [r for r in records if int(r["signal"]) == 1]
+    sell_records = [r for r in records if int(r["signal"]) == -1]
+    unique_buy_codes = sorted({r["code"] for r in buy_records})
+    summary = {
+        "executed_at": now_s,
+        "universe": universe,
+        "universe_label": u_label,
+        "market_total": market_total,
+        "scanned_symbols": len(bars_cache),
+        "quant_strategies_count": quant_count,
+        "preset_composites_count": preset_count,
+        "custom_composites_count": custom_count,
+        "ai_prompts_count": ai_prompts_run,
+        "ai_prompts_skipped_reason": ai_prompts_skipped_reason,
+        "total_strategies_run": quant_count + preset_count + custom_count + ai_prompts_run,
+        "total_records": len(records),
+        "buy_records_count": len(buy_records),
+        "sell_records_count": len(sell_records),
+        "unique_buy_codes_count": len(unique_buy_codes),
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+    return records, summary, bars_cache
+
+
+# ==================== Step 2: 买入信号多维度交叉验证 ====================
+
+def _run_step2_cross_validate(
+    db: Database,
+    step1_records: list[dict[str, Any]],
+    bars_cache: dict[str, dict[str, Any]],
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    t0 = time.monotonic()
+    if progress_cb:
+        progress_cb(48, "第二步：正在对买入信号标的进行多维度交叉验证…")
+
+    buy_by_code: dict[str, list[dict[str, Any]]] = {}
+    sell_by_code: dict[str, list[dict[str, Any]]] = {}
+    for r in step1_records:
+        c = r["code"]
+        if int(r["signal"]) == 1:
+            buy_by_code.setdefault(c, []).append(r)
+        elif int(r["signal"]) == -1:
+            sell_by_code.setdefault(c, []).append(r)
+
+    if not buy_by_code:
+        return [], {"candidates_count": 0, "grade_a": 0, "grade_b": 0, "grade_c": 0, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+
+    # 补齐仅来自 AI 提示词但未在扫描池里的标的 K 线
+    missing_codes = [c for c in buy_by_code if c not in bars_cache]
+    if missing_codes:
+        def _fetch_missing(code: str) -> tuple[str, dict[str, Any] | None]:
+            try:
+                kd = market.fetch_klines(db, code, period="1d", limit=320)
+                bars = kd.get("bars") or []
+                if len(bars) < 20:
+                    return code, None
+                etf = bool(kd.get("is_etf", is_etf_code(code)))
+                last_c = _safe_float(bars[-1].get("close"))
+                prev_c = _safe_float(bars[-2].get("close")) if len(bars) >= 2 else last_c
+                pct_1d = round((last_c - prev_c) / prev_c * 100.0, 2) if prev_c > 0 else 0.0
+                return code, {
+                    "code": code,
+                    "name": str(kd.get("name") or code),
+                    "is_etf": etf,
+                    "price": round(last_c, 3 if etf else 2),
+                    "pct_1d": pct_1d,
+                    "bars": bars,
+                }
+            except Exception:
+                return code, None
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for c, data in ex.map(_fetch_missing, missing_codes[:25]):
+                if data:
+                    bars_cache[c] = data
+
+    candidates: list[dict[str, Any]] = []
+    for code, hits in buy_by_code.items():
+        sc = bars_cache.get(code)
+        bars = (sc or {}).get("bars") or []
+        sample = hits[0]
+        name = str((sc or {}).get("name") or sample.get("name") or code)
+        etf = bool((sc or {}).get("is_etf", sample.get("is_etf", is_etf_code(code))))
+        price = _safe_float((sc or {}).get("price"), _safe_float(sample.get("price")))
+
+        # 维度1：策略共振
+        unique_strats: dict[str, dict[str, Any]] = {}
+        for h in hits:
+            unique_strats.setdefault(h["strategy_id"], h)
+        buy_strat_list = list(unique_strats.values())
+        categories = sorted({str(h.get("category") or "") for h in buy_strat_list if h.get("category")})
+        has_quant = any(h.get("strategy_type") != "ai_prompt" for h in buy_strat_list)
+        has_ai = any(h.get("strategy_type") == "ai_prompt" for h in buy_strat_list)
+        sell_conflicts = sell_by_code.get(code) or []
+
+        # 维度2：历史回测质量（取前 3 个量化命中策略）
+        bt_returns: list[float] = []
+        bt_win_rates: list[float] = []
+        bt_dds: list[float] = []
+        if len(bars) >= 35:
+            quant_hits = [h for h in buy_strat_list if h.get("strategy_type") != "ai_prompt"]
+            for qh in quant_hits[:3]:
+                sid = str(qh["strategy_id"])
+                try:
+                    if sid in strategy_library.STRATEGY_MAP:
+                        ev = strategy_library.evaluate_strategy(bars, sid)
+                    elif sid in strategy_library.PRESET_COMPOSITE_MAP:
+                        ev = strategy_library.evaluate_composite(bars, strategy_library.PRESET_COMPOSITE_MAP[sid])
+                    else:
+                        continue
+                    bt = strategy_library.run_backtest_on_bars(bars, ev, is_etf=etf, period="1d", execution_timing="next_open", t_plus_1=True)
+                    m = bt.get("metrics") or {}
+                    bt_returns.append(_safe_float(m.get("total_return_pct")))
+                    bt_win_rates.append(_safe_float(m.get("win_rate_pct")))
+                    bt_dds.append(_safe_float(m.get("max_drawdown_pct")))
+                except Exception:
+                    continue
+        avg_bt_return = round(sum(bt_returns) / len(bt_returns), 2) if bt_returns else 0.0
+        avg_bt_win_rate = round(sum(bt_win_rates) / len(bt_win_rates), 1) if bt_win_rates else 0.0
+        avg_bt_dd = round(sum(bt_dds) / len(bt_dds), 2) if bt_dds else 0.0
+
+        # 维度3：量价与趋势位置
+        pct_1d = _safe_float((sc or {}).get("pct_1d"), _safe_float(sample.get("pct")))
+        pct_5d = 0.0
+        above_ma20 = False
+        ma20_slope_up = False
+        vol_ratio_5d = 1.0
+        amount_yi = 0.0
+        if bars:
+            closes = [_safe_float(b.get("close")) for b in bars]
+            vols = [_safe_float(b.get("volume")) for b in bars]
+            if len(closes) >= 6 and closes[-6] > 0:
+                pct_5d = round((closes[-1] - closes[-6]) / closes[-6] * 100.0, 2)
+            if len(closes) >= 20:
+                ma20 = sum(closes[-20:]) / 20.0
+                above_ma20 = closes[-1] >= ma20
+                if len(closes) >= 25:
+                    ma20_prev = sum(closes[-25:-5]) / 20.0
+                    ma20_slope_up = ma20 >= ma20_prev
+            if len(vols) >= 6:
+                v5 = sum(vols[-6:-1]) / 5.0
+                if v5 > 0:
+                    vol_ratio_5d = round(vols[-1] / v5, 2)
+            last_amt = _safe_float(bars[-1].get("amount"))
+            if last_amt > 0:
+                amount_yi = round(last_amt / 1e8, 2)
+            elif price > 0 and vols[-1] > 0:
+                # 兜底估算：成交量若为手(100股)
+                amount_yi = round(price * vols[-1] * 100.0 / 1e8, 2)
+
+        # 初算交叉验证分（满分 100）
+        score_res = min(35.0, len(buy_strat_list) * 9.0 + len(categories) * 3.0 + (8.0 if (has_quant and has_ai) else 0.0))
+        score_res -= min(18.0, len(sell_conflicts) * 4.5)
+        score_bt = 0.0
+        if bt_returns:
+            score_bt = max(0.0, min(25.0, (avg_bt_win_rate / 100.0) * 14.0 + (11.0 if avg_bt_return > 15 else (7.0 if avg_bt_return > 0 else 2.0))))
+        else:
+            score_bt = 10.0
+        score_trend = (10.0 if above_ma20 else 3.0) + (5.0 if ma20_slope_up else 1.0) + (5.0 if 1.1 <= vol_ratio_5d <= 3.5 else 2.5)
+        prelim_score = round(max(0.0, min(80.0, score_res + score_bt + score_trend)), 1)
+
+        candidates.append(
+            {
+                "code": code,
+                "name": name,
+                "is_etf": etf,
+                "price": round(price, 3 if etf else 2),
+                "pct_1d": pct_1d,
+                "pct_5d": pct_5d,
+                "above_ma20": above_ma20,
+                "ma20_slope_up": ma20_slope_up,
+                "vol_ratio_5d": vol_ratio_5d,
+                "amount_yi": amount_yi,
+                "buy_strategy_count": len(buy_strat_list),
+                "buy_strategies": [
+                    {
+                        "id": h["strategy_id"],
+                        "name": h["strategy_name"],
+                        "type": h["strategy_type"],
+                        "category": h["category"],
+                        "signal_time": h["signal_time"],
+                        "reason": h["reason"],
+                    }
+                    for h in buy_strat_list
+                ],
+                "primary_strategy_id": next(
+                    (h["strategy_id"] for h in buy_strat_list if h.get("strategy_type") != "ai_prompt"),
+                    buy_strat_list[0]["strategy_id"],
+                ),
+                "categories": categories,
+                "quant_ai_resonance": bool(has_quant and has_ai),
+                "sell_conflict_count": len(sell_conflicts),
+                "avg_bt_return_pct": avg_bt_return,
+                "avg_bt_win_rate_pct": avg_bt_win_rate,
+                "avg_bt_max_dd_pct": avg_bt_dd,
+                "fundamental": {
+                    "grade": "unknown",
+                    "inflection_label": "待核",
+                    "pe_ttm": None,
+                    "pb": None,
+                    "roe": None,
+                    "red_flags": [],
+                    "yellow_flags": [],
+                    "green_highlights": [],
+                },
+                "cv_score": prelim_score,
+                "cv_grade": "C 观察",
+                "cv_dimensions": {
+                    "resonance": round(max(0.0, score_res), 1),
+                    "backtest": round(score_bt, 1),
+                    "trend": round(score_trend, 1),
+                    "fundamental": 10.0,
+                },
+            }
+        )
+
+    candidates.sort(key=lambda x: (-x["cv_score"], -x["buy_strategy_count"], x["sell_conflict_count"]))
+
+    # 维度4：对前 25 只并发采集基本面/财务风险提示
+    top_for_audit = candidates[:25]
+    if top_for_audit:
+        def _audit(cand: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            res = _safe(lambda: buyer_intel.fetch_stock_buyer_audit(db, cand["code"], force_refresh=False), {})
+            return cand["code"], res
+
+        audit_map: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for c, aud in ex.map(_audit, top_for_audit):
+                if isinstance(aud, dict) and aud.get("ok"):
+                    audit_map[c] = aud
+
+        for cand in candidates:
+            aud = audit_map.get(cand["code"])
+            score_fund = 10.0
+            if aud:
+                val = aud.get("valuation") or {}
+                q0 = (aud.get("quarters") or [{}])[0] if aud.get("quarters") else {}
+                red_f = list(aud.get("red_flags") or [])
+                yel_f = list(aud.get("yellow_flags") or [])
+                grn_h = list(aud.get("green_highlights") or [])
+                grade = str(aud.get("grade") or "pass")
+                cand["fundamental"] = {
+                    "grade": grade,
+                    "inflection_label": str(aud.get("inflection_label") or aud.get("verdict_label") or "数据待补"),
+                    "pe_ttm": val.get("pe_ttm") if val.get("pe_ttm") is not None else aud.get("pe_ttm"),
+                    "pb": val.get("pb") if val.get("pb") is not None else aud.get("pb"),
+                    "roe": q0.get("roe") if isinstance(q0, dict) else None,
+                    "red_flags": red_f,
+                    "yellow_flags": yel_f,
+                    "green_highlights": grn_h,
+                }
+                if grade == "pass":
+                    score_fund = min(20.0, 14.0 + len(grn_h) * 2.0)
+                elif grade == "warn":
+                    score_fund = 9.0
+                elif grade == "danger":
+                    score_fund = 2.0
+                score_fund = max(0.0, score_fund - len(red_f) * 3.0)
+            cand["cv_dimensions"]["fundamental"] = round(score_fund, 1)
+            total_cv = (
+                cand["cv_dimensions"]["resonance"]
+                + cand["cv_dimensions"]["backtest"]
+                + cand["cv_dimensions"]["trend"]
+                + cand["cv_dimensions"]["fundamental"]
+            )
+            cand["cv_score"] = round(max(0.0, min(100.0, total_cv)), 1)
+            cand["cv_grade"] = (
+                "A 强共振" if cand["cv_score"] >= 75 else ("B 良好" if cand["cv_score"] >= 55 else "C 观察")
+            )
+
+    candidates.sort(key=lambda x: (-x["cv_score"], -x["buy_strategy_count"], x["sell_conflict_count"]))
+    summary = {
+        "candidates_count": len(candidates),
+        "grade_a": sum(1 for x in candidates if x["cv_grade"].startswith("A")),
+        "grade_b": sum(1 for x in candidates if x["cv_grade"].startswith("B")),
+        "grade_c": sum(1 for x in candidates if x["cv_grade"].startswith("C")),
+        "quant_ai_resonance_count": sum(1 for x in candidates if x["quant_ai_resonance"]),
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+    return candidates, summary
+
+
+# ==================== Step 3: 融合「市场行情」三大模块及全部子页签的 AI 分析 ====================
+
+def _collect_full_market_intel_for_step3(
+    db: Database,
+    candidate_codes: set[str],
+) -> tuple[str, list[dict[str, Any]]]:
+    """并发采集「市场行情」三大模块及全部子页签：
+    - 行情总览 (desk): overview / watch / boards / fundflow / lhb / hot / notices / policy (8 个子页签)
+    - 短线连板 (boards): 近 10 日情绪曲线、昨日涨停溢价、连板梯队
+    - 趋势题材 (themes): 主线题材、热度、领涨龙头梯队
+    """
+    wl_rows = _safe(lambda: db.list_watchlist(), [])
+
+    def _fetch_watch_quotes() -> list[dict[str, Any]]:
+        if not wl_rows:
+            return []
+        secids = [
+            f"{'1' if str(w['code']).startswith(('5', '6', '9')) else '0'}.{w['code']}"
+            for w in wl_rows[:30]
+        ]
+        qm = _safe(lambda: market.fetch_batch_quotes(secids, timeout=4), {})
+        out = []
+        for w in wl_rows[:30]:
+            c = str(w["code"])
+            q = qm.get(c) or {}
+            out.append({
+                "code": c,
+                "name": str(w.get("name") or q.get("name") or c),
+                "price": q.get("price"),
+                "pct": q.get("pct"),
+                "note": str(w.get("note") or ""),
+            })
+        return out
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        f_ov = ex.submit(_safe, lambda: news_review.fetch_market_overview(db, force_refresh=False), {})
+        f_mp = ex.submit(_safe, lambda: buyer_intel.fetch_market_macro_pulse(db, force_refresh=False), {})
+        f_watch = ex.submit(_fetch_watch_quotes)
+        f_radar = ex.submit(_safe, lambda: radar.view(db), {})
+        f_ff = ex.submit(_safe, lambda: fund_flow.get_fund_flow_overview(db, refresh=False), {})
+        f_lhb = ex.submit(_safe, lambda: lhb.fetch_lhb_daily(refresh=False), {})
+        f_hot_s = ex.submit(_safe, lambda: hot_center.fetch_hot_stocks_cn(limit=15, refresh=False), {})
+        f_hot_t = ex.submit(_safe, lambda: hot_center.fetch_hot_topics(size=10, refresh=False), {})
+        f_hot_ev = ex.submit(_safe, lambda: hot_center.fetch_concept_events(refresh=False), {})
+        f_hot_tl = ex.submit(_safe, lambda: hot_center.get_upcoming_timeline_context(days_ahead=7, limit=8), {})
+        f_notices = ex.submit(_safe, lambda: notices.fetch_stock_notices(db, scope="all", page=1, page_size=20, refresh=False), {})
+        f_policy = ex.submit(_safe, lambda: policy_news.get_policy_news_view(db, scope="market", limit=15, refresh=False), {})
+        f_themes = ex.submit(_safe, lambda: theme_radar.build_theme_radar(db, sort_by="1d", limit=12, allow_live=True), {})
+
+        ov = f_ov.result() or {}
+        mp = f_mp.result() or {}
+        watch_list = f_watch.result() or []
+        radar_data = f_radar.result() or {}
+        ff = f_ff.result() or {}
+        lhb_data = f_lhb.result() or {}
+        hot_s = f_hot_s.result() or {}
+        hot_t = f_hot_t.result() or {}
+        hot_ev = f_hot_ev.result() or {}
+        hot_tl = f_hot_tl.result() or {}
+        nt_data = f_notices.result() or {}
+        pol_data = f_policy.result() or {}
+        th_data = f_themes.result() or {}
+
+    manifest: list[dict[str, Any]] = []
+    sections: list[str] = [f"## 市场行情全景采样时间：{_now_str()}"]
+
+    def _add_manifest(key: str, module: str, label: str, count: int, digest: str) -> None:
+        manifest.append(
+            {
+                "key": key,
+                "module": module,
+                "label": label,
+                "status": "ok" if count > 0 else "empty",
+                "item_count": int(count),
+                "digest": digest[:120],
+            }
+        )
+
+    # 1.1 行情总览 -> overview
+    indices = ov.get("indices") or []
+    breadth = ov.get("breadth") or {}
+    mg = mp.get("margin") or {}
+    ef = mp.get("etf_shares") or {}
+    ov_lines = []
+    for ix in indices[:6]:
+        ov_lines.append(f"- {ix.get('name', '')}({ix.get('code', '')}): {ix.get('price', '--')} ({ix.get('pct', '--')}%)")
+    if breadth.get("breadth_available"):
+        ov_lines.append(f"- 市场广度: 上涨 {breadth.get('up', 0)} / 下跌 {breadth.get('down', 0)} / 平盘 {breadth.get('flat', 0)}")
+    top_sec = ov.get("top_sectors") or []
+    worst_sec = ov.get("worst_sectors") or []
+    if top_sec:
+        ov_lines.append("- 领涨板块: " + "、".join(f"{s.get('name')}({_safe_float(s.get('pct')):+.2f}%)" for s in top_sec[:5]))
+    if worst_sec:
+        ov_lines.append("- 领跌板块: " + "、".join(f"{s.get('name')}({_safe_float(s.get('pct')):+.2f}%)" for s in worst_sec[:5]))
+    if mg.get("ok"):
+        ov_lines.append(f"- 两融余额({mg.get('date', '')}): {mg.get('balance_yi')}亿 | 净买 {mg.get('net_buy_yi')}亿 | 5日 {mg.get('trend_5d_yi')}亿")
+    if ef.get("ok") and ef.get("items"):
+        ov_lines.append("- 核心ETF份额: " + "、".join(f"{x.get('name')} {x.get('shares_yi')}亿份" for x in ef["items"][:5]))
+    if ov_lines:
+        sections.extend(["", "### 【行情总览 · overview】指数 / 广度 / 两融 / ETF 份额", *ov_lines])
+    _add_manifest(
+        "desk:overview", "行情总览", "行情总览",
+        len(indices) + (1 if breadth.get("breadth_available") else 0) + (1 if mg.get("ok") else 0),
+        f"{len(indices)} 大指数" + (f" · 涨{breadth.get('up',0)}/跌{breadth.get('down',0)}" if breadth.get("breadth_available") else ""),
+    )
+
+    # 1.2 行情总览 -> watch (我的自选)
+    if watch_list:
+        sections.extend(["", "### 【行情总览 · watch】我的自选实时动态"])
+        for w in watch_list[:15]:
+            pr = f"{w['price']}" if w.get("price") is not None else "待核"
+            pc = f"{_safe_float(w['pct']):+.2f}%" if w.get("pct") is not None else "--"
+            nt = f"｜备注:{w['note']}" if w.get("note") else ""
+            sections.append(f"- {w['code']} {w['name']}：现价 {pr}（{pc}）{nt}")
+    _add_manifest("desk:watch", "行情总览", "我的自选", len(watch_list), f"自选股 {len(watch_list)} 只")
+
+    # 1.3 行情总览 -> boards (涨停与板块)
+    r_quotes = radar_data.get("quotes") or []
+    r_groups = _safe(lambda: radar.groups(r_quotes), []) if r_quotes else []
+    if r_quotes or r_groups:
+        sections.extend(["", f"### 【行情总览 · boards】涨停与板块（{radar_data.get('day', '')} · 共 {len(r_quotes)} 只）"])
+        if isinstance(r_groups, dict):
+            c_grps = r_groups.get("concept") or r_groups.get("概念") or []
+            i_grps = r_groups.get("industry") or r_groups.get("行业") or []
+            if c_grps:
+                sections.append("- 概念涨停排行: " + "、".join(f"{g.get('name')}({g.get('count',0)}只)" for g in c_grps[:8]))
+            if i_grps:
+                sections.append("- 行业涨停排行: " + "、".join(f"{g.get('name')}({g.get('count',0)}只)" for g in i_grps[:8]))
+        elif isinstance(r_groups, list) and r_groups:
+            sections.append("- 涨停板块分布: " + "、".join(f"{g.get('name')}({g.get('count',0)}只)" for g in r_groups[:10] if isinstance(g, dict)))
+    _add_manifest("desk:boards", "行情总览", "涨停与板块", len(r_quotes), f"涨停池 {len(r_quotes)} 只")
+
+    # 1.4 行情总览 -> fundflow (资金流向)
+    ind_b = ff.get("industry") or {}
+    con_b = ff.get("concept") or {}
+    ind_in = ind_b.get("top_inflow") or ind_b.get("inflow") or ind_b.get("items") or []
+    ind_out = ind_b.get("top_outflow") or ind_b.get("outflow") or []
+    con_in = con_b.get("top_inflow") or con_b.get("inflow") or con_b.get("items") or []
+    con_out = con_b.get("top_outflow") or con_b.get("outflow") or []
+    ff_cnt = len(ind_in) + len(con_in)
+    if ff_cnt > 0:
+        sections.extend(["", f"### 【行情总览 · fundflow】主力资金流向（{ff.get('date', '')}）"])
+        if ind_in:
+            sections.append("- 行业净流入 Top5: " + "、".join(f"{x.get('name')}({x.get('net_inflow_yi', x.get('main_net_inflow_yi', '--'))}亿)" for x in ind_in[:5]))
+        if ind_out:
+            sections.append("- 行业净流出 Top5: " + "、".join(f"{x.get('name')}({x.get('net_inflow_yi', x.get('main_net_inflow_yi', '--'))}亿)" for x in ind_out[:5]))
+        if con_in:
+            sections.append("- 概念净流入 Top5: " + "、".join(f"{x.get('name')}({x.get('net_inflow_yi', x.get('main_net_inflow_yi', '--'))}亿)" for x in con_in[:5]))
+        if con_out:
+            sections.append("- 概念净流出 Top5: " + "、".join(f"{x.get('name')}({x.get('net_inflow_yi', x.get('main_net_inflow_yi', '--'))}亿)" for x in con_out[:5]))
+    _add_manifest("desk:fundflow", "行情总览", "资金流向", ff_cnt, f"行业 {len(ind_in)} / 概念 {len(con_in)}")
+
+    # 1.5 行情总览 -> lhb (龙虎榜)
+    lhb_items = lhb_data.get("items") or lhb_data.get("rows") or []
+    if lhb_items:
+        sections.extend(["", f"### 【行情总览 · lhb】龙虎榜（{lhb_data.get('date', '')} · 共 {len(lhb_items)} 只）"])
+        for row in lhb_items[:12]:
+            net_v = row.get("net_buy_wan") or row.get("net_amt") or row.get("net_buy") or "--"
+            exp = str(row.get("reason") or row.get("explanation") or "")[:40]
+            mark = " [候选]" if normalize_code(str(row.get("code") or "")) in candidate_codes else ""
+            sections.append(f"- {row.get('code')} {row.get('name')}{mark}｜涨跌 {row.get('pct', '--')}%｜净买 {net_v}｜{exp}")
+    _add_manifest("desk:lhb", "行情总览", "龙虎榜", len(lhb_items), f"上榜 {len(lhb_items)} 只")
+
+    # 1.6 行情总览 -> hot (当前热门: 热股 + 话题 + 事件 + 催化日历)
+    hs_items = hot_s.get("items") or hot_s.get("stocks") or []
+    ht_items = hot_t.get("items") or hot_t.get("topics") or []
+    he_items = hot_ev.get("items") or hot_ev.get("events") or []
+    tl_items = hot_tl.get("items") or hot_tl.get("events") or []
+    hot_total = len(hs_items) + len(ht_items) + len(he_items) + len(tl_items)
+    if hot_total > 0:
+        sections.extend(["", "### 【行情总览 · hot】当前热门（人气热股 / 热议话题 / 题材事件 / 催化日历）"])
+        if hs_items:
+            sections.append("- 人气热股: " + "、".join(f"{x.get('name')}({x.get('code')})" for x in hs_items[:10]))
+        if ht_items:
+            sections.append("- 热议话题: " + "、".join(str(x.get("title") or x.get("name") or "")[:24] for x in ht_items[:8]))
+        if he_items:
+            sections.append("- 题材事件: " + "；".join(str(x.get("title") or x.get("direction") or "")[:36] for x in he_items[:6]))
+        if tl_items:
+            sections.append("- 未来 7 日催化: " + "；".join(f"{str(x.get('date',''))[:10]} {str(x.get('title') or x.get('event') or '')[:30]}" for x in tl_items[:6]))
+    _add_manifest("desk:hot", "行情总览", "当前热门", hot_total, f"热股{len(hs_items)}/话题{len(ht_items)}/事件{len(he_items)}/日历{len(tl_items)}")
+
+    # 1.7 行情总览 -> notices (公司公告)
+    nt_items = nt_data.get("items") or []
+    if nt_items:
+        sections.extend(["", f"### 【行情总览 · notices】公司公告（共 {len(nt_items)} 条）"])
+        # 优先把命中 Step 2 候选股的公告放前面
+        matched = [n for n in nt_items if normalize_code(str(n.get("code") or n.get("stock_code") or "")) in candidate_codes]
+        others = [n for n in nt_items if n not in matched]
+        for n in (matched + others)[:12]:
+            tag = " [候选]" if n in matched else ""
+            cls_lbl = str((n.get("tag") or {}).get("label") if isinstance(n.get("tag"), dict) else (n.get("category") or ""))
+            sections.append(f"- [{cls_lbl}] {n.get('code', n.get('stock_code', ''))} {n.get('name', n.get('stock_name', ''))}{tag}: {str(n.get('title') or '')[:60]}")
+    _add_manifest("desk:notices", "行情总览", "公司公告", len(nt_items), f"公告 {len(nt_items)} 条")
+
+    # 1.8 行情总览 -> policy (政策新闻)
+    pol_items = pol_data.get("items") or []
+    if pol_items:
+        sections.extend(["", f"### 【行情总览 · policy】政策新闻（共 {len(pol_items)} 条）"])
+        for p in pol_items[:10]:
+            secs = "、".join(str(x) for x in (p.get("sectors") or [])[:3])
+            sec_s = f"[{secs}] " if secs else ""
+            sections.append(f"- ({p.get('dept', p.get('source', ''))}) {sec_s}{str(p.get('title') or '')[:70]}")
+    _add_manifest("desk:policy", "行情总览", "政策新闻", len(pol_items), f"政策 {len(pol_items)} 条")
+
+    # 2. 短线连板 (boards)
+    em = mp.get("emotion") or {}
+    em_days = em.get("days") or em.get("series") or []
+    em_latest = em.get("latest") or {}
+    ladder_rows = sorted(
+        [q for q in r_quotes if int(_safe_float(q.get("height"), 1)) >= 2],
+        key=lambda x: -int(_safe_float(x.get("height"), 1)),
+    )
+    b_cnt = len(em_days) + len(ladder_rows)
+    if em_latest or em_days or ladder_rows:
+        sections.extend(["", "### 【短线连板 · boards】10 日短线情绪与连板梯队"])
+        if em_latest:
+            sections.append(
+                f"- 最新情绪：涨停 {em_latest.get('limit_up', 0)} 家 · 连板 {em_latest.get('streak', 0)} 家 · 最高 {em_latest.get('max_height', 0)} 板 · 昨日涨停今日溢价 {em_latest.get('yday_premium_pct', '--')}%"
+            )
+        if em_days:
+            tail = em_days[-5:]
+            sections.append(
+                "- 近5日情绪轨迹：" + " → ".join(
+                    f"{str(d.get('date',''))[-5:]}(涨停{d.get('limit_up',0)}/最高{d.get('max_height',0)}板)" for d in tail
+                )
+            )
+        if ladder_rows:
+            sections.append(
+                "- 当前连板梯队：" + "、".join(
+                    f"{q.get('name')}({q.get('code')},{int(_safe_float(q.get('height'),1))}板)" for q in ladder_rows[:12]
+                )
+            )
+    _add_manifest(
+        "boards", "短线连板", "短线连板情绪与梯队", b_cnt,
+        f"近{len(em_days)}日情绪 · 连板股 {len(ladder_rows)} 只" + (f" · 最高{em_latest.get('max_height',0)}板" if em_latest else ""),
+    )
+
+    # 3. 趋势题材 (themes)
+    th_items = th_data.get("themes") or th_data.get("items") or []
+    if th_items:
+        sections.extend(["", f"### 【趋势题材 · themes】主线题材与龙头梯队（Top {min(10, len(th_items))}）"])
+        for t in th_items[:10]:
+            leaders = t.get("leaders") or t.get("top_stocks") or []
+            ldr_s = "、".join(
+                f"{l.get('name')}({l.get('pattern') or str(l.get('height', '')) + '板'})" for l in leaders[:4]
+            )
+            sections.append(
+                f"- {t.get('name')}({t.get('kind','')})｜今日涨停 {t.get('today_limit_up',0)} 家 · 5日 {t.get('count_5d',0)} 家 · 主力净额 {_safe_float(t.get('net_inflow_yi')):+.2f}亿 · 龙头：{ldr_s or '待核'}"
+            )
+    _add_manifest("themes", "趋势题材", "趋势题材与龙头梯队", len(th_items), f"主线题材 {len(th_items)} 个")
+
+    return "\n".join(sections), manifest
+
+
+def _parse_step3_ai_json(content: str) -> tuple[str, dict[str, Any]]:
+    text = str(content or "").strip()
+    matches = list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S | re.I))
+    parsed: dict[str, Any] = {}
+    clean_md = text
+    if matches:
+        last_m = matches[-1]
+        try:
+            obj = json.loads(last_m.group(1))
+            if isinstance(obj, dict):
+                parsed = obj
+                clean_md = (text[:last_m.start()] + text[last_m.end():]).strip()
+        except Exception:
+            pass
+    return clean_md, parsed
+
+
+def _run_step3_ai_analysis(
+    db: Database,
+    candidates: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    if progress_cb:
+        progress_cb(68, "第三步：正在采集「行情总览/短线连板/趋势题材」全部子页签情报并提交 AI 分析…")
+
+    top_n = max(3, min(30, int(cfg["scan"].get("step3_ai_top_n") or 15)))
+    target_cands = candidates[:top_n]
+    cand_codes = {c["code"] for c in target_cands}
+
+    dossier_md, manifest = _collect_full_market_intel_for_step3(db, cand_codes)
+
+    if not target_cands:
+        return {
+            "ai_enabled": False,
+            "ai_status": "no_candidates",
+            "market_stance": "观望",
+            "main_themes": [],
+            "report_md": "第二步暂无通过交叉验证的买入信号标的，本次跳过 AI 综合分析。",
+            "context_manifest": manifest,
+            "model_used": "",
+            "items_map": {},
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    llm_cfg = db.get_llm_config() or {}
+    has_llm = any(isinstance(m, dict) and str(m.get("model") or "").strip() for m in (llm_cfg.get("models") or []))
+    if not has_llm:
+        return {
+            "ai_enabled": False,
+            "ai_status": "skipped",
+            "market_stance": "待配置模型",
+            "main_themes": [],
+            "report_md": "未配置 AI 大模型，已完成「行情总览（8 个子页签）+ 短线连板 + 趋势题材」数据采集（见下方清单）。配置模型后即可获得 AI 综合研判。",
+            "context_manifest": manifest,
+            "model_used": "",
+            "items_map": {},
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    # 拼装候选池摘要
+    cand_lines = [f"## 第二步交叉验证买入信号候选股（Top {len(target_cands)}）"]
+    for c in target_cands:
+        st_names = "、".join(s["name"] for s in (c.get("buy_strategies") or [])[:5])
+        fund = c.get("fundamental") or {}
+        pe_s = f"{fund['pe_ttm']}" if fund.get("pe_ttm") is not None else "待核"
+        cand_lines.append(
+            f"- {c['code']} {c['name']}｜现价 {c['price']}（1日 {c['pct_1d']:+.2f}% / 5日 {c['pct_5d']:+.2f}%）｜"
+            f"交叉验证 {c['cv_score']}分({c['cv_grade']})｜共振 {c['buy_strategy_count']} 策略({st_names})｜"
+            f"卖点冲突 {c['sell_conflict_count']}｜均胜率 {c['avg_bt_win_rate_pct']}% / 均收益 {c['avg_bt_return_pct']}%｜"
+            f"MA20{'之上' if c['above_ma20'] else '之下'}｜成交额 {c['amount_yi']}亿｜PE {pe_s}"
+        )
+
+    user_prompt = "\n".join(cand_lines) + "\n\n" + dossier_md
+    resp = _safe(
+        lambda: llm.call_llm(
+            db,
+            "smart_pick",
+            user_prompt,
+            role="deep",
+            system_override=_STEP3_SYSTEM_PROMPT,
+            max_tokens=2600,
+            timeout_limit=90.0,
+        ),
+        {"ok": False, "error": "LLM 调用异常"},
+    )
+
+    if not resp or not resp.get("ok"):
+        return {
+            "ai_enabled": False,
+            "ai_status": "error",
+            "market_stance": "待复核",
+            "main_themes": [],
+            "report_md": f"AI 分析调用失败：{str((resp or {}).get('error') or '未知错误')}",
+            "context_manifest": manifest,
+            "model_used": str((resp or {}).get("model") or ""),
+            "items_map": {},
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    clean_md, parsed = _parse_step3_ai_json(str(resp.get("content") or ""))
+    items_map: dict[str, dict[str, Any]] = {}
+    for it in (parsed.get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        c = normalize_code(str(it.get("code") or ""))
+        if len(c) != 6 or not c.isdigit():
+            continue
+        verdict = str(it.get("verdict") or "观察").strip()
+        if verdict not in ("推荐", "观察", "放弃"):
+            verdict = "观察"
+        items_map[c] = {
+            "verdict": verdict,
+            "ai_score": max(0.0, min(100.0, _safe_float(it.get("ai_score"), 60.0))),
+            "logic": str(it.get("logic") or "").strip(),
+            "risk": str(it.get("risk") or "").strip(),
+            "ref_entry": _safe_float(it.get("ref_entry"), 0.0),
+            "ref_stop": _safe_float(it.get("ref_stop"), 0.0),
+        }
+
+    return {
+        "ai_enabled": True,
+        "ai_status": "ok",
+        "market_stance": str(parsed.get("market_stance") or "中性震荡"),
+        "main_themes": [str(x) for x in (parsed.get("main_themes") or [])[:8]],
+        "report_md": clean_md,
+        "context_manifest": manifest,
+        "model_used": str(resp.get("model") or ""),
+        "items_map": items_map,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+# ==================== Step 4: 特殊策略筛选 + 实盘/模拟盘双资金方案 ====================
+
+def _allocate_for_capital(
+    passed: list[dict[str, Any]],
+    *,
+    total_capital: float,
+    available_cash: float,
+    max_single_pct: float,
+    max_positions: int,
+    open_positions_count: int = 0,
+    already_held_codes: set[str] | None = None,
+    account_label: str = "实盘",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    held = already_held_codes or set()
+    remaining_cash = max(0.0, float(available_cash))
+    open_slots = max(0, int(max_positions) - int(open_positions_count))
+    per_slot_cap = max(0.0, float(total_capital) * max(1.0, float(max_single_pct)) / 100.0)
+
+    picks: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for c in passed:
+        code = c["code"]
+        if code in held:
+            skipped.append({"code": code, "name": c["name"], "reason": f"已在{account_label}持仓中"})
+            continue
+        if len(picks) >= open_slots:
+            skipped.append({"code": code, "name": c["name"], "reason": f"达到{account_label}最大持仓槽位上限（{max_positions} 只）"})
+            continue
+        price = _safe_float(c.get("price"), 0.0)
+        if price <= 0:
+            skipped.append({"code": code, "name": c["name"], "reason": "缺乏有效价格"})
+            continue
+        slot_budget = min(remaining_cash, per_slot_cap)
+        lot_cost = price * 100.0
+        lots = int(slot_budget // lot_cost)
+        if lots < 1:
+            skipped.append({
+                "code": code,
+                "name": c["name"],
+                "reason": f"单手成本 ¥{lot_cost:,.2f} 超出{account_label}单槽预算 ¥{slot_budget:,.2f}",
+            })
+            continue
+        shares = lots * 100
+        est_cost = round(shares * price, 2)
+        remaining_cash = round(remaining_cash - est_cost, 2)
+        weight_pct = round(est_cost / total_capital * 100.0, 2) if total_capital > 0 else 0.0
+        picks.append(
+            {
+                "time": c["time"],
+                "code": code,
+                "name": c["name"],
+                "is_etf": c["is_etf"],
+                "price": price,
+                "pct_1d": c["pct_1d"],
+                "pct_5d": c["pct_5d"],
+                "suggested_shares": shares,
+                "suggested_lots": lots,
+                "estimated_cost": est_cost,
+                "weight_pct": weight_pct,
+                "cv_score": c["cv_score"],
+                "cv_grade": c["cv_grade"],
+                "ai_verdict": c["ai_verdict"],
+                "ai_score": c["ai_score"],
+                "final_score": c["final_score"],
+                "ai_logic": c["ai_logic"],
+                "ai_risk": c["ai_risk"],
+                "ref_entry": c["ref_entry"],
+                "ref_stop": c["ref_stop"],
+                "buy_strategy_count": c["buy_strategy_count"],
+                "primary_strategy_id": c["primary_strategy_id"],
+                "strategies_summary": "、".join(s["name"] for s in (c.get("buy_strategies") or [])[:4]),
+            }
+        )
+    return picks, skipped
+
+
+def _run_step4_filter_and_size(
+    db: Database,
+    candidates: list[dict[str, Any]],
+    step3: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    if progress_cb:
+        progress_cb(86, "第四步：正在执行特殊策略筛选并生成实盘 / 模拟盘分仓方案…")
+
+    now_s = _now_str()
+    flt = cfg["special_filters"]
+    cap = cfg["capital"]
+    ai_ok = bool(step3.get("ai_enabled") and step3.get("ai_status") == "ok")
+    items_map = step3.get("items_map") or {}
+
+    passed: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+
+    for c in candidates:
+        ai_info = items_map.get(c["code"]) or {}
+        ai_verdict = str(ai_info.get("verdict") or ("待AI复核" if not ai_ok else "观察"))
+        ai_score = _safe_float(ai_info.get("ai_score"), c["cv_score"])
+        final_score = round(0.5 * c["cv_score"] + 0.5 * ai_score, 1) if ai_ok else c["cv_score"]
+        enriched = {
+            **c,
+            "time": now_s,
+            "ai_verdict": ai_verdict,
+            "ai_score": round(ai_score, 1),
+            "final_score": final_score,
+            "ai_logic": str(ai_info.get("logic") or ""),
+            "ai_risk": str(ai_info.get("risk") or ""),
+            "ref_entry": _safe_float(ai_info.get("ref_entry"), c["price"]),
+            "ref_stop": _safe_float(ai_info.get("ref_stop"), 0.0),
+        }
+
+        passed_rules: list[str] = []
+        failed_rules: list[str] = []
+        nm_up = str(c["name"]).upper()
+
+        if flt.get("exclude_st", True):
+            if "ST" in nm_up or "退" in str(c["name"]):
+                failed_rules.append("排除 ST/退市风险股")
+            else:
+                passed_rules.append("非 ST/退市")
+
+        if flt.get("no_chase_high_enabled", True):
+            max_d = _safe_float(flt.get("max_daily_pct"), 6.0)
+            max_5 = _safe_float(flt.get("max_5d_pct"), 18.0)
+            if c["pct_1d"] > max_d:
+                failed_rules.append(f"不追高：单日涨幅 {c['pct_1d']:+.2f}% > {max_d:.1f}%")
+            elif c["pct_5d"] > max_5:
+                failed_rules.append(f"不追高：5日涨幅 {c['pct_5d']:+.2f}% > {max_5:.1f}%")
+            else:
+                passed_rules.append(f"未追高(1日≤{max_d:.1f}%,5日≤{max_5:.1f}%)")
+
+        if flt.get("no_bottom_fish_enabled", False):
+            if not c["above_ma20"]:
+                failed_rules.append("不抄底：收盘价位于 MA20 下方")
+            else:
+                passed_rules.append("位于 MA20 之上")
+
+        if flt.get("min_amount_yi_enabled", True):
+            min_amt = _safe_float(flt.get("min_amount_yi"), 1.0)
+            if c["amount_yi"] > 0 and c["amount_yi"] < min_amt:
+                failed_rules.append(f"流动性不足：成交额 {c['amount_yi']:.2f}亿 < {min_amt:.2f}亿")
+            else:
+                passed_rules.append(f"流动性达标(≥{min_amt:.2f}亿)")
+
+        if flt.get("max_pe_enabled", False):
+            pe_val = (c.get("fundamental") or {}).get("pe_ttm")
+            max_pe = _safe_float(flt.get("max_pe"), 80.0)
+            if pe_val is not None:
+                pe_f = _safe_float(pe_val, -1.0)
+                if pe_f <= 0 or pe_f > max_pe:
+                    failed_rules.append(f"PE(TTM) {pe_f:.1f} 超出范围(0~{max_pe:.0f})")
+                else:
+                    passed_rules.append(f"PE达标({pe_f:.1f})")
+
+        min_hits = max(1, int(_safe_float(flt.get("min_strategy_hits"), 1)))
+        if c["buy_strategy_count"] < min_hits:
+            failed_rules.append(f"策略共振不足：{c['buy_strategy_count']} < {min_hits}")
+        else:
+            passed_rules.append(f"共振 {c['buy_strategy_count']} 策略")
+
+        if flt.get("require_ai_recommend", False) and ai_ok:
+            if ai_verdict != "推荐":
+                failed_rules.append(f"仅保留 AI 推荐（当前为「{ai_verdict}」）")
+            else:
+                passed_rules.append("AI 评级推荐")
+
+        enriched["passed_rules"] = passed_rules
+        enriched["failed_rules"] = failed_rules
+        if failed_rules:
+            rejected.append(enriched)
+        else:
+            passed.append(enriched)
+
+    passed.sort(key=lambda x: (-x["final_score"], -x["buy_strategy_count"], x["sell_conflict_count"]))
+
+    real_cap = _safe_float(cap.get("real_capital"), 100000.0)
+    real_picks, real_skipped = _allocate_for_capital(
+        passed,
+        total_capital=real_cap,
+        available_cash=real_cap,
+        max_single_pct=_safe_float(cap.get("real_max_single_pct"), 20.0),
+        max_positions=int(_safe_float(cap.get("real_max_positions"), 5)),
+        account_label="实盘",
+    )
+
+    sim_dash = paper_sim.get_dashboard(db, refresh_quotes=False)
+    sim_acc = sim_dash.get("account") or {}
+    sim_held = {p["code"] for p in (sim_dash.get("positions") or [])}
+    sim_total = max(_safe_float(sim_acc.get("total_equity"), 0.0), _safe_float(cap.get("sim_capital"), 100000.0))
+    sim_cash = _safe_float(sim_acc.get("cash"), sim_total)
+    sim_picks, sim_skipped = _allocate_for_capital(
+        passed,
+        total_capital=sim_total,
+        available_cash=sim_cash,
+        max_single_pct=_safe_float(cap.get("sim_max_single_pct"), 20.0),
+        max_positions=int(_safe_float(cap.get("sim_max_positions"), 5)),
+        open_positions_count=len(sim_held),
+        already_held_codes=sim_held,
+        account_label="模拟盘",
+    )
+
+    return {
+        "applied_filters": dict(flt),
+        "passed_count": len(passed),
+        "rejected_count": len(rejected),
+        "passed_candidates": passed,
+        "rejected_candidates": rejected,
+        "real_capital": round(real_cap, 2),
+        "real_picks": real_picks,
+        "real_skipped": real_skipped,
+        "sim_total_equity": round(sim_total, 2),
+        "sim_available_cash": round(sim_cash, 2),
+        "sim_picks": sim_picks,
+        "sim_skipped": sim_skipped,
+    }
+
+
+# ==================== 主流程与持久化 ====================
+
+def run_smart_pick_pipeline(
+    db: Database,
+    *,
+    trigger_source: str = "manual",
+    overrides: dict[str, Any] | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> dict[str, Any]:
+    """同步执行完整 4 步智能选股 + 可选模拟盘自动交易并持久化历史记录。"""
+    ensure_tables(db)
+    t_all = time.monotonic()
+    run_id = f"sp_{cal.now_cn().strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:6]}"
+    cfg = get_smart_pick_config(db)
+    if overrides and isinstance(overrides, dict):
+        cfg = _sanitize_config(_deep_merge(cfg, overrides))
+
+    with _PIPELINE_RUN_LOCK:
+        step1_records, step1_summary, bars_cache = _run_step1(db, cfg, progress_cb=progress_cb)
+        step2_cands, step2_summary = _run_step2_cross_validate(db, step1_records, bars_cache, progress_cb=progress_cb)
+        step3 = _run_step3_ai_analysis(db, step2_cands, cfg, progress_cb=progress_cb)
+        step4 = _run_step4_filter_and_size(db, step2_cands, step3, cfg, progress_cb=progress_cb)
+
+        sim_trade_result: dict[str, Any] = {"ok": True, "enabled": False, "sells": [], "buys": [], "skipped": [], "summary": "未开启模拟盘自动交易"}
+        if cfg["capital"].get("sim_auto_trade", True):
+            if progress_cb:
+                progress_cb(94, "正在同步执行模拟盘自动买卖…")
+            sim_trade_result = paper_sim.auto_trade_from_smart_pick(db, step4["sim_picks"], cfg, run_id=run_id)
+            sim_trade_result["enabled"] = True
+
+    created_at = _now_str()
+    elapsed_ms = int((time.monotonic() - t_all) * 1000)
+    summary = {
+        "id": run_id,
+        "created_at": created_at,
+        "trigger_source": trigger_source,
+        "status": "completed",
+        "elapsed_ms": elapsed_ms,
+        "universe_label": step1_summary.get("universe_label", ""),
+        "total_strategies_run": step1_summary.get("total_strategies_run", 0),
+        "step1_buy_count": step1_summary.get("buy_records_count", 0),
+        "step1_unique_buy": step1_summary.get("unique_buy_codes_count", 0),
+        "step2_candidates": step2_summary.get("candidates_count", 0),
+        "step3_ai_status": step3.get("ai_status", ""),
+        "step3_market_stance": step3.get("market_stance", ""),
+        "step3_ai_recommended": sum(1 for v in (step3.get("items_map") or {}).values() if v.get("verdict") == "推荐"),
+        "step3_manifest_ok": sum(1 for m in (step3.get("context_manifest") or []) if m.get("status") == "ok"),
+        "step3_manifest_total": len(step3.get("context_manifest") or []),
+        "step4_passed": step4.get("passed_count", 0),
+        "step4_rejected": step4.get("rejected_count", 0),
+        "real_picks_count": len(step4.get("real_picks") or []),
+        "sim_picks_count": len(step4.get("sim_picks") or []),
+        "sim_buys_count": len(sim_trade_result.get("buys") or []),
+        "sim_sells_count": len(sim_trade_result.get("sells") or []),
+    }
+    payload = {
+        "id": run_id,
+        "created_at": created_at,
+        "trigger_source": trigger_source,
+        "config_snapshot": cfg,
+        "summary": summary,
+        "step1": {"summary": step1_summary, "records": step1_records[:1500]},
+        "step2": {"summary": step2_summary, "candidates": step2_cands},
+        "step3": {k: v for k, v in step3.items() if k != "items_map"},
+        "step4": step4,
+        "sim_trade_result": sim_trade_result,
+    }
+    with db.transaction(immediate=True):
+        db._conn.execute(
+            """
+            INSERT INTO smart_pick_runs(id, created_at, trigger_source, status, summary_json, payload_json)
+            VALUES (?, ?, ?, 'completed', ?, ?)
+            """,
+            (
+                run_id, created_at, trigger_source,
+                json.dumps(summary, ensure_ascii=False),
+                json.dumps(payload, ensure_ascii=False),
+            ),
+        )
+    if progress_cb:
+        progress_cb(100, "智能选股四步流水线全部完成")
+    return {"ok": True, "run": payload}
+
+
+def start_smart_pick_job(
+    db: Database,
+    *,
+    trigger_source: str = "manual",
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ensure_tables(db)
+    job_id = f"spj_{uuid4().hex[:10]}"
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "progress": 3,
+            "message": "正在启动智能选股四步流水线…",
+            "started_at": _now_str(),
+            "finished_at": "",
+            "run_id": "",
+            "error": "",
+        }
+
+    def _on_progress(pct: int, msg: str) -> None:
+        with _JOBS_LOCK:
+            j = _JOBS.get(job_id)
+            if j:
+                j["progress"] = pct
+                j["message"] = msg
+
+    def _worker() -> None:
+        try:
+            res = run_smart_pick_pipeline(
+                db,
+                trigger_source=trigger_source,
+                overrides=overrides,
+                progress_cb=_on_progress,
+            )
+            run_id = str((res.get("run") or {}).get("id") or "")
+            with _JOBS_LOCK:
+                j = _JOBS.get(job_id)
+                if j:
+                    j["status"] = "completed"
+                    j["progress"] = 100
+                    j["message"] = "智能选股四步流水线执行完成"
+                    j["run_id"] = run_id
+                    j["finished_at"] = _now_str()
+        except Exception as exc:
+            with _JOBS_LOCK:
+                j = _JOBS.get(job_id)
+                if j:
+                    j["status"] = "error"
+                    j["error"] = str(exc)
+                    j["message"] = f"执行失败：{exc}"
+                    j["finished_at"] = _now_str()
+
+    th = threading.Thread(target=_worker, name=f"smart-pick-{job_id}", daemon=True)
+    th.start()
+    return {"ok": True, "job_id": job_id, "status": "running"}
+
+
+def get_smart_pick_job(job_id: str) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        j = _JOBS.get(str(job_id or ""))
+        if not j:
+            return {"ok": False, "error": "未找到该任务"}
+        return {"ok": True, **dict(j)}
+
+
+def list_smart_pick_runs(db: Database, *, limit: int = 30) -> dict[str, Any]:
+    ensure_tables(db)
+    safe_lim = max(1, min(int(limit or 30), 200))
+    rows = db._conn.execute(
+        "SELECT id, created_at, trigger_source, status, summary_json FROM smart_pick_runs ORDER BY created_at DESC LIMIT ?",
+        (safe_lim,),
+    ).fetchall()
+    items = []
+    for r in rows:
+        try:
+            s = json.loads(str(r["summary_json"] or "{}"))
+        except Exception:
+            s = {}
+        items.append(
+            {
+                "id": str(r["id"]),
+                "created_at": str(r["created_at"]),
+                "trigger_source": str(r["trigger_source"]),
+                "status": str(r["status"]),
+                **s,
+            }
+        )
+    return {"ok": True, "count": len(items), "items": items}
+
+
+def get_smart_pick_run(db: Database, run_id: str) -> dict[str, Any]:
+    ensure_tables(db)
+    row = db._conn.execute(
+        "SELECT payload_json FROM smart_pick_runs WHERE id = ?",
+        (str(run_id or ""),),
+    ).fetchone()
+    if not row:
+        return {"ok": False, "error": "未找到该选股记录"}
+    try:
+        payload = json.loads(str(row["payload_json"] or "{}"))
+    except Exception:
+        return {"ok": False, "error": "选股记录解析失败"}
+    return {"ok": True, "run": payload}
+
+
+def delete_smart_pick_run(db: Database, run_id: str) -> dict[str, Any]:
+    ensure_tables(db)
+    with db.transaction(immediate=True):
+        cur = db._conn.execute("DELETE FROM smart_pick_runs WHERE id = ?", (str(run_id or ""),))
+        deleted = int(cur.rowcount or 0)
+    if not deleted:
+        return {"ok": False, "error": "未找到该选股记录"}
+    return {"ok": True, "deleted": deleted, "message": "已删除该条选股记录"}
