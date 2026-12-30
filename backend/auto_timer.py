@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 """智能选股定时触发 + 盘中双轨实时监控守护线程：
-- 智能选股定时扫描：按交易日与配置时间点自动跑四步流水线（同日时段去重）。
+- 智能选股定时扫描：按交易日与配置时间点异步启动四步流水线（同日时段去重、前端可见实时进度，不阻塞盘中盯盘）。
 - 盘中双轨实时监控：开盘连续竞价时段（09:30-11:30 / 13:00-14:57）高频盯盘，
   对「选股未买监控池」检测实时买入信号并按动态仓位买入，对「已买持仓」实时监控止盈/止损/移动回撤/卖点。
 """
@@ -158,11 +158,13 @@ class SmartPickTimer:
                     self._last_run_at = state["last_run_at"]
                     self._save_state(state)
                     src = f"timer:{slot_key}:{rt}" if slot_key else f"timer:{rt}"
-                    run_fn = runner or smart_pick.run_smart_pick_pipeline
-                    run_fn(self.db, trigger_source=src)
+                    run_fn = runner or smart_pick.start_smart_pick_job
+                    job_res = run_fn(self.db, trigger_source=src)
                     result["ran_pick"] = True
                     result["slot"] = rt
                     result["slot_key"] = slot_key
+                    if isinstance(job_res, dict) and job_res.get("job_id"):
+                        result["job_id"] = str(job_res["job_id"])
                     break
 
         # 2. 盘中双轨实时监控（只要开了自动交易+实时监控且处于 A 股开盘时段即持续监控，不依赖定时选股开关）

@@ -695,6 +695,42 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             self.assertLess(bought3["600040"]["shares"], 1000)  # 0.4x trial position!
             self.assertNotIn("600010", bought3)  # still sealed limit-up!
 
+    def test_timer_triggers_async_job_without_blocking_watch(self) -> None:
+        smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_auto_trade": True, "sim_realtime_watch": True},
+            "timer": {
+                "enabled": True,
+                "trading_days_only": True,
+                "watch_interval_sec": 10,
+                "session_slots": [
+                    {"key": "morning", "enabled": True, "time": "09:45"},
+                ],
+                "custom_times": [],
+            },
+        })
+        paper_sim.enqueue_watch_candidates(self.db, [
+            {"code": "600036", "name": "招商银行", "is_etf": False, "price": 30.0, "suggested_shares": 200, "target_weight_pct": 15.0},
+        ], trigger_source="pre_open", now=datetime(2026, 12, 31, 9, 15, 0))
+
+        timer = auto_timer.SmartPickTimer(self.db, poll_interval_sec=5.0)
+        called_async: list[str] = []
+        called_watch: list[str] = []
+        dt_0945 = datetime(2026, 12, 31, 9, 45, 0)
+
+        def fake_start_job(db, *, trigger_source="manual", overrides=None):
+            called_async.append(trigger_source)
+            return {"ok": True, "job_id": "spj_async_0945", "status": "running"}
+
+        with patch("backend.auto_timer.smart_pick.start_smart_pick_job", side_effect=fake_start_job), \
+             patch("backend.auto_timer.cal.is_cn_trading_time", return_value=True):
+            res = timer.check_once(now=dt_0945, watch_runner=lambda db, c, now=None: called_watch.append("tick"))
+
+        self.assertTrue(res["ran_pick"])
+        self.assertEqual(res.get("job_id"), "spj_async_0945")
+        self.assertEqual(called_async, ["timer:morning:09:45"])
+        self.assertTrue(res["ran_watch"])
+        self.assertEqual(called_watch, ["tick"])
+
 
 if __name__ == "__main__":
     unittest.main()
