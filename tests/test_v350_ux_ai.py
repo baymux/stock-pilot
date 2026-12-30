@@ -25,7 +25,6 @@ class V350UxAiTests(unittest.TestCase):
         html = Path("web/index.html").read_text(encoding="utf-8")
         radar_js = Path("web/radar.js").read_text(encoding="utf-8")
         overview_js = Path("web/overview.js").read_text(encoding="utf-8")
-        desktop_js = Path("web/desktop.js").read_text(encoding="utf-8")
         coach_js = Path("web/coach.js").read_text(encoding="utf-8")
         self.assertNotIn('data-mtab="universe"', html)
         self.assertNotIn('id="mtab-universe"', html)
@@ -46,10 +45,9 @@ class V350UxAiTests(unittest.TestCase):
         self.assertIn("rdSourceTip", radar_js)
         self.assertIn("今日涨停板块排行", radar_js)
         self.assertNotIn('feed==="flow"', overview_js)
-        self.assertNotIn("universeForm", desktop_js)
 
     def test_ai_analyze_module_all_keys_and_invalid(self) -> None:
-        self.assertEqual(len(llm.MODULE_COACH_META), 13)
+        self.assertEqual(len(llm.MODULE_COACH_META), 10)
         self.assertIn("hot", llm.MODULE_COACH_META)
         self.assertIn("notices", llm.MODULE_COACH_META)
         self.assertIn("lhb", llm.MODULE_COACH_META)
@@ -65,7 +63,7 @@ class V350UxAiTests(unittest.TestCase):
                 res = llm.ai_analyze_module(self.ctx, key, f"{key} 样本数据")
                 self.assertTrue(res["ok"], key)
                 self.assertEqual(res["module"], key)
-            self.assertEqual(mocked.call_count, 13)
+            self.assertEqual(mocked.call_count, 10)
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 """OpenAI 兼容多模型客户端：
-  - 支持多模型角色分工（fast 快讯/复盘 · deep 深度解读/持仓）
-  - 4 套中性客观结构化提示词
+  - 支持多模型角色分工（fast 快讯解读 · deep 深度分析）
+  - 2 套中性客观结构化提示词
   - 全模块 AI 一键解读（MODULE_COACH_META / MODULE_SYSTEM_PROMPTS）
 """
 
@@ -23,32 +23,21 @@ from .config import LLM_PROVIDER_PRESETS, normalize_code
 from .datasources import fetch_enriched_stock_intel
 from .db import Database
 from .market import fetch_batch_quotes
-from .news_review import fetch_market_news, fetch_market_overview
-from .strategy import evaluate_holding_coach, generate_operation_plan
+from .strategy import generate_operation_plan
 
 PROMPT_META: list[dict[str, str]] = [
     {"key": "stock_diagnosis", "title": "1. 客观行情与基本面解读", "desc": "基于公开行情、均线位置与财务披露做中性分析"},
-    {"key": "holding_coach", "title": "2. 持仓数据解读", "desc": "基于持仓成本、费用与波动做客观分析"},
-    {"key": "news_impact", "title": "3. 新闻信息拆解", "desc": "梳理新闻事实与可能受影响的行业环节"},
-    {"key": "post_close_review", "title": "4. 休市收盘复盘", "desc": "汇总指数、涨跌广度、板块资金流与要闻"},
+    {"key": "news_impact", "title": "2. 新闻信息拆解", "desc": "梳理新闻事实与可能受影响的行业环节"},
 ]
 
 DEFAULT_PROMPTS: dict[str, str] = {
     "stock_diagnosis": (
         "你是客观的 A 股/ETF 数据分析助手。仅基于提供的行情、资金流与公开披露信息做中性分析，"
-        "不强加买卖纪律或预设红线；未提供的数据明确标注待核实，绝不编造数字。用中文分点输出。"
-    ),
-    "holding_coach": (
-        "你是客观的 A 股/ETF 持仓数据分析助手。仅基于持仓成本、现价、估算费用、用户自设止损（若有）与行情走势做中性分析，"
-        "不强加写死的止盈止损比例。用中文分点输出。"
+        "不强加买卖纪律；未提供的数据明确标注待核实，绝不编造数字。用中文分点输出。"
     ),
     "news_impact": (
         "你是客观的 A 股行业资讯整理助手。梳理新闻事实、传导环节与可能相关的行业或方向，"
         "提示不确定性与信息滞后风险，不编造代码或数字。用中文分点输出。"
-    ),
-    "post_close_review": (
-        "你是客观的 A 股收盘复盘整理助手。仅基于提供的指数、涨跌广度、板块排行与要闻做中性汇总，"
-        "区分事实与待观察变化，不编造数字。用中文分点输出。"
     ),
 }
 
@@ -682,66 +671,11 @@ def ai_debate_stock(ctx: Any, code: str, model_id: str | None = None) -> dict[st
     return res
 
 
-def ai_holding_coach(
-    ctx: Any,
-    holding: dict[str, Any],
-    model_id: str | None = None,
-) -> dict[str, Any]:
-    code = holding["code"]
-    ana = ctx.analyze_symbol(code, period="1d", force_refresh=False)
-    risk_cfg = ctx.db.get_risk_config()
-    budget = float(risk_cfg.get("usable_budget", 0) or 0)
-    coach = evaluate_holding_coach(holding, ana, usable_budget=budget, risk_cfg=risk_cfg)
-    mem_block = format_stock_memory_block(ctx.db, code, float(coach["last_price"]))
-    user_msg = (
-        f"我的持仓：{holding['name']}（{code}）｜{'ETF' if holding.get('is_etf') else 'A股'}\n"
-        f"持仓股数：{holding['qty']} 股｜成本价：¥{holding['avg_cost']}｜现价：¥{coach['last_price']}\n"
-        f"含费净盈亏：¥{coach['net_pnl']:+.2f}（{coach['net_pnl_pct']:+.2f}%）｜硬止损：¥{coach['stop_loss']}｜保本价：¥{coach['breakeven_price']}\n"
-        f"佣金磨损检查：{coach.get('fee_warning') or '正常'}\n"
-        f"本机量化教练判定：{coach['coach_badge']} — {coach['coach_headline']}\n"
-        f"当前日线信号：{ana['decision']['badge']}｜BIAS20：{ana['decision']['bias20']}%\n"
-        f"可用加仓预算：¥{budget:.0f}"
-        + (f"\n{mem_block}" if mem_block else "")
-    )
-    res = call_llm(ctx.db, "holding_coach", user_msg, model_id=model_id, role="deep", max_tokens=800)
-    if res.get("ok"):
-        if res.get("truncated_reasoning") or not res["content"]:
-            res["content"] = f"【持仓建议：{coach['coach_badge'].split(' ', 1)[-1]}】\n{coach['coach_headline']}\n{coach['coach_detail']}"
-        res["coach"] = coach
-        try:
-            ctx.db.add_stock_memory(
-                code=code, name=holding["name"], mode="holding_coach",
-                verdict=str(coach.get("coach_badge") or ""), confidence=0,
-                price_at_time=float(coach["last_price"]), stop_loss=float(coach.get("stop_loss") or 0.0),
-                summary=re.sub(r"\s+", " ", str(res.get("content") or ""))[:140],
-            )
-        except Exception:
-            pass
-    return res
-
-
 def ai_analyze_news(ctx: Any, title: str, summary: str = "", model_id: str | None = None) -> dict[str, Any]:
     if not str(title or "").strip() and not str(summary or "").strip():
         return {"ok": False, "error": "请提供新闻标题或内容"}
     user_msg = f"新闻标题：{title}\n新闻摘要：{summary or '（无）'}"
     return call_llm(ctx.db, "news_impact", user_msg, model_id=model_id, role="fast")
-
-
-def ai_post_close_review(ctx: Any, model_id: str | None = None) -> dict[str, Any]:
-    ov = fetch_market_overview(ctx.db, force_refresh=False)
-    wl = ctx.get_watchlist_summary(force_refresh=False)
-    bs = ctx.get_broker_state()
-    news = fetch_market_news(ctx.db, limit=10, force_refresh=False)
-    user_msg = (
-        f"四大指数：{json.dumps(ov.get('indices') or [], ensure_ascii=False)}\n"
-        f"市场温度：{json.dumps(ov.get('breadth') or {}, ensure_ascii=False)}\n"
-        f"领涨板块：{[(s['name'], s['pct']) for s in (ov.get('top_sectors') or [])]}\n"
-        f"领跌板块：{[(s['name'], s['pct']) for s in (ov.get('worst_sectors') or [])]}\n"
-        f"自选状态：{[(w['name'], w['code'], w['last_pct'], w['badge']) for w in wl]}\n"
-        f"模拟持仓：{[(p['name'], p['code'], p['net_pnl'], p['net_pnl_pct']) for p in (bs.get('positions') or [])]}\n"
-        f"今日要闻：{[(n['sentiment_label'], n['title']) for n in news[:8]]}"
-    )
-    return call_llm(ctx.db, "post_close_review", user_msg, model_id=model_id, role="fast")
 
 
 # ==================== v3.5 全模块小白教练「AI 一键解读」 ====================
@@ -756,9 +690,6 @@ MODULE_COACH_META: dict[str, tuple[str, str]] = {
     "policy": ("政策新闻", "解读当前部委最新政策对 A 股与 ETF 哪些行业有实质催化、哪些只是常规政务动态，客观区分实质政策与常规动态"),
     "themes": ("行业概念", "识别资金抱团最集中的行业/概念主线与拥挤度风险"),
     "events": ("市场异动", "解读盘中最新板块聚集与个股封板异动背后的节奏，提示短期波动风险"),
-    "plan": ("交易计划", "复核今日资金分配与条件单计划是否合理，客观核对挂单参数、费用与有效期"),
-    "holdings": ("持仓提醒", "根据当前持仓盈亏与可卖数量，客观汇总持仓盈亏、可卖数量与趋势变化"),
-    "review": ("交易复盘", "总结今日盘面得失与明日应对计划，避免情绪化操作"),
 }
 
 
@@ -875,33 +806,6 @@ MODULE_SYSTEM_PROMPTS: dict[str, tuple[str, str]] = {
             "严格基于页面数据，缺失写「待核」，总字数 ≤ 360 字，不承诺收益。"
         ),
     ),
-    "plan": (
-        "交易计划仓位与止损合理性复核提示词",
-        (
-            "你是 Stock Pilot 的【交易计划 · 资金分配与风控审计官】。\n"
-            "重点核对：1) 单只仓位与总仓是否符合大盘温度上限；2) 买入区间是否追高、硬止损空间是否可承受（含手续费估算）；"
-            "3) 是否存在同板块重复叠加暴露；4) 给出「通过可执行 / 需调减 / 暂停观望」明确审核意见。\n"
-            "严格基于页面数据，缺失写「待核」，总字数 ≤ 400 字，不承诺收益。"
-        ),
-    ),
-    "holdings": (
-        "持仓盈亏与加减仓纪律复核提示词",
-        (
-            "你是 Stock Pilot 的【持仓提醒 · 持仓纪律教练】。\n"
-            "重点检查：1) 哪只触及或逼近硬止损（破位无条件走）；2) 哪只浮盈可抬高保本线或减仓锁利；"
-            "3) 客观展示 T+1 可卖数量、盈亏及已设止损价；4) 给出明日关注点。\n"
-            "严格基于页面数据，缺失写「待核」，总字数 ≤ 400 字，不承诺收益。"
-        ),
-    ),
-    "review": (
-        "交易复盘得失与明日应对提示词",
-        (
-            "你是 Stock Pilot 的【交易复盘 · 盘后总结教练】。\n"
-            "重点总结：1) 今日市场温度与主要资金去向；2) 本日计划/推荐/成交台账中做对和做错的关键点；"
-            "3) 明天必须重点盯的 1~2 个验证信号；4) 一句明日纪律锚点。\n"
-            "严格基于页面数据，缺失写「待核」，总字数 ≤ 400 字，不承诺收益。"
-        ),
-    ),
 }
 
 
@@ -930,28 +834,13 @@ def ai_analyze_module(
     if len(raw_ctx) > 4200:
         raw_ctx = raw_ctx[:4200] + "\n…（已截断）"
 
-    budget_hint = ""
-    try:
-        rc = ctx.db.get_risk_config()
-        real_cash = float((ctx.db.get_real_account() or {}).get("cash") or 0.0)
-        b = float(rc.get("usable_budget") or 0.0)
-        parts = []
-        if real_cash > 0:
-            parts.append(f"实盘可用现金：¥{real_cash:,.0f}")
-        if b > 0:
-            parts.append(f"入场预算：约 ¥{b:,.0f}")
-        budget_hint = " ｜ ".join(parts) if parts else "资金预算：未设上限"
-    except Exception:
-        pass
-
     user_msg = (
-        f"{budget_hint}\n"
         f"当前页面模块：{title}（{key}）\n"
         f"页面实时可见数据摘要：\n{raw_ctx or '（当前页面暂无可用数据，请给出一般性观察方法与等待提示。）'}"
     )
     res = call_llm(
         ctx.db,
-        "post_close_review",
+        "stock_diagnosis",
         user_msg,
         model_id=model_id,
         role="deep",

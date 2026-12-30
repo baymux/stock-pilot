@@ -34,7 +34,7 @@ function drawWatch() {
   const scope=$("watchScope").value, query=$("watchKeyword").value.trim().toLowerCase();
   const list = desk.watch.filter(w=>{
     const auto=!!desk.auto?.managed[w.code];
-    if (scope==="auto"&&!auto || scope==="manual"&&auto || scope==="held"&&!desk.holdings.some(h=>h.code===w.code)) return false;
+    if (scope==="auto"&&!auto || scope==="manual"&&auto) return false;
     return [w.name,w.code,w.note,desk.tags?.[w.code],localStorage.getItem("group-"+w.code)].join(" ").toLowerCase().includes(query);
   });
   if (!desk.sort) list.sort(watchOrder);
@@ -70,7 +70,7 @@ function drawWatch() {
     const info = infoParts.join(" · ");
     return `<div class="symbol-line"><button class="watch-row" data-symbol="${escapeHtml(w.code)}"
       aria-pressed="${w.code === state.currentCode}" title="${escapeHtml(info)}">
-      <span><b>${escapeHtml(w.name)}</b><small>${w.code.startsWith("6")||w.code.startsWith("5")?"沪":"深"} ${escapeHtml(w.code)} ${escapeHtml(localStorage.getItem("group-"+w.code))}${warning}${desk.holdings.some(h => h.code === w.code) ? " · 持仓" : ""}</small>${tag}</span>
+      <span><b>${escapeHtml(w.name)}</b><small>${w.code.startsWith("6")||w.code.startsWith("5")?"沪":"深"} ${escapeHtml(w.code)} ${escapeHtml(localStorage.getItem("group-"+w.code))}${warning}</small>${tag}</span>
       <span class="${cls}">${fmtPrice(q?.price, w.is_etf)}</span>
       <span class="${cls}">${fmtPct(q?.pct)}</span></button>
       ${desk.edit && managed ? `<button class="pin-watch" data-pin="${w.code}" aria-label="固定${escapeHtml(w.name)}">固定</button>` : ""}
@@ -158,19 +158,9 @@ async function loadDesk(refresh=false, focusCode="") {
     if (rev !== desk.revision) return;
     desk.watch = d.watch;
     drawWatch();
-    state.realAccount = d.account;
-    desk.holdings = d.holdings;
     desk.quotes = {};
-    applyEmergencyUI({...state.riskConfig,...d.risk_config});
-    $("phase").textContent = "沪深 · " + d.calendar.phase_label.split("（")[0];
-    $("marketClock").textContent = "更新于 " + d.calendar.market_time.slice(-8);
-    $("deskCash").textContent = fmtMoney(d.account.cash);
-    $("deskValue").textContent = d.holdings.length ? "估值中" : "¥0.00";
-    $("deskRatio").textContent = d.holdings.length ? "--" : "0.0%";
-    $("deskAlertCount").textContent = d.alerts.length ? "查看最新 →" : "暂无提醒";
-    $("deskTimeline").innerHTML = d.alerts.map(e =>
-      `<button data-id="${e.id}"><time>${escapeHtml(e.created_at.slice(5))}</time><b>${escapeHtml(e.name)}</b><span>${escapeHtml(e.title)}</span><small>${e.delivered ? "已送达" : "本地记录"}</small></button>`
-    ).join("") || '<div class="empty-events">暂无提醒。持仓风险和候选变化会显示在这里。</div>';
+    if ($("phase")) $("phase").textContent = "沪深 · " + d.calendar.phase_label.split("（")[0];
+    if ($("marketClock")) $("marketClock").textContent = "更新于 " + d.calendar.market_time.slice(-8);
     if (state.activeTab === "desk" && $("mtab-watch").classList.contains("active")) {
       const first = [...d.watch].sort(watchOrder)[0];
       selectSymbol(focusCode || (desk.started ? state.currentCode : first?.code || state.currentCode),refresh);
@@ -184,18 +174,8 @@ async function loadDesk(refresh=false, focusCode="") {
       if (rev !== desk.revision) return;
       desk.quotes = {};
       drawWatch();
-      $("deskValue").textContent = $("deskRatio").textContent = "--";
       $("deskSource").textContent = "报价到期，请刷新";
     });
-    const prices = d.holdings.map(h => quotes[h.code]);
-    if (prices.some(q => !["live","closed"].includes(q?.freshness.state))) {
-      $("deskValue").textContent = "估值未知";
-      $("deskRatio").textContent = "--";
-    } else {
-      const value = prices.reduce((sum,q,i) => sum + q.price*d.holdings[i].qty,0);
-      $("deskValue").textContent = fmtMoney(value);
-      $("deskRatio").textContent = value+d.account.cash > 0 ? (value*100/(value+d.account.cash)).toFixed(1)+"%" : "--";
-    }
     const valid = d.watch.map(w => quotes[w.code]).filter(q => q?.price > 0);
     const times = valid.map(q => q.market_time).filter(Boolean).sort();
     $("deskSource").textContent = valid.length ? `${sourceLabel(valid[0].source)} · ${valid.length}/${d.watch.length} · ${times[0]?.slice(5,16) || "时间未知"}` : "未获取报价";
@@ -209,55 +189,7 @@ async function loadDesk(refresh=false, focusCode="") {
   }
 }
 
-function openPlan(code) {
-  state.currentCode = code;
-  switchTab("plan");
-  if (state.activeTab === "plan" && code === $("planCode").value) {
-    $("planCode").scrollIntoView({block:"center"});
-    checkPlan(false);
-  }
-}
-
-async function checkPlan(save) {
-  const code = $("planCode").value.trim(), out = $("planResult");
-  if (!/^\d{6}$/.test(code)) {out.textContent = "请输入 6 位证券代码"; return;}
-  const expected = save && desk.preview?.code === code ? desk.preview.decision_id : undefined;
-  const rev = ++desk.planRev;
-  out.textContent = "核对中…";
-  $("planSave").disabled = true;
-  try {
-    const res = await apiPost("/api/plans/generate", {code,budget:state.usableBudget,profile:state.profile,style:state.recStyle,asset_type:state.recAsset,save,expected_id:expected});
-    if (save && res.ok) loadOperationPlans();
-    if (rev !== desk.planRev) return;
-    if (!res.ok) throw new Error(res.error);
-    const p = res.plan, dc = p.decision_contract;
-    desk.preview = dc;
-    expireQuotes("single", [p], () => {
-      if (rev === desk.planRev) out.textContent = "报价到期，请重新核验";
-    });
-    out.textContent = (save ? `已保存 #${p.id} · ` : "") + p.name + " · " + (dc?.allow_new_buy === true ?
-      `上限 ${dc.allowed_qty} 股 · 手续费 ${fmtMoney(dc.fee_yuan)} · 合计 ${fmtMoney(dc.max_amount_yuan)} · 有效至 ${dc.valid_until}` :
-      `允许 0 股 · ${dc?.blocked_reason || "未通过核验"}`);
-    const levels = document.createElement("div");
-    levels.textContent = "参考区间 " + p.buy_low + "～" + p.buy_high + " 元 · 止损 " + p.stop_loss + " · 止盈 " + p.take_profit_1;
-    out.append(levels);
-    if (dc.available) {
-      const small = document.createElement("div");
-      small.className = "small muted";
-      small.textContent = `预算 ${fmtMoney(dc.budget_cap)} · 总仓余量 ${fmtMoney(dc.available.total)} · 单票余量 ${fmtMoney(dc.available.single)} · 单笔限制 ${fmtMoney(dc.available.order)} · 核验 ${dc.decision_id.slice(0,8)}`;
-      out.append(small);
-    }
-  } catch (e) {if (rev === desk.planRev) {desk.preview = null; out.textContent = "无法核验 · " + e.message;}}
-  finally { if (rev === desk.planRev) $("planSave").disabled = false; }
-}
-
 document.addEventListener("pilot-ready", () => {
-  desk.planRev = 0;
-  $("planCode").oninput = () => { ++desk.planRev; desk.preview = null; $("planSave").disabled = false; $("planResult").textContent = "请重新核验"; };
-  $("planPreview").onclick = () => checkPlan(false);
-  $("planSave").onclick = () => checkPlan(true);
-  $("deskHoldings").onclick = () => switchTab("holdings","coach");
-  $("deskAlert").onclick = $("deskAll").onclick = $("deskTimeline").onclick = () => switchTab("holdings","events");
   $("deskRefresh").onclick = () => loadDesk(true);
   document.querySelector('[data-mtab="watch"]').addEventListener("click", () => {
     const first = [...desk.watch].sort(watchOrder)[0];
@@ -342,65 +274,9 @@ document.addEventListener("pilot-ready", () => {
   if ($("startScreen")) $("startScreen").onclick = () => switchTab("themes");
 });
 
-function registerPlan(p) {
-  const dc = p.decision_contract;
-  if (!dc.allow_new_buy) return showToast(dc.blocked_reason,"error");
-  openHoldingModal("BUY", {code:p.code,name:p.name,price:dc.price,stop_loss:p.stop_loss,
-    qty:dc.allowed_qty,plan:p});
-  expireQuotes("register", [p], () => {
-    if ($("holdingModal").dataset.plan) {
-      $("btnSubmitHolding").disabled = true;
-      $("hmContext").textContent = "报价已到期，请关闭后重新核验计划。";
-    }
-  });
-}
-
-let journalRequest = 0;
-async function loadJournal() {
-  const el = $("fillJournal"), request = ++journalRequest;
-  try {
-    const data = await apiGet("/api/review/journal");
-    if (request !== journalRequest) return;
-    const labels = {BUY:"买入",SELL:"清仓",TRIM:"减仓",ADD:"加仓"};
-    const rows = data.logs.map(l => {
-      const plan = data.plans.find(p => p.id === l.plan_id);
-      const source = l.plan_id ? (l.source_kind==="deviation" ? "偏差 · 计划 #" : "计划 #")+l.plan_id : l.source_kind === "deviation" ? "偏差补录" : "独立登记";
-      const notes = data.corrections.filter(c => c.ref === String(l.id));
-      return `<details class="journal-row">
-        <summary><span>${escapeHtml(l.name)} · ${labels[l.action]} ${l.qty} 股</span>
-        <span>¥${Number(l.price).toLocaleString("zh-CN",{minimumFractionDigits:2,maximumFractionDigits:4})} / 股</span>
-        <span>${l.net_pnl == null ? source : "净收益 "+fmtSignedMoney(l.net_pnl)}</span></summary>
-        <div class="small muted">${escapeHtml(l.filled_at || l.trade_date)} · ${source} · 成交费 ${fmtMoney(l.fee)}
-          ${l.buy_fee_part == null ? "" : " · 分摊买费 "+fmtMoney(l.buy_fee_part)}
-          ${plan ? " · 原计划 "+plan.suggested_qty+" 股，参考价 "+"¥"+fmtPrice(plan.current_price,plan.is_etf) : ""}
-          <br>${escapeHtml(l.reason || "无备注")}
-          ${notes.map(n => `<br>更正说明 · ${escapeHtml(n.payload.reason)}`).join("")}
-        </div>
-        <button class="btn btn-ghost btn-sm" data-correction="${l.id}">补充更正说明</button>
-      </details>`;
-    });
-    el.innerHTML = `<div class="journal-meta">可用现金 <b>${fmtMoney(data.account.cash)}</b> · 已实现净收益 <b>${fmtSignedMoney(data.realized)}</b> · 成交费用 ${fmtMoney(data.fees)}</div>
-      <div class="small muted">共 ${data.total} 笔实际登记，展示最近 ${rows.length} 笔 · 不含存取款与模拟成交${data.unknown ? " · "+data.unknown+" 笔成本未知，已排除" : ""}</div>
-      ${rows.join("") || '<div class="muted mt-8">尚无成交。保存计划不会扣款，实际成交后再登记。</div>'}
-      <details class="journal-row"><summary>计划执行记录 · ${data.plans.length} 条</summary>
-      ${data.plans.map(p => `<div class="small">#${p.id} · ${escapeHtml(p.name)} · ${({done:"已完成",cancelled:"已取消"})[p.status] || (p.progress.qty ? "部分登记" : "未登记")} · 已登记 ${p.progress.qty} / 原定 ${p.suggested_qty} 股 · ${fmtMoney(p.progress.amount)}</div>`).join("")}</details>`;
-    el.querySelectorAll("[data-correction]").forEach(b => b.onclick = async () => {
-      const reason = prompt("补充更正说明，保留原始记录和金额。");
-      if (!reason?.trim()) return;
-      const r = await apiPost("/api/review/correction", {log_id:Number(b.dataset.correction), reason});
-      if (r.ok) loadJournal();
-      else showToast(r.error,"error");
-    });
-  } catch { if (request === journalRequest) el.textContent = "流水读取失败，请点击刷新流水。"; }
-}
-$("refreshJournal").onclick = loadJournal;
-
 function resumeReview() {
   if (document.hidden) return;
-  if (state.activeTab === "plan") document.querySelector("#planSubtabs .active")?.click();
-    if (state.activeTab === "desk") loadDesk(true);
-  if (state.activeTab === "holdings") loadHoldingSection(document.querySelector("#holdSubtabs .active")?.dataset.htab);
-  if (state.activeTab === "chart" && state.currentCode) switchTab("chart");
+  if (state.activeTab === "desk") loadDesk(true);
 }
 document.addEventListener("visibilitychange", resumeReview);
 window.addEventListener("pageshow", event => { if (event.persisted) resumeReview(); });

@@ -6,48 +6,47 @@
   const KEY_STEP = "sp_guide_step_v1";
 
   const TOUR_STEPS = [
-    {tab:"desk",selector:"#mvHeat",title:"从涨停热点找到个股",
-      what:"点概念或行业查看涨停股票，点名称看分时与资金。红色表示上涨，绿色表示下跌。",
-      look:"点日期查看历史梯队。在详情里用左右键切换同榜股票，按 Esc 回到原处。",
+    {tab:"hub",selector:"#tab-hub",title:"从概览把握市场态势",
+      what:"汇总核心指数、市场温度、两融趋势与题材涨跌排行。",
+      look:"点击「生成 AI 简报」可用已配置大模型输出当日市场摘要。",
+      focus:"公开数据仅供学习研究，不构成投资建议。"},
+    {tab:"desk",selector:"#mvHeat",title:"行情总览与自选",
+      what:"涵盖指数分时、我的自选 K 线、资金流向、龙虎榜、热门、公司公告与政策新闻。",
+      look:"点击概念/行业查看涨停或资金明细，支持关键词搜索与添加自选。",
       focus:"收盘、延迟或断线时，只参考历史走势。"},
-    {tab:"plan",selector:".plan-entry",title:"核对费用和数量",
-      what:"填入代码，选好偏好后点重新核验。系统按可用现金、预算、已有持仓和行情计算。",
-      look:"先看允许股数，再看费用、止损参考和核验时间。显示 0 股时会给出原因。",
-      focus:"保存计划或复制参考卡都不会下单。报价或资金变化后请重新核验。"},
-    {tab:"holdings",selector:"#holdSubtabs",title:"管理持仓和提醒",
-      what:"登记成交用于同步本地账本，请只填写已经成交的数量和价格。",
-      look:"在提醒记录中看风险何时发生、是否解除、有没有送达。模拟账本单独管理。",
-      focus:"先核对持仓和账户现金。估值未知时，等待行情恢复再判断。"},
-    {tab:"review",selector:"#revSubtabs",title:"回看每一次判断",
-      what:"在交易复盘中查看跟踪记录、模型复核和历史回测。",
-      look:"同时看样本数、收益和最大回撤。回撤表示从高点向下跌了多少。",
-      focus:"没有样本时无法计算胜率。历史表现不能预测下一次结果。"}
+    {tab:"boards",selector:"#tab-boards",title:"短线连板情绪",
+      what:"跟踪 10 日情绪曲线、昨日涨停反馈与今日连板梯队。",
+      look:"关注晋级率与炸板情况，了解短线市场热度。",
+      focus:"高波动题材风险较高，切勿盲目追涨。"},
+    {tab:"themes",selector:"#tab-themes",title:"趋势题材雷达",
+      what:"联动查看主线题材热度、核心个股梯队与等权指数 K 线。",
+      look:"对比当日与 5 日强度排序，观察题材持续性。",
+      focus:"市场轮动较快，请理性参考公开数据。"}
   ];
 
   const HANDBOOK_ITEMS = [
-    {cat:"desk",label:"涨停与板块",what:"同屏查看连板梯队与今日涨停板块排行。",look:"支持自由输入涨停家数阈值过滤热点概念和行业。",focus:"封板开板多次说明分歧大，注意波动风险。"},
-    {cat:"studio",label:"资料和诊断",what:"数据与工具集中查询公告、研报、资金和历史记录。",look:"数据诊断可查看来源状态。设置里管理密钥与账户。",focus:"部分样本、未接入和采集中断不能当成零命中。"},
-    {cat:"review",label:"订单流日报",what:"在交易复盘按交易日查看已导入的分笔统计。",look:"先核对样本数、单位和来源，再看净额。",focus:"缺少逐笔数据时不判断资金方向。"},
+    {cat:"desk",label:"行情总览与 8 个子板块",what:"同屏查看行情总览、我的自选、涨停与板块、资金流向、龙虎榜、当前热门、公司公告与政策新闻。",look:"支持自由输入涨停家数阈值过滤热点概念和行业。",focus:"封板开板多次说明分歧大，注意波动风险。"},
+    {cat:"chat",label:"AI 对话",what:"支持多会话持久化与流式输出，可附带今日大盘情绪或指定个股行情。",look:"在左侧新建或切换历史会话，右上角可切换已配置模型。",focus:"大模型回答可能存在误差，请自行核实数据。"},
     ...TOUR_STEPS.map(step => ({...step, cat:step.tab, label:step.title})),
-    {cat:"topbar",label:"可用现金和入场预算",what:"现金来自自记账户，预算是本次计划允许使用的上限。",look:"点入场预算可以修改，设为 0 会暂停新增仓位。",focus:"存取资金和登记成交会改变现金，请核对本地记录。"},
-    {cat:"topbar",label:"帮助与急停",what:"在帮助中打开术语词典或重看操作指南。",look:"急停可以暂停新增仓位。",focus:"本地急停无法撤销在其他软件提交的委托。"}
+    {cat:"topbar",label:"搜索与设置中心",what:"顶部可搜索 A 股/ETF 代码或名称；设置中心管理 AI 模型、数据源、通知推送与提示词。",look:"免费行情数据源开箱即用，只需配置至少 1 个大模型即可使用 AI 功能。",focus:"所有密钥仅保存在本机 SQLite 数据库中。"}
   ];
 
   const CAT_LABELS = [
     ["all", "全部"],
     ["topbar", "顶部全局"],
-    ["desk", "行情看板"],
-    ["plan", "交易计划"],
-    ["holdings", "持仓提醒"],
-    ["review", "交易复盘"], ["studio","数据与工具"],
+    ["hub", "概览"],
+    ["chat", "AI 对话"],
+    ["desk", "行情总览"],
+    ["boards", "短线连板"],
+    ["themes", "趋势题材"],
   ];
 
   const TAB_TO_CAT = {
-    desk: "desk", studio:"studio", plan: "plan", recommend: "recommend",
-    tree: "tree",
-    holdings: "holdings",
-    chart: "chart",
-    review: "review",
+    hub: "hub",
+    chat: "chat",
+    desk: "desk",
+    boards: "boards",
+    themes: "themes",
   };
 
   let curStepIdx = Number(localStorage.getItem(KEY_STEP) || 0) || 0;
@@ -86,7 +85,7 @@
     const saved = Math.max(0, Math.min(TOUR_STEPS.length - 1, Number(localStorage.getItem(KEY_STEP) || 0)));
     const resumeBtn = document.getElementById("btnGuideResumeTour");
     if (resumeBtn) {
-      resumeBtn.textContent = saved > 0 ? `▶ 继续第 ${saved + 1} 步（共 ${TOUR_STEPS.length} 步）` : `🚀 开始 6 步实景导览`;
+      resumeBtn.textContent = saved > 0 ? `▶ 继续第 ${saved + 1} 步（共 ${TOUR_STEPS.length} 步）` : `🚀 开始实景导览`;
     }
     mapEl.innerHTML = TOUR_STEPS.map((st, idx) => `
       <button type="button" class="guide-step-card ${idx === saved ? "is-resume" : ""}" data-step="${idx}">

@@ -45,18 +45,14 @@
   };
 
   const PAGE_META = {
-    hub: ["概览", "大盘态势、实盘与模拟盘资产盈亏、市场温度与持仓健康"],
-    chat: ["AI 对话", "附带今日大盘、持仓体检或个股估值锚，与已配置大模型持续研究"],
+    hub: ["概览", "大盘态势、市场温度、题材涨跌与短线情绪"],
+    chat: ["AI 对话", "附带今日大盘情绪或任意个股行情与基本面参考，与大模型深度研究"],
     desk: ["行情总览", "核心指数、资金流向、龙虎榜、热门题材、公司公告与政策情报"],
     boards: ["短线连板", "10日短线情绪时间轴、昨日涨停反馈、连板梯队与涨停板块排行"],
     themes: ["趋势题材雷达", "炒作主线、趋势热度、主线个股梯队与等权指数 K 线联动工作台"],
-    plan: ["实盘计划", "实盘半自动条件单工作台、资金分配与券商模板导出"],
-    holdings: ["持仓巡检", "实盘手记、模拟盘自动交易、组合体检与一键调仓"],
-    review: ["交易复盘", "收盘复盘、成交台账、回测可信度与数据能力矩阵"],
   };
 
   let hubData = null;
-  let hubHealthBook = null;
   let chatSessions = [];
   let chatModels = [];
   let activeChatId = "";
@@ -155,48 +151,10 @@
 
     const em = d.emotion || {};
     const emoSvg = typeof window.renderEmotionSvgChart === "function"
-      ? window.renderEmotionSvgChart(em.days || [], { id: "hub", width: 420, height: 150 })
+      ? window.renderEmotionSvgChart(em.days || [], { id: "hub", width: 960, height: 170 })
       : "";
-
-    const pipe = d.latest_pipeline || {};
-    const stages = pipe.stages || [];
-    const pipeHtml = stages.length
-      ? `<div class="v5-pipe-stages">${stages.map((st, i) => `
-          <div class="v5-pipe-st">
-            <small>第 ${i + 1} 步 · ${esc(st.status === "done" ? "已完成" : st.status === "running" ? "运行中" : st.status === "failed" ? "失败" : "待执行")}</small>
-            <b title="${esc(st.summary || st.title || "")}">${esc(st.summary || st.title || "—")}</b>
-          </div>`).join("")}</div>`
-      : `<div class="muted small">尚未运行四步递进投研流水线，点击上方「一键四步投研」即可按行情→选股→个股→计划自动跑完。</div>`;
 
     const brief = d.latest_brief;
-    const ro = d.real_overview || {};
-    const po = d.paper_overview || {};
-    const rHoldings = ro.holdings || [];
-    const pHoldings = po.holdings || [];
-    const pOrders = po.recent_orders || [];
-
-    const renderHoldList = (rows, emptyTxt) => {
-      if (!rows.length) return `<div class="v5-book-empty">${emptyTxt}</div>`;
-      return `<div class="v5-book-list">${rows.map((h) => `
-        <button type="button" class="v5-book-row" data-hub-code="${esc(h.code)}">
-          <div class="v5-br-name">
-            <b>${esc(h.name)}</b>
-            <small>${esc(h.code)} · ${h.qty} 股${h.stop_loss > 0 ? ` · 止损 ¥${Number(h.stop_loss).toFixed(3)}` : ""}</small>
-          </div>
-          <div class="v5-br-px">
-            <b>¥${Number(h.price || 0).toFixed(3)}</b>
-            <small class="${_pnlCls(h.pnl)}">${_fmtSignedMoney(h.pnl)} (${Number(h.pnl_pct || 0) >= 0 ? "+" : ""}${Number(h.pnl_pct || 0).toFixed(2)}%)</small>
-          </div>
-        </button>`).join("")}</div>`;
-    };
-
-    const recentOrderHtml = pOrders.length
-      ? `<div class="v5-book-recent"><strong>最近成交：</strong>${pOrders.slice(0, 2).map((o) => {
-          const pnlTxt = o.net_pnl != null ? ` <span class="${_pnlCls(o.net_pnl)}">${_fmtSignedMoney(o.net_pnl)}</span>` : "";
-          return `<span>${esc(String(o.at || "").slice(5, 16))} ${o.side === "SELL" ? "卖" : "买"} ${esc(o.name)} ${o.qty}股 @ ¥${Number(o.price || 0).toFixed(3)}${pnlTxt}</span>`;
-        }).join(" · ")}</div>`
-      : "";
-
     const idxUp = indices.filter((x) => Number(x.pct) > 0).length;
     const idxDown = indices.filter((x) => Number(x.pct) < 0).length;
     const brUp = Number(d.breadth?.up || 0);
@@ -205,10 +163,6 @@
       ? `涨 ${brUp} / 平 ${d.breadth?.flat ?? 0} / 跌 ${brDown}`
       : `核心指数：${idxUp} 涨 / ${idxDown} 跌`;
 
-    const realEq = ro.total_equity != null ? ro.total_equity : (k.real_equity ?? k.real_cash ?? 0);
-    const paperEq = po.total_equity != null ? po.total_equity : (k.paper_equity ?? k.paper_cash ?? 0);
-
-    // ==================== 1. 市场温度 ====================
     const mt = d.market_temp || {};
     const mtScore = Math.max(0, Math.min(100, Number(mt.score ?? 50)));
     const mtTone = String(mt.tone || "neutral");
@@ -264,79 +218,6 @@
       </div>
     </section>`;
 
-    // ==================== 2. 持仓健康 ====================
-    const rh = d.real_health || {};
-    const ph = d.paper_health || {};
-    const paperHoldCnt = Number((ph.metrics || {}).holding_count ?? po.holding_count ?? 0);
-    const realHoldCnt = Number((rh.metrics || {}).holding_count ?? ro.holding_count ?? 0);
-    if (!hubHealthBook) {
-      hubHealthBook = paperHoldCnt > 0 ? "paper" : (realHoldCnt > 0 ? "real" : "paper");
-    }
-    const activeBook = hubHealthBook === "real" ? "real" : "paper";
-    const hObj = activeBook === "real" ? rh : ph;
-    const hMetrics = hObj.metrics || {};
-    const hScore = hObj.score != null ? Number(hObj.score) : 100;
-    const hGrade = String(hObj.grade || (Number(hMetrics.holding_count || 0) <= 0 ? "empty" : (hScore >= 80 ? "healthy" : hScore >= 60 ? "caution" : "danger")));
-    const hGradeMap = { healthy: "健康", good: "健康", caution: "注意", warn: "注意", warning: "注意", danger: "风险偏高", empty: "空仓" };
-    const hGradeCls = hGrade === "healthy" || hGrade === "good"
-      ? "healthy"
-      : (hGrade === "empty" ? "empty" : (hGrade === "danger" ? "danger" : "caution"));
-    const hGradeLabel = hGradeMap[hGrade] || (hScore >= 80 ? "健康" : hScore >= 60 ? "注意" : "风险偏高");
-    const hWarns = Array.isArray(hObj.warnings) ? hObj.warnings.filter(Boolean).slice(0, 3) : [];
-    const hSugs = Array.isArray(hObj.suggestions) ? hObj.suggestions.filter(Boolean).slice(0, 2) : [];
-
-    const healthWarnsHtml = hWarns.length
-      ? `<div class="v5-health-warns">${hWarns.map((w) => `<div class="v5-health-warn">⚠ ${esc(w)}</div>`).join("")}</div>`
-      : `<div class="v5-health-ok">${hGradeCls === "empty" ? "当前账本空仓，风险敞口为零，可结合选股信号与市场温度择机轻仓试错。" : "✓ 当前仓位、集中度与止损保护均处于健康区间。"}</div>`;
-    const healthTipsHtml = hSugs.length
-      ? `<div class="v5-health-tips">${hSugs.map((s) => `<div class="v5-health-tip">💡 ${esc(s)}</div>`).join("")}</div>`
-      : "";
-
-    const healthCardHtml = `<section class="v5-panel v5-health-card">
-      <div class="v5-panel-head">
-        <div class="v5-insight-title">
-          <h3>持仓健康</h3>
-          <div class="v5-health-tabs">
-            <button type="button" class="${activeBook === "paper" ? "active" : ""}" data-hub-health-book="paper">模拟盘 ${ph.score ?? "--"}分</button>
-            <button type="button" class="${activeBook === "real" ? "active" : ""}" data-hub-health-book="real">实盘 ${rh.score ?? "--"}分</button>
-          </div>
-        </div>
-        <button type="button" class="bw-refresh" data-hub-tab="holdings" data-hub-sub="coach">去体检 →</button>
-      </div>
-      <div class="v5-health-banner">
-        <div class="v5-health-score is-${esc(hGradeCls)}"><b>${hScore}</b><span>${esc(hGradeLabel)}</span></div>
-        <div class="v5-health-summary">
-          <b>${activeBook === "real" ? "实盘账本" : "模拟盘账本"} · ${Number(hMetrics.holding_count || 0)} 只持仓</b>
-          <p>${esc(hObj.summary || (hGradeCls === "empty" ? "暂无持仓风险暴露，等待符合纪律的信号。" : "已完成仓位、集中度与止损覆盖四维体检。"))}</p>
-        </div>
-      </div>
-      <div class="v5-health-grid4">
-        <div class="v5-temp-tile">
-          <small>总仓位</small>
-          <b>${hMetrics.position_pct != null ? `${Number(hMetrics.position_pct).toFixed(1)}%` : "0.0%"}</b>
-          <span>权益占总资产比</span>
-        </div>
-        <div class="v5-temp-tile">
-          <small>最大单票</small>
-          <b>${hMetrics.max_single_pct != null ? `${Number(hMetrics.max_single_pct).toFixed(1)}%` : "0.0%"}</b>
-          <span>单只最高权重</span>
-        </div>
-        <div class="v5-temp-tile">
-          <small>止损覆盖</small>
-          <b>${hMetrics.stop_coverage_pct != null ? `${Number(hMetrics.stop_coverage_pct).toFixed(0)}%` : "100%"}</b>
-          <span>已设止损比例</span>
-        </div>
-        <div class="v5-temp-tile">
-          <small>集中度 / 极端回撤</small>
-          <b>${hMetrics.top_bucket_pct != null ? `${Number(hMetrics.top_bucket_pct).toFixed(1)}%` : "0.0%"}</b>
-          <span title="${esc(hMetrics.top_bucket || "")}">${hMetrics.top_bucket ? esc(hMetrics.top_bucket) : "行业"} · 止损回撤 ${hMetrics.worst_loss_pct != null ? `${Number(hMetrics.worst_loss_pct).toFixed(2)}%` : "0%"}</span>
-        </div>
-      </div>
-      ${healthWarnsHtml}
-      ${healthTipsHtml}
-    </section>`;
-
-    // ==================== 3. 题材涨跌 ====================
     const tm = d.theme_movers || {};
     const tmGainers = Array.isArray(tm.gainers) ? tm.gainers : [];
     const tmLosers = Array.isArray(tm.losers) ? tm.losers : [];
@@ -392,7 +273,7 @@
     </section>`;
 
     host.innerHTML = `<div class="v5-hub">
-      <div class="v5-kpi5">
+      <div class="v5-kpi5 v5-kpi4">
         <div class="v5-kpi5-item">
           <small>上证指数</small>
           <b class="${shCls}">${sh.pct != null ? `${shPct > 0 ? "+" : ""}${shPct.toFixed(2)}%` : "--"}</b>
@@ -409,21 +290,16 @@
           <span>${esc(k.emotion_label || "")}${k.positive_ratio_pct != null ? ` · 红盘率 ${Number(k.positive_ratio_pct).toFixed(0)}%` : ""}</span>
         </div>
         <div class="v5-kpi5-item">
-          <small>实盘总资产</small>
-          <b>${_fmtMoney(realEq, 0)}</b>
-          <span class="${_pnlCls(ro.total_pnl)}">${_fmtSignedMoney(ro.total_pnl)} · 仓位 ${ro.position_pct ?? 0}%</span>
-        </div>
-        <div class="v5-kpi5-item">
-          <small>模拟盘净值</small>
-          <b>${_fmtMoney(paperEq, 0)}</b>
-          <span class="${_pnlCls(po.total_pnl)}">${_fmtSignedMoney(po.total_pnl)}${po.win_rate_pct != null ? ` · 胜率 ${po.win_rate_pct}%` : ` · ${k.active_models_count ?? 0} 模型`}</span>
+          <small>市场温度</small>
+          <b>${mtScore} 分</b>
+          <span>${esc(mtLabel)} · 已配 ${k.active_models_count ?? 0} 个模型</span>
         </div>
       </div>
 
       <div class="v5-brief-bar">
         <div class="v5-brief-title">
           ✨ AI 市场简报
-          <span>${brief ? `最近生成 ${esc(brief.at || "")} · ${esc(brief.model_alias || "")}` : "读取当前指数、情绪、两融与持仓体检生成今日行动定调"}</span>
+          <span>${brief ? `最近生成 ${esc(brief.at || "")} · ${esc(brief.model_alias || "")}` : "读取当前指数、情绪、两融与题材生成今日市场观察摘要"}</span>
         </div>
         <div class="v5-brief-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="hubRefreshBtn">↻ 刷新数据</button>
@@ -432,95 +308,25 @@
         </div>
       </div>
 
-      <div class="v5-books-grid">
-        <section class="v5-book-card">
-          <div class="v5-book-head">
-            <div>
-              <h3>实盘概览</h3>
-              <span class="small muted">手工记账 · ${ro.holding_count ?? 0} 只持仓${ro.active_plans_count ? ` · 今日 ${ro.active_plans_count} 条计划` : ""}</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              <span class="bw-pill is-soft">健康 ${ro.health_score ?? "--"} 分</span>
-              <button type="button" class="bw-refresh" data-hub-tab="plan" data-hub-sub="execute">实盘计划 →</button>
-            </div>
-          </div>
-          <div class="v5-book-kpis">
-            <div><small>总资产</small><b>${_fmtMoney(realEq)}</b></div>
-            <div><small>累计盈亏</small><b class="${_pnlCls(ro.total_pnl)}">${_fmtSignedMoney(ro.total_pnl)}</b><em>${Number(ro.total_pnl_pct || 0) >= 0 ? "+" : ""}${Number(ro.total_pnl_pct || 0).toFixed(2)}%</em></div>
-            <div><small>可用现金</small><b>${_fmtMoney(ro.cash ?? k.real_cash ?? 0)}</b></div>
-            <div><small>持仓市值 / 仓位</small><b>${_fmtMoney(ro.market_value ?? 0)}</b><em>仓位 ${ro.position_pct ?? 0}%</em></div>
-          </div>
-          ${renderHoldList(rHoldings, `当前空仓 · 可用现金 ${_fmtMoney(ro.cash ?? k.real_cash ?? 0)}，可前往「实盘计划」核对参考单。`)}
-          <div class="v5-book-foot">
-            <span class="small muted">本金 ${_fmtMoney(ro.deposited_capital ?? ro.cash ?? 0)}</span>
-            <button type="button" class="v6-th-link" data-hub-tab="holdings" data-hub-sub="coach">持仓巡检与记账 ›</button>
-          </div>
-        </section>
-
-        <section class="v5-book-card">
-          <div class="v5-book-head">
-            <div>
-              <h3>模拟盘概览</h3>
-              <span class="small muted">${po.holding_count ?? 0} 只持仓 · ${po.active_conditions ?? 0} 条保护单</span>
-            </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              <span class="bw-pill ${po.auto_enabled ? "is-good" : "is-caution"}">${po.auto_enabled ? "自动托管中" : "已暂停"}</span>
-              <button type="button" class="bw-refresh" data-hub-tab="holdings" data-hub-sub="automation">模拟托管 →</button>
-            </div>
-          </div>
-          <div class="v5-book-kpis">
-            <div><small>总净值</small><b>${_fmtMoney(paperEq)}</b></div>
-            <div><small>累计盈亏</small><b class="${_pnlCls(po.total_pnl)}">${_fmtSignedMoney(po.total_pnl)}</b><em>${Number(po.total_pnl_pct || 0) >= 0 ? "+" : ""}${Number(po.total_pnl_pct || 0).toFixed(2)}%</em></div>
-            <div><small>可用现金</small><b>${_fmtMoney(po.cash ?? k.paper_cash ?? 0)}</b></div>
-            <div><small>胜率 / 已平仓</small><b>${po.win_rate_pct != null ? `${po.win_rate_pct}%` : "--"}</b><em>${po.closed_trades ? `${po.win_trades}/${po.closed_trades} 笔 · 已实现 ${_fmtSignedMoney(po.realized_pnl)}` : "待平仓统计"}</em></div>
-          </div>
-          ${renderHoldList(pHoldings, `当前空仓 · 可用现金 ${_fmtMoney(po.cash ?? k.paper_cash ?? 0)}，可按需手动记录或挂模拟条件单。`)}
-          ${recentOrderHtml}
-          <div class="v5-book-foot">
-            <span class="small muted">初始本金 ${_fmtMoney(po.initial_cash ?? 10000)} · 健康 ${po.health_score ?? "--"} 分</span>
-            <button type="button" class="v6-th-link" data-hub-tab="review" data-hub-sub="overview">查看交易复盘 ›</button>
-          </div>
-        </section>
-      </div>
-
       <div class="v5-insight-grid">
         ${marketTempHtml}
-        ${healthCardHtml}
+        <section class="v5-panel">
+          <div class="v5-panel-head"><h3>核心指数强弱对照</h3><span>${esc(brText)}</span></div>
+          ${idxRows}
+        </section>
       </div>
 
       ${themeMoversHtml}
 
-      <div class="v5-hub-grid">
-        <div class="v5-hub-col">
-          <section class="v5-panel">
-            <div class="v5-panel-head"><h3>核心指数强弱对照</h3><span>${esc(brText)}</span></div>
-            ${idxRows}
-          </section>
-        </div>
-        <div class="v5-hub-col">
-          <section class="v5-panel">
-            <div class="v5-panel-head"><h3>近 10 日短线情绪曲线</h3><button type="button" class="bw-refresh" data-hub-tab="boards" data-hub-sub="">短线连板 →</button></div>
-            ${emoSvg}
-          </section>
-        </div>
-      </div>
+      <section class="v5-panel">
+        <div class="v5-panel-head"><h3>近 10 日短线情绪曲线</h3><button type="button" class="bw-refresh" data-hub-tab="boards" data-hub-sub="">短线连板 →</button></div>
+        ${emoSvg}
+      </section>
     </div>`;
 
     host.querySelectorAll("[data-hub-tab]").forEach((el) => {
       el.addEventListener("click", () => {
         if (typeof switchTab === "function") switchTab(el.dataset.hubTab, el.dataset.hubSub || "");
-      });
-    });
-    host.querySelectorAll("[data-hub-health-book]").forEach((el) => {
-      el.addEventListener("click", () => {
-        hubHealthBook = el.dataset.hubHealthBook;
-        if (hubData) renderHub(hubData);
-      });
-    });
-    host.querySelectorAll("[data-hub-code]").forEach((el) => {
-      el.addEventListener("click", () => {
-        if (typeof state !== "undefined") state.currentCode = el.dataset.hubCode;
-        if (typeof switchTab === "function") switchTab("desk", "watch");
       });
     });
     document.getElementById("hubRefreshBtn")?.addEventListener("click", () => loadHub(true));
@@ -790,23 +596,23 @@
       ? existingMsgs + pendingHtml
       : `<div class="v5-chat-welcome">
           <h2>今天想一起研究什么？</h2>
-          <p>支持一键附带今日大盘情绪、你的实盘/模拟持仓体检，或任意个股 K 线与买方估值锚。</p>
+          <p>支持一键附带今日大盘情绪，或任意个股 K 线与基本面估值参考。</p>
           <div class="v5-chat-prompts">
             <button type="button" class="v5-chat-prompt" data-chat-q="结合今天的指数、涨停情绪和题材资金流，总结盘面主线与波动风险。">
               <b>总结今日主线与风险</b>
               <span>指数走势、涨停情绪与资金流向</span>
             </button>
-            <button type="button" class="v5-chat-prompt" data-chat-q="检查我当前实盘与模拟盘持仓的集中度、止损覆盖率，告诉我最先应该处理哪一只。">
-              <b>体检实盘与模拟持仓</b>
-              <span>集中度、止损覆盖与优先处理建议</span>
+            <button type="button" class="v5-chat-prompt" data-chat-q="梳理当前 A 股资金净流入靠前的行业与概念题材，分析主线轮动特征与分歧风险。">
+              <b>分析当前资金流与热门题材</b>
+              <span>行业/概念共振方向与轮动特征</span>
             </button>
             <button type="button" class="v5-chat-prompt" data-chat-q="帮我对比高研发成长股（PS/研发/净现金）与高股息银行股（PB/PE/股息率）的核心估值维度与周期特征。">
               <b>成长股 vs 银行股估值</b>
               <span>研发/PS/净现金与 PB/股息率对比</span>
             </button>
-            <button type="button" class="v5-chat-prompt" data-chat-q="给我列一份 5 分钟收盘复盘清单，区分客观事实、明日验证条件和绝对不要做的事。">
-              <b>5 分钟收盘复盘清单</b>
-              <span>客观事实、明日验证与风险提示</span>
+            <button type="button" class="v5-chat-prompt" data-chat-q="总结解读上市公司公告和龙虎榜席位数据时，最容易误读的 4 个常见点是什么？">
+              <b>解读龙虎榜与公司公告要点</b>
+              <span>席位结构、利好/风险信号识别</span>
             </button>
           </div>
         </div>`;
@@ -822,7 +628,6 @@
     const ctxOpts = [
       ["none", "不附带实时数据"],
       ["market", "附带今日大盘与情绪"],
-      ["portfolio", "附带我的持仓体检"],
       [`stock:${curCode}`, `附带当前个股 ${curCode}`],
     ];
     if (!ctxOpts.some(([v]) => v === chatSelectedCtx)) chatSelectedCtx = "market";
@@ -916,7 +721,6 @@
   function _ctxLabelFromKey(key) {
     if (!key || key === "none") return "";
     if (key === "market") return "今日大盘与情绪";
-    if (key === "portfolio") return "实盘与模拟持仓";
     if (key.startsWith("stock:")) return `个股 ${key.split(":")[1] || ""}`;
     return "";
   }

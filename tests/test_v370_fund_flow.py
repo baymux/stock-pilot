@@ -138,7 +138,7 @@ class V370FundFlowTests(unittest.TestCase):
                     "outflow_top": [], "source": "东方财富",
                 }
                 with mock.patch.object(fund_flow, "fetch_live_board_flow", side_effect=lambda k: (fake_ind, "东方财富") if k == "industry" else (fake_con, "东方财富")), \
-                     mock.patch.object(fund_flow, "fetch_board_constituents", return_value=fake_const):
+                     mock.patch("backend.server.fetch_board_constituents", return_value=fake_const):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/fund-flow/overview?refresh=1") as r:
                         ov = json.loads(r.read().decode("utf-8"))
                     self.assertTrue(ov["ok"])

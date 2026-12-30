@@ -4,7 +4,7 @@ from __future__ import annotations
 """AI 对话投研助手引擎（v5.0，纯 Python 3.9 标准库）。
 
 支持多会话持久化、可切换已配置大模型（绝不向前端泄露 API Key）、
-一键附带实时客观上下文（大盘/持仓/指定个股 K 线与基本面估值参考）。
+一键附带实时客观上下文（大盘情绪/指定个股 K 线与基本面估值参考）。
 """
 
 import re
@@ -92,21 +92,6 @@ def _build_attached_context(ctx: Any, attach_context: str) -> tuple[str, str]:
                 f"- 昨日反馈：{yp_txt}\n"
             )
             return txt, "今日大盘与情绪"
-        except Exception:
-            return "", ""
-
-    if key == "portfolio":
-        try:
-            rh = buyer_intel.build_portfolio_health(ctx, book="real")
-            ph = buyer_intel.build_portfolio_health(ctx, book="paper")
-            rm = rh.get("metrics") or {}
-            pm = ph.get("metrics") or {}
-            txt = (
-                "【附带我的持仓体检上下文】\n"
-                f"- 实盘手记：健康分 {rh.get('score')}，仓位 {rm.get('position_pct', 0)}%，持仓 {rm.get('holding_count', 0)} 只，止损覆盖 {rm.get('stop_coverage_pct', 100)}%\n"
-                f"- 模拟盘：健康分 {ph.get('score')}，仓位 {pm.get('position_pct', 0)}%，持仓 {pm.get('holding_count', 0)} 只，止损覆盖 {pm.get('stop_coverage_pct', 100)}%\n"
-            )
-            return txt, "实盘与模拟持仓"
         except Exception:
             return "", ""
 

@@ -1,9 +1,8 @@
-/* v4.6.0 基本面与风险提示 / 两融情绪与交易所 ETF 份额 / 持仓组合体检 */
+/* v4.6.0 基本面与风险提示 / 两融情绪与交易所 ETF 份额 */
 (() => {
   const esc = (v) => (typeof escapeHtml === "function" ? escapeHtml(String(v ?? "")) : String(v ?? ""));
   const pct = (v) => (v == null || Number.isNaN(Number(v)) ? "—" : (Number(v) > 0 ? "+" : "") + Number(v).toFixed(1) + "%");
   let lastAuditCode = "";
-  let portBook = "real";
 
   function renderEmotionSvgChart(days, opts = {}) {
     const list = Array.isArray(days) ? days : [];
@@ -234,126 +233,15 @@
     }
   }
 
-  function renderPortfolioHealth(d) {
-    const host = document.getElementById("spPortfolioHealth");
-    if (!host || !d || !d.ok) return;
-    const m = d.metrics || {};
-    const numCls = d.grade === "danger" ? "is-danger" : d.grade === "caution" ? "is-caution" : "is-good";
-    host.innerHTML = `
-      <div class="bw-port-top">
-        <div class="bw-score-box">
-          <div class="bw-score-num ${numCls}">${d.score}</div>
-          <div>
-            <b style="font-size:14.5px;color:#211d49">持仓组合健康体检</b>
-            <div class="bw-sub" style="margin-top:2px">${esc(d.summary || "")}</div>
-          </div>
-        </div>
-        <div class="bw-switch" role="tablist" aria-label="体检账本">
-          <button type="button" role="tab" aria-pressed="${portBook === "real"}" data-bw-book="real">实盘手记</button>
-          <button type="button" role="tab" aria-pressed="${portBook === "paper"}" data-bw-book="paper">模拟盘</button>
-        </div>
-      </div>
-      <div class="bw-kpis">
-        <div class="bw-kpi"><small>总仓位占比</small><b>${m.position_pct ?? 0}%</b></div>
-        <div class="bw-kpi"><small>最大单票权重</small><b>${m.max_single_pct ?? 0}%</b></div>
-        <div class="bw-kpi"><small>止损覆盖率</small><b>${m.stop_coverage_pct ?? 0}%</b></div>
-        <div class="bw-kpi"><small>同时止损最大亏</small><b>¥${Number(m.worst_loss_yuan || 0).toFixed(0)}（${m.worst_loss_pct ?? 0}%）</b></div>
-      </div>
-      ${(d.warnings || []).length ? `<div class="bw-flags">${d.warnings.map((w) => `<span class="bw-pill is-caution">⚠️ ${esc(w)}</span>`).join("")}</div>` : ""}
-      ${(d.suggestions || []).length ? `<ul class="bw-list">${d.suggestions.map((s) => `<li>${esc(s)}</li>`).join("")}</ul>` : ""}
-      ${(d.score < 85 || (d.warnings || []).length) ? `<div class="bw-reb-bar"><button type="button" class="bw-reb-btn" id="bwGenRebalance">🎯 生成调仓优化方案</button></div><div id="bwRebalanceBox"></div>` : ""}
-    `;
-    host.querySelectorAll("[data-bw-book]").forEach((btn) => {
-      btn.onclick = () => {
-        portBook = btn.dataset.bwBook;
-        loadPortfolioHealth();
-      };
-    });
-    document.getElementById("bwGenRebalance")?.addEventListener("click", () => loadRebalancePlan());
-  }
-
-  async function loadRebalancePlan() {
-    const box = document.getElementById("bwRebalanceBox");
-    if (!box) return;
-    box.innerHTML = `<div class="bw-sub">正在测算最优减仓股数与止损保护…</div>`;
-    try {
-      const r = await apiGet("/api/holdings/portfolio-rebalance?book=" + encodeURIComponent(portBook));
-      if (!r || !r.ok) throw Error(r?.error || "测算失败");
-      const acts = r.actions || [];
-      const rowsHtml = acts.map((a) => `
-        <div class="bw-reb-row">
-          <div>
-            <b>${esc(a.name)} <small style="font-weight:400;color:#787b99">${esc(a.code)}</small></b>
-            <span class="bw-pill ${a.type === "TRIM" ? "is-caution" : "is-soft"}">${a.type === "TRIM" ? `减仓 ${a.qty} 股` : `止损 ¥${a.stop_loss}`}</span>
-            ${a.pending_t1 ? `<span class="bw-pill is-danger">T+1 锁定</span>` : ""}
-          </div>
-          <small>${esc(a.reason || "")}</small>
-        </div>
-      `).join("");
-      box.innerHTML = `
-        <div class="bw-reb-panel">
-          <div class="bw-reb-head">
-            <span><b>体检分预计：${r.before_score} → <em class="bw-pos">${r.projected_score} 分</em>（${r.score_gain >= 0 ? "+" : ""}${r.score_gain}）</b> · 总仓位 ${r.before_position_pct}% → ${r.projected_position_pct}% · 释放现金 <b>¥${Number(r.released_cash_yuan || 0).toFixed(0)}</b></span>
-            ${acts.length ? (portBook === "paper"
-              ? `<button type="button" class="bw-apply-btn" id="bwApplyRebalance">⚡ 一键应用至模拟盘</button>`
-              : `<button type="button" class="bw-reb-btn" id="bwGoRealSemi">去实盘半自动挂单 →</button>`) : ""}
-          </div>
-          ${rowsHtml || `<div class="bw-sub">当前无需调仓。</div>`}
-          <div id="bwApplyResult"></div>
-        </div>
-      `;
-      document.getElementById("bwApplyRebalance")?.addEventListener("click", async (e) => {
-        const btn = e.currentTarget;
-        btn.disabled = true;
-        btn.textContent = "应用中…";
-        try {
-          const ar = await apiPost("/api/holdings/portfolio-rebalance/apply", {});
-          const out = document.getElementById("bwApplyResult");
-          if (ar && ar.ok) {
-            if (out) out.innerHTML = `<div class="bw-sub" style="color:#046c4e;font-weight:600;margin-top:6px">✓ ${esc(ar.summary || "已挂单")}</div>`;
-            if (typeof showToast === "function") showToast(ar.summary || "已应用模拟盘调仓", "ok");
-            btn.textContent = "已应用至模拟盘";
-          } else {
-            throw Error(ar?.error || "应用失败");
-          }
-        } catch (err) {
-          btn.disabled = false;
-          btn.textContent = "⚡ 一键应用至模拟盘";
-          if (typeof showToast === "function") showToast(err.message || "应用失败", "error");
-        }
-      });
-      document.getElementById("bwGoRealSemi")?.addEventListener("click", () => {
-        if (typeof switchTab === "function") switchTab("plan", "execute");
-      });
-    } catch (e) {
-      box.innerHTML = `<div class="bw-sub">测算失败：${esc(e.message || "请重试")}</div>`;
-    }
-  }
-
-  async function loadPortfolioHealth() {
-    const host = document.getElementById("spPortfolioHealth");
-    if (!host) return;
-    try {
-      const r = await apiGet("/api/holdings/portfolio-health?book=" + encodeURIComponent(portBook));
-      if (r && r.ok) renderPortfolioHealth(r);
-    } catch {
-      host.innerHTML = "";
-    }
-  }
-
-  window.buyerWidgets = { loadMacroPulse, loadBuyerAudit, loadPortfolioHealth };
+  window.buyerWidgets = { loadMacroPulse, loadBuyerAudit };
 
   window.addEventListener("pilot-nav", (e) => {
     const tab = e.detail?.tab || (typeof state !== "undefined" ? state.activeTab : "");
     if (tab === "desk") loadMacroPulse(false);
-    
-    else if (tab === "holdings") loadPortfolioHealth();
   });
 
   document.addEventListener("pilot-ready", () => {
     const tab = typeof state !== "undefined" ? state.activeTab : "desk";
     if (tab === "desk") loadMacroPulse(false);
-    
-    else if (tab === "holdings") loadPortfolioHealth();
   });
 })();

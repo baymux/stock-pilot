@@ -15,14 +15,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from backend import execution_book, profiles, server
-from backend.autotrade import AutoTradeEngine
-from backend.broker import RiskGuard
+from backend import profiles, server
 from backend.config import DEFAULT_RISK_CONFIG
 from backend.db import Database
 from backend.indicators import compute_indicators
 from backend.chanlun import analyze_chanlun
-from backend.monitor import HoldingMonitor
 from backend.strategy import evaluate_holding_coach, evaluate_intraday, evaluate_stock, generate_operation_plan
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -90,30 +87,64 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, html)
 
-        # Remaining 8 modules present (tasks removed)
-        for tab in ("hub", "chat", "desk", "boards", "themes", "plan", "holdings", "review"):
+        # Remaining 5 pure market-research modules present (execution & review removed)
+        for tab in ("hub", "chat", "desk", "boards", "themes"):
             self.assertIn(f'data-tab="{tab}"', html)
             self.assertIn(f'id="tab-{tab}"', html)
 
         for removed_file in (
             "backend/schedules.py",
             "web/tasks.js",
+            "backend/autotrade.py",
+            "backend/broker.py",
+            "backend/broker_export.py",
+            "backend/events.py",
+            "backend/execution_book.py",
+            "backend/flow_board.py",
+            "backend/ledger.py",
+            "backend/monitor.py",
+            "backend/order_report.py",
+            "backend/plans.py",
+            "backend/public_reports.py",
+            "backend/recap.py",
+            "backend/reconcile.py",
+            "backend/research.py",
+            "web/broker_desk.js",
+            "web/broker_desk.css",
+            "web/lab.js",
+            "web/desktop.js",
+            "web/workspace.js",
+            "tests/test_v450_broker_export.py",
             "tests/test_v640_task_center.py",
             "tests/test_scheduled_gap.py",
             "tests/test_radar_worker.py",
         ):
             self.assertFalse((ROOT / removed_file).exists(), f"Should be deleted: {removed_file}")
 
-        for forbidden_task in (
+        for forbidden_exec in (
             'id="tab-tasks"',
             'data-tab="tasks"',
+            'id="tab-plan"',
+            'data-tab="plan"',
+            'id="tab-holdings"',
+            'data-tab="holdings"',
+            'id="tab-review"',
+            'data-tab="review"',
+            'id="btnEmergency"',
+            'id="accountStrip"',
+            'id="holdingModal"',
+            'id="realAccountModal"',
+            "执行与复盘",
+            "实盘计划",
+            "持仓巡检",
+            "交易复盘",
             'id="taskLogModal"',
             'id="ctab-timers"',
             'data-ctab="timers"',
             "/tasks.js",
             'data-setting="timers"',
         ):
-            self.assertNotIn(forbidden_task, html)
+            self.assertNotIn(forbidden_exec, html)
 
     def test_default_risk_config_and_migration_unlock_legacy_rules(self) -> None:
         self.assertFalse(DEFAULT_RISK_CONFIG["enforce_gate"])
@@ -190,30 +221,12 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
         self.assertEqual(coach["coach_action"], "HOLD")
 
     def test_risk_guard_and_market_trend_and_budget_unlocked(self) -> None:
-        guard = RiskGuard(self.db)
-        ok, msg, _ = guard.check_order(
-            code="600519",
-            side="BUY",
-            qty=100,
-            price=1500.0,  # 150,000 yuan (> old 20,000 cap & > old 20% single pos)
-            total_equity=160000.0,
-            existing_pos_value=0.0,
-            strategy_action="FORBID",
-            source="manual",
-        )
-        self.assertTrue(ok, msg)
-
-        # execution_book DEFAULT is unlocked
-        self.assertEqual(execution_book.DEFAULT["total"], 100)
-        self.assertEqual(execution_book.DEFAULT["single"], 100)
-
         # profiles do not impose 10%/15%/20% caps
         self.assertEqual(profiles.PROFILES["steady"][1], 1.0)
         self.assertEqual(profiles.PROFILES["steady"][2], 100)
 
     def test_schedules_and_server_routes(self) -> None:
-        import threading
-        ctx = SimpleNamespace(db=self.db, autotrade=SimpleNamespace(run_tick=Mock()))
+        ctx = SimpleNamespace(db=self.db)
         handler_cls = server.make_handler(ctx)
 
         # Deleted routes return 404
@@ -232,6 +245,18 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             "/api/strategies/compare",
             "/api/market/snapshot",
             "/api/news/deep-scan",
+            "/api/plans",
+            "/api/holdings",
+            "/api/holdings/logs",
+            "/api/holdings/portfolio-health",
+            "/api/review/daily",
+            "/api/review/recap",
+            "/api/review/journal",
+            "/api/broker/state",
+            "/api/autotrade/status",
+            "/api/monitor/status",
+            "/api/reconcile",
+            "/api/settings/summary",
         ):
             req = object.__new__(handler_cls)
             req.path = path
@@ -254,6 +279,14 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             "/api/backtest/experiments",
             "/api/backtest/verify-evidence",
             "/api/backtest/walkforward",
+            "/api/broker/order",
+            "/api/autotrade/run-now",
+            "/api/risk/emergency-stop",
+            "/api/plans/generate",
+            "/api/holdings",
+            "/api/review/diary",
+            "/api/llm/review",
+            "/api/llm/holding-coach",
         ):
             import io
             req = object.__new__(handler_cls)
@@ -273,16 +306,6 @@ class TestV700CleanupAndNoHardcodedRules(unittest.TestCase):
             req.do_GET()
             payload = req._send_json.call_args.args[0]
             self.assertTrue(payload["ok"], f"{path} failed: {payload}")
-
-        # HoldingMonitor.start() and AutoTradeEngine.start() spawn zero threads
-        before_names = {t.name for t in threading.enumerate()}
-        mon = HoldingMonitor(ctx)
-        mon.start()
-        eng = AutoTradeEngine(SimpleNamespace(db=self.db, paper=Mock(), paper_only=True, analyze_symbol=Mock()))
-        eng.start()
-        self.assertIsNone(eng.scheduled_tick(manual=False))
-        after_names = {t.name for t in threading.enumerate()}
-        self.assertEqual(after_names - before_names, set())
 
 
 

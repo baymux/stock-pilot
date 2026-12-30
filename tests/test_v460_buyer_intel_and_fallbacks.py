@@ -141,20 +141,5 @@ class TestV460BuyerIntelAndFallbacks(unittest.TestCase):
         self.assertTrue(pulse["emotion"]["ok"])
         self.assertEqual(pulse["emotion"]["latest"]["promotion_rate_pct"], 20.0)
 
-    def test_portfolio_health_concentration_and_stoploss(self) -> None:
-        # 空仓应返回 100 分
-        empty_h = buyer_intel.build_portfolio_health(self.ctx, book="real")
-        self.assertEqual(empty_h["score"], 100)
-        self.assertEqual(empty_h["grade"], "empty")
-
-        # 登记两只无止损且集中在科技/券商的实盘持仓
-        self.db.create_or_add_holding(code="600030", name="中信证券", is_etf=False, qty=200, price=25.0, stop_loss=0.0, bought_date="2026-12-24", account_type="real")
-        self.db.create_or_add_holding(code="512880", name="证券ETF", is_etf=True, qty=2000, price=1.0, stop_loss=0.0, bought_date="2026-12-24", account_type="real")
-        h = buyer_intel.build_portfolio_health(self.ctx, book="real")
-        self.assertLess(h["score"], 80)
-        self.assertTrue(any("未设止损" in w for w in h["warnings"]))
-        self.assertTrue(h["metrics"]["worst_loss_yuan"] > 0)
-
-
 if __name__ == "__main__":
     unittest.main()

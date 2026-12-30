@@ -92,19 +92,14 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
 
         with patch("backend.hub.fetch_market_overview", return_value=fake_ov), \
              patch("backend.buyer_intel.fetch_market_macro_pulse", return_value=fake_macro), \
-             patch("backend.buyer_intel.build_portfolio_health", side_effect=[fake_real_h, fake_paper_h]), \
-             patch("backend.fund_flow.get_fund_flow_overview", return_value=fake_ff), \
-             patch("backend.market.fetch_tencent_batch_quotes", return_value={}):
+             patch("backend.fund_flow.get_fund_flow_overview", return_value=fake_ff):
             res = hub.build_hub_summary(self.ctx, force_refresh=True)
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["kpis"]["limit_up"], 24)
         self.assertEqual(res["kpis"]["yesterday_premium_pct"], -1.39)
-        self.assertEqual(res["kpis"]["real_cash"], 8800.0)
-        self.assertEqual(res["real_overview"]["cash"], 8800.0)
-        self.assertEqual(res["real_overview"]["total_equity"], 8800.0)
-        self.assertEqual(res["paper_overview"]["cash"], 20000.0)
-        self.assertEqual(res["paper_overview"]["total_equity"], 20000.0)
+        self.assertNotIn("real_overview", res)
+        self.assertNotIn("paper_overview", res)
         mt = res["market_temp"]
         self.assertGreaterEqual(mt["score"], 0)
         self.assertLessEqual(mt["score"], 100)
@@ -122,8 +117,6 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         self.assertEqual(tm["down_count"], 2)
         ids = {t["id"] for t in res["todos"]}
         self.assertIn("cold_relay", ids)
-        self.assertIn("missing_sl_实盘", ids)
-        self.assertIn("low_score_实盘", ids)
         self.assertIn("margin_outflow", ids)
         self.assertIn("idx_drop_创业板指", ids)
         self.assertEqual(res["todos"][0]["priority"], "high")
@@ -131,14 +124,15 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
         html = Path("web/index.html").read_text(encoding="utf-8")
         self.assertIn("<span>概览</span>", html)
         self.assertNotIn("<span>AI总控台</span>", html)
+        self.assertNotIn("执行与复盘", html)
         wb_js = Path("web/workbench_v5.js").read_text(encoding="utf-8")
         self.assertNotIn("今日待处理", wb_js)
         self.assertNotIn("需要你处理", wb_js)
-        self.assertIn("实盘概览", wb_js)
-        self.assertIn("模拟盘概览", wb_js)
+        self.assertNotIn("实盘概览", wb_js)
+        self.assertNotIn("模拟盘概览", wb_js)
+        self.assertNotIn("持仓健康", wb_js)
         self.assertIn("市场温度", wb_js)
         self.assertIn("题材涨跌", wb_js)
-        self.assertIn("持仓健康", wb_js)
         self.assertIn("hubBriefModal", wb_js)
         self.assertIn("查看简报", wb_js)
         self.assertNotIn('id="hubBriefBox"', wb_js)
@@ -158,16 +152,15 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
     def test_hub_brief_calls_llm_and_persists_state(self) -> None:
         with patch("backend.hub.fetch_market_overview", return_value={"indices": [], "breadth": {}}), \
              patch("backend.buyer_intel.fetch_market_macro_pulse", return_value={"emotion": {}, "margin": {}}), \
-             patch("backend.buyer_intel.build_portfolio_health", return_value={"ok": True, "score": 100, "metrics": {}}), \
              patch("backend.fund_flow.get_fund_flow_overview", return_value={"concept": {"items": []}, "industry": {"items": []}}), \
-             patch("backend.llm.call_llm", return_value={"ok": True, "content": "**定调**：轻仓防守。", "model_alias": "test-model"}):
+             patch("backend.llm.call_llm", return_value={"ok": True, "content": "**定调**：震荡观察。", "model_alias": "test-model"}):
             rep = hub.generate_hub_brief(self.ctx)
 
         self.assertTrue(rep["ok"])
-        self.assertIn("轻仓防守", rep["content"])
+        self.assertIn("震荡观察", rep["content"])
         saved = self.db.read_state(hub.HUB_BRIEF_KEY) or {}
         self.assertEqual(saved.get("model_alias"), "test-model")
-        self.assertIn("轻仓防守", saved.get("content", ""))
+        self.assertIn("震荡观察", saved.get("content", ""))
 
     def test_ai_chat_lifecycle_and_context_attachment(self) -> None:
         self.db.upsert_llm_model(
@@ -294,10 +287,11 @@ class TestV500WorkbenchHubChat(unittest.TestCase):
             'id="tab-chat"',
             'id="mvMacroPulse"',
             'id="btnConfigCenter"',
-            'id="btnEmergency"',
             'id="searchInput"',
         ):
             self.assertIn(needle, html)
+        for gone in ('id="btnEmergency"', 'id="tab-plan"', 'id="tab-holdings"', 'id="tab-review"'):
+            self.assertNotIn(gone, html)
 
 
 if __name__ == "__main__":

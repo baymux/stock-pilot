@@ -3563,3 +3563,7 @@ html, body {
   background: #f8fafc;
 }
 
+
+.v5-kpi4 { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
+.v5-hub .bw-emo-svg { width: 100%; max-height: 200px; display: block; }
+@media (max-width: 900px) { .v5-kpi4 { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; } }
