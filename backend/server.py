@@ -448,9 +448,17 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/paper-sim/dashboard":
-                    from . import paper_sim
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
                     ref = (qs.get("refresh", ["1"])[0]) not in ("0", "false", "no")
-                    self._send_json(paper_sim.get_dashboard(ctx.db, refresh_quotes=ref))
+                    self._send_json(paper_sim.get_dashboard(ctx.db, refresh_quotes=ref, exit_rules=sp_cfg.get("sim_exit_rules")))
+                    return
+
+                if path == "/api/paper-sim/watch":
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    ref = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    self._send_json(paper_sim.get_realtime_watch_view(ctx.db, sp_cfg, refresh_quotes=ref))
                     return
 
                 if path == "/api/paper-sim/deliveries":
@@ -1215,7 +1223,9 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     return
 
                 if path == "/api/paper-sim/buy":
-                    from . import paper_sim
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    req_open = bool(body["require_market_open"]) if "require_market_open" in body else bool(sp_cfg["capital"].get("sim_trading_hours_only", True))
                     res = paper_sim.execute_buy(
                         ctx.db,
                         str(body.get("code") or ""),
@@ -1226,6 +1236,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         reason=str(body.get("reason") or ""),
                         source_strategy=str(body.get("source_strategy") or ""),
                         run_id=str(body.get("run_id") or ""),
+                        require_market_open=req_open,
                     )
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
@@ -1234,6 +1245,7 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     from . import paper_sim, smart_pick
                     sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
                     enforce_t1 = bool(body["enforce_t1"]) if "enforce_t1" in body else bool(sp_cfg["capital"].get("sim_enforce_t1", True))
+                    req_open = bool(body["require_market_open"]) if "require_market_open" in body else bool(sp_cfg["capital"].get("sim_trading_hours_only", True))
                     res = paper_sim.execute_sell(
                         ctx.db,
                         str(body.get("code") or ""),
@@ -1243,6 +1255,33 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         reason=str(body.get("reason") or ""),
                         run_id=str(body.get("run_id") or ""),
                         enforce_t1=enforce_t1,
+                        require_market_open=req_open,
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/paper-sim/watch/tick":
+                    from . import paper_sim, smart_pick
+                    sp_cfg = smart_pick.get_smart_pick_config(ctx.db)
+                    res = paper_sim.run_realtime_watch_tick(
+                        ctx.db, sp_cfg, refresh_quotes=bool(body.get("refresh_quotes", True)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/paper-sim/watch/add":
+                    from . import paper_sim
+                    res = paper_sim.add_watch_candidate(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        name=str(body.get("name") or ""),
+                        target_shares=int(float(body.get("target_shares") or 100)),
+                        target_weight_pct=float(body.get("target_weight_pct") or 0.0),
+                        position_tier=str(body.get("position_tier") or "标准主仓"),
+                        sizing_reason=str(body.get("sizing_reason") or "手动加入实时监控"),
+                        ref_entry=float(body.get("ref_entry") or 0.0),
+                        ref_stop=float(body.get("ref_stop") or 0.0),
+                        source_strategy=str(body.get("source_strategy") or ""),
                     )
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
@@ -1318,6 +1357,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_sp_del:
                 from . import smart_pick
                 res = smart_pick.delete_smart_pick_run(ctx.db, m_sp_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            m_pw_del = re.fullmatch(r"/api/paper-sim/watch/([0-9a-zA-Z]{6})", path)
+            if m_pw_del:
+                from . import paper_sim
+                res = paper_sim.remove_watch_candidate(ctx.db, m_pw_del.group(1))
                 self._send_json(res, status=(200 if res.get("ok") else 404))
                 return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)

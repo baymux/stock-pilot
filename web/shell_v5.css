@@ -4044,10 +4044,40 @@ html, body {
 
 .sp-pick-up { color: #dc2626 !important; }
 .sp-pick-down { color: #16a34a !important; }
-.sp-pick-badge { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #e2e8f0; color: #334155; }
+.sp-pick-badge { display: inline-flex; align-items: center; justify-content: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #e2e8f0; color: #334155; white-space: nowrap; flex-shrink: 0; }
 .sp-pick-badge.buy { background: #fee2e2; color: #b91c1c; }
 .sp-pick-badge.sell { background: #dcfce7; color: #166534; }
-.sp-pick-tag { display: inline-block; padding: 1px 7px; border-radius: 6px; font-size: 11px; background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
+.sp-pick-tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px; font-size: 11px; background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; white-space: nowrap; flex-shrink: 0; }
+
+/* 仓位占比可视化 & 实时监控横幅 */
+.sp-pick-alloc-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 14px; }
+.sp-pick-alloc-head { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; font-weight: 600; color: #0f172a; margin-bottom: 7px; }
+.sp-pick-alloc-strip { display: flex; height: 12px; width: 100%; border-radius: 999px; overflow: hidden; background: #e2e8f0; gap: 1px; }
+.sp-pick-alloc-seg { height: 100%; transition: width 0.35s ease; }
+.sp-pick-alloc-seg.cash { background: #cbd5e1; }
+.sp-pick-alloc-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; font-size: 12px; color: #334155; }
+.sp-pick-alloc-leg { display: inline-flex; align-items: center; gap: 5px; }
+.sp-pick-alloc-leg i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+.sp-pick-weight-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 106px; }
+.sp-pick-weight-bar { flex: 1; height: 6px; border-radius: 999px; background: #e2e8f0; overflow: hidden; }
+.sp-pick-weight-bar i { display: block; height: 100%; background: #2563eb; border-radius: 999px; }
+.sp-pick-weight-bar i.core { background: #dc2626; }
+.sp-pick-weight-bar i.std { background: #2563eb; }
+.sp-pick-weight-bar i.light { background: #0ea5e9; }
+
+.sp-pick-tier { display: inline-block; font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 5px; margin-bottom: 3px; white-space: nowrap; }
+.sp-pick-tier.core { background: #fee2e2; color: #b91c1c; }
+.sp-pick-tier.std { background: #dbeafe; color: #1d4ed8; }
+.sp-pick-tier.light { background: #e0f2fe; color: #0369a1; }
+.sp-pick-rsn { color: #1d4ed8; font-size: 11px; margin-bottom: 2px; }
+
+.sp-pick-watch-banner { display: flex; align-items: center; gap: 10px; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; border: 1px solid #e2e8f0; background: #f8fafc; }
+.sp-pick-watch-banner.is-live { background: #f0fdf4; border-color: #bbf7d0; }
+.sp-pick-watch-banner.is-closed { background: #f8fafc; border-color: #cbd5e1; }
+.sp-pick-pulse { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 9px; background: #94a3b8; }
+.sp-pick-watch-banner.is-live .sp-pick-pulse { background: #16a34a; box-shadow: 0 0 0 4px rgba(22, 163, 74, 0.2); }
+.sp-pick-watch-txt { font-size: 12.5px; color: #0f172a; }
 .sp-pick-tag.is-hi { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
 .sp-pick-tag.is-warn { background: #fef3c7; color: #92400e; border-color: #fde68a; }
 .sp-pick-grade { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; }

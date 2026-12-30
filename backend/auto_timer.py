@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""智能选股与模拟盘定时自动运行守护线程（可启停、交易日过滤、同日时段去重、盘中自动卖出检查）。"""
+"""智能选股定时触发 + 盘中双轨实时监控守护线程：
+- 智能选股定时扫描：按交易日与配置时间点自动跑四步流水线（同日时段去重）。
+- 盘中双轨实时监控：开盘连续竞价时段（09:30-11:30 / 13:00-14:57）高频盯盘，
+  对「选股未买监控池」检测实时买入信号并按动态仓位买入，对「已买持仓」实时监控止盈/止损/移动回撤/卖点。
+"""
 
 from datetime import datetime
 import json
@@ -47,17 +51,17 @@ def compute_next_run_hint(timer_cfg: dict[str, Any], now: datetime | None = None
 
 
 class SmartPickTimer:
-    """后台轻量级定时触发器，使用 Event 控制优雅停止。"""
+    """后台轻量级定时与盘中实时监控守护线程，使用 Event 控制优雅停止。"""
 
-    def __init__(self, db: Database, *, poll_interval_sec: float = 20.0):
+    def __init__(self, db: Database, *, poll_interval_sec: float = 10.0):
         self.db = db
         self.poll_interval_sec = max(1.0, float(poll_interval_sec))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
-        self._last_exit_check_ts: float = 0.0
+        self._last_watch_ts: float = 0.0
         self._last_run_at: str = ""
-        self._last_exit_check_at: str = ""
+        self._last_watch_at: str = ""
 
     def start(self) -> None:
         with self._lock:
@@ -81,7 +85,7 @@ class SmartPickTimer:
         raw = self.db.read_state(TIMER_STATE_KEY)
         if isinstance(raw, dict):
             return dict(raw)
-        return {"fired_slots": [], "last_run_at": "", "last_exit_check_at": ""}
+        return {"fired_slots": [], "last_run_at": "", "last_watch_at": ""}
 
     def _save_state(self, state: dict[str, Any]) -> None:
         slots = list(state.get("fired_slots") or [])[-80:]
@@ -92,59 +96,63 @@ class SmartPickTimer:
                 (TIMER_STATE_KEY, json.dumps(state, ensure_ascii=False)),
             )
 
-    def check_once(self, *, now: datetime | None = None, runner: Any = None, exit_checker: Any = None) -> dict[str, Any]:
+    def check_once(
+        self,
+        *,
+        now: datetime | None = None,
+        runner: Any = None,
+        watch_runner: Any = None,
+    ) -> dict[str, Any]:
         """单次检查：供后台循环与单元测试直接调用。"""
         cfg = smart_pick.get_smart_pick_config(self.db)
+        cap_cfg = cfg.get("capital") or {}
         tcfg = cfg.get("timer") or {}
         t = now or cal.now_cn()
         today_s = t.strftime("%Y-%m-%d")
         cur_min = t.hour * 60 + t.minute
-        result: dict[str, Any] = {"ran_pick": False, "slot": "", "ran_exit_check": False}
-
-        if not tcfg.get("enabled"):
-            return result
-        if tcfg.get("trading_days_only", True) and not cal.is_trading_day(t.date()):
-            return result
+        result: dict[str, Any] = {"ran_pick": False, "slot": "", "ran_watch": False}
 
         state = self._read_state()
-        fired = set(str(x) for x in (state.get("fired_slots") or []))
 
-        # 1. 智能选股定时触发（允许 0~2 分钟窗口并按日期+时间去重）
-        for rt in (tcfg.get("run_times") or []):
-            target_min = _hm_to_minutes(rt)
-            if target_min is None:
-                continue
-            slot_key = f"{today_s}:{rt}"
-            if slot_key in fired:
-                continue
-            if 0 <= (cur_min - target_min) <= 2:
-                fired.add(slot_key)
-                state["fired_slots"] = sorted(fired)
-                state["last_run_at"] = t.strftime("%Y-%m-%d %H:%M:%S")
-                self._last_run_at = state["last_run_at"]
-                self._save_state(state)
-                run_fn = runner or smart_pick.run_smart_pick_pipeline
-                run_fn(self.db, trigger_source=f"timer:{rt}")
-                result["ran_pick"] = True
-                result["slot"] = rt
-                break
+        # 1. 智能选股定时触发（需开启 timer.enabled，允许 0~2 分钟窗口并按日期+时间去重）
+        if tcfg.get("enabled") and (not tcfg.get("trading_days_only", True) or cal.is_trading_day(t.date())):
+            fired = set(str(x) for x in (state.get("fired_slots") or []))
+            for rt in (tcfg.get("run_times") or []):
+                target_min = _hm_to_minutes(rt)
+                if target_min is None:
+                    continue
+                slot_key = f"{today_s}:{rt}"
+                if slot_key in fired:
+                    continue
+                if 0 <= (cur_min - target_min) <= 2:
+                    fired.add(slot_key)
+                    state["fired_slots"] = sorted(fired)
+                    state["last_run_at"] = t.strftime("%Y-%m-%d %H:%M:%S")
+                    self._last_run_at = state["last_run_at"]
+                    self._save_state(state)
+                    run_fn = runner or smart_pick.run_smart_pick_pipeline
+                    run_fn(self.db, trigger_source=f"timer:{rt}")
+                    result["ran_pick"] = True
+                    result["slot"] = rt
+                    break
 
-        # 2. 盘中模拟盘自动卖出检查
-        interval_min = int(tcfg.get("auto_sell_check_interval_min") or 0)
-        if cfg["capital"].get("sim_auto_trade", True) and interval_min > 0 and cal.market_open(t):
-            now_ts = time.monotonic()
-            if self._last_exit_check_ts <= 0 or (now_ts - self._last_exit_check_ts) >= interval_min * 60:
-                self._last_exit_check_ts = now_ts
-                self._last_exit_check_at = t.strftime("%Y-%m-%d %H:%M:%S")
-                state["last_exit_check_at"] = self._last_exit_check_at
-                self._save_state(state)
-                chk_fn = exit_checker or paper_sim.check_positions_for_auto_sell
-                chk_fn(
-                    self.db,
-                    cfg.get("sim_exit_rules") or {},
-                    enforce_t1=bool(cfg["capital"].get("sim_enforce_t1", True)),
-                )
-                result["ran_exit_check"] = True
+        # 2. 盘中双轨实时监控（只要开了自动交易+实时监控且处于 A 股开盘时段即持续监控，不依赖定时选股开关）
+        watch_on = bool(cap_cfg.get("sim_auto_trade", True)) and bool(cap_cfg.get("sim_realtime_watch", True))
+        watch_interval_sec = max(0, int(tcfg.get("watch_interval_sec") or 30))
+        if watch_on and watch_interval_sec > 0 and cal.is_cn_trading_time(t):
+            paper_sim.ensure_tables(self.db)
+            pos_cnt = int(self.db._conn.execute("SELECT COUNT(*) FROM sim_positions").fetchone()[0] or 0)
+            watch_cnt = int(self.db._conn.execute("SELECT COUNT(*) FROM sim_watch_queue WHERE status = 'WATCHING'").fetchone()[0] or 0)
+            if pos_cnt > 0 or watch_cnt > 0:
+                now_ts = time.monotonic()
+                if self._last_watch_ts <= 0 or (now_ts - self._last_watch_ts) >= watch_interval_sec:
+                    self._last_watch_ts = now_ts
+                    self._last_watch_at = t.strftime("%Y-%m-%d %H:%M:%S")
+                    state["last_watch_at"] = self._last_watch_at
+                    self._save_state(state)
+                    w_fn = watch_runner or paper_sim.run_realtime_watch_tick
+                    w_fn(self.db, cfg, now=t)
+                    result["ran_watch"] = True
 
         return result
 
@@ -157,15 +165,20 @@ class SmartPickTimer:
 
     def get_status(self) -> dict[str, Any]:
         cfg = smart_pick.get_smart_pick_config(self.db)
+        cap_cfg = cfg.get("capital") or {}
         tcfg = cfg.get("timer") or {}
         state = self._read_state()
+        sess = paper_sim.get_market_session_state()
         return {
             "running": bool(self._thread and self._thread.is_alive()),
             "enabled": bool(tcfg.get("enabled", False)),
             "trading_days_only": bool(tcfg.get("trading_days_only", True)),
             "run_times": list(tcfg.get("run_times") or []),
-            "auto_sell_check_interval_min": int(tcfg.get("auto_sell_check_interval_min") or 0),
+            "watch_enabled": bool(cap_cfg.get("sim_auto_trade", True)) and bool(cap_cfg.get("sim_realtime_watch", True)),
+            "watch_interval_sec": int(tcfg.get("watch_interval_sec") or 30),
+            "in_trading_session": sess["in_trading_session"],
+            "phase_label": sess["phase_label"],
             "next_run_hint": compute_next_run_hint(tcfg),
             "last_run_at": self._last_run_at or str(state.get("last_run_at") or ""),
-            "last_exit_check_at": self._last_exit_check_at or str(state.get("last_exit_check_at") or ""),
+            "last_watch_at": self._last_watch_at or str(state.get("last_watch_at") or ""),
         }

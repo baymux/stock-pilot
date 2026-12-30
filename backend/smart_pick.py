@@ -44,13 +44,15 @@ JOBS_KV_KEY = "smart_pick:active_job"
 DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
     "capital": {
         "real_capital": 100000.0,
-        "real_max_single_pct": 20.0,
+        "real_max_single_pct": 30.0,
         "real_max_positions": 5,
         "sim_capital": 100000.0,
-        "sim_max_single_pct": 20.0,
+        "sim_max_single_pct": 30.0,
         "sim_max_positions": 5,
         "sim_auto_trade": True,
         "sim_enforce_t1": True,
+        "sim_trading_hours_only": True,
+        "sim_realtime_watch": True,
     },
     "scan": {
         "universe": "all_market",
@@ -89,6 +91,7 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "trading_days_only": True,
         "run_times": ["09:40", "14:35"],
         "auto_sell_check_interval_min": 15,
+        "watch_interval_sec": 30,
     },
 }
 
@@ -114,6 +117,7 @@ _STEP3_SYSTEM_PROMPT = """你是 Stock Pilot 的 A 股智能选股首席投研�
       "code": "600519",
       "verdict": "推荐|观察|放弃",
       "ai_score": 82,
+      "suggested_weight_pct": 18,
       "logic": "结合行情总览/短线连板/趋势题材/资金/公告的核心理由",
       "risk": "主要风险点",
       "ref_entry": 1500.0,
@@ -214,13 +218,15 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out = _deep_merge(DEFAULT_SMART_PICK_CONFIG, cfg)
     c = out["capital"]
     c["real_capital"] = max(1000.0, _safe_float(c.get("real_capital"), 100000.0))
-    c["real_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("real_max_single_pct"), 20.0)))
+    c["real_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("real_max_single_pct"), 30.0)))
     c["real_max_positions"] = max(1, min(50, int(_safe_float(c.get("real_max_positions"), 5))))
     c["sim_capital"] = max(1000.0, _safe_float(c.get("sim_capital"), 100000.0))
-    c["sim_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("sim_max_single_pct"), 20.0)))
+    c["sim_max_single_pct"] = max(1.0, min(100.0, _safe_float(c.get("sim_max_single_pct"), 30.0)))
     c["sim_max_positions"] = max(1, min(50, int(_safe_float(c.get("sim_max_positions"), 5))))
     c["sim_auto_trade"] = bool(c.get("sim_auto_trade", True))
     c["sim_enforce_t1"] = bool(c.get("sim_enforce_t1", True))
+    c["sim_trading_hours_only"] = bool(c.get("sim_trading_hours_only", True))
+    c["sim_realtime_watch"] = bool(c.get("sim_realtime_watch", True))
 
     s = out["scan"]
     if s.get("universe") not in ("all_market", "all_ashare", "all_etf", "watchlist"):
@@ -262,6 +268,7 @@ def _sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     t["trading_days_only"] = bool(t.get("trading_days_only", True))
     t["run_times"] = _normalize_run_times(t.get("run_times"))
     t["auto_sell_check_interval_min"] = max(0, min(240, int(_safe_float(t.get("auto_sell_check_interval_min"), 15))))
+    t["watch_interval_sec"] = max(10, min(300, int(_safe_float(t.get("watch_interval_sec"), 30))))
     return out
 
 
@@ -1179,6 +1186,7 @@ def _run_step3_ai_analysis(
         items_map[c] = {
             "verdict": verdict,
             "ai_score": max(0.0, min(100.0, _safe_float(it.get("ai_score"), 60.0))),
+            "suggested_weight_pct": max(0.0, min(100.0, _safe_float(it.get("suggested_weight_pct"), 0.0))),
             "logic": str(it.get("logic") or "").strip(),
             "risk": str(it.get("risk") or "").strip(),
             "ref_entry": _safe_float(it.get("ref_entry"), 0.0),
@@ -1200,6 +1208,61 @@ def _run_step3_ai_analysis(
 
 # ==================== Step 4: 特殊策略筛选 + 实盘/模拟盘双资金方案 ====================
 
+def _compute_dynamic_weight(
+    c: dict[str, Any],
+    *,
+    max_single_pct: float,
+) -> tuple[float, str, str]:
+    """根据综合分、AI 评级、共振强度、卖点冲突、基本面风险及 AI 建议仓位动态计算单票目标仓位占比。"""
+    score = _safe_float(c.get("final_score"), _safe_float(c.get("cv_score"), 50.0))
+    verdict = str(c.get("ai_verdict") or "")
+    cv_grade = str(c.get("cv_grade") or "")
+    hits = int(_safe_float(c.get("buy_strategy_count"), 1))
+    conflicts = int(_safe_float(c.get("sell_conflict_count"), 0))
+    quant_ai = bool(c.get("quant_ai_resonance"))
+    red_flags = list(((c.get("fundamental") or {}).get("red_flags") or []))
+    ai_sug_wt = _safe_float(c.get("ai_suggested_weight_pct"), 0.0)
+
+    if score >= 80 and (verdict == "推荐" or cv_grade.startswith("A")):
+        base_ratio, tier = 0.90, "核心重仓"
+    elif score >= 68:
+        base_ratio, tier = 0.65, "标准主仓"
+    elif score >= 55:
+        base_ratio, tier = 0.42, "轻仓试探"
+    else:
+        base_ratio, tier = 0.25, "极轻观察"
+
+    reasons = [f"综合{score:.1f}分→{tier}"]
+    factor = 1.0
+    if quant_ai:
+        factor *= 1.15
+        reasons.append("量化+AI共振×1.15")
+    if hits >= 4:
+        factor *= 1.10
+        reasons.append(f"{hits}策略共振×1.10")
+    if conflicts > 0:
+        c_mul = max(0.55, 1.0 - 0.12 * conflicts)
+        factor *= c_mul
+        reasons.append(f"{conflicts}卖点冲突×{c_mul:.2f}")
+    if red_flags:
+        factor *= 0.80
+        reasons.append("基本面风险×0.80")
+    if verdict == "推荐":
+        factor *= 1.12
+        reasons.append("AI推荐×1.12")
+    elif verdict == "观察":
+        factor *= 0.85
+        reasons.append("AI观察×0.85")
+
+    raw_wt = min(max_single_pct, max(5.0, max_single_pct * base_ratio * factor))
+    if ai_sug_wt > 0:
+        capped_ai = min(max_single_pct, ai_sug_wt)
+        raw_wt = 0.5 * raw_wt + 0.5 * capped_ai
+        reasons.append(f"融合AI建议{capped_ai:.1f}%")
+
+    return round(min(max_single_pct, max(5.0, raw_wt)), 2), tier, " · ".join(reasons)
+
+
 def _allocate_for_capital(
     passed: list[dict[str, Any]],
     *,
@@ -1210,13 +1273,21 @@ def _allocate_for_capital(
     open_positions_count: int = 0,
     already_held_codes: set[str] | None = None,
     account_label: str = "实盘",
+    market_stance: str = "中性震荡",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     held = already_held_codes or set()
     remaining_cash = max(0.0, float(available_cash))
     open_slots = max(0, int(max_positions) - int(open_positions_count))
-    per_slot_cap = max(0.0, float(total_capital) * max(1.0, float(max_single_pct)) / 100.0)
+    cap_pct = max(1.0, min(100.0, float(max_single_pct)))
 
-    picks: list[dict[str, Any]] = []
+    if "偏多" in str(market_stance):
+        exposure_cap_pct = 95.0
+    elif "谨慎" in str(market_stance) or "偏空" in str(market_stance):
+        exposure_cap_pct = 50.0
+    else:
+        exposure_cap_pct = 75.0
+
+    eligible: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
     for c in passed:
@@ -1224,21 +1295,42 @@ def _allocate_for_capital(
         if code in held:
             skipped.append({"code": code, "name": c["name"], "reason": f"已在{account_label}持仓中"})
             continue
-        if len(picks) >= open_slots:
+        if str(c.get("ai_verdict") or "") == "放弃":
+            skipped.append({"code": code, "name": c["name"], "reason": "AI 评级为放弃，不予配仓"})
+            continue
+        if len(eligible) >= open_slots:
             skipped.append({"code": code, "name": c["name"], "reason": f"达到{account_label}最大持仓槽位上限（{max_positions} 只）"})
             continue
         price = _safe_float(c.get("price"), 0.0)
         if price <= 0:
             skipped.append({"code": code, "name": c["name"], "reason": "缺乏有效价格"})
             continue
-        slot_budget = min(remaining_cash, per_slot_cap)
+        wt_pct, tier, sizing_rsn = _compute_dynamic_weight(c, max_single_pct=cap_pct)
+        eligible.append({**c, "_target_wt": wt_pct, "_tier": tier, "_sizing_rsn": sizing_rsn})
+
+    # 按市场定调总仓位上限与当前可用现金比例做等比归一化
+    if eligible and total_capital > 0:
+        cash_pct = max(0.0, remaining_cash / total_capital * 100.0)
+        batch_cap_pct = min(exposure_cap_pct, cash_pct)
+        sum_wt = sum(x["_target_wt"] for x in eligible)
+        if sum_wt > batch_cap_pct > 0:
+            scale = batch_cap_pct / sum_wt
+            for x in eligible:
+                x["_target_wt"] = round(x["_target_wt"] * scale, 2)
+                x["_sizing_rsn"] += f" · 按「{market_stance}」总仓上限{exposure_cap_pct:.0f}%归一化"
+
+    picks: list[dict[str, Any]] = []
+    for c in eligible:
+        price = _safe_float(c.get("price"), 0.0)
+        target_wt = float(c["_target_wt"])
+        target_budget = min(remaining_cash, total_capital * target_wt / 100.0)
         lot_cost = price * 100.0
-        lots = int(slot_budget // lot_cost)
+        lots = int(target_budget // lot_cost)
         if lots < 1:
             skipped.append({
-                "code": code,
+                "code": c["code"],
                 "name": c["name"],
-                "reason": f"单手成本 ¥{lot_cost:,.2f} 超出{account_label}单槽预算 ¥{slot_budget:,.2f}",
+                "reason": f"目标仓位 {target_wt:.1f}%（¥{target_budget:,.0f}）不足买 1 手（¥{lot_cost:,.0f}）",
             })
             continue
         shares = lots * 100
@@ -1248,7 +1340,7 @@ def _allocate_for_capital(
         picks.append(
             {
                 "time": c["time"],
-                "code": code,
+                "code": c["code"],
                 "name": c["name"],
                 "is_etf": c["is_etf"],
                 "price": price,
@@ -1257,7 +1349,10 @@ def _allocate_for_capital(
                 "suggested_shares": shares,
                 "suggested_lots": lots,
                 "estimated_cost": est_cost,
+                "target_weight_pct": target_wt,
                 "weight_pct": weight_pct,
+                "position_tier": c["_tier"],
+                "sizing_reason": c["_sizing_rsn"],
                 "cv_score": c["cv_score"],
                 "cv_grade": c["cv_grade"],
                 "ai_verdict": c["ai_verdict"],
@@ -1305,6 +1400,7 @@ def _run_step4_filter_and_size(
             "time": now_s,
             "ai_verdict": ai_verdict,
             "ai_score": round(ai_score, 1),
+            "ai_suggested_weight_pct": _safe_float(ai_info.get("suggested_weight_pct"), 0.0),
             "final_score": final_score,
             "ai_logic": str(ai_info.get("logic") or ""),
             "ai_risk": str(ai_info.get("risk") or ""),
@@ -1376,14 +1472,16 @@ def _run_step4_filter_and_size(
 
     passed.sort(key=lambda x: (-x["final_score"], -x["buy_strategy_count"], x["sell_conflict_count"]))
 
+    market_stance = str(step3.get("market_stance") or "中性震荡")
     real_cap = _safe_float(cap.get("real_capital"), 100000.0)
     real_picks, real_skipped = _allocate_for_capital(
         passed,
         total_capital=real_cap,
         available_cash=real_cap,
-        max_single_pct=_safe_float(cap.get("real_max_single_pct"), 20.0),
+        max_single_pct=_safe_float(cap.get("real_max_single_pct"), 30.0),
         max_positions=int(_safe_float(cap.get("real_max_positions"), 5)),
         account_label="实盘",
+        market_stance=market_stance,
     )
 
     sim_dash = paper_sim.get_dashboard(db, refresh_quotes=False)
@@ -1395,11 +1493,12 @@ def _run_step4_filter_and_size(
         passed,
         total_capital=sim_total,
         available_cash=sim_cash,
-        max_single_pct=_safe_float(cap.get("sim_max_single_pct"), 20.0),
+        max_single_pct=_safe_float(cap.get("sim_max_single_pct"), 30.0),
         max_positions=int(_safe_float(cap.get("sim_max_positions"), 5)),
         open_positions_count=len(sim_held),
         already_held_codes=sim_held,
         account_label="模拟盘",
+        market_stance=market_stance,
     )
 
     return {

@@ -1,13 +1,20 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
-"""模拟盘全功能引擎：账户管理、持仓看板、交割单（含 CSV 导出）、交易动作记录、A 股 T+1 校验与自动买卖。"""
+"""模拟盘全功能引擎：
+- 账户管理、持仓看板、交割单（含 CSV 导出）、交易动作记录、A 股 T+1 校验
+- 严格开盘时段约束（09:30-11:30 / 13:00-14:57 连续竞价时段）
+- 双轨盘中实时监控：
+  1. 选股待买监控池（sim_watch_queue）：非开盘或未出信号时等待，开盘后实时检测买入信号并按动态目标仓位自动买入
+  2. 已买入持仓监控：实时计算距止损/止盈线距离，开盘时段自动执行止损、止盈、移动回撤与来源策略卖点退出
+"""
 
 import csv
 import io
 import json
 import math
 import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -15,16 +22,20 @@ from . import calendar_cn as cal, market
 from .config import is_etf_code, normalize_code
 from .db import Database
 
+WATCH_STATE_KV_KEY = "paper_sim:watch_state"
+
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[int] = set()
+_LAST_STRAT_CHECK_TS: dict[int, float] = {}
+_ALERT_DEDUP: dict[tuple[int, str, str], float] = {}
 
 
-def _now_str() -> str:
-    return cal.now_cn().strftime("%Y-%m-%d %H:%M:%S")
+def _now_str(now: datetime | None = None) -> str:
+    return (now or cal.now_cn()).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _today_str() -> str:
-    return cal.now_cn().strftime("%Y-%m-%d")
+def _today_str(now: datetime | None = None) -> str:
+    return (now or cal.now_cn()).strftime("%Y-%m-%d")
 
 
 def _safe_float(v: Any, default: float = 0.0) -> float:
@@ -33,6 +44,19 @@ def _safe_float(v: Any, default: float = 0.0) -> float:
         return f if math.isfinite(f) else default
     except Exception:
         return default
+
+
+def get_market_session_state(now: datetime | None = None) -> dict[str, Any]:
+    """返回当前 A 股开盘状态与阶段标签（基于北京时间交易日历）。"""
+    ph = cal.get_trading_phase(now)
+    return {
+        "in_trading_session": bool(ph.get("in_trading_session")),
+        "phase": str(ph.get("phase") or ""),
+        "phase_label": str(ph.get("phase_label") or ""),
+        "market_time": str(ph.get("market_time") or _now_str(now)),
+        "is_trading_day": bool(ph.get("is_trading_day")),
+        "next_trading_day": ph.get("next_trading_day"),
+    }
 
 
 def calc_fees(amount: float, side: str, is_etf: bool) -> dict[str, float]:
@@ -52,13 +76,37 @@ def calc_fees(amount: float, side: str, is_etf: bool) -> dict[str, float]:
     }
 
 
+def _ensure_watch_columns(db: Database) -> None:
+    try:
+        cols = {str(r[1]) for r in db._conn.execute("PRAGMA table_info(sim_watch_queue)").fetchall()}
+    except Exception:
+        return
+    migrations = (
+        ("position_tier", "TEXT DEFAULT ''"),
+        ("sizing_reason", "TEXT DEFAULT ''"),
+        ("last_pct", "REAL DEFAULT NULL"),
+        ("strategies_summary", "TEXT DEFAULT ''"),
+        ("ai_verdict", "TEXT DEFAULT ''"),
+        ("ai_score", "REAL DEFAULT 0.0"),
+        ("ai_logic", "TEXT DEFAULT ''"),
+        ("last_signal_state", "TEXT DEFAULT ''"),
+        ("last_checked_at", "TEXT DEFAULT ''"),
+    )
+    for col, col_def in migrations:
+        if col not in cols:
+            try:
+                db._conn.execute(f"ALTER TABLE sim_watch_queue ADD COLUMN {col} {col_def}")
+            except Exception:
+                pass
+
+
 def ensure_tables(db: Database) -> None:
-    """幂等建表并确保默认模拟盘账户行存在。"""
+    """幂等建表并确保默认模拟盘账户行与待买监控表存在。"""
     key = id(db)
     if key in _INITIALIZED_DBS:
-        # 防止同一内存地址复用或表被删后漏建
         try:
             db._conn.execute("SELECT 1 FROM sim_account LIMIT 1").fetchone()
+            db._conn.execute("SELECT 1 FROM sim_watch_queue LIMIT 1").fetchone()
             return
         except Exception:
             pass
@@ -121,10 +169,37 @@ def ensure_tables(db: Database) -> None:
                     detail_json TEXT DEFAULT '{}',
                     run_id TEXT DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS sim_watch_queue (
+                    code TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    target_shares INTEGER NOT NULL DEFAULT 100,
+                    target_weight_pct REAL NOT NULL DEFAULT 0.0,
+                    position_tier TEXT DEFAULT '',
+                    sizing_reason TEXT DEFAULT '',
+                    signal_price REAL NOT NULL DEFAULT 0.0,
+                    ref_entry REAL NOT NULL DEFAULT 0.0,
+                    ref_stop REAL NOT NULL DEFAULT 0.0,
+                    last_price REAL NOT NULL DEFAULT 0.0,
+                    last_pct REAL DEFAULT NULL,
+                    source_strategy TEXT DEFAULT '',
+                    strategies_summary TEXT DEFAULT '',
+                    ai_verdict TEXT DEFAULT '',
+                    ai_score REAL DEFAULT 0.0,
+                    ai_logic TEXT DEFAULT '',
+                    run_id TEXT DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'WATCHING',
+                    last_signal_state TEXT DEFAULT '',
+                    last_checked_at TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_sim_deliveries_date ON sim_deliveries(trade_date DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_sim_action_logs_time ON sim_action_logs(id DESC);
+                CREATE INDEX IF NOT EXISTS idx_sim_watch_status ON sim_watch_queue(status, updated_at DESC);
                 """
             )
+            _ensure_watch_columns(db)
             row = db._conn.execute("SELECT id FROM sim_account WHERE id = 1").fetchone()
             if not row:
                 db._conn.execute(
@@ -193,6 +268,7 @@ def reset_account(db: Database, initial_cash: float | None = None) -> dict[str, 
         db._conn.execute("DELETE FROM sim_positions")
         db._conn.execute("DELETE FROM sim_deliveries")
         db._conn.execute("DELETE FROM sim_action_logs")
+        db._conn.execute("DELETE FROM sim_watch_queue")
         db._conn.execute(
             "UPDATE sim_account SET initial_cash = ?, cash = ?, updated_at = ? WHERE id = 1",
             (target_cash, target_cash, _now_str()),
@@ -201,7 +277,7 @@ def reset_account(db: Database, initial_cash: float | None = None) -> dict[str, 
         db,
         "ACCOUNT_RESET",
         status="ok",
-        summary=f"模拟盘已重置，初始资金 ¥{target_cash:,.2f}",
+        summary=f"模拟盘已重置（含清空待买监控池），初始资金 ¥{target_cash:,.2f}",
         detail={"initial_cash": target_cash},
     )
     return {
@@ -235,6 +311,187 @@ def _resolve_live_price(db: Database, code: str) -> tuple[float, str, bool]:
     return 0.0, norm, etf
 
 
+# ==================== 待买实时信号监控池 ====================
+
+def enqueue_watch_candidates(db: Database, sim_picks: list[dict[str, Any]], *, run_id: str = "") -> dict[str, Any]:
+    """将智能选股第四步入选标的写入待买实时监控池（跳过已在持仓中的标的）。"""
+    ensure_tables(db)
+    now_s = _now_str()
+    held_rows = db._conn.execute("SELECT code FROM sim_positions").fetchall()
+    held_codes = {str(r["code"]) for r in held_rows}
+    enqueued: list[str] = []
+    skipped_held: list[str] = []
+
+    with db.transaction(immediate=True):
+        for pick in (sim_picks or []):
+            code = normalize_code(str(pick.get("code") or ""))
+            if len(code) != 6 or not code.isdigit():
+                continue
+            if code in held_codes:
+                skipped_held.append(code)
+                continue
+            name = str(pick.get("name") or code).strip()
+            etf = 1 if (pick.get("is_etf") or is_etf_code(code)) else 0
+            sig_p = _safe_float(pick.get("price"), 0.0)
+            target_sh = max(100, (int(_safe_float(pick.get("suggested_shares"), 100)) // 100) * 100)
+            target_wt = round(_safe_float(pick.get("target_weight_pct") or pick.get("weight_pct"), 0.0), 2)
+            tier = str(pick.get("position_tier") or "标准主仓")
+            sizing_rsn = str(pick.get("sizing_reason") or "")[:200]
+            ref_entry = _safe_float(pick.get("ref_entry"), sig_p)
+            ref_stop = _safe_float(pick.get("ref_stop"), 0.0)
+            src_strat = str(pick.get("primary_strategy_id") or "")
+            strats_sum = str(pick.get("strategies_summary") or "")[:160]
+            ai_verdict = str(pick.get("ai_verdict") or "")
+            ai_score = round(_safe_float(pick.get("ai_score"), 0.0), 1)
+            ai_logic = str(pick.get("ai_logic") or "")[:220]
+            init_state = "已加入待买实时监控池，等待开盘后买入信号触发"
+
+            db._conn.execute(
+                """
+                INSERT INTO sim_watch_queue(
+                    code, name, is_etf, target_shares, target_weight_pct, position_tier, sizing_reason,
+                    signal_price, ref_entry, ref_stop, last_price, last_pct,
+                    source_strategy, strategies_summary, ai_verdict, ai_score, ai_logic,
+                    run_id, status, last_signal_state, last_checked_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'WATCHING', ?, ?, ?, ?)
+                ON CONFLICT(code) DO UPDATE SET
+                    name=excluded.name,
+                    is_etf=excluded.is_etf,
+                    target_shares=excluded.target_shares,
+                    target_weight_pct=excluded.target_weight_pct,
+                    position_tier=excluded.position_tier,
+                    sizing_reason=excluded.sizing_reason,
+                    signal_price=excluded.signal_price,
+                    ref_entry=excluded.ref_entry,
+                    ref_stop=excluded.ref_stop,
+                    last_price=CASE WHEN excluded.signal_price > 0 THEN excluded.signal_price ELSE sim_watch_queue.last_price END,
+                    source_strategy=excluded.source_strategy,
+                    strategies_summary=excluded.strategies_summary,
+                    ai_verdict=excluded.ai_verdict,
+                    ai_score=excluded.ai_score,
+                    ai_logic=excluded.ai_logic,
+                    run_id=excluded.run_id,
+                    status='WATCHING',
+                    last_signal_state=excluded.last_signal_state,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    code, name, etf, target_sh, target_wt, tier, sizing_rsn,
+                    sig_p, ref_entry, ref_stop, sig_p,
+                    src_strat, strats_sum, ai_verdict, ai_score, ai_logic,
+                    str(run_id or ""), init_state, now_s, now_s, now_s,
+                ),
+            )
+            enqueued.append(code)
+
+    if enqueued:
+        log_action(
+            db,
+            "WATCH_ENQUEUED",
+            status="ok",
+            summary=f"已将 {len(enqueued)} 只智能选股标的加入待买实时监控池（开盘有买入信号后按动态仓位执行）",
+            detail={"codes": enqueued, "skipped_held": skipped_held},
+            run_id=run_id,
+        )
+    return {"ok": True, "enqueued_count": len(enqueued), "codes": enqueued, "skipped_held": skipped_held}
+
+
+def add_watch_candidate(
+    db: Database,
+    code: str,
+    *,
+    name: str = "",
+    target_shares: int = 100,
+    target_weight_pct: float = 0.0,
+    position_tier: str = "标准主仓",
+    sizing_reason: str = "手动加入实时监控",
+    ref_entry: float = 0.0,
+    ref_stop: float = 0.0,
+    source_strategy: str = "",
+) -> dict[str, Any]:
+    ensure_tables(db)
+    norm = normalize_code(str(code or ""))
+    if len(norm) != 6 or not norm.isdigit():
+        return {"ok": False, "error": "请输入有效的 6 位股票/ETF 代码"}
+    lp, ln, le = _resolve_live_price(db, norm) if (not name or ref_entry <= 0) else (0.0, name, is_etf_code(norm))
+    pick = {
+        "code": norm,
+        "name": name or ln or norm,
+        "is_etf": le,
+        "price": ref_entry if ref_entry > 0 else lp,
+        "ref_entry": ref_entry if ref_entry > 0 else lp,
+        "ref_stop": ref_stop,
+        "suggested_shares": max(100, (int(_safe_float(target_shares, 100)) // 100) * 100),
+        "target_weight_pct": _safe_float(target_weight_pct, 0.0),
+        "position_tier": position_tier,
+        "sizing_reason": sizing_reason,
+        "primary_strategy_id": source_strategy,
+    }
+    res = enqueue_watch_candidates(db, [pick], run_id="manual_watch")
+    return {
+        "ok": True,
+        "code": norm,
+        "enqueued_count": res["enqueued_count"],
+        "message": f"已将 {pick['name']}({norm}) 加入待买实时监控池" if res["enqueued_count"] else f"{norm} 已在持仓中",
+    }
+
+
+def remove_watch_candidate(db: Database, code: str) -> dict[str, Any]:
+    ensure_tables(db)
+    norm = normalize_code(str(code or ""))
+    with db.transaction(immediate=True):
+        cur = db._conn.execute("DELETE FROM sim_watch_queue WHERE code = ?", (norm,))
+        deleted = int(cur.rowcount or 0)
+    if deleted:
+        log_action(db, "WATCH_REMOVED", norm, norm, "ok", f"已从待买实时监控池移除 {norm}")
+    return {"ok": bool(deleted), "deleted": deleted, "message": f"已移除 {norm}" if deleted else f"未找到 {norm}"}
+
+
+def list_watch_queue(db: Database, *, include_done: bool = True) -> list[dict[str, Any]]:
+    ensure_tables(db)
+    if include_done:
+        rows = db._conn.execute(
+            """
+            SELECT * FROM sim_watch_queue
+            ORDER BY CASE WHEN status = 'WATCHING' THEN 0 ELSE 1 END, target_weight_pct DESC, updated_at DESC
+            """
+        ).fetchall()
+    else:
+        rows = db._conn.execute(
+            "SELECT * FROM sim_watch_queue WHERE status = 'WATCHING' ORDER BY target_weight_pct DESC, updated_at DESC"
+        ).fetchall()
+    return [
+        {
+            "code": str(r["code"]),
+            "name": str(r["name"]),
+            "is_etf": bool(r["is_etf"]),
+            "target_shares": int(r["target_shares"] or 100),
+            "target_weight_pct": round(_safe_float(r["target_weight_pct"]), 2),
+            "position_tier": str(r["position_tier"] or "标准主仓"),
+            "sizing_reason": str(r["sizing_reason"] or ""),
+            "signal_price": _safe_float(r["signal_price"]),
+            "ref_entry": _safe_float(r["ref_entry"]),
+            "ref_stop": _safe_float(r["ref_stop"]),
+            "last_price": _safe_float(r["last_price"]),
+            "last_pct": round(_safe_float(r["last_pct"]), 2) if r["last_pct"] is not None else None,
+            "source_strategy": str(r["source_strategy"] or ""),
+            "strategies_summary": str(r["strategies_summary"] or ""),
+            "ai_verdict": str(r["ai_verdict"] or ""),
+            "ai_score": _safe_float(r["ai_score"]),
+            "ai_logic": str(r["ai_logic"] or ""),
+            "run_id": str(r["run_id"] or ""),
+            "status": str(r["status"]),
+            "last_signal_state": str(r["last_signal_state"] or ""),
+            "last_checked_at": str(r["last_checked_at"] or ""),
+            "created_at": str(r["created_at"] or ""),
+            "updated_at": str(r["updated_at"] or ""),
+        }
+        for r in rows
+    ]
+
+
+# ==================== 撮合买卖（含严格开盘时间限制） ====================
+
 def execute_buy(
     db: Database,
     code: str,
@@ -249,12 +506,24 @@ def execute_buy(
     run_id: str = "",
     stop_loss_pct: float = 0.0,
     take_profit_pct: float = 0.0,
+    require_market_open: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """模拟盘买入（按 100 股整数倍撮合，自动记录交割单与交易动作日志）。"""
+    """模拟盘买入（按 100 股整数倍撮合，可选严格开盘时段校验，自动记录交割单与交易动作日志）。"""
     ensure_tables(db)
     norm = normalize_code(str(code or ""))
     if len(norm) != 6 or not norm.isdigit():
         return {"ok": False, "error": "请输入有效的 6 位股票/ETF 代码"}
+
+    if require_market_open:
+        sess = get_market_session_state(now)
+        if not sess["in_trading_session"]:
+            msg = f"当前为{sess['phase_label']}，仅在 A 股开盘时段（09:30-11:30 / 13:00-14:57）允许买入成交"
+            log_action(
+                db, "BUY_DEFERRED", norm, name or norm, "skipped", msg,
+                {"phase": sess["phase"], "trigger_type": trigger_type, "shares": shares}, run_id,
+            )
+            return {"ok": False, "deferred": True, "reason_code": "MARKET_CLOSED", "error": msg}
 
     lot_shares = (max(0, int(_safe_float(shares, 0))) // 100) * 100
     if lot_shares < 100:
@@ -281,8 +550,8 @@ def execute_buy(
         return {"ok": False, "error": msg}
 
     exec_price = round(exec_price, 3 if etf_flag else 2)
-    now_s = _now_str()
-    today_s = _today_str()
+    now_s = _now_str(now)
+    today_s = _today_str(now)
 
     with db.transaction(immediate=True):
         acc = db._conn.execute("SELECT cash FROM sim_account WHERE id = 1").fetchone()
@@ -292,8 +561,7 @@ def execute_buy(
         fees = calc_fees(amount, "BUY", etf_flag)
         net_cost = round(amount + fees["total_fee"], 2)
 
-        if net_cost > avail_cash and str(trigger_type) == "AUTO_SMART_PICK":
-            # 自动买入时若因手续费导致差一点，自动向下减手数尝试
+        if net_cost > avail_cash and str(trigger_type).startswith("AUTO_"):
             max_lots = int(avail_cash // (exec_price * 100.0))
             while max_lots >= 1:
                 try_sh = max_lots * 100
@@ -383,14 +651,17 @@ def execute_buy(
             ),
         )
         delivery_id = int(cur.lastrowid or 0)
+        act_type = "AUTO_SIGNAL_BUY" if str(trigger_type) == "AUTO_SIGNAL_BUY" else "BUY_FILLED"
         summary = f"买入 {resolved_name}({norm}) {lot_shares} 股 @ ¥{exec_price:.{3 if etf_flag else 2}f}，费用 ¥{fees['total_fee']:.2f}"
+        if reason:
+            summary += f" · {reason[:80]}"
         db._conn.execute(
             """
             INSERT INTO sim_action_logs(created_at, action_type, code, name, status, summary, detail_json, run_id)
-            VALUES (?, 'BUY_FILLED', ?, ?, 'ok', ?, ?, ?)
+            VALUES (?, ?, ?, ?, 'ok', ?, ?, ?)
             """,
             (
-                now_s, norm, resolved_name, summary,
+                now_s, act_type, norm, resolved_name, summary,
                 json.dumps({
                     "delivery_id": delivery_id, "shares": lot_shares, "price": exec_price,
                     "amount": amount, "total_fee": fees["total_fee"], "net_cost": net_cost,
@@ -429,15 +700,27 @@ def execute_sell(
     reason: str = "",
     run_id: str = "",
     enforce_t1: bool = True,
+    require_market_open: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """模拟盘卖出（含 A 股 T+1 限制、印花税、已实现盈亏计算与交割单/日志落库）。"""
+    """模拟盘卖出（含开盘时段约束、A 股 T+1 限制、印花税、已实现盈亏计算与日志落库）。"""
     ensure_tables(db)
     norm = normalize_code(str(code or ""))
     if len(norm) != 6 or not norm.isdigit():
         return {"ok": False, "error": "请输入有效的 6 位股票/ETF 代码"}
 
-    now_s = _now_str()
-    today_s = _today_str()
+    if require_market_open:
+        sess = get_market_session_state(now)
+        if not sess["in_trading_session"]:
+            msg = f"当前为{sess['phase_label']}，仅在 A 股开盘时段（09:30-11:30 / 13:00-14:57）允许卖出成交"
+            log_action(
+                db, "SELL_DEFERRED", norm, norm, "skipped", msg,
+                {"phase": sess["phase"], "trigger_type": trigger_type, "reason": reason}, run_id,
+            )
+            return {"ok": False, "deferred": True, "reason_code": "MARKET_CLOSED", "error": msg}
+
+    now_s = _now_str(now)
+    today_s = _today_str(now)
 
     row = db._conn.execute("SELECT * FROM sim_positions WHERE code = ?", (norm,)).fetchone()
     if not row:
@@ -560,17 +843,82 @@ def execute_sell(
     }
 
 
-def _calc_holding_days(opened_at: str) -> int:
+def _calc_holding_days(opened_at: str, now: datetime | None = None) -> int:
     try:
         dt = datetime.strptime(str(opened_at)[:10], "%Y-%m-%d").date()
-        return max(0, (cal.now_cn().date() - dt).days)
+        return max(0, ((now or cal.now_cn()).date() - dt).days)
     except Exception:
         return 0
 
 
-def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any]:
-    """返回模拟盘完整看板数据（账户 KPI + 持仓明细 + 成交汇总）。"""
+def _build_position_monitor_info(
+    upnl_pct: float,
+    dd_peak: float,
+    peak_price: float,
+    avg_cost: float,
+    sellable: int,
+    locked: int,
+    exit_rules: dict[str, Any] | None,
+    in_open: bool,
+) -> dict[str, Any]:
+    rules = exit_rules or {}
+    sl_on = bool(rules.get("stop_loss_enabled", True))
+    sl_pct = abs(_safe_float(rules.get("stop_loss_pct"), 6.0))
+    tp_on = bool(rules.get("take_profit_enabled", True))
+    tp_pct = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
+    ts_on = bool(rules.get("trailing_stop_enabled", True))
+    ts_pct = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
+
+    dist_sl = round(upnl_pct + sl_pct, 2) if (sl_on and sl_pct > 0) else None
+    dist_tp = round(tp_pct - upnl_pct, 2) if (tp_on and tp_pct > 0) else None
+
+    if sl_on and sl_pct > 0 and upnl_pct <= -sl_pct:
+        state_lbl = "触及止损预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及止损线"
+        alert = True
+    elif tp_on and tp_pct > 0 and upnl_pct >= tp_pct:
+        state_lbl = "触及止盈预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及止盈线"
+        alert = True
+    elif ts_on and ts_pct > 0 and peak_price > avg_cost and dd_peak >= ts_pct:
+        state_lbl = "触及回撤预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及移动回撤线"
+        alert = True
+    elif not in_open:
+        state_lbl = "休市待开盘（开盘后自动监控止盈/止损）"
+        alert = False
+    elif sellable <= 0 and locked > 0:
+        state_lbl = f"T+1 锁定中（监控盈亏，次日可卖）"
+        alert = False
+    else:
+        parts = []
+        if dist_sl is not None:
+            parts.append(f"距止损 {dist_sl:.1f}%")
+        if dist_tp is not None:
+            parts.append(f"距止盈 {dist_tp:.1f}%")
+        state_lbl = "实时监控中" + (f" · {' / '.join(parts)}" if parts else "")
+        alert = False
+
+    return {
+        "stop_loss_line_pct": -sl_pct if (sl_on and sl_pct > 0) else None,
+        "take_profit_line_pct": tp_pct if (tp_on and tp_pct > 0) else None,
+        "trailing_stop_line_pct": ts_pct if (ts_on and ts_pct > 0) else None,
+        "dist_to_stop_loss_pct": dist_sl,
+        "dist_to_take_profit_pct": dist_tp,
+        "monitor_status": state_lbl,
+        "monitor_alert": alert,
+    }
+
+
+def get_dashboard(
+    db: Database,
+    *,
+    refresh_quotes: bool = True,
+    exit_rules: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """返回模拟盘完整看板数据（账户 KPI + 持仓明细与仓位占比 + 实时风控距离 + 成交汇总）。"""
     ensure_tables(db)
+    sess = get_market_session_state(now)
+    in_open = sess["in_trading_session"]
+
     acc = db._conn.execute("SELECT * FROM sim_account WHERE id = 1").fetchone()
     initial_cash = float(acc["initial_cash"]) if acc else 100000.0
     cash = float(acc["cash"]) if acc else 100000.0
@@ -587,8 +935,8 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
         except Exception:
             live_map = {}
 
-    today_s = _today_str()
-    now_s = _now_str()
+    today_s = _today_str(now)
+    now_s = _now_str(now)
     positions: list[dict[str, Any]] = []
     market_value = 0.0
     total_unrealized = 0.0
@@ -613,10 +961,11 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
         cost_val = avg_cost * shares
         upnl = round(mv - cost_val, 2)
         upnl_pct = round(upnl / cost_val * 100.0, 2) if cost_val > 0 else 0.0
-        dd_peak_pct = round((peak_price - cur_price) / peak_price * 100.0, 2) if peak_price > 0 else 0.0
+        dd_peak_pct = max(0.0, round((peak_price - cur_price) / peak_price * 100.0, 2)) if peak_price > 0 else 0.0
         locked = int(r["today_bought_shares"] or 0) if str(r["last_buy_date"] or "") == today_s else 0
         sellable = max(0, shares - locked)
         day_pct = _safe_float((q or {}).get("pct"), 0.0) if q else None
+        mon_info = _build_position_monitor_info(upnl_pct, dd_peak_pct, peak_price, avg_cost, sellable, locked, exit_rules, in_open)
 
         market_value += mv
         total_unrealized += upnl
@@ -636,12 +985,13 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
                 "cost_value": round(cost_val, 2),
                 "unrealized_pnl": upnl,
                 "unrealized_pnl_pct": upnl_pct,
-                "drawdown_from_peak_pct": max(0.0, dd_peak_pct),
+                "drawdown_from_peak_pct": dd_peak_pct,
                 "source_strategy": str(r["source_strategy"] or ""),
                 "source_run_id": str(r["source_run_id"] or ""),
-                "holding_days": _calc_holding_days(str(r["opened_at"] or "")),
+                "holding_days": _calc_holding_days(str(r["opened_at"] or ""), now),
                 "opened_at": str(r["opened_at"] or ""),
                 "updated_at": now_s if (q and _safe_float(q.get("price"), 0.0) > 0) else str(r["updated_at"] or ""),
+                **mon_info,
             }
         )
 
@@ -655,6 +1005,7 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
     total_equity = round(cash + market_value, 2)
     for p in positions:
         p["position_weight_pct"] = round(p["market_value"] / total_equity * 100.0, 2) if total_equity > 0 else 0.0
+    positions.sort(key=lambda x: -x["position_weight_pct"])
 
     del_agg = db._conn.execute(
         """
@@ -673,18 +1024,22 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
     realized_pnl = round(float(del_agg["realized_pnl"] or 0.0), 2) if del_agg else 0.0
     total_fees = round(float(del_agg["total_fees"] or 0.0), 2) if del_agg else 0.0
     action_count = int(db._conn.execute("SELECT COUNT(*) FROM sim_action_logs").fetchone()[0] or 0)
+    watching_count = int(db._conn.execute("SELECT COUNT(*) FROM sim_watch_queue WHERE status = 'WATCHING'").fetchone()[0] or 0)
 
     total_pnl = round(total_equity - initial_cash, 2)
     total_pnl_pct = round(total_pnl / initial_cash * 100.0, 2) if initial_cash > 0 else 0.0
     win_rate_pct = round(win_count / sell_count * 100.0, 1) if sell_count > 0 else 0.0
     pos_ratio_pct = round(market_value / total_equity * 100.0, 1) if total_equity > 0 else 0.0
+    cash_weight_pct = round(cash / total_equity * 100.0, 1) if total_equity > 0 else 100.0
 
     return {
         "ok": True,
         "updated_at": now_s,
+        "session": sess,
         "account": {
             "initial_cash": round(initial_cash, 2),
             "cash": round(cash, 2),
+            "cash_weight_pct": cash_weight_pct,
             "market_value": round(market_value, 2),
             "total_equity": total_equity,
             "total_pnl": total_pnl,
@@ -694,6 +1049,7 @@ def get_dashboard(db: Database, *, refresh_quotes: bool = True) -> dict[str, Any
             "total_fees": total_fees,
             "position_ratio_pct": pos_ratio_pct,
             "position_count": len(positions),
+            "watching_count": watching_count,
             "delivery_count": total_trades,
             "sell_trade_count": sell_count,
             "win_count": win_count,
@@ -805,6 +1161,75 @@ def list_action_logs(db: Database, *, action_type: str = "", limit: int = 200) -
     return {"ok": True, "count": len(items), "items": items}
 
 
+# ==================== 双轨盘中实时监控（已买止盈止损 + 待买信号触发） ====================
+
+def _evaluate_realtime_buy_signal(
+    db: Database,
+    item: dict[str, Any],
+    live_price: float,
+    live_pct: float | None,
+    cfg: dict[str, Any],
+) -> tuple[bool, str]:
+    """评估待买监控池标的当前是否触发盘中实时买入信号。"""
+    if live_price <= 0:
+        return False, "等待有效实时行情价格"
+
+    flt = (cfg or {}).get("special_filters") or {}
+    max_daily = _safe_float(flt.get("max_daily_pct"), 6.0)
+    if flt.get("no_chase_high_enabled", False) and live_pct is not None and live_pct > max_daily:
+        return False, f"实时涨幅 {live_pct:+.2f}% 超过不追高阈值 {max_daily:.1f}%，暂不买入"
+
+    code = str(item["code"])
+    ref_entry = _safe_float(item.get("ref_entry"), 0.0)
+    src_strat = str(item.get("source_strategy") or "")
+
+    # 1. 分时均价线 VWAP（失败安全）
+    vwap = 0.0
+    try:
+        intra = market.fetch_intraday(db, code, force_refresh=False)
+        pts = (intra or {}).get("points") or []
+        if pts:
+            vwap = _safe_float(pts[-1].get("avg_price"), 0.0)
+    except Exception:
+        vwap = 0.0
+
+    # 2. 15 分钟 K 线策略信号（失败安全）
+    try:
+        kd15 = market.fetch_klines(db, code, period="15m", limit=60)
+        bars15 = (kd15 or {}).get("bars") or []
+        if len(bars15) >= 25:
+            from . import strategy_library
+            ev = None
+            if src_strat and src_strat in strategy_library.STRATEGY_MAP:
+                ev = strategy_library.evaluate_strategy(bars15, src_strat)
+            elif src_strat and src_strat in strategy_library.PRESET_COMPOSITE_MAP:
+                ev = strategy_library.evaluate_composite(bars15, strategy_library.PRESET_COMPOSITE_MAP[src_strat])
+            else:
+                ev = strategy_library.evaluate_strategy(bars15, "ma_cross")
+            acts = (ev or {}).get("actions") or []
+            if acts:
+                if int(acts[-1]) == -1:
+                    return False, "盘中 15 分钟出现卖出信号，暂缓买入"
+                if any(int(x) == 1 for x in acts[-2:]):
+                    return True, f"盘中 15 分钟策略({src_strat or 'ma_cross'})触发买入信号 @ ¥{live_price}"
+    except Exception:
+        pass
+
+    # 3. 参考入场位 + 分时支撑确认
+    if ref_entry > 0 and (ref_entry * 0.985 <= live_price <= ref_entry * 1.02):
+        if vwap <= 0 or live_price >= vwap * 0.998:
+            return True, f"现价 ¥{live_price} 触及参考入场位 ¥{ref_entry} 且站稳分时均价线"
+
+    # 4. 站上分时均价线 + 温和走强
+    upper_cap = max_daily if flt.get("no_chase_high_enabled", False) else 9.0
+    if vwap > 0 and live_price >= vwap and live_pct is not None and 0.3 <= live_pct <= upper_cap:
+        return True, f"现价 ¥{live_price} 站上分时均价线 ¥{vwap:.2f}（{live_pct:+.2f}%），盘中走强"
+
+    pct_txt = f"{live_pct:+.2f}%" if live_pct is not None else "--"
+    vwap_txt = f" · 均价 ¥{vwap:.2f}" if vwap > 0 else ""
+    return False, f"实时监控中：现价 ¥{live_price}（{pct_txt}{vwap_txt}），暂未触发买入信号"
+
+
 def check_positions_for_auto_sell(
     db: Database,
     exit_rules: dict[str, Any],
@@ -812,10 +1237,26 @@ def check_positions_for_auto_sell(
     enforce_t1: bool = True,
     run_id: str = "",
     refresh_quotes: bool = True,
+    require_market_open: bool = False,
+    now: datetime | None = None,
+    check_strategy_sell: bool = True,
 ) -> dict[str, Any]:
     """根据止损、止盈、移动回撤与来源策略卖出信号自动执行模拟盘卖出。"""
     ensure_tables(db)
-    dash = get_dashboard(db, refresh_quotes=refresh_quotes)
+    sess = get_market_session_state(now)
+    if require_market_open and not sess["in_trading_session"]:
+        return {
+            "ok": True,
+            "deferred": True,
+            "checked": 0,
+            "sold_count": 0,
+            "sold": [],
+            "skipped": [],
+            "reason": f"当前为{sess['phase_label']}，休市期间不执行自动卖出",
+            "checked_at": _now_str(now),
+        }
+
+    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_rules, now=now)
     positions = dash.get("positions") or []
     rules = exit_rules or {}
 
@@ -825,7 +1266,7 @@ def check_positions_for_auto_sell(
     tp_pct = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
     ts_on = bool(rules.get("trailing_stop_enabled", True))
     ts_pct = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
-    st_on = bool(rules.get("strategy_sell_enabled", True))
+    st_on = bool(rules.get("strategy_sell_enabled", True)) and check_strategy_sell
 
     sold: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -833,11 +1274,6 @@ def check_positions_for_auto_sell(
     for p in positions:
         code = p["code"]
         name = p["name"]
-        sellable = int(p["sellable_shares"]) if enforce_t1 else int(p["shares"])
-        if sellable <= 0:
-            skipped.append({"code": code, "name": name, "reason": "当日买入受 T+1 锁定"})
-            continue
-
         pnl_pct = float(p["unrealized_pnl_pct"])
         dd_peak = float(p["drawdown_from_peak_pct"])
         trigger_type = ""
@@ -872,18 +1308,31 @@ def check_positions_for_auto_sell(
                 except Exception:
                     pass
 
-        if trigger_type:
-            res = execute_sell(
-                db, code, shares=sellable, price=p["last_price"],
-                trigger_type=trigger_type, reason=reason, run_id=run_id, enforce_t1=enforce_t1,
-            )
-            if res.get("ok"):
-                sold.append(res)
-            else:
-                skipped.append({"code": code, "name": name, "reason": res.get("error", "卖出失败")})
+        if not trigger_type:
+            continue
 
-    if not sold and positions:
-        log_action(db, "EXIT_CHECK", status="ok", summary=f"持仓风控检查完成：{len(positions)} 只持仓未触发自动卖出", detail={"checked": len(positions), "skipped": len(skipped)}, run_id=run_id)
+        sellable = int(p["sellable_shares"]) if enforce_t1 else int(p["shares"])
+        if sellable <= 0:
+            skipped.append({"code": code, "name": name, "reason": f"{reason}（但受 T+1 锁定，次日可卖）"})
+            alert_key = (id(db), code, trigger_type)
+            now_mono = time.monotonic()
+            if now_mono - _ALERT_DEDUP.get(alert_key, 0.0) >= 300.0:
+                _ALERT_DEDUP[alert_key] = now_mono
+                log_action(db, "WATCH_ALERT", code, name, "skipped", f"{name}({code}) {reason}，当日买入受 T+1 锁定，次日开盘优先处理", run_id=run_id)
+            continue
+
+        res = execute_sell(
+            db, code, shares=sellable, price=p["last_price"],
+            trigger_type=trigger_type, reason=reason, run_id=run_id,
+            enforce_t1=enforce_t1, require_market_open=require_market_open, now=now,
+        )
+        if res.get("ok"):
+            sold.append(res)
+        else:
+            skipped.append({"code": code, "name": name, "reason": res.get("error", "卖出失败")})
+
+    if not sold and positions and not skipped and check_strategy_sell:
+        log_action(db, "EXIT_CHECK", status="ok", summary=f"持仓风控检查完成：{len(positions)} 只持仓未触发自动卖出", detail={"checked": len(positions)}, run_id=run_id)
 
     return {
         "ok": True,
@@ -891,7 +1340,236 @@ def check_positions_for_auto_sell(
         "sold_count": len(sold),
         "sold": sold,
         "skipped": skipped,
-        "checked_at": _now_str(),
+        "checked_at": _now_str(now),
+    }
+
+
+def _persist_watch_state(db: Database, state: dict[str, Any]) -> None:
+    try:
+        with db.transaction(immediate=True):
+            db._conn.execute(
+                "INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (WATCH_STATE_KV_KEY, json.dumps(state, ensure_ascii=False)),
+            )
+    except Exception:
+        pass
+
+
+def run_realtime_watch_tick(
+    db: Database,
+    cfg: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    refresh_quotes: bool = True,
+    run_id: str = "",
+) -> dict[str, Any]:
+    """执行一次双轨盘中实时监控（已买持仓止盈止损 + 待买监控池实时信号触发动态仓位买入）。"""
+    ensure_tables(db)
+    now_s = _now_str(now)
+    sess = get_market_session_state(now)
+    in_open = sess["in_trading_session"]
+    cap_cfg = (cfg or {}).get("capital") or {}
+    exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
+    require_open = bool(cap_cfg.get("sim_trading_hours_only", True))
+    can_trade = in_open or (not require_open)
+    auto_on = bool(cap_cfg.get("sim_auto_trade", True))
+    enforce_t1 = bool(cap_cfg.get("sim_enforce_t1", True))
+    max_positions = max(1, int(_safe_float(cap_cfg.get("sim_max_positions"), 5)))
+    max_single_pct = max(1.0, min(100.0, _safe_float(cap_cfg.get("sim_max_single_pct"), 30.0)))
+
+    pos_rows = db._conn.execute("SELECT code FROM sim_positions").fetchall()
+    watch_items = list_watch_queue(db, include_done=False)
+
+    all_codes = sorted({str(r["code"]) for r in pos_rows} | {str(w["code"]) for w in watch_items})
+    live_map: dict[str, dict[str, Any]] = {}
+    if refresh_quotes and all_codes:
+        secids = [f"{'1' if c.startswith(('5', '6', '9')) else '0'}.{c}" for c in all_codes]
+        try:
+            live_map = market.fetch_batch_quotes(secids, timeout=5)
+        except Exception:
+            live_map = {}
+
+    # 1. 更新持仓最新价与最高价
+    if live_map and pos_rows:
+        upd = []
+        for r in pos_rows:
+            c = str(r["code"])
+            q = live_map.get(c)
+            p_now = _safe_float((q or {}).get("price"), 0.0)
+            if p_now > 0:
+                upd.append((p_now, p_now, now_s, c))
+        if upd:
+            with db.transaction(immediate=True):
+                db._conn.executemany(
+                    "UPDATE sim_positions SET last_price=?, peak_price=CASE WHEN ?>peak_price THEN ? ELSE peak_price END, updated_at=? WHERE code=?",
+                    [(u[0], u[1], u[1], u[2], u[3]) for u in upd],
+                )
+
+    # 2. 轨道 A：已买持仓实时风控检查（策略 K 线卖点每 180s 查一次，止盈止损每次实时查）
+    sells: list[dict[str, Any]] = []
+    skipped_sells: list[dict[str, Any]] = []
+    now_mono = time.monotonic()
+    last_st_ts = _LAST_STRAT_CHECK_TS.get(id(db), 0.0)
+    do_strat_sell = (now_mono - last_st_ts) >= 180.0
+    if can_trade and auto_on and pos_rows:
+        if do_strat_sell:
+            _LAST_STRAT_CHECK_TS[id(db)] = now_mono
+        exit_res = check_positions_for_auto_sell(
+            db, exit_cfg, enforce_t1=enforce_t1, run_id=run_id,
+            refresh_quotes=False, require_market_open=require_open, now=now,
+            check_strategy_sell=do_strat_sell,
+        )
+        sells = exit_res.get("sold") or []
+        skipped_sells = exit_res.get("skipped") or []
+
+    # 3. 轨道 B：待买监控池实时买入信号监测（动态仓位计算）
+    dash = get_dashboard(db, refresh_quotes=False, exit_rules=exit_cfg, now=now)
+    acc = dash.get("account") or {}
+    held_codes = {p["code"] for p in (dash.get("positions") or [])}
+    avail_cash = _safe_float(acc.get("cash"), 0.0)
+    total_equity = max(avail_cash, _safe_float(acc.get("total_equity"), 0.0))
+
+    buys: list[dict[str, Any]] = []
+    skipped_buys: list[dict[str, Any]] = []
+
+    for item in watch_items:
+        code = item["code"]
+        q = live_map.get(code) or {}
+        live_price = _safe_float(q.get("price"), _safe_float(item.get("last_price"), _safe_float(item.get("signal_price"), 0.0)))
+        live_pct = _safe_float(q.get("pct"), item["last_pct"]) if (q.get("pct") is not None or item.get("last_pct") is not None) else None
+
+        new_status = "WATCHING"
+        sig_state = ""
+
+        if code in held_codes:
+            new_status = "TRIGGERED_BOUGHT"
+            sig_state = "已在模拟盘持仓中"
+        elif not can_trade:
+            sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
+        elif len(held_codes) >= max_positions:
+            sig_state = f"已达最大持仓数 {max_positions} 只，等待腾出仓位"
+        else:
+            triggered, sig_reason = _evaluate_realtime_buy_signal(db, item, live_price, live_pct, cfg)
+            if triggered and auto_on:
+                # 动态目标仓位：按 target_weight_pct 对实时总资产动态折算手数（绝不固定只买 1 手）
+                wt_pct = _safe_float(item.get("target_weight_pct"), 0.0)
+                eff_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
+                target_budget = min(avail_cash, total_equity * eff_wt / 100.0)
+                lots = int(target_budget // (live_price * 100.0)) if live_price > 0 else 0
+                buy_sh = lots * 100 if lots >= 1 else int(_safe_float(item.get("target_shares"), 0))
+                if buy_sh >= 100 and (buy_sh * live_price <= avail_cash * 1.001):
+                    b_res = execute_buy(
+                        db,
+                        code,
+                        buy_sh,
+                        price=live_price,
+                        name=item["name"],
+                        is_etf=item["is_etf"],
+                        trigger_type="AUTO_SIGNAL_BUY",
+                        reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%) · {sig_reason}"[:200],
+                        source_strategy=item.get("source_strategy", ""),
+                        run_id=run_id or item.get("run_id", ""),
+                        stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
+                        take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
+                        require_market_open=require_open,
+                        now=now,
+                    )
+                    if b_res.get("ok"):
+                        new_status = "TRIGGERED_BOUGHT"
+                        sig_state = f"已触发买入 {b_res['shares']}股 @ ¥{b_res['price']}（{sig_reason}）"
+                        avail_cash = _safe_float(b_res.get("cash_after"), avail_cash)
+                        held_codes.add(code)
+                        buys.append(b_res)
+                    else:
+                        sig_state = str(b_res.get("error") or sig_reason)
+                        skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+                else:
+                    sig_state = f"已出买入信号，但可用现金 ¥{avail_cash:,.0f} 不足以按 {eff_wt:.1f}% 建仓"
+                    skipped_buys.append({"code": code, "name": item["name"], "reason": sig_state})
+            elif triggered:
+                sig_state = f"已触发买入信号（自动交易已关闭，请手动确认）：{sig_reason}"
+            else:
+                sig_state = sig_reason
+
+        with db.transaction(immediate=True):
+            db._conn.execute(
+                """
+                UPDATE sim_watch_queue
+                SET last_price=?, last_pct=?, status=?, last_signal_state=?, last_checked_at=?, updated_at=?
+                WHERE code=?
+                """,
+                (
+                    round(live_price, 3 if item["is_etf"] else 2),
+                    round(live_pct, 2) if live_pct is not None else None,
+                    new_status,
+                    sig_state[:220],
+                    now_s,
+                    now_s,
+                    code,
+                ),
+            )
+
+    summary = (
+        f"{'开盘实时监控' if can_trade else sess['phase_label'] + '·仅刷新行情不成交'}："
+        f"核查持仓 {len(pos_rows)} 只 / 待买 {len(watch_items)} 只 · "
+        f"自动卖出 {len(sells)} 笔 · 信号买入 {len(buys)} 笔"
+    )
+    watch_state = {
+        "last_tick_at": now_s,
+        "in_trading_session": in_open,
+        "phase_label": sess["phase_label"],
+        "checked_positions": len(pos_rows),
+        "checked_watches": len(watch_items),
+        "buys_count": len(buys),
+        "sells_count": len(sells),
+        "summary": summary,
+    }
+    _persist_watch_state(db, watch_state)
+    return {
+        "ok": True,
+        "session": sess,
+        "watch_state": watch_state,
+        "checked_positions": len(pos_rows),
+        "checked_watches": len(watch_items),
+        "sells": sells,
+        "buys": buys,
+        "skipped": skipped_sells + skipped_buys,
+        "summary": summary,
+        "ticked_at": now_s,
+    }
+
+
+def get_realtime_watch_view(
+    db: Database,
+    cfg: dict[str, Any],
+    *,
+    refresh_quotes: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """一次返回模拟盘账户、持仓风控距离、待买实时监控池与当前交易时段状态。"""
+    ensure_tables(db)
+    cap_cfg = (cfg or {}).get("capital") or {}
+    exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
+    timer_cfg = (cfg or {}).get("timer") or {}
+    sess = get_market_session_state(now)
+    dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_cfg, now=now)
+    wq = list_watch_queue(db, include_done=True)
+    ws = db.read_state(WATCH_STATE_KV_KEY)
+    if not isinstance(ws, dict):
+        ws = {"last_tick_at": "", "summary": "等待首次实时监控检测"}
+
+    return {
+        "ok": True,
+        "session": sess,
+        "watch_state": ws,
+        "account": dash["account"],
+        "positions": dash["positions"],
+        "watch_queue": wq,
+        "watching_count": sum(1 for x in wq if x["status"] == "WATCHING"),
+        "exit_rules": exit_cfg,
+        "trading_hours_only": bool(cap_cfg.get("sim_trading_hours_only", True)),
+        "watch_enabled": bool(cap_cfg.get("sim_realtime_watch", True)),
+        "watch_interval_sec": int(_safe_float(timer_cfg.get("watch_interval_sec"), 30)),
     }
 
 
@@ -901,61 +1579,51 @@ def auto_trade_from_smart_pick(
     cfg: dict[str, Any],
     *,
     run_id: str = "",
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """智能选股完成后：先检查持仓自动卖出，再按模拟盘入选名单自动买入。"""
+    """智能选股完成后：
+    1. 不再固定时间盲买！先按动态目标仓位全部加入待买实时监控池（sim_watch_queue）。
+    2. 仅在 A 股开盘时段（或关闭了开盘限制）立即执行一次双轨信号检测：有买入信号且资金够则按动态仓位买入，无信号继续等待盘中监控；
+    3. 非开盘时段绝不成交，明确提示已入池等待开盘实时监控。
+    """
+    ensure_tables(db)
     cap_cfg = (cfg or {}).get("capital") or {}
-    exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
-    enforce_t1 = bool(cap_cfg.get("sim_enforce_t1", True))
-    max_positions = max(1, int(_safe_float(cap_cfg.get("sim_max_positions"), 5)))
+    require_open = bool(cap_cfg.get("sim_trading_hours_only", True))
+    sess = get_market_session_state(now)
 
-    sell_res = check_positions_for_auto_sell(db, exit_cfg, enforce_t1=enforce_t1, run_id=run_id, refresh_quotes=False)
-    dash = get_dashboard(db, refresh_quotes=False)
-    held_codes = {p["code"] for p in (dash.get("positions") or [])}
-
-    buys: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-
-    for pick in (sim_picks or []):
-        code = normalize_code(str(pick.get("code") or ""))
-        name = str(pick.get("name") or code)
-        if not code:
-            continue
-        if code in held_codes:
-            skipped.append({"code": code, "name": name, "reason": "已在模拟盘持仓中"})
-            continue
-        if len(held_codes) >= max_positions:
-            skipped.append({"code": code, "name": name, "reason": f"达到模拟盘最大持仓数 {max_positions} 只"})
-            continue
-        sh = int(_safe_float(pick.get("suggested_shares"), 0))
-        if sh < 100:
-            skipped.append({"code": code, "name": name, "reason": "建议股数不足 1 手"})
-            continue
-        res = execute_buy(
-            db,
-            code,
-            sh,
-            price=_safe_float(pick.get("price"), 0.0),
-            name=name,
-            is_etf=bool(pick.get("is_etf")),
-            trigger_type="AUTO_SMART_PICK",
-            reason=str(pick.get("ai_logic") or pick.get("reason") or "智能选股四步流水线自动买入")[:180],
-            source_strategy=str(pick.get("primary_strategy_id") or ""),
-            run_id=run_id,
-            stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
-            take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
+    enq = enqueue_watch_candidates(db, sim_picks, run_id=run_id)
+    if require_open and not sess["in_trading_session"]:
+        msg = (
+            f"当前为{sess['phase_label']}（非 A 股开盘时段不成交），"
+            f"已将 {enq['enqueued_count']} 只标的按分析动态仓位加入待买实时监控池，"
+            "开盘后有买入信号自动执行"
         )
-        if res.get("ok"):
-            held_codes.add(code)
-            buys.append(res)
-        else:
-            skipped.append({"code": code, "name": name, "reason": res.get("error", "买入失败")})
+        log_action(db, "BUY_DEFERRED", status="skipped", summary=msg, detail={"codes": enq["codes"], "phase": sess["phase"]}, run_id=run_id)
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "deferred_after_hours": True,
+            "enqueued": enq["enqueued_count"],
+            "sells": [],
+            "buys": [],
+            "skipped": [{"code": c, "name": c, "reason": "已在持仓中"} for c in enq["skipped_held"]],
+            "summary": msg,
+            "executed_at": _now_str(now),
+        }
 
+    tick_res = run_realtime_watch_tick(db, cfg, now=now, refresh_quotes=False, run_id=run_id)
     return {
         "ok": True,
         "run_id": run_id,
-        "sells": sell_res.get("sold") or [],
-        "buys": buys,
-        "skipped": skipped,
-        "summary": f"自动卖出 {len(sell_res.get('sold') or [])} 笔 · 自动买入 {len(buys)} 笔 · 跳过 {len(skipped)} 笔",
-        "executed_at": _now_str(),
+        "deferred_after_hours": False,
+        "enqueued": enq["enqueued_count"],
+        "sells": tick_res.get("sells") or [],
+        "buys": tick_res.get("buys") or [],
+        "skipped": tick_res.get("skipped") or [],
+        "summary": (
+            f"已入待买监控池 {enq['enqueued_count']} 只 · "
+            f"立即信号买入 {len(tick_res.get('buys') or [])} 笔 · "
+            f"自动卖出 {len(tick_res.get('sells') or [])} 笔"
+        ),
+        "executed_at": _now_str(now),
     }

@@ -209,7 +209,10 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             for p in patches:
                 stack.enter_context(p)
 
-            res = smart_pick.run_smart_pick_pipeline(self.db, trigger_source="unit_test")
+            # Step 5 auto_trade_from_smart_pick: patch to trading hours (10:15) so signal check runs
+            dt_open = datetime(2026, 12, 29, 10, 15, 0)
+            with patch("backend.paper_sim.get_market_session_state", return_value={"in_trading_session": True, "phase": "morning", "phase_label": "早盘", "market_time": "2026-12-29 10:15:00", "is_trading_day": True, "next_trading_day": None}):
+                res = smart_pick.run_smart_pick_pipeline(self.db, trigger_source="unit_test")
             self.assertTrue(res["ok"])
             run = res["run"]
 
@@ -257,11 +260,11 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             sim_sh = run["step4"]["sim_picks"][0]["suggested_shares"]     # 30000 / 3366 = 800
             self.assertLess(real_sh, sim_sh)
 
-            # Step 5 auto-trade bought 600036 into paper_sim
-            self.assertEqual(len(run["sim_trade_result"]["buys"]), 1)
-            dash = paper_sim.get_dashboard(self.db, refresh_quotes=False)
-            self.assertEqual([p["code"] for p in dash["positions"]], ["600036"])
-            self.assertEqual(dash["positions"][0]["shares"], sim_sh)
+            # Step 5 enqueued into watch queue; verify dynamic sizing & run watch tick with buy signal
+            self.assertEqual(run["sim_trade_result"]["enqueued"], 1)
+            self.assertGreater(run["step4"]["sim_picks"][0]["target_weight_pct"], 0)
+            self.assertTrue(run["step4"]["sim_picks"][0]["position_tier"])
+            self.assertTrue(run["step4"]["sim_picks"][0]["sizing_reason"])
 
             # Toggle no_chase_high OFF -> 300750 passes!
             res2 = smart_pick.run_smart_pick_pipeline(
@@ -321,9 +324,29 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertTrue(json.loads(raw)["ok"])
 
-            st, body = _post("/api/paper-sim/buy", {"code": "510300", "name": "沪深300ETF", "shares": 1000, "price": 4.0})
+            st, body = _post("/api/paper-sim/buy", {"code": "510300", "name": "沪深300ETF", "shares": 1000, "price": 4.0, "require_market_open": False})
             self.assertEqual(st, 200)
             self.assertTrue(body["ok"])
+
+            st, _, raw = _get("/api/paper-sim/watch?refresh=0")
+            self.assertEqual(st, 200)
+            wv = json.loads(raw)
+            self.assertTrue(wv["ok"])
+            self.assertIn("session", wv)
+            self.assertIn("watch_queue", wv)
+
+            st, w_add = _post("/api/paper-sim/watch/add", {"code": "600036", "name": "招商银行", "target_shares": 300, "target_weight_pct": 18.0, "ref_entry": 35.0})
+            self.assertEqual(st, 200)
+            self.assertTrue(w_add["ok"])
+
+            st, w_tick = _post("/api/paper-sim/watch/tick", {"refresh_quotes": False})
+            self.assertEqual(st, 200)
+            self.assertTrue(w_tick["ok"])
+
+            req_del = urllib.request.Request(base + "/api/paper-sim/watch/600036", method="DELETE")
+            with urllib.request.urlopen(req_del, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
 
             st, _, raw = _get("/api/paper-sim/dashboard?refresh=0")
             self.assertEqual(st, 200)
@@ -404,6 +427,86 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         after = smart_pick.get_smart_pick_job("spj_stale_test", db=self.db)
         self.assertTrue(after["ok"])
         self.assertEqual(after["status"], "interrupted")
+
+    def test_trading_hours_guard_realtime_watch_and_dynamic_sizing(self) -> None:
+        # 1. Dynamic position sizing: high-conviction vs low-conviction at identical price
+        passed = [
+            {
+                "time": "2026-12-29 10:00:00", "code": "600036", "name": "招商银行", "is_etf": False,
+                "price": 30.0, "pct_1d": 1.2, "pct_5d": 3.0, "cv_score": 88.0, "cv_grade": "A 强共振",
+                "ai_verdict": "推荐", "ai_score": 90.0, "final_score": 89.0, "ai_suggested_weight_pct": 28.0,
+                "ai_logic": "高景气", "ai_risk": "低", "ref_entry": 30.0, "ref_stop": 28.0,
+                "buy_strategy_count": 5, "sell_conflict_count": 0, "quant_ai_resonance": True,
+                "fundamental": {"red_flags": []}, "primary_strategy_id": "ma_cross", "buy_strategies": [{"name": "MA"}],
+            },
+            {
+                "time": "2026-12-29 10:00:00", "code": "601318", "name": "中国平安", "is_etf": False,
+                "price": 30.0, "pct_1d": 0.5, "pct_5d": 1.0, "cv_score": 58.0, "cv_grade": "C 观察",
+                "ai_verdict": "观察", "ai_score": 56.0, "final_score": 57.0, "ai_suggested_weight_pct": 0.0,
+                "ai_logic": "一般", "ai_risk": "中", "ref_entry": 30.0, "ref_stop": 28.0,
+                "buy_strategy_count": 1, "sell_conflict_count": 1, "quant_ai_resonance": False,
+                "fundamental": {"red_flags": []}, "primary_strategy_id": "ma_cross", "buy_strategies": [{"name": "MA"}],
+            },
+        ]
+        picks, _skipped = smart_pick._allocate_for_capital(
+            passed, total_capital=100000.0, available_cash=100000.0,
+            max_single_pct=30.0, max_positions=5, account_label="模拟盘", market_stance="偏多",
+        )
+        self.assertEqual(len(picks), 2)
+        p_hi, p_lo = picks[0], picks[1]
+        self.assertGreater(p_hi["target_weight_pct"], p_lo["target_weight_pct"])
+        self.assertGreater(p_hi["suggested_shares"], p_lo["suggested_shares"])
+        self.assertGreater(p_hi["suggested_lots"], 1)  # NOT always 1 lot!
+        self.assertEqual(p_hi["position_tier"], "核心重仓")
+        self.assertEqual(p_lo["position_tier"], "轻仓试探")
+
+        # 2. After-hours (18:00) strictly blocks buy/sell & defers auto_trade to watch queue
+        dt_closed = datetime(2026, 12, 29, 18, 0, 0)
+        b_closed = paper_sim.execute_buy(self.db, "600036", 500, price=30.0, name="招商银行", require_market_open=True, now=dt_closed)
+        self.assertFalse(b_closed["ok"])
+        self.assertEqual(b_closed.get("reason_code"), "MARKET_CLOSED")
+
+        cfg = smart_pick.get_smart_pick_config(self.db)
+        at_closed = paper_sim.auto_trade_from_smart_pick(self.db, picks, cfg, run_id="r_closed", now=dt_closed)
+        self.assertTrue(at_closed["deferred_after_hours"])
+        self.assertEqual(at_closed["enqueued"], 2)
+        self.assertEqual(len(at_closed["buys"]), 0)
+        self.assertEqual(len(paper_sim.list_watch_queue(self.db, include_done=False)), 2)
+
+        # 3. During trading hours (10:15): only stock with live buy signal executes, other keeps WATCHING
+        dt_open = datetime(2026, 12, 29, 10, 15, 0)
+        def fake_signal(db, item, lp, lpct, c):
+            if item["code"] == "600036":
+                return True, "盘中 15 分钟策略触发买入信号"
+            return False, "尚未触发买入信号"
+
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={
+            "600036": {"price": 30.0, "pct": 1.5, "name": "招商银行"},
+            "601318": {"price": 30.0, "pct": 0.2, "name": "中国平安"},
+        }), patch("backend.paper_sim._evaluate_realtime_buy_signal", side_effect=fake_signal):
+            tick = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_open, refresh_quotes=True)
+            self.assertEqual(len(tick["buys"]), 1)
+            self.assertEqual(tick["buys"][0]["code"], "600036")
+            self.assertEqual(tick["buys"][0]["trigger_type"], "AUTO_SIGNAL_BUY")
+            self.assertGreater(tick["buys"][0]["shares"], 100)  # dynamic multi-lot buy!
+
+        wq = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq["600036"]["status"], "TRIGGERED_BOUGHT")
+        self.assertEqual(wq["601318"]["status"], "WATCHING")
+
+        # 4. auto_timer runs realtime watch during trading hours EVEN WHEN timer.enabled=False
+        smart_pick.save_smart_pick_config(self.db, {"timer": {"enabled": False, "watch_interval_sec": 10}})
+        timer = auto_timer.SmartPickTimer(self.db, poll_interval_sec=5.0)
+        watched: list[str] = []
+        with patch("backend.auto_timer.cal.is_cn_trading_time", return_value=True):
+            r_open = timer.check_once(now=dt_open, watch_runner=lambda db, c, now=None: watched.append("tick"))
+        self.assertTrue(r_open["ran_watch"])
+        self.assertEqual(watched, ["tick"])
+
+        with patch("backend.auto_timer.cal.is_cn_trading_time", return_value=False):
+            r_off = timer.check_once(now=dt_closed, watch_runner=lambda db, c, now=None: watched.append("tick2"))
+        self.assertFalse(r_off["ran_watch"])
+        self.assertEqual(watched, ["tick"])
 
 
 if __name__ == "__main__":

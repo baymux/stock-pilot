@@ -734,6 +734,10 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
         "modules": ["智能选股"],
         "local_apis": [
             {"method": "GET", "path": "/api/paper-sim/dashboard"},
+            {"method": "GET", "path": "/api/paper-sim/watch"},
+            {"method": "POST", "path": "/api/paper-sim/watch/tick"},
+            {"method": "POST", "path": "/api/paper-sim/watch/add"},
+            {"method": "DELETE", "path": "/api/paper-sim/watch/<code>"},
             {"method": "GET", "path": "/api/paper-sim/deliveries"},
             {"method": "GET", "path": "/api/paper-sim/deliveries.csv"},
             {"method": "GET", "path": "/api/paper-sim/actions"},
