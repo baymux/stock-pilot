@@ -4034,10 +4034,20 @@ html, body {
 .sp-pick-table-wrap { width: 100%; overflow-x: auto; }
 .sp-pick-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .sp-pick-table th { text-align: left; font-weight: 600; color: #475569; background: #f8fafc; padding: 8px 10px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
-.sp-pick-table td { padding: 8px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: top; color: #1e293b; }
-.sp-pick-table.compact td, .sp-pick-table.compact th { padding: 6px 8px; font-size: 12px; }
-.sp-pick-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.sp-pick-table .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.sp-pick-table td { padding: 9px 10px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; line-height: 1.45; color: #1e293b; }
+.sp-pick-table tbody tr:hover { background: #f8fafc; }
+.sp-pick-table.compact td, .sp-pick-table.compact th { padding: 7px 8px; font-size: 12px; }
+.sp-pick-table th.num, .sp-pick-table td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sp-pick-table .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+.sp-pick-table .nowrap { white-space: nowrap; }
+.sp-pick-table .wrap-reason { white-space: normal; word-break: break-word; overflow-wrap: anywhere; min-width: 180px; }
+.sp-pick-table-s1 th:nth-child(1), .sp-pick-table-s1 td:nth-child(1) { width: 98px; white-space: nowrap; }
+.sp-pick-table-s1 th:nth-child(2), .sp-pick-table-s1 td:nth-child(2) { width: 168px; white-space: nowrap; }
+.sp-pick-table-s1 th:nth-child(3), .sp-pick-table-s1 td:nth-child(3) { width: 185px; }
+.sp-pick-table-s1 th:nth-child(4), .sp-pick-table-s1 td:nth-child(4) { width: 82px; white-space: nowrap; }
+.sp-pick-table-s1 th:nth-child(5), .sp-pick-table-s1 td:nth-child(5) { width: 62px; text-align: center; white-space: nowrap; }
+.sp-pick-table-s1 th:nth-child(6), .sp-pick-table-s1 td:nth-child(6) { width: 128px; white-space: nowrap; }
+.sp-pick-table-s1 td:nth-child(7) { max-width: 380px; }
 .sp-pick-empty { text-align: center !important; color: #64748b !important; padding: 24px 12px !important; }
 .sp-pick-link { border: 0; background: transparent; color: #1d4ed8; padding: 0; cursor: pointer; font: inherit; text-align: left; }
 .sp-pick-link:hover { text-decoration: underline; }

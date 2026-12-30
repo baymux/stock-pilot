@@ -475,12 +475,12 @@
       return `
         <tr>
           <td class="mono small">${esc(r.signal_time || r.time || "")}</td>
-          <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(r.code)}"><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span></button></td>
+          <td class="nowrap"><button type="button" class="sp-pick-link" data-sp-chart="${esc(r.code)}"><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span></button></td>
           <td>${esc(r.strategy_name)}</td>
-          <td><span class="sp-pick-tag">${esc(typeMap[r.strategy_type] || r.strategy_type)}</span></td>
-          <td>${sigBadge}</td>
+          <td class="nowrap"><span class="sp-pick-tag">${esc(typeMap[r.strategy_type] || r.strategy_type)}</span></td>
+          <td class="nowrap">${sigBadge}</td>
           <td class="num">${fmtNum(r.price, r.is_etf ? 3 : 2)} <span class="${pctCls(r.pct)}">${fmtPct(r.pct)}</span></td>
-          <td class="small muted">${esc(r.reason || "")}</td>
+          <td class="small muted wrap-reason">${esc(r.reason || "")}</td>
         </tr>`;
     }).join("");
 
@@ -507,8 +507,8 @@
         </select>
       </div>
       <div class="sp-pick-table-wrap">
-        <table class="sp-pick-table">
-          <thead><tr><th>信号时间</th><th>标的</th><th>所属策略</th><th>类型</th><th>信号</th><th>价格 / 涨跌</th><th>触发依据</th></tr></thead>
+        <table class="sp-pick-table sp-pick-table-s1">
+          <thead><tr><th>信号时间</th><th>标的</th><th>所属策略</th><th>类型</th><th>信号</th><th class="num">价格 / 涨跌</th><th>触发依据</th></tr></thead>
           <tbody>${rowsHtml || `<tr><td colspan="7" class="sp-pick-empty">暂无信号记录</td></tr>`}</tbody>
         </table>
       </div>
@@ -544,7 +544,7 @@
       </div>
       <div class="sp-pick-table-wrap">
         <table class="sp-pick-table">
-          <thead><tr><th>标的</th><th>交叉验证分</th><th>策略共振</th><th>回测均胜率/收益</th><th>1日 / 5日涨幅</th><th>均线 / 量能</th><th>基本面与估值</th><th>卖点冲突</th></tr></thead>
+          <thead><tr><th>标的</th><th>交叉验证分</th><th>策略共振</th><th class="num">回测均胜率/收益</th><th class="num">1日 / 5日涨幅</th><th>均线 / 量能</th><th>基本面与估值</th><th class="num">卖点冲突</th></tr></thead>
           <tbody>${rowsHtml || `<tr><td colspan="8" class="sp-pick-empty">暂无交叉验证结果</td></tr>`}</tbody>
         </table>
       </div>
@@ -636,7 +636,7 @@
         <td><span class="sp-pick-tier ${tierCls}">${esc(tier)}</span>${weightBar(p.weight_pct, tierCls)}<div class="small muted">${p.suggested_shares} 股 (${p.suggested_lots} 手)${p.target_weight_pct ? ` · 目标${fmtNum(p.target_weight_pct, 1)}%` : ""}</div></td>
         <td class="num">¥${fmtNum(p.estimated_cost, 0)}</td>
         <td><span class="sp-pick-badge ${p.ai_verdict === "推荐" ? "buy" : ""}">${esc(p.ai_verdict)}</span> <span class="small">${fmtNum(p.final_score, 1)}分</span></td>
-        <td class="small">${p.sizing_reason ? `<div class="sp-pick-rsn">配仓：${esc(p.sizing_reason)}</div>` : ""}${esc(p.ai_logic || p.strategies_summary || "")}</td>
+        <td class="small wrap-reason">${p.sizing_reason ? `<div class="sp-pick-rsn">配仓：${esc(p.sizing_reason)}</div>` : ""}${esc(p.ai_logic || p.strategies_summary || "")}</td>
         ${isSim ? `<td><button type="button" class="btn btn-secondary btn-xs" data-sp-watchadd="${esc(p.code)}" data-sp-waname="${esc(p.name)}" data-sp-washares="${p.suggested_shares}" data-sp-wawt="${p.target_weight_pct || p.weight_pct || 0}" data-sp-watier="${esc(tier)}" data-sp-wareason="${esc(p.sizing_reason || "")}" data-sp-waentry="${p.ref_entry || p.price}" data-sp-wastop="${p.ref_stop || 0}" data-sp-wastrat="${esc(p.primary_strategy_id || "")}">加入盯盘</button></td>` : ""}
       </tr>
     `;
@@ -869,7 +869,7 @@
           <td class="mono small">${esc(a.created_at)}</td>
           <td><span class="sp-pick-tag ${a.status === "skipped" ? "is-warn" : (a.status === "ok" ? "is-hi" : "")}">${esc(a.action_type)}</span></td>
           <td>${a.code ? `<b>${esc(a.name)}</b> <span class="muted">${esc(a.code)}</span>` : "--"}</td>
-          <td class="small">${esc(a.summary)}</td>
+          <td class="small wrap-reason">${esc(a.summary)}</td>
           <td class="mono small muted">${esc(a.run_id || "--")}</td>
         </tr>
       `).join("");
