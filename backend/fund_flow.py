@@ -22,6 +22,8 @@ from typing import Any
 import urllib.parse
 import urllib.request
 
+from . import calendar_cn as cal
+
 EM_BKZJ_URL = "https://data.eastmoney.com/dataapi/bkzj/getbkzj"
 TENCENT_RANK_URL = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/pt/getRank"
 SINA_BKZJ_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
@@ -76,6 +78,11 @@ _CONST_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 OVERVIEW_CACHE_TTL = 60.0
 CONST_CACHE_TTL = 60.0
+OFF_HOURS_CACHE_TTL = 1800.0
+
+
+def _active_ttl(open_sec: float) -> float:
+    return open_sec if cal.market_open(cal.now_cn()) else OFF_HOURS_CACHE_TTL
 
 
 def is_noise_concept(name: str) -> bool:
@@ -264,7 +271,7 @@ def fetch_board_constituents(bk_code: str, *, limit: int = 30, timeout: float = 
     cache_key = f"{code}:{limit}"
     with _CACHE_LOCK:
         hit = _CONST_CACHE.get(cache_key)
-        if hit and (now_ts - hit[0]) < CONST_CACHE_TTL:
+        if hit and (now_ts - hit[0]) < _active_ttl(CONST_CACHE_TTL):
             return hit[1]
 
     if not code.upper().startswith("BK"):
@@ -400,7 +407,7 @@ def get_fund_flow_overview(db: Any, *, date: str = "", refresh: bool = False) ->
     # 当日内存缓存命中
     now_ts = time.time()
     with _CACHE_LOCK:
-        if not refresh and _OVERVIEW_CACHE and (now_ts - _OVERVIEW_CACHE_AT) < OVERVIEW_CACHE_TTL:
+        if not refresh and _OVERVIEW_CACHE and (now_ts - _OVERVIEW_CACHE_AT) < _active_ttl(OVERVIEW_CACHE_TTL):
             return dict(_OVERVIEW_CACHE)
 
     # 并发抓取行业 + 概念

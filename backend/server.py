@@ -9,6 +9,7 @@ import uuid
 import time
 import mimetypes
 import re
+import threading
 import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +48,7 @@ from .market import (
     fetch_tencent_batch_quotes,
     fetch_intraday,
     fetch_klines,
+    fetch_stock_ticks,
     fetch_suspension_list,
     get_data_capability_matrix,
     is_executable_quote,
@@ -89,6 +91,15 @@ from .strategy import (
     evaluate_intraday,
     evaluate_stock,
 )
+
+_DESK_QUOTES_LOCK = threading.RLock()
+_DESK_QUOTES_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def clear_desk_quotes_cache() -> None:
+    """清空自选报价短防抖缓存（便于单元测试）。"""
+    with _DESK_QUOTES_LOCK:
+        _DESK_QUOTES_CACHE.clear()
 
 
 class AppContext:
@@ -326,10 +337,25 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         self._send_json(dict(ok=True, quotes={}, updated=0))
                         return
                     codes = [w["code"] for w in ctx.db.list_watchlist()]
-                    try:
-                        quotes = fetch_tencent_batch_quotes(codes, timeout=5)
-                    except (OSError, ValueError, RuntimeError):
-                        quotes = {}
+                    refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    cache_key = ",".join(sorted(codes))
+                    ttl = 8.0 if market_open(now_cn()) else 60.0
+                    now_ts = time.time()
+                    quotes: dict[str, Any] | None = None
+                    if not refresh:
+                        with _DESK_QUOTES_LOCK:
+                            hit = _DESK_QUOTES_CACHE.get(cache_key)
+                            if hit and (now_ts - hit[0]) < ttl:
+                                quotes = {k: dict(v) for k, v in hit[1].items()}
+                    if quotes is None:
+                        try:
+                            fetched = fetch_tencent_batch_quotes(codes, timeout=5)
+                            quotes = {k: dict(v) for k, v in fetched.items()}
+                            if quotes:
+                                with _DESK_QUOTES_LOCK:
+                                    _DESK_QUOTES_CACHE[cache_key] = (now_ts, {k: dict(v) for k, v in quotes.items()})
+                        except (OSError, ValueError, RuntimeError):
+                            quotes = {}
                     for q in quotes.values():
                         q["freshness"] = evaluate_quote_freshness(q)
                     self._send_json({"ok": True, "quotes": quotes})
@@ -587,6 +613,21 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     else:
                         intra_eval = evaluate_intraday(intra, daily_dec, pos_metrics)
                     self._send_json({"ok": True, "data": {**intra, **intra_eval, "daily_action": (daily_dec or {}).get("action", "WAIT"), "daily_badge": (daily_dec or {}).get("badge", "")}})
+                    return
+
+                m_ticks = re.fullmatch(r"/api/ticks/([0-9a-zA-Z]{6})", path)
+                if m_ticks:
+                    code = normalize_code(m_ticks.group(1))
+                    refresh = (qs.get("refresh", ["0"])[0]) in ("1", "true", "yes")
+                    try:
+                        lim = int(qs.get("limit", ["120"])[0])
+                    except ValueError:
+                        lim = 120
+                    try:
+                        data = fetch_stock_ticks(ctx.db, code, limit=lim, force_refresh=refresh)
+                        self._send_json({"ok": True, "data": data})
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=503)
                     return
 
                 m_news = re.fullmatch(r"/api/news/stock/([0-9a-zA-Z]{6})", path)

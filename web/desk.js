@@ -1,5 +1,5 @@
 /* 行情看板。行情请求与本地账户独立加载，旧请求不得覆盖新选择。 */
-const desk = {watch: [], quotes: {}, holdings: [], period: "1d", sequence: 0, revision: 0, sort: 0};
+const desk = {watch: [], quotes: {}, holdings: [], period: "1d", sequence: 0, revision: 0, sort: 0, tickSeq: 0, tickFilter: "all", tickData: null};
 
 // 依据服务端核验时刻计算剩余展示时间，避免浏览器时区或设备时钟偏差。
 const expiryTimers = new Map();
@@ -124,6 +124,7 @@ async function selectSymbol(code, refresh=false) {
   desk.chart?.remove();
   desk.chart = null;
   drawWatch();
+  loadStockTicks(code, refresh);
   $("deskName").textContent = desk.watch.find(w => w.code === code)?.name || "证券行情";
   $("deskCode").textContent = code;
   $("deskPrice").textContent = $("deskChange").textContent = "--";
@@ -151,6 +152,100 @@ async function selectSymbol(code, refresh=false) {
   }
 }
 
+function fmtTickAmount(yuan) {
+  const v = Number(yuan || 0);
+  const abs = Math.abs(v);
+  if (abs >= 1e8) return (v / 1e8).toFixed(2) + "亿";
+  if (abs >= 1e4) return (v / 1e4).toFixed(1) + "万";
+  return Math.round(v).toLocaleString("zh-CN") + "元";
+}
+
+function renderStockTicks() {
+  const body = $("dtTableBody");
+  const sumEl = $("dtSummary");
+  if (!body || !sumEl) return;
+  const d = desk.tickData;
+  if (!d || !Array.isArray(d.ticks)) {
+    sumEl.innerHTML = "";
+    return;
+  }
+  const s = d.summary || {};
+  const buyPct = Math.max(0, Math.min(100, Number(s.buy_ratio_pct ?? 50)));
+  const sellPct = Math.max(0, 100 - buyPct);
+  const bigNet = Number(s.big_net_yuan || 0);
+  const bigNetCls = bigNet > 0 ? "dt-up" : (bigNet < 0 ? "dt-down" : "");
+  const bigNetStr = (bigNet > 0 ? "+" : "") + fmtTickAmount(bigNet);
+  sumEl.innerHTML = `
+    <div class="dt-ratio-box">
+      <div class="dt-ratio-labels">
+        <span class="dt-up">主动买 ${Number(s.buy_lots || 0).toLocaleString("zh-CN")}手 (${buyPct.toFixed(1)}%)</span>
+        <span class="dt-down">主动卖 ${Number(s.sell_lots || 0).toLocaleString("zh-CN")}手 (${sellPct.toFixed(1)}%)</span>
+      </div>
+      <div class="dt-bar" role="img" aria-label="主动买卖盘占比">
+        <span class="dt-bar-buy" style="width:${buyPct.toFixed(1)}%"></span>
+        <span class="dt-bar-sell" style="width:${sellPct.toFixed(1)}%"></span>
+      </div>
+    </div>
+    <div class="dt-stat-pills">
+      <span class="dt-stat-pill">明细 <b>${Number(s.total_count || 0)}</b> 笔</span>
+      <span class="dt-stat-pill">大单 <b>${Number(s.big_count || 0)}</b> 笔</span>
+      <span class="dt-stat-pill">大单净额 <b class="${bigNetCls}">${escapeHtml(bigNetStr)}</b></span>
+    </div>
+  `;
+
+  const rows = desk.tickFilter === "big" ? d.ticks.filter(t => t.is_big) : d.ticks;
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="6" class="dt-empty">${desk.tickFilter === "big" ? "当前明细窗口内暂无 ≥20万 或 ≥500手 的大单成交" : "暂无逐笔成交数据"}</td></tr>`;
+    return;
+  }
+  const dec = Number(d.decimal ?? (d.is_etf ? 3 : 2));
+  body.innerHTML = rows.map(t => {
+    const chg = Number(t.change || 0);
+    const chgCls = chg > 0 ? "dt-up" : (chg < 0 ? "dt-down" : "");
+    const chgStr = (chg > 0 ? "+" : "") + chg.toFixed(dec);
+    const side = String(t.side || "M").toUpperCase();
+    const sideBadge = side === "B"
+      ? '<span class="dt-side dt-side-b">买盘</span>'
+      : (side === "S" ? '<span class="dt-side dt-side-s">卖盘</span>' : '<span class="dt-side dt-side-m">竞/中</span>');
+    const bigBadge = t.is_big ? '<span class="dt-big-tag">大单</span>' : "";
+    return `<tr class="${t.is_big ? "dt-row-big" : ""}">
+      <td class="dt-time">${escapeHtml(t.time)}${bigBadge}</td>
+      <td class="dt-num ${chgCls}">${Number(t.price || 0).toFixed(dec)}</td>
+      <td class="dt-num ${chgCls}">${escapeHtml(chgStr)}</td>
+      <td class="dt-num">${Number(t.vol_lots || 0).toLocaleString("zh-CN")}</td>
+      <td class="dt-num">${escapeHtml(fmtTickAmount(t.amount_yuan))}</td>
+      <td class="dt-side-col">${sideBadge}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function loadStockTicks(code, refresh=false) {
+  const card = $("deskTicksCard");
+  if (!card || !code) return;
+  const seq = ++desk.tickSeq;
+  const symName = desk.watch.find(w => w.code === code)?.name || code;
+  $("dtSymbolTag").textContent = `${symName} ${code}`;
+  $("dtMeta").textContent = "拉取逐笔明细中…";
+  $("dtTableBody").innerHTML = '<tr><td colspan="6" class="dt-empty">正在加载分时逐笔明细…</td></tr>';
+  try {
+    const resp = await apiGet(`/api/ticks/${encodeURIComponent(code)}?limit=120&refresh=${Number(refresh)}`);
+    if (seq !== desk.tickSeq || state.currentCode !== code) return;
+    if (!resp.ok || !resp.data) throw new Error(resp.error || "逐笔数据不可用");
+    desk.tickData = resp.data;
+    const d = resp.data;
+    $("dtSymbolTag").textContent = `${d.name || symName} ${d.code || code}`;
+    const cacheTag = d.is_stale ? "旧缓存兜底" : (d.cached ? `缓存 ${d.ttl_sec || 10}s` : (d.market_open ? `盘中 ${d.ttl_sec || 10}s 缓存` : `休市 ${Math.round((d.ttl_sec || 300) / 60)}m 缓存`));
+    $("dtMeta").textContent = [d.source_label || sourceLabel(d.source), d.trade_date, String(d.fetched_at || "").slice(-8), cacheTag].filter(Boolean).join(" · ");
+    renderStockTicks();
+  } catch (err) {
+    if (seq !== desk.tickSeq) return;
+    desk.tickData = null;
+    $("dtMeta").textContent = "拉取失败";
+    $("dtSummary").innerHTML = "";
+    $("dtTableBody").innerHTML = `<tr><td colspan="6" class="dt-empty">${escapeHtml(err.message || "暂时无法获取逐笔明细")}</td></tr>`;
+  }
+}
+
 async function loadDesk(refresh=false, focusCode="") {
   const rev = ++desk.revision;
   try {
@@ -167,7 +262,7 @@ async function loadDesk(refresh=false, focusCode="") {
       desk.started = true;
     }
     $("deskSource").textContent = "更新报价中…";
-    const {quotes} = await apiGet("/api/desk/quotes");
+    const {quotes} = await apiGet(`/api/desk/quotes?refresh=${Number(refresh)}`);
     if (rev !== desk.revision) return;
     desk.quotes = quotes;
     expireQuotes("watch", Object.values(quotes).map(q => ({quote_freshness:q.freshness})), () => {
@@ -246,6 +341,20 @@ document.addEventListener("pilot-ready", () => {
     for (const btn of $("deskPeriods").children) btn.classList.toggle("active",btn === e.target);
     selectSymbol(state.currentCode);
   };
+  if ($("dtFilterGroup")) {
+    $("dtFilterGroup").onclick = e => {
+      const btn = e.target.closest("[data-tfilter]");
+      if (!btn) return;
+      desk.tickFilter = btn.dataset.tfilter;
+      for (const el of $("dtFilterGroup").children) el.classList.toggle("active", el === btn);
+      renderStockTicks();
+    };
+  }
+  if ($("dtRefreshBtn")) {
+    $("dtRefreshBtn").onclick = () => {
+      if (state.currentCode) loadStockTicks(state.currentCode, true);
+    };
+  }
   if ($("deskDetail")) $("deskDetail").onclick = () => switchTab("desk", "watch");
   $("deskStar").onclick = async () => {
     if (desk.watch.some(w => w.code === state.currentCode)) { $("watchEdit").click(); return; }

@@ -21,6 +21,7 @@ from typing import Any
 import urllib.parse
 import urllib.request
 
+from . import calendar_cn as cal
 from .market import fetch_tencent_batch_quotes
 from .policy_news import tag_policy_sectors
 
@@ -33,6 +34,10 @@ _WEEKDAYS_CN = ("星期一", "星期二", "星期三", "星期四", "星期五",
 
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _ttl(open_sec: float, closed_sec: float) -> float:
+    return open_sec if cal.market_open(cal.now_cn()) else closed_sec
 
 
 def _get_cached(key: str, ttl: float, refresh: bool) -> dict[str, Any] | None:
@@ -129,7 +134,7 @@ def parse_ths_hot_stocks(raw_list: list[dict[str, Any]], *, limit: int = 50) -> 
 
 def fetch_hot_stocks_cn(*, limit: int = 50, refresh: bool = False) -> dict[str, Any]:
     cache_key = f"stocks:{limit}"
-    hit = _get_cached(cache_key, 90.0, refresh)
+    hit = _get_cached(cache_key, _ttl(90.0, 600.0), refresh)
     if hit:
         return hit
     url = "https://dq.10jqka.com.cn/fuyao/hot_list_data/out/hot_list/v1/stock?stock_type=a&type=hour&list_type=normal"
@@ -247,7 +252,7 @@ def parse_concept_events(raw_days: list[dict[str, Any]]) -> list[dict[str, Any]]
 def fetch_concept_events(*, date: str = "", refresh: bool = False) -> dict[str, Any]:
     clean_dt = str(date or "").strip()[:10]
     cache_key = f"themes:{clean_dt or 'latest'}"
-    hit = _get_cached(cache_key, 180.0, refresh)
+    hit = _get_cached(cache_key, _ttl(180.0, 900.0), refresh)
     if hit:
         return hit
     url = "https://news.10jqka.com.cn/app/concept_v2_api/open/api/concept/event/jtcsm/v1/event/list"
@@ -317,7 +322,7 @@ def parse_hot_topics(raw_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def fetch_hot_topics(*, size: int = 20, refresh: bool = False) -> dict[str, Any]:
     cache_key = f"topics:{size}"
-    hit = _get_cached(cache_key, 180.0, refresh)
+    hit = _get_cached(cache_key, _ttl(180.0, 900.0), refresh)
     if hit:
         return hit
     form = urllib.parse.urlencode(
@@ -472,7 +477,7 @@ def fetch_invest_timeline(*, year_month: str = "", refresh: bool = False) -> dic
     if not re.fullmatch(r"\d{4}-\d{2}", ym):
         ym = datetime.now().strftime("%Y-%m")
     cache_key = f"timeline:{ym}"
-    hit = _get_cached(cache_key, 600.0, refresh)
+    hit = _get_cached(cache_key, _ttl(600.0, 1800.0), refresh)
     if hit:
         return hit
     ts = str(int(time.time() * 1000))
@@ -571,7 +576,7 @@ def parse_cls_calendar(raw_days: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def fetch_cls_calendar(*, refresh: bool = False) -> dict[str, Any]:
     cache_key = "calendar"
-    hit = _get_cached(cache_key, 600.0, refresh)
+    hit = _get_cached(cache_key, _ttl(600.0, 1800.0), refresh)
     if hit:
         return hit
     url = "https://www.cls.cn/api/calendar/web/list?app=CailianpressWeb&flag=0&os=web&sv=8.4.6&type=0&sign=4b839750dc2f6b803d1c8ca00d2b40be"

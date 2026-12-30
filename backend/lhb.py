@@ -18,6 +18,8 @@ from typing import Any
 import urllib.parse
 import urllib.request
 
+from . import calendar_cn as cal
+
 EM_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -68,6 +70,24 @@ _DATES_CACHE: tuple[float, list[str]] = (0.0, [])
 DAILY_CACHE_TTL = 300.0
 SEATS_CACHE_TTL = 600.0
 DATES_CACHE_TTL = 600.0
+LHB_OFF_WINDOW_DAILY_TTL = 1800.0
+LHB_OFF_WINDOW_SEATS_TTL = 3600.0
+
+
+def _in_disclosure_window() -> bool:
+    now = cal.now_cn()
+    if not cal.is_trading_day(now.date()):
+        return False
+    hm = now.strftime("%H:%M")
+    return "16:20" <= hm <= "18:30"
+
+
+def _daily_ttl_sec() -> float:
+    return DAILY_CACHE_TTL if _in_disclosure_window() else LHB_OFF_WINDOW_DAILY_TTL
+
+
+def _seats_ttl_sec() -> float:
+    return SEATS_CACHE_TTL if _in_disclosure_window() else LHB_OFF_WINDOW_SEATS_TTL
 
 
 def _to_float(val: Any, default: float = 0.0) -> float:
@@ -240,7 +260,7 @@ def fetch_lhb_daily(*, date: str = "", refresh: bool = False) -> dict[str, Any]:
     now_ts = time.time()
     with _CACHE_LOCK:
         hit = _DAILY_CACHE.get(cache_key)
-        if not refresh and hit and (now_ts - hit[0]) < DAILY_CACHE_TTL:
+        if not refresh and hit and (now_ts - hit[0]) < _daily_ttl_sec():
             return dict(hit[1])
 
     avail_dates = fetch_available_lhb_dates(refresh=refresh)
@@ -452,7 +472,7 @@ def fetch_lhb_seats(code: str, date: str = "") -> dict[str, Any]:
     now_ts = time.time()
     with _CACHE_LOCK:
         hit = _SEATS_CACHE.get(cache_key)
-        if hit and (now_ts - hit[0]) < SEATS_CACHE_TTL:
+        if hit and (now_ts - hit[0]) < _seats_ttl_sec():
             return dict(hit[1])
 
     flt = f'(SECURITY_CODE="{norm}")(TRADE_DATE=\'{trade_date}\')'

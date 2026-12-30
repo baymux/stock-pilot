@@ -142,6 +142,40 @@
           <div class="desk-foot"><span id="deskAsOf" role="status"></span><button class="quiet" id="deskStar"></button></div>
         </article>
       </div>
+      <section class="card desk-ticks" id="deskTicksCard" aria-label="分时逐笔成交明细">
+        <div class="dt-head">
+          <div class="dt-title-wrap">
+            <h3>分时逐笔成交</h3>
+            <span id="dtSymbolTag" class="dt-symbol-tag">--</span>
+            <span id="dtMeta" class="dt-meta">等待选择标的</span>
+          </div>
+          <div class="dt-controls">
+            <div class="btn-group" id="dtFilterGroup" role="group" aria-label="逐笔筛选">
+              <button type="button" class="chip active" data-tfilter="all">全部</button>
+              <button type="button" class="chip" data-tfilter="big">仅看大单 ≥20万</button>
+            </div>
+            <button type="button" id="dtRefreshBtn" class="btn btn-secondary btn-sm">↻ 刷新逐笔</button>
+          </div>
+        </div>
+        <div id="dtSummary" class="dt-summary"></div>
+        <div class="dt-table-wrap">
+          <table class="dt-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th class="dt-num">成交价</th>
+                <th class="dt-num">涨跌</th>
+                <th class="dt-num">成交手数</th>
+                <th class="dt-num">成交额</th>
+                <th class="dt-side-col">方向</th>
+              </tr>
+            </thead>
+            <tbody id="dtTableBody">
+              <tr><td colspan="6" class="dt-empty">选择自选标的后显示最新逐笔成交明细</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
       </div>
       <section class="subtab-panel" id="mtab-fundflow" aria-label="资金流向">
         <div id="fundflowRoot" class="fl-shell"></div>

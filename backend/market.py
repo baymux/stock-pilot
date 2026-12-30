@@ -822,6 +822,7 @@ _CAP_TELEMETRY: dict[str, dict[str, Any]] = {}
 _CAP_META: list[tuple[str, str, str]] = [
     ("daily_kline", "日线 K 线", "东财/腾讯前复权（同花顺未复权备援）"),
     ("realtime_quote", "盘中实时报价", "东财/腾讯批量快照"),
+    ("stock_ticks", "分时逐笔成交", "东财逐笔明细（腾讯逐笔备援）"),
     ("market_snapshot", "全市场分层快筛", "东财全量分页快照"),
     ("announcements", "官方公告 / 龙虎榜 / 解禁", "巨潮资讯 / 东方财富"),
     ("etf_shares", "ETF 每日份额规模", "上交所 / 深交所（分日期）"),
@@ -1803,4 +1804,339 @@ def fetch_intraday(
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     db.set_kline_cache(cache_key, result)
+    return result
+
+
+# ==================== 分时逐笔成交明细（Tick） ====================
+
+BIG_TICK_AMOUNT_YUAN = 200_000.0
+BIG_TICK_VOL_LOTS = 500
+_TICKS_CACHE_LOCK = threading.RLock()
+_TICKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def clear_ticks_cache() -> None:
+    """清空分时逐笔成交内存缓存（便于测试或手动复位）。"""
+    with _TICKS_CACHE_LOCK:
+        _TICKS_CACHE.clear()
+
+
+def _ticks_ttl_sec() -> float:
+    """盘中 10 秒 / 休市 300 秒，避免休市期间重复拉取逐笔明细。"""
+    return 10.0 if market_open(now_cn()) else 300.0
+
+
+def _http_get_text(url: str, *, referer: str = "", timeout: int = 8) -> str:
+    hdrs = dict(HEADERS)
+    if referer:
+        hdrs["Referer"] = referer
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            for enc in ("utf-8", "gb18030", "gbk"):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    continue
+            return raw.decode("utf-8", errors="replace")
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.25)
+    raise last_exc or RuntimeError("HTTP text request failed")
+
+
+def _summarize_ticks(ticks: list[dict[str, Any]]) -> dict[str, Any]:
+    buy_lots = 0
+    sell_lots = 0
+    neutral_lots = 0
+    buy_amt = 0.0
+    sell_amt = 0.0
+    big_count = 0
+    big_buy = 0.0
+    big_sell = 0.0
+    for t in ticks:
+        vol = int(t.get("vol_lots") or 0)
+        amt = float(t.get("amount_yuan") or 0.0)
+        side = str(t.get("side") or "M").upper()
+        if side == "B":
+            buy_lots += vol
+            buy_amt += amt
+        elif side == "S":
+            sell_lots += vol
+            sell_amt += amt
+        else:
+            neutral_lots += vol
+        if t.get("is_big"):
+            big_count += 1
+            if side == "B":
+                big_buy += amt
+            elif side == "S":
+                big_sell += amt
+    active_lots = buy_lots + sell_lots
+    buy_ratio = round(buy_lots / active_lots * 100.0, 1) if active_lots > 0 else 50.0
+    return {
+        "total_count": len(ticks),
+        "buy_lots": buy_lots,
+        "sell_lots": sell_lots,
+        "neutral_lots": neutral_lots,
+        "buy_amount_yuan": round(buy_amt, 2),
+        "sell_amount_yuan": round(sell_amt, 2),
+        "buy_ratio_pct": buy_ratio,
+        "big_count": big_count,
+        "big_buy_yuan": round(big_buy, 2),
+        "big_sell_yuan": round(big_sell, 2),
+        "big_net_yuan": round(big_buy - big_sell, 2),
+    }
+
+
+def _parse_em_ticks(payload: dict[str, Any], code: str, limit: int) -> dict[str, Any]:
+    norm_code = normalize_code(code)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not data.get("details"):
+        raise RuntimeError(f"东财未返回 {norm_code} 逐笔成交明细")
+    etf_flag = is_etf_code(norm_code)
+    dec = int(data.get("decimal") or (3 if etf_flag else 2))
+    pre_close = float(data.get("prePrice") or 0.0)
+    raw_list = data.get("details") or []
+    ticks: list[dict[str, Any]] = []
+    for row in raw_list:
+        parts = str(row).split(",")
+        if len(parts) < 5:
+            continue
+        t_str = parts[0].strip()
+        if not t_str:
+            continue
+        try:
+            price = round(float(parts[1]), dec)
+            vol_lots = int(round(float(parts[2])))
+            deals = int(round(float(parts[3])))
+        except (TypeError, ValueError):
+            continue
+        if price <= 0 or vol_lots < 0:
+            continue
+        bs_code = parts[4].strip()
+        side = "B" if bs_code == "2" else ("S" if bs_code == "1" else "M")
+        amount_yuan = round(price * vol_lots * 100.0, 2)
+        change = round(price - pre_close, dec) if pre_close > 0 else 0.0
+        ticks.append(
+            {
+                "time": t_str,
+                "price": price,
+                "change": change,
+                "vol_lots": vol_lots,
+                "amount_yuan": amount_yuan,
+                "deals": max(1, deals),
+                "side": side,
+                "is_big": (amount_yuan >= BIG_TICK_AMOUNT_YUAN) or (vol_lots >= BIG_TICK_VOL_LOTS),
+            }
+        )
+    if not ticks:
+        raise RuntimeError(f"东财返回的 {norm_code} 逐笔明细解析为空")
+    # 东财默认按时间升序，取最新 limit 条并按时间倒序展示
+    ticks = ticks[-max(1, int(limit)) :]
+    ticks.reverse()
+    return {
+        "code": norm_code,
+        "name": str(data.get("name") or "").strip(),
+        "is_etf": etf_flag,
+        "decimal": dec,
+        "pre_close": round(pre_close, dec) if pre_close > 0 else None,
+        "trade_date": "",
+        "ticks": ticks,
+        "source": "eastmoney",
+        "source_label": "东方财富",
+    }
+
+
+def _fetch_eastmoney_ticks(code: str, limit: int) -> dict[str, Any]:
+    norm_code = normalize_code(code)
+    safe_limit = max(20, min(int(limit or 120), 300))
+    secid = secid_of(norm_code)
+    url = (
+        "https://push2.eastmoney.com/api/qt/stock/details/get"
+        f"?fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-{safe_limit}&secid={secid}"
+    )
+    payload = _http_get_json(url, timeout=8)
+    return _parse_em_ticks(payload, norm_code, safe_limit)
+
+
+def _parse_qq_ticks_page(raw_text: str, pre_close: float, dec: int) -> list[dict[str, Any]]:
+    m = re.search(r'=\s*\[\s*\d+\s*,\s*"([^"]*)"\s*\]', str(raw_text or ""))
+    if not m:
+        return []
+    body = m.group(1).strip()
+    if not body:
+        return []
+    rows: list[dict[str, Any]] = []
+    for seg in body.split("|"):
+        parts = seg.split("/")
+        if len(parts) < 7:
+            continue
+        t_str = parts[1].strip()
+        if not t_str:
+            continue
+        try:
+            price = round(float(parts[2]), dec)
+            change = round(float(parts[3]), dec)
+            vol_lots = int(round(float(parts[4])))
+            amount_yuan = round(float(parts[5]), 2)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0 or vol_lots < 0:
+            continue
+        side_raw = parts[6].strip().upper()
+        side = side_raw if side_raw in ("B", "S") else "M"
+        if pre_close > 0 and change == 0.0:
+            change = round(price - pre_close, dec)
+        rows.append(
+            {
+                "time": t_str,
+                "price": price,
+                "change": change,
+                "vol_lots": vol_lots,
+                "amount_yuan": amount_yuan,
+                "deals": 1,
+                "side": side,
+                "is_big": (amount_yuan >= BIG_TICK_AMOUNT_YUAN) or (vol_lots >= BIG_TICK_VOL_LOTS),
+            }
+        )
+    return rows
+
+
+def _fetch_tencent_ticks(code: str, limit: int) -> dict[str, Any]:
+    norm_code = normalize_code(code)
+    safe_limit = max(20, min(int(limit or 120), 300))
+    tx_sym = tx_symbol_of(norm_code)
+    etf_flag = is_etf_code(norm_code)
+    dec = 3 if etf_flag else 2
+    tl_url = f"https://stock.gtimg.cn/data/index.php?appn=detail&action=timeline&c={tx_sym}"
+    tl_text = _http_get_text(tl_url, referer="https://gu.qq.com/", timeout=8)
+    m = re.search(r'=\s*\[\s*(\d{8})\s*,\s*"([^"]*)"\s*\]', tl_text)
+    if not m:
+        raise RuntimeError(f"腾讯未返回 {norm_code} 逐笔分页信息")
+    raw_date = m.group(1)
+    trade_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else ""
+    segs = [s for s in m.group(2).split("|") if s.strip()]
+    if not segs:
+        raise RuntimeError(f"腾讯 {norm_code} 逐笔时间段为空")
+
+    collected: list[dict[str, Any]] = []
+    last_idx = len(segs) - 1
+    for p in range(last_idx, max(-1, last_idx - 2), -1):
+        data_url = f"https://stock.gtimg.cn/data/index.php?appn=detail&action=data&c={tx_sym}&p={p}"
+        page_text = _http_get_text(data_url, referer="https://gu.qq.com/", timeout=8)
+        rows = _parse_qq_ticks_page(page_text, pre_close=0.0, dec=dec)
+        if rows:
+            collected = rows + collected
+        if len(collected) >= safe_limit:
+            break
+    if not collected:
+        raise RuntimeError(f"腾讯未返回 {norm_code} 逐笔成交明细")
+    ticks = collected[-safe_limit:]
+    ticks.reverse()
+    return {
+        "code": norm_code,
+        "name": "",
+        "is_etf": etf_flag,
+        "decimal": dec,
+        "pre_close": None,
+        "trade_date": trade_date,
+        "ticks": ticks,
+        "source": "tencent",
+        "source_label": "腾讯逐笔",
+    }
+
+
+def fetch_stock_ticks(
+    db: Database,
+    code: str,
+    limit: int = 120,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """获取单只 A 股或 ETF 最新分时逐笔成交明细（东财主源 + 腾讯备援）。"""
+    norm_code = normalize_code(code)
+    safe_limit = max(20, min(int(limit or 120), 300))
+    cache_key = f"{norm_code}:{safe_limit}"
+    is_open = bool(market_open(now_cn()))
+    ttl = 10.0 if is_open else 300.0
+    now_ts = time.time()
+
+    cached_entry: tuple[float, dict[str, Any]] | None = None
+    with _TICKS_CACHE_LOCK:
+        cached_entry = _TICKS_CACHE.get(cache_key)
+        if cached_entry and not force_refresh and (now_ts - cached_entry[0]) < ttl:
+            hit = dict(cached_entry[1])
+            hit["cached"] = True
+            hit["ttl_sec"] = int(ttl)
+            hit["market_open"] = is_open
+            return hit
+
+    errors: list[str] = []
+    result: dict[str, Any] | None = None
+    for src_name, fn in (("eastmoney", _fetch_eastmoney_ticks), ("tencent", _fetch_tencent_ticks)):
+        try:
+            cand = fn(norm_code, safe_limit)
+            if cand and cand.get("ticks"):
+                result = cand
+                break
+        except Exception as exc:
+            errors.append(f"{src_name}: {exc}")
+
+    if result is None:
+        if cached_entry:
+            stale = dict(cached_entry[1])
+            stale["is_stale"] = True
+            stale["cached"] = True
+            stale["ttl_sec"] = int(ttl)
+            stale["market_open"] = is_open
+            stale["source_label"] = f"{stale.get('source_label') or '缓存'}(旧缓存)"
+            record_data_capability(
+                "stock_ticks",
+                status="degraded",
+                source=str(stale.get("source") or ""),
+                effective_date=str(stale.get("trade_date") or ""),
+                ok_count=0,
+                fail_count=1,
+                detail=" | ".join(errors)[:140],
+            )
+            return stale
+        record_data_capability(
+            "stock_ticks",
+            status="unavailable",
+            ok_count=0,
+            fail_count=1,
+            detail=" | ".join(errors)[:140],
+        )
+        raise RuntimeError(f"无法获取 {norm_code} 分时逐笔明细：{'；'.join(errors)[:160]}")
+
+    wl_item = db.get_watchlist_item(norm_code) if hasattr(db, "get_watchlist_item") else None
+    if not result.get("name"):
+        result["name"] = str((wl_item or {}).get("name") or norm_code)
+    result["trade_date"] = str(result.get("trade_date") or now_cn().strftime("%Y-%m-%d"))
+    result["summary"] = _summarize_ticks(result["ticks"])
+    result["big_threshold_yuan"] = BIG_TICK_AMOUNT_YUAN
+    result["big_threshold_lots"] = BIG_TICK_VOL_LOTS
+    result["ttl_sec"] = int(ttl)
+    result["market_open"] = is_open
+    result["cached"] = False
+    result["is_stale"] = False
+    result["fetched_at"] = now_cn().strftime("%Y-%m-%d %H:%M:%S")
+
+    with _TICKS_CACHE_LOCK:
+        _TICKS_CACHE[cache_key] = (now_ts, dict(result))
+
+    status = "ready" if result.get("source") == "eastmoney" else "degraded"
+    record_data_capability(
+        "stock_ticks",
+        status=status,
+        source=str(result.get("source") or ""),
+        effective_date=str(result.get("trade_date") or ""),
+        ok_count=1,
+        fail_count=0,
+        detail=f"{norm_code} 逐笔 {len(result['ticks'])} 条（{result.get('source_label')}）",
+    )
     return result

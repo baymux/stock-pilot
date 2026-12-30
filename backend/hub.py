@@ -17,6 +17,8 @@ from .news_review import fetch_market_overview
 
 HUB_BRIEF_KEY = "hub:latest_brief"
 HUB_TTL = 30.0
+HUB_TTL_OPEN = 30.0
+HUB_TTL_CLOSED = 300.0
 _LOCK = threading.RLock()
 _HUB_CACHE: tuple[float, dict[str, Any]] | None = None
 
@@ -258,8 +260,9 @@ def _build_theme_movers(db: Any, *, force_refresh: bool = False) -> dict[str, An
 def build_hub_summary(ctx: Any, *, force_refresh: bool = False) -> dict[str, Any]:
     global _HUB_CACHE
     now_ts = time.time()
+    ttl = HUB_TTL_OPEN if cal.market_open(cal.now_cn()) else HUB_TTL_CLOSED
     with _LOCK:
-        if not force_refresh and _HUB_CACHE and (now_ts - _HUB_CACHE[0]) < HUB_TTL:
+        if not force_refresh and _HUB_CACHE and (now_ts - _HUB_CACHE[0]) < ttl:
             return _HUB_CACHE[1]
 
     db = ctx.db

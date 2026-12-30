@@ -3682,3 +3682,48 @@ html, body {
   .dc-table { table-layout: auto; min-width: 900px; }
   .dc-kv-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* ==================== 分时逐笔成交明细 (#deskTicksCard) ==================== */
+.desk-ticks { margin-top: 14px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.dt-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dt-title-wrap { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.dt-title-wrap h3 { margin: 0; font-size: 14.5px; font-weight: 700; color: #0f172a; }
+.dt-symbol-tag { font-size: 12px; font-weight: 600; color: var(--primary); background: #eff6ff; border: 1px solid #bfdbfe; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.dt-meta { font-size: 11.5px; color: #64748b; }
+.dt-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dt-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 10px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; }
+.dt-summary:empty { display: none; }
+.dt-ratio-box { flex: 1 1 280px; min-width: 220px; display: flex; flex-direction: column; gap: 5px; }
+.dt-ratio-labels { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.dt-bar { height: 7px; border-radius: 999px; background: #e2e8f0; overflow: hidden; display: flex; }
+.dt-bar-buy { display: block; height: 100%; background: #fa3561; }
+.dt-bar-sell { display: block; height: 100%; background: #00ae87; }
+.dt-stat-pills { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dt-stat-pill { font-size: 11.5px; color: #475569; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dt-stat-pill b { color: #0f172a; font-weight: 700; margin-left: 2px; }
+.dt-table-wrap { max-height: 300px; overflow-y: auto; overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; }
+.dt-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.dt-table thead th { position: sticky; top: 0; z-index: 1; background: #f8fafc; color: #475569; font-weight: 600; font-size: 11.5px; padding: 8px 12px; border-bottom: 1px solid #e2e8f0; text-align: left; white-space: nowrap; }
+.dt-table tbody td { padding: 7px 12px; border-bottom: 1px solid #f1f5f9; color: #0f172a; white-space: nowrap; }
+.dt-table tbody tr:last-child td { border-bottom: 0; }
+.dt-table tbody tr:hover td { background: #f8fafc; }
+.dt-table tbody tr.dt-row-big td { background: #fffbeb; }
+.dt-table tbody tr.dt-row-big:hover td { background: #fef3c7; }
+.dt-num { text-align: right !important; }
+.dt-side-col { text-align: center !important; width: 76px; }
+.dt-time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #334155; }
+.dt-big-tag { display: inline-block; margin-left: 6px; font-family: inherit; font-size: 10px; font-weight: 700; color: #b45309; background: #fef3c7; border: 1px solid #fde68a; border-radius: 4px; padding: 0 5px; line-height: 1.5; vertical-align: middle; }
+.dt-up { color: #e11d48 !important; font-weight: 600; }
+.dt-down { color: #059669 !important; font-weight: 600; }
+.dt-side { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; line-height: 1.5; }
+.dt-side-b { color: #be123c; background: #ffe4e6; }
+.dt-side-s { color: #047857; background: #d1fae5; }
+.dt-side-m { color: #475569; background: #f1f5f9; }
+.dt-empty { text-align: center; color: #64748b; padding: 28px 12px !important; font-size: 12.5px; }
+
+@media (max-width: 760px) {
+  .desk-ticks { padding: 12px; }
+  .dt-table { font-size: 11.5px; }
+  .dt-table thead th, .dt-table tbody td { padding: 6px 8px; }
+  .dt-stat-pills { width: 100%; }
+}
