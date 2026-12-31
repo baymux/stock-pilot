@@ -83,6 +83,7 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "min_amount_yi_enabled": True,
         "min_amount_yi": 1.0,
         "exclude_st": True,
+        "exclude_bond_money_etf": True,
         "max_pe_enabled": False,
         "max_pe": 80.0,
         "min_strategy_hits": 1,
@@ -310,6 +311,7 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     f["min_amount_yi_enabled"] = bool(f.get("min_amount_yi_enabled", True))
     f["min_amount_yi"] = max(0.0, _safe_float(f.get("min_amount_yi"), 1.0))
     f["exclude_st"] = bool(f.get("exclude_st", True))
+    f["exclude_bond_money_etf"] = bool(f.get("exclude_bond_money_etf", True))
     f["max_pe_enabled"] = bool(f.get("max_pe_enabled", False))
     f["max_pe"] = max(1.0, _safe_float(f.get("max_pe"), 80.0))
     f["min_strategy_hits"] = max(1, min(20, int(_safe_float(f.get("min_strategy_hits"), 1))))
@@ -1329,6 +1331,20 @@ def _run_step3_ai_analysis(
         ),
         {"ok": False, "error": "LLM 调用异常"},
     )
+    if not resp or not resp.get("ok"):
+        time.sleep(2.0)
+        resp = _safe(
+            lambda: llm.call_llm(
+                db,
+                "smart_pick",
+                user_prompt,
+                role="deep",
+                system_override=_STEP3_SYSTEM_PROMPT,
+                max_tokens=3600,
+                timeout_limit=90.0,
+            ),
+            {"ok": False, "error": "LLM 调用异常"},
+        )
 
     if not resp or not resp.get("ok"):
         return {
@@ -1504,6 +1520,17 @@ def _compute_dynamic_weight(
     return round(min(max_single_pct, max(5.0, raw_wt)), 2), tier, " · ".join(reasons)
 
 
+def _is_bond_or_money_etf(code: str, name: str, is_etf: bool) -> bool:
+    """识别债券 / 货币 / 短融 / 理财类低波 ETF，避免在默认股票/权益 ETF 选股中占满前排槽位。"""
+    if not is_etf:
+        return False
+    c = normalize_code(str(code or ""))
+    nm = str(name or "")
+    if c.startswith("511"):
+        return True
+    return any(k in nm for k in ("债", "货币", "短融", "添益", "日利", "存单", "国开", "政金", "理财"))
+
+
 def _allocate_for_capital(
     passed: list[dict[str, Any]],
     *,
@@ -1566,7 +1593,18 @@ def _allocate_for_capital(
         target_wt = float(c["_target_wt"])
         target_budget = min(remaining_cash, total_capital * target_wt / 100.0)
         lot_cost = price * 100.0
-        lots = int(target_budget // lot_cost)
+        raw_lots = target_budget / lot_cost if lot_cost > 0 else 0.0
+        lots = int(raw_lots)
+        # 若距离下一手超过 65%（如 1.92 手）且不超剩余现金及单票上限（允许 5% 整手弹性），向最接近目标仓位的整手取整
+        if lots >= 1 and (raw_lots - lots) >= 0.65:
+            next_cost = (lots + 1) * lot_cost
+            next_wt = (next_cost / total_capital * 100.0) if total_capital > 0 else 0.0
+            if next_cost <= remaining_cash and next_wt <= cap_pct * 1.05:
+                lots += 1
+        elif lots == 0 and raw_lots >= 0.75:
+            one_wt = (lot_cost / total_capital * 100.0) if total_capital > 0 else 0.0
+            if lot_cost <= remaining_cash and one_wt <= cap_pct * 1.05:
+                lots = 1
         if lots < 1:
             skipped.append({
                 "code": c["code"],
@@ -1658,6 +1696,12 @@ def _run_step4_filter_and_size(
                 failed_rules.append("排除 ST/退市风险股")
             else:
                 passed_rules.append("非 ST/退市")
+
+        if flt.get("exclude_bond_money_etf", True):
+            if _is_bond_or_money_etf(c["code"], c["name"], bool(c.get("is_etf"))):
+                failed_rules.append("债券/货币类低波ETF已排除")
+            else:
+                passed_rules.append("非债基/货币ETF")
 
         if flt.get("no_chase_high_enabled", True):
             max_d = _safe_float(flt.get("max_daily_pct"), 6.0)

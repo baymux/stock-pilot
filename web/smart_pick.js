@@ -358,8 +358,11 @@
       }
     }
 
-    if (!st.activeRun && st.runs.length > 0) {
+    if (!st.activeRun && !st.runningJobId && st.runs.length > 0) {
       await fetchRunDetail(st.runs[0].id);
+    }
+    if (st.runningJobId) {
+      st.activeRun = null;
     }
     renderMain();
   }
@@ -383,6 +386,7 @@
       if (res.already_running) {
         toast("检测到已有运行中的选股任务，已自动续接进度");
       }
+      st.activeRun = null;
       st.view = "detail";
       st.stepView = 1;
       renderMain();
@@ -436,10 +440,19 @@
         const txt = document.getElementById("spJobProgText");
         if (bar) bar.style.width = `${Math.max(4, st.jobProgress)}%`;
         if (txt) txt.textContent = formatBannerText();
+        const lBar = document.getElementById("spLiveProgBar");
+        const lTxt = document.getElementById("spLiveProgText");
+        if (lBar) lBar.style.width = `${Math.max(4, st.jobProgress)}%`;
+        if (lTxt) lTxt.textContent = formatBannerText();
         const histBadge = document.getElementById("spHistRunBadge");
         const histMsg = document.getElementById("spHistRunMsg");
         if (histBadge) histBadge.textContent = `执行中 ${st.jobProgress}%`;
         if (histMsg) histMsg.textContent = `${st.jobMessage}${formatElapsed(st.jobStartedAt) ? " · " + formatElapsed(st.jobStartedAt) : ""}`;
+        if (st.view === "detail" && !st.activeRun) {
+          const curStage = st.jobProgress >= 92 ? 4 : (st.jobProgress >= 66 ? 3 : (st.jobProgress >= 46 ? 2 : 1));
+          const stageKey = document.querySelector(".sp-pick-live-panel")?.dataset?.stage;
+          if (String(curStage) !== String(stageKey || "")) renderMain();
+        }
 
         if (j.status === "completed") {
           const doneRunId = j.run_id;
@@ -570,8 +583,34 @@
     `;
 
     let bodyHtml = "";
-    if (!run) {
-      bodyHtml = `<div class="sp-pick-empty-guide">正在执行或尚无已完成批次。执行完成后，此处将完整展示四步过程与双资金配仓方案。</div>`;
+    if (!run && st.runningJobId) {
+      const p = Number(st.jobProgress || 5);
+      const curStage = p >= 92 ? 4 : (p >= 66 ? 3 : (p >= 46 ? 2 : 1));
+      const stageMeta = [
+        { n: 1, t: "全量策略扫描", d: "并发跑量化单策略 + 精选组合 + AI 提示词策略" },
+        { n: 2, t: "买入信号交叉验证", d: "策略共振 / T+1 历史回测 / 量价 MA20 / 基本面体检" },
+        { n: 3, t: "市场全维度 AI 分析 + 逐只深度研判", d: "融合行情总览 8 子页签 + 短线连板 + 趋势题材并深度分析重点标的" },
+        { n: 4, t: "特殊筛选与双资金方案", d: "按资金与仓位上限匹配整手股数，并自动纳入模拟盘实时监控池" },
+      ];
+      bodyHtml = `
+        <div class="sp-pick-live-panel" data-stage="${curStage}">
+          <div class="sp-pick-live-head">
+            <span class="sp-pick-live-dot"></span>
+            <h3>本次四步智能选股正在执行中（完成后自动展示本次结果，不再显示旧批次数据）</h3>
+          </div>
+          <div class="sp-pick-job-track sp-pick-mt8"><div id="spLiveProgBar" class="sp-pick-job-fill" style="width:${Math.max(4, p)}%"></div></div>
+          <div id="spLiveProgText" class="small muted sp-pick-mt6">${esc(formatBannerText())}</div>
+          <div class="sp-pick-live-stages">
+            ${stageMeta.map((s) => {
+              const cls = curStage > s.n ? "done" : (curStage === s.n ? "active" : "pending");
+              const tag = curStage > s.n ? "已完成" : (curStage === s.n ? "进行中…" : "等待中");
+              return `<div class="sp-pick-live-stage ${cls}"><span class="st-ico">${curStage > s.n ? "✓" : s.n}</span><div><b>${esc(s.t)}</b><small>${esc(s.d)}</small></div><em>${tag}</em></div>`;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    } else if (!run) {
+      bodyHtml = `<div class="sp-pick-empty-guide">尚未选中选股批次。请返回列表点击历史记录查看，或点击右上角「▶ 四步智能选股」开始新一轮选股。</div>`;
     } else if (st.stepView === 1) {
       bodyHtml = renderStep1(s1);
     } else if (st.stepView === 2) {
@@ -826,6 +865,7 @@
     const flt = s4.applied_filters || (st.config && st.config.special_filters) || {};
     const chips = [];
     if (flt.exclude_st !== false) chips.push("排除 ST/退市");
+    if (flt.exclude_bond_money_etf !== false) chips.push("排除债基/货币ETF");
     if (flt.no_chase_high_enabled !== false) chips.push(`不追高(1日≤${flt.max_daily_pct || 6}% / 5日≤${flt.max_5d_pct || 18}%)`);
     if (flt.no_bottom_fish_enabled) chips.push("不抄底(需MA20之上)");
     if (flt.min_amount_yi_enabled !== false) chips.push(`成交额≥${flt.min_amount_yi || 1}亿`);
@@ -1231,6 +1271,7 @@
       renderMain();
     });
     host.querySelector("#spOpenRunningDetail")?.addEventListener("click", () => {
+      st.activeRun = null;
       st.view = "detail";
       renderMain();
     });
@@ -1488,6 +1529,7 @@
             <label><input id="cfgNoBottom" type="checkbox" ${flt.no_bottom_fish_enabled ? "checked" : ""} /> 启用不抄底（需收于 MA20 之上）</label>
             <label><input id="cfgMinAmtOn" type="checkbox" ${flt.min_amount_yi_enabled !== false ? "checked" : ""} /> 启用最低成交额过滤</label>
             <label><input id="cfgExcludeSt" type="checkbox" ${flt.exclude_st !== false ? "checked" : ""} /> 排除 ST / 退市风险股</label>
+            <label><input id="cfgExcludeBondEtf" type="checkbox" ${flt.exclude_bond_money_etf !== false ? "checked" : ""} /> 排除债券/货币/短融类低波 ETF</label>
             <label><input id="cfgMaxPeOn" type="checkbox" ${flt.max_pe_enabled ? "checked" : ""} /> 启用 PE(TTM) 上限过滤</label>
             <label><input id="cfgReqAiRec" type="checkbox" ${flt.require_ai_recommend ? "checked" : ""} /> 仅保留 AI 评级为「推荐」的标的</label>
           </div>
@@ -1617,6 +1659,7 @@
           min_amount_yi_enabled: document.getElementById("cfgMinAmtOn").checked,
           min_amount_yi: Number(document.getElementById("cfgMinAmt").value || 1),
           exclude_st: document.getElementById("cfgExcludeSt").checked,
+          exclude_bond_money_etf: document.getElementById("cfgExcludeBondEtf").checked,
           max_pe_enabled: document.getElementById("cfgMaxPeOn").checked,
           max_pe: Number(document.getElementById("cfgMaxPe").value || 80),
           min_strategy_hits: Number(document.getElementById("cfgMinHits").value || 1),

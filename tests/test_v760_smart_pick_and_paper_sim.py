@@ -801,6 +801,33 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertIn("smart_pick", calls)
         self.assertEqual(calls.count("smart_pick_stock_deep"), 2)
 
+    def test_bond_etf_filter_and_nearest_lot_sizing(self) -> None:
+        # 1. Bond/money ETF detection
+        self.assertTrue(smart_pick._is_bond_or_money_etf("511110", "公司债ETF易方达", True))
+        self.assertTrue(smart_pick._is_bond_or_money_etf("159115", "科创债ETF华安", True))
+        self.assertTrue(smart_pick._is_bond_or_money_etf("511360", "短融ETF海富通", True))
+        self.assertFalse(smart_pick._is_bond_or_money_etf("510300", "沪深300ETF", True))
+        self.assertFalse(smart_pick._is_bond_or_money_etf("600036", "招商银行", False))
+
+        # 2. Nearest-lot rounding: target ~19.4% (¥19,440) on ¥101.49 should round up to 200 shares (2 lots), NOT 100 shares!
+        passed = [
+            {
+                "time": "2026-12-31 09:20:00", "code": "510300", "name": "沪深300ETF", "is_etf": True,
+                "price": 101.49, "pct_1d": 0.2, "pct_5d": 1.0, "cv_score": 85.0, "cv_grade": "A 强共振",
+                "ai_verdict": "推荐", "ai_score": 88.0, "final_score": 86.5, "ai_suggested_weight_pct": 0.0,
+                "ai_logic": "核心宽基", "ai_risk": "低", "ref_entry": 101.49, "ref_stop": 95.0,
+                "buy_strategy_count": 6, "sell_conflict_count": 0, "quant_ai_resonance": True,
+                "fundamental": {"red_flags": []}, "primary_strategy_id": "ma_cross", "buy_strategies": [{"name": "MA"}],
+            },
+        ]
+        picks, _skip = smart_pick._allocate_for_capital(
+            passed, total_capital=100000.0, available_cash=100000.0,
+            max_single_pct=20.0, max_positions=5, account_label="模拟盘", market_stance="中性震荡",
+        )
+        self.assertEqual(len(picks), 1)
+        self.assertEqual(picks[0]["suggested_lots"], 2)
+        self.assertEqual(picks[0]["suggested_shares"], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

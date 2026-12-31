@@ -4172,6 +4172,23 @@ html, body {
 .sp-pick-deep-details { margin-top: 4px; border-top: 1px dashed #cbd5e1; padding-top: 6px; }
 .sp-pick-deep-details summary { cursor: pointer; font-size: 12px; font-weight: 650; color: #2563eb; user-select: none; }
 .sp-pick-deep-body { margin-top: 6px; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; font-size: 12.5px; line-height: 1.65; max-height: 360px; overflow-y: auto; }
+.sp-pick-live-panel { padding: 18px 20px; background: #f8fbff; border: 1px solid #bfdbfe; border-radius: 12px; }
+.sp-pick-live-head { display: flex; align-items: center; gap: 9px; }
+.sp-pick-live-head h3 { margin: 0; font-size: 14.5px; color: #1e3a8a; }
+.sp-pick-live-dot { width: 9px; height: 9px; border-radius: 50%; background: #2563eb; box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.2); flex: 0 0 9px; }
+.sp-pick-live-stages { display: grid; gap: 8px; margin-top: 14px; }
+.sp-pick-live-stage { display: flex; align-items: center; gap: 10px; background: #fff; border: 1px solid #e2e8f0; border-radius: 9px; padding: 9px 12px; }
+.sp-pick-live-stage.active { border-color: #60a5fa; background: #eff6ff; }
+.sp-pick-live-stage.done { border-color: #86efac; background: #f0fdf4; }
+.sp-pick-live-stage .st-ico { width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 700; background: #e2e8f0; color: #475569; flex: 0 0 22px; }
+.sp-pick-live-stage.active .st-ico { background: #2563eb; color: #fff; }
+.sp-pick-live-stage.done .st-ico { background: #16a34a; color: #fff; }
+.sp-pick-live-stage > div { flex: 1; min-width: 0; }
+.sp-pick-live-stage b { display: block; font-size: 13px; color: #0f172a; }
+.sp-pick-live-stage small { display: block; font-size: 11.5px; color: #64748b; margin-top: 1px; }
+.sp-pick-live-stage em { font-style: normal; font-size: 11.5px; font-weight: 600; color: #64748b; white-space: nowrap; }
+.sp-pick-live-stage.active em { color: #1d4ed8; }
+.sp-pick-live-stage.done em { color: #15803d; }
 
 .sp-pick-dual { display: grid; grid-template-columns: 1fr; gap: 14px; }
 .sp-pick-dual-box { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; min-width: 0; background: #fcfdff; }
