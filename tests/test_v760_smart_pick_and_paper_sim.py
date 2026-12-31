@@ -161,10 +161,11 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
                 acts[-1] = 1
             return {"actions": acts, "reasons": ["测试买入"] * len(bars), "latest_metrics": {}}
 
-        captured_prompts: list[str] = []
+        captured_prompts: dict[str, list[str]] = {"smart_pick": [], "smart_pick_stock_deep": [], "other": []}
 
         def fake_call_llm(db, prompt_key, user_content, **kwargs):
-            captured_prompts.append(user_content)
+            bucket = prompt_key if prompt_key in captured_prompts else "other"
+            captured_prompts[bucket].append(user_content)
             if prompt_key == "smart_pick":
                 return {
                     "ok": True,
@@ -238,7 +239,8 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             for m in manifest:
                 self.assertEqual(m["status"], "ok", f"Manifest {m['key']} should be ok: {m}")
             self.assertEqual(run["step3"]["market_stance"], "偏多")
-            step3_prompt = captured_prompts[-1]
+            self.assertGreaterEqual(run["step3"]["deep_analyzed_count"], 1)
+            step3_prompt = captured_prompts["smart_pick"][-1]
             for marker in (
                 "【行情总览 · overview】", "【行情总览 · watch】", "【行情总览 · boards】",
                 "【行情总览 · fundflow】", "【行情总览 · lhb】", "【行情总览 · hot】",
@@ -730,6 +732,74 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertEqual(called_async, ["timer:morning:09:45"])
         self.assertTrue(res["ran_watch"])
         self.assertEqual(called_watch, ["tick"])
+
+    def test_paper_sim_last_reset_at_and_step3_deep_reports(self) -> None:
+        # 1. reset_account records last_reset_at and get_dashboard returns it
+        rst = paper_sim.reset_account(self.db, initial_cash=100000.0)
+        self.assertTrue(rst["ok"])
+        acc = rst["dashboard"]["account"]
+        self.assertTrue(bool(acc.get("last_reset_at")))
+        dash2 = paper_sim.get_dashboard(self.db, refresh_quotes=False)
+        self.assertEqual(dash2["account"]["last_reset_at"], acc["last_reset_at"])
+
+        # 2. step3_deep_top_n config clamp & persistence
+        s_cfg = smart_pick.save_smart_pick_config(self.db, {"scan": {"step3_deep_top_n": 2}})["config"]
+        self.assertEqual(s_cfg["scan"]["step3_deep_top_n"], 2)
+        s_clamp = smart_pick.save_smart_pick_config(self.db, {"scan": {"step3_deep_top_n": 99}})["config"]
+        self.assertEqual(s_clamp["scan"]["step3_deep_top_n"], 10)
+        s_cfg = smart_pick.save_smart_pick_config(self.db, {"scan": {"step3_deep_top_n": 2}})["config"]
+
+        # 3. _run_step3_ai_analysis Phase 3B generates per-stock deep reports
+        cands = [
+            {
+                "code": "600036", "name": "招商银行", "is_etf": False, "price": 35.0,
+                "pct_1d": 1.2, "pct_5d": 3.1, "amount_yi": 25.0, "vol_ratio_5d": 1.3,
+                "above_ma20": True, "buy_strategy_count": 3, "sell_conflict_count": 0,
+                "avg_bt_win_rate_pct": 62.0, "avg_bt_return_pct": 14.5, "avg_bt_max_dd_pct": 6.2,
+                "cv_score": 82.0, "cv_grade": "A 强共振",
+                "cv_dimensions": {"resonance": 27.0, "backtest": 20.0, "trend": 18.0, "fundamental": 17.0},
+                "buy_strategies": [{"id": "ma_cross", "name": "均线金叉", "type": "quant", "reason": "金叉"}],
+                "fundamental": {"inflection_label": "稳健", "pe_ttm": 5.8, "pb": 0.9, "roe": 15.2, "green_highlights": [], "yellow_flags": [], "red_flags": []},
+            },
+            {
+                "code": "601318", "name": "中国平安", "is_etf": False, "price": 50.0,
+                "pct_1d": 0.8, "pct_5d": 2.0, "amount_yi": 30.0, "vol_ratio_5d": 1.1,
+                "above_ma20": True, "buy_strategy_count": 2, "sell_conflict_count": 0,
+                "avg_bt_win_rate_pct": 58.0, "avg_bt_return_pct": 9.2, "avg_bt_max_dd_pct": 7.0,
+                "cv_score": 76.0, "cv_grade": "A 强共振",
+                "cv_dimensions": {"resonance": 22.0, "backtest": 18.0, "trend": 18.0, "fundamental": 18.0},
+                "buy_strategies": [{"id": "ma_cross", "name": "均线金叉", "type": "quant", "reason": "金叉"}],
+                "fundamental": {"inflection_label": "稳健", "pe_ttm": 7.5, "pb": 1.0, "roe": 13.0, "green_highlights": [], "yellow_flags": [], "red_flags": []},
+            },
+        ]
+        bars_cache = {
+            "600036": {"bars": [{"close": 34.0 + i * 0.05, "high": 34.5 + i * 0.05, "low": 33.8 + i * 0.05} for i in range(25)]},
+            "601318": {"bars": [{"close": 48.0 + i * 0.08, "high": 48.5 + i * 0.08, "low": 47.8 + i * 0.08} for i in range(25)]},
+        }
+        calls: list[str] = []
+
+        def fake_call_llm(db, scene, prompt, **kwargs):
+            calls.append(scene)
+            if scene == "smart_pick":
+                return {
+                    "ok": True, "model": "mock-deep",
+                    "content": "# 市场研判\n中性偏强。\n```json\n{\"market_stance\":\"偏多\",\"main_themes\":[\"金融权重\"],\"items\":[{\"code\":\"600036\",\"verdict\":\"推荐\",\"ai_score\":88,\"logic\":\"稳健\"},{\"code\":\"601318\",\"verdict\":\"观察\",\"ai_score\":74,\"logic\":\"观察\"}]}\n```",
+                }
+            return {"ok": True, "model": "mock-deep", "content": "## 个股深度研判\n- **核心逻辑**：稳健共振。"}
+
+        fake_llm_cfg = {"models": [{"model": "mock-deep"}]}
+        with patch.object(self.db, "get_llm_config", return_value=fake_llm_cfg), \
+             patch("backend.smart_pick._collect_full_market_intel_for_step3", return_value=("## mock dossier", [])), \
+             patch("backend.smart_pick.llm.call_llm", side_effect=fake_call_llm):
+            s3 = smart_pick._run_step3_ai_analysis(self.db, cands, s_cfg, bars_cache=bars_cache)
+
+        self.assertEqual(s3["ai_status"], "ok")
+        self.assertEqual(s3["main_themes"], ["金融权重"])
+        self.assertEqual(s3["deep_analyzed_count"], 2)
+        self.assertIn("600036", s3["deep_reports"])
+        self.assertIn("601318", s3["deep_reports"])
+        self.assertIn("smart_pick", calls)
+        self.assertEqual(calls.count("smart_pick_stock_deep"), 2)
 
 
 if __name__ == "__main__":

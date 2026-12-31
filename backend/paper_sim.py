@@ -23,6 +23,7 @@ from .config import is_etf_code, normalize_code
 from .db import Database
 
 WATCH_STATE_KV_KEY = "paper_sim:watch_state"
+LAST_RESET_KV_KEY = "paper_sim:last_reset_at"
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[int] = set()
@@ -663,9 +664,14 @@ def reset_account(db: Database, initial_cash: float | None = None) -> dict[str, 
         db._conn.execute("DELETE FROM sim_deliveries")
         db._conn.execute("DELETE FROM sim_action_logs")
         db._conn.execute("DELETE FROM sim_watch_queue")
+        now_reset = _now_str()
         db._conn.execute(
             "UPDATE sim_account SET initial_cash = ?, cash = ?, updated_at = ? WHERE id = 1",
-            (target_cash, target_cash, _now_str()),
+            (target_cash, target_cash, now_reset),
+        )
+        db._conn.execute(
+            "INSERT INTO kv_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (LAST_RESET_KV_KEY, json.dumps(now_reset, ensure_ascii=False)),
         )
     log_action(
         db,
@@ -1499,6 +1505,14 @@ def get_dashboard(
     total_fees = round(float(del_agg["total_fees"] or 0.0), 2) if del_agg else 0.0
     action_count = int(db._conn.execute("SELECT COUNT(*) FROM sim_action_logs").fetchone()[0] or 0)
     watching_count = int(db._conn.execute("SELECT COUNT(*) FROM sim_watch_queue WHERE status = 'WATCHING'").fetchone()[0] or 0)
+    raw_last_reset = db.read_state(LAST_RESET_KV_KEY)
+    last_reset_at = str(raw_last_reset).strip() if raw_last_reset else ""
+    if not last_reset_at:
+        rst_row = db._conn.execute(
+            "SELECT created_at FROM sim_action_logs WHERE action_type = 'ACCOUNT_RESET' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        if rst_row:
+            last_reset_at = str(rst_row["created_at"] or "")
 
     total_pnl = round(total_equity - initial_cash, 2)
     total_pnl_pct = round(total_pnl / initial_cash * 100.0, 2) if initial_cash > 0 else 0.0
@@ -1529,6 +1543,7 @@ def get_dashboard(
             "win_count": win_count,
             "win_rate_pct": win_rate_pct,
             "action_count": action_count,
+            "last_reset_at": last_reset_at,
         },
         "positions": positions,
     }

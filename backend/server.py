@@ -303,7 +303,15 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
 
             try:
                 if path == "/api/health":
-                    self._send_json({"ok": True, "app": "stock-pilot", "version": operations.VERSION})
+                    from . import paper_sim as _ps
+                    sess = _ps.get_market_session_state()
+                    self._send_json({
+                        "ok": True,
+                        "app": "stock-pilot",
+                        "version": operations.VERSION,
+                        "server_time": sess["market_time"],
+                        "session": sess,
+                    })
                     return
 
                 if path == "/api/radar/indices":

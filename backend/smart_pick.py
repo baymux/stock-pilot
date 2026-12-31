@@ -73,6 +73,7 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "ai_prompt_mode": "selected",  # selected / all_market_pick / none
         "ai_prompt_keys": ["ai_1", "ai_11", "ai_25", "ai_46", "ai_49"],
         "step3_ai_top_n": 15,
+        "step3_deep_top_n": 5,
     },
     "special_filters": {
         "no_chase_high_enabled": True,
@@ -135,7 +136,7 @@ _STEP3_SYSTEM_PROMPT = """你是 Stock Pilot 的 A 股智能选股首席投研�
 请严格基于提供的客观公开数据进行综合研判：
 1. 只引用下方提供的真实数据，未提供的字段标注「待核」，绝不编造数字。
 2. 先给出一段结构清晰的中文 Markdown 市场环境与候选池综合研判（涵盖大盘情绪与温度、主线题材与资金流向、龙虎榜与公告/政策催化、短线连板溢价、候选股逐只点评与风险提示）。
-3. 在回答的**最末尾**务必附带一个 ```json 代码块（严格合法 JSON）：
+3. 在回答的**最末尾**务必附带一个 ```json 代码块（严格合法 JSON，务必填写 main_themes 至少 1~3 个主线题材，以及全部候选股的 items）：
 ```json
 {
   "market_stance": "偏多|中性震荡|偏谨慎",
@@ -155,6 +156,13 @@ _STEP3_SYSTEM_PROMPT = """你是 Stock Pilot 的 A 股智能选股首席投研�
 }
 ```
 结尾附简短免责声明（仅供研究，不构成投资建议）。"""
+
+_STEP3_STOCK_DEEP_PROMPT = """你是 Stock Pilot 的 A 股个股深度投研分析师。
+请严格基于下方提供的客观公开数据，为**这单只标的**输出一份精炼、结构清晰的中文 Markdown 深度研判报告（约 250~400 字，绝不编造未提供的数字）：
+1. **核心多空逻辑与市场主线契合度**（结合当前市场定调、主线题材与策略共振）
+2. **技术面与量价结构**（均线 MA5/MA10/MA20 位置、20日高低点支撑/压力、量比与回测特征）
+3. **基本面与催化/风险点**（估值、盈利质量、公告/龙虎榜/卖点冲突提示）
+4. **参考介入节奏与风控纪律**（仅供研究，不构成投资建议）"""
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[int] = set()
@@ -292,6 +300,7 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     if not isinstance(s.get("ai_prompt_keys"), list):
         s["ai_prompt_keys"] = list(DEFAULT_SMART_PICK_CONFIG["scan"]["ai_prompt_keys"])
     s["step3_ai_top_n"] = max(3, min(30, int(_safe_float(s.get("step3_ai_top_n"), 15))))
+    s["step3_deep_top_n"] = max(0, min(10, int(_safe_float(s.get("step3_deep_top_n"), 5))))
 
     f = out["special_filters"]
     f["no_chase_high_enabled"] = bool(f.get("no_chase_high_enabled", True))
@@ -1167,11 +1176,86 @@ def _parse_step3_ai_json(content: str) -> tuple[str, dict[str, Any]]:
     return clean_md, parsed
 
 
+def _build_single_stock_deep_dossier(
+    c: dict[str, Any],
+    *,
+    bars_cache: dict[str, dict[str, Any]] | None,
+    dossier_md: str,
+    market_stance: str,
+    main_themes: list[str],
+    ai_item: dict[str, Any] | None,
+) -> str:
+    code = str(c.get("code") or "")
+    name = str(c.get("name") or code)
+    is_etf = bool(c.get("is_etf"))
+    bars = ((bars_cache or {}).get(code) or {}).get("bars") or []
+
+    tech_parts = [
+        f"现价 {c.get('price')}（1日 {_safe_float(c.get('pct_1d')):+.2f}% / 5日 {_safe_float(c.get('pct_5d')):+.2f}%）",
+        f"成交额 {_safe_float(c.get('amount_yi')):.2f}亿｜5日量比 {_safe_float(c.get('vol_ratio_5d'), 1.0):.2f}",
+    ]
+    if bars:
+        closes = [_safe_float(b.get("close")) for b in bars if _safe_float(b.get("close")) > 0]
+        highs = [_safe_float(b.get("high")) for b in bars if _safe_float(b.get("high")) > 0]
+        lows = [_safe_float(b.get("low")) for b in bars if _safe_float(b.get("low")) > 0]
+        if len(closes) >= 21 and closes[-21] > 0:
+            pct_20d = (closes[-1] - closes[-21]) / closes[-21] * 100.0
+            tech_parts.append(f"20日涨跌 {pct_20d:+.2f}%")
+        if len(closes) >= 5:
+            ma5 = sum(closes[-5:]) / 5.0
+            tech_parts.append(f"MA5 {ma5:.{3 if is_etf else 2}f}")
+        if len(closes) >= 10:
+            ma10 = sum(closes[-10:]) / 10.0
+            tech_parts.append(f"MA10 {ma10:.{3 if is_etf else 2}f}")
+        if len(closes) >= 20:
+            ma20 = sum(closes[-20:]) / 20.0
+            pos_str = "之上" if closes[-1] >= ma20 else "之下"
+            tech_parts.append(f"MA20 {ma20:.{3 if is_etf else 2}f}（当前在MA20{pos_str}）")
+        if len(highs) >= 20 and len(lows) >= 20:
+            h20 = max(highs[-20:])
+            l20 = min(lows[-20:])
+            tech_parts.append(f"近20日区间 {l20:.{3 if is_etf else 2}f} ~ {h20:.{3 if is_etf else 2}f}")
+
+    dims = c.get("cv_dimensions") or {}
+    strat_lines = [
+        f"- [{s.get('type', '')}] {s.get('name', '')}：{str(s.get('reason') or '')[:80]}"
+        for s in (c.get("buy_strategies") or [])[:6]
+    ]
+    fund = c.get("fundamental") or {}
+    red_s = "、".join(str(x) for x in (fund.get("red_flags") or [])[:4]) or "无"
+    yel_s = "、".join(str(x) for x in (fund.get("yellow_flags") or [])[:4]) or "无"
+    grn_s = "、".join(str(x) for x in (fund.get("green_highlights") or [])[:4]) or "无"
+
+    matched_intel = []
+    for ln in str(dossier_md or "").splitlines():
+        if (code and code in ln) or (len(name) >= 2 and name in ln):
+            matched_intel.append(ln.strip())
+    intel_block = "\n".join(matched_intel[:8]) if matched_intel else "（公开公告/龙虎榜/热门清单中暂未直接提及该标的）"
+
+    ai_hint = ""
+    if ai_item:
+        ai_hint = f"初评：{ai_item.get('verdict', '观察')}（{ai_item.get('ai_score', 60)}分）｜初评逻辑：{ai_item.get('logic', '')}"
+
+    return "\n".join([
+        f"# 标的深度研判：{name}（{code}，{'ETF' if is_etf else 'A股'}）",
+        f"- 市场背景：定调【{market_stance}】｜AI 主线题材：{'、'.join(main_themes) if main_themes else '待核'}",
+        f"- 行情与均线：{' ｜ '.join(tech_parts)}",
+        f"- 交叉验证：总分 {c.get('cv_score')}（{c.get('cv_grade')}）｜共振 {dims.get('resonance', '--')}/35、回测 {dims.get('backtest', '--')}/25、量价 {dims.get('trend', '--')}/20、基本面 {dims.get('fundamental', '--')}/20",
+        f"- 历史回测（T+1次日开盘）：均胜率 {c.get('avg_bt_win_rate_pct')}% / 均收益 {c.get('avg_bt_return_pct')}% / 均回撤 {c.get('avg_bt_max_dd_pct')}%｜卖点冲突 {c.get('sell_conflict_count', 0)} 条",
+        f"- 命中买入策略：\n" + ("\n".join(strat_lines) or "- 无"),
+        f"- 基本面体检：{fund.get('inflection_label', '待核')}｜PE={fund.get('pe_ttm', '待核')} / PB={fund.get('pb', '待核')} / ROE={fund.get('roe', '待核')}",
+        f"  - 亮点：{grn_s}｜关注：{yel_s}｜风险：{red_s}",
+        f"- 市场情报命中：\n{intel_block}",
+        ai_hint,
+    ])
+
+
 def _run_step3_ai_analysis(
     db: Database,
     candidates: list[dict[str, Any]],
     cfg: dict[str, Any],
     *,
+    bars_cache: dict[str, dict[str, Any]] | None = None,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
@@ -1197,6 +1281,8 @@ def _run_step3_ai_analysis(
             "context_manifest": manifest,
             "model_used": "",
             "items_map": {},
+            "deep_reports": {},
+            "deep_analyzed_count": 0,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -1212,6 +1298,8 @@ def _run_step3_ai_analysis(
             "context_manifest": manifest,
             "model_used": "",
             "items_map": {},
+            "deep_reports": {},
+            "deep_analyzed_count": 0,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
@@ -1236,7 +1324,7 @@ def _run_step3_ai_analysis(
             user_prompt,
             role="deep",
             system_override=_STEP3_SYSTEM_PROMPT,
-            max_tokens=2600,
+            max_tokens=3600,
             timeout_limit=90.0,
         ),
         {"ok": False, "error": "LLM 调用异常"},
@@ -1252,12 +1340,14 @@ def _run_step3_ai_analysis(
             "context_manifest": manifest,
             "model_used": str((resp or {}).get("model") or ""),
             "items_map": {},
+            "deep_reports": {},
+            "deep_analyzed_count": 0,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
 
     clean_md, parsed = _parse_step3_ai_json(str(resp.get("content") or ""))
-    if progress_cb:
-        progress_cb(84, "第三步：AI 综合研判完成，即将进入第四步特殊策略筛选与分仓…")
+    market_stance = str(parsed.get("market_stance") or "中性震荡")
+    main_themes = [str(x) for x in (parsed.get("main_themes") or [])[:8]]
     items_map: dict[str, dict[str, Any]] = {}
     for it in (parsed.get("items") or []):
         if not isinstance(it, dict):
@@ -1278,15 +1368,81 @@ def _run_step3_ai_analysis(
             "ref_stop": _safe_float(it.get("ref_stop"), 0.0),
         }
 
+    # Phase 3B：对 Top N 重点候选股并发执行单股深度研判
+    deep_top_n = max(0, min(10, int(_safe_float(cfg["scan"].get("step3_deep_top_n"), 5))))
+    deep_reports: dict[str, dict[str, Any]] = {}
+    if deep_top_n > 0 and target_cands:
+        ranked_for_deep = sorted(
+            target_cands,
+            key=lambda x: (
+                1 if (items_map.get(x["code"]) or {}).get("verdict") == "推荐" else 0,
+                _safe_float((items_map.get(x["code"]) or {}).get("ai_score"), _safe_float(x.get("cv_score"))),
+                _safe_float(x.get("cv_score")),
+            ),
+            reverse=True,
+        )[:deep_top_n]
+        deep_n = len(ranked_for_deep)
+        if progress_cb:
+            progress_cb(85, f"第三步：市场综合研判完成，正在对 Top {deep_n} 只标的逐只深度分析…")
+
+        def _run_one_deep(cand: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+            c_code = cand["code"]
+            c_name = cand["name"]
+            stk_prompt = _build_single_stock_deep_dossier(
+                cand,
+                bars_cache=bars_cache,
+                dossier_md=dossier_md,
+                market_stance=market_stance,
+                main_themes=main_themes,
+                ai_item=items_map.get(c_code),
+            )
+            d_resp = _safe(
+                lambda: llm.call_llm(
+                    db,
+                    "smart_pick_stock_deep",
+                    stk_prompt,
+                    role="deep",
+                    system_override=_STEP3_STOCK_DEEP_PROMPT,
+                    max_tokens=1000,
+                    timeout_limit=60.0,
+                ),
+                {"ok": False, "error": "调用异常"},
+            )
+            if d_resp and d_resp.get("ok") and str(d_resp.get("content") or "").strip():
+                return c_code, {
+                    "code": c_code,
+                    "name": c_name,
+                    "report_md": str(d_resp.get("content") or "").strip(),
+                    "model": str(d_resp.get("model") or resp.get("model") or ""),
+                    "ok": True,
+                }
+            return c_code, None
+
+        done_deep = 0
+        with ThreadPoolExecutor(max_workers=min(5, deep_n)) as ex:
+            futs = [ex.submit(_run_one_deep, cand) for cand in ranked_for_deep]
+            for fut in as_completed(futs):
+                c_code, rep = fut.result()
+                done_deep += 1
+                if rep:
+                    deep_reports[c_code] = rep
+                if progress_cb:
+                    pct = 85 + int(6 * done_deep / max(1, deep_n))
+                    progress_cb(pct, f"第三步逐只深度研判：{done_deep}/{deep_n} 只")
+    elif progress_cb:
+        progress_cb(84, "第三步：AI 综合研判完成，即将进入第四步特殊策略筛选与分仓…")
+
     return {
         "ai_enabled": True,
         "ai_status": "ok",
-        "market_stance": str(parsed.get("market_stance") or "中性震荡"),
-        "main_themes": [str(x) for x in (parsed.get("main_themes") or [])[:8]],
+        "market_stance": market_stance,
+        "main_themes": main_themes,
         "report_md": clean_md,
         "context_manifest": manifest,
         "model_used": str(resp.get("model") or ""),
         "items_map": items_map,
+        "deep_reports": deep_reports,
+        "deep_analyzed_count": len(deep_reports),
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
     }
 
@@ -1625,7 +1781,7 @@ def run_smart_pick_pipeline(
     with _PIPELINE_RUN_LOCK:
         step1_records, step1_summary, bars_cache = _run_step1(db, cfg, progress_cb=progress_cb)
         step2_cands, step2_summary = _run_step2_cross_validate(db, step1_records, bars_cache, progress_cb=progress_cb)
-        step3 = _run_step3_ai_analysis(db, step2_cands, cfg, progress_cb=progress_cb)
+        step3 = _run_step3_ai_analysis(db, step2_cands, cfg, bars_cache=bars_cache, progress_cb=progress_cb)
         step4 = _run_step4_filter_and_size(db, step2_cands, step3, cfg, progress_cb=progress_cb)
 
         if cfg["capital"].get("sim_auto_trade", True):
@@ -1669,6 +1825,7 @@ def run_smart_pick_pipeline(
         "step3_ai_recommended": sum(1 for v in (step3.get("items_map") or {}).values() if v.get("verdict") == "推荐"),
         "step3_manifest_ok": sum(1 for m in (step3.get("context_manifest") or []) if m.get("status") == "ok"),
         "step3_manifest_total": len(step3.get("context_manifest") or []),
+        "step3_deep_count": int(step3.get("deep_analyzed_count") or 0),
         "step4_passed": step4.get("passed_count", 0),
         "step4_rejected": step4.get("rejected_count", 0),
         "real_picks_count": len(step4.get("real_picks") or []),

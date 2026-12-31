@@ -1063,8 +1063,66 @@
     });
   }
 
+  let clockOffsetMs = 0;
+
+  function initTopbarClock() {
+    const pill = document.getElementById("spMarketClock");
+    const phaseEl = document.getElementById("spClockPhase");
+    const dateEl = document.getElementById("spClockDate");
+    const timeEl = document.getElementById("spClockTime");
+    if (!pill || !dateEl || !timeEl) return;
+
+    const fmtDate = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      weekday: "short",
+    });
+    const fmtTime = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      hour12: false,
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    const renderTick = () => {
+      const now = new Date(Date.now() + clockOffsetMs);
+      const dParts = fmtDate.formatToParts(now);
+      const map = {};
+      dParts.forEach((p) => { map[p.type] = p.value; });
+      const wd = String(map.weekday || "").replace("星期", "周");
+      dateEl.textContent = `${map.year}-${map.month}-${map.day} ${wd}`;
+      timeEl.textContent = fmtTime.format(now);
+    };
+
+    const syncSession = async () => {
+      try {
+        const res = await fetch("/api/health").then((r) => r.json());
+        if (res && res.server_time) {
+          const parsed = Date.parse(String(res.server_time).replace(" ", "T") + "+08:00");
+          if (Number.isFinite(parsed)) clockOffsetMs = parsed - Date.now();
+        }
+        const sess = (res && res.session) || {};
+        if (phaseEl && sess.phase_label) phaseEl.textContent = sess.phase_label;
+        pill.classList.remove("is-live", "is-pre", "is-closed");
+        if (sess.in_trading_session) pill.classList.add("is-live");
+        else if (sess.phase === "pre_open" || sess.phase === "opening" || sess.phase === "lunch") pill.classList.add("is-pre");
+        else pill.classList.add("is-closed");
+      } catch (_) {}
+      renderTick();
+    };
+
+    renderTick();
+    syncSession();
+    setInterval(renderTick, 1000);
+    setInterval(syncSession, 60000);
+  }
+
   document.addEventListener("pilot-ready", () => {
     bindSidebar();
+    initTopbarClock();
     bindDisclaimerModal();
     injectHoldingsInlineActions();
     const tab = typeof state !== "undefined" ? state.activeTab : "hub";
