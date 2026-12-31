@@ -1160,15 +1160,22 @@
       const pWatchRows = pos.map((p) => {
         const alertCls = p.monitor_alert ? "sp-pick-down" : "";
         const psBadge = scenBadge(p.open_scenario, p.open_scenario_label, 1.0);
+        const slTxt = p.stop_loss_line_pct != null
+          ? (p.breakeven_active
+            ? `<b class="sp-pick-up">+${fmtNum(p.stop_loss_line_pct, 1)}% 保本</b><div class="muted">距 ${fmtNum(p.dist_to_stop_loss_pct, 1)}%</div>`
+            : `${fmtNum(p.stop_loss_line_pct, 1)}%<div class="muted">距 ${fmtNum(p.dist_to_stop_loss_pct, 1)}%</div>`)
+          : "关闭";
+        const profSub = p.risk_profile ? `<div class="small muted">${esc(p.risk_profile)}</div>` : "";
         return `
           <tr>
             <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button>${psBadge ? `<div class="sp-pick-mt6">${psBadge}</div>` : ""}<div class="small muted">${p.shares} 股（可卖 ${p.sellable_shares}）</div></td>
             <td>${renderWeightBar(p.position_weight_pct, "std")}<div class="small muted">市值 ¥${fmtNum(p.market_value, 0)}</div></td>
             <td class="num">本 ¥${fmtNum(p.avg_cost, p.is_etf ? 3 : 2)}<div class="small">现 ¥${fmtNum(p.last_price, p.is_etf ? 3 : 2)}</div></td>
             <td class="num"><b class="${pctCls(p.unrealized_pnl)}">${fmtPct(p.unrealized_pnl_pct)}</b><div class="small ${pctCls(p.unrealized_pnl)}">${p.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(p.unrealized_pnl, 2)}</div></td>
-            <td class="num small">${p.stop_loss_line_pct != null ? `${fmtNum(p.stop_loss_line_pct, 1)}%<div class="muted">距 ${fmtNum(p.dist_to_stop_loss_pct, 1)}%</div>` : "关闭"}</td>
-            <td class="num small">${p.take_profit_line_pct != null ? `+${fmtNum(p.take_profit_line_pct, 1)}%<div class="muted">距 ${fmtNum(p.dist_to_take_profit_pct, 1)}%</div>` : "关闭"}</td>
+            <td class="num small">${slTxt}${profSub}</td>
+            <td class="num small">${p.take_profit_line_pct != null ? `+${fmtNum(p.take_profit_line_pct, 1)}%<div class="muted">距 ${fmtNum(p.dist_to_take_profit_pct, 1)}%</div>` : "关闭"}${p.trailing_stop_line_pct != null ? `<div class="small muted">回撤 ${fmtNum(p.trailing_stop_line_pct, 1)}%</div>` : ""}</td>
             <td class="small ${alertCls}">${esc(p.monitor_status || "监控中")}</td>
+            <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button></td>
           </tr>
         `;
       }).join("");
@@ -1182,12 +1189,18 @@
         </table></div>
         <h4 class="sp-pick-h4">已买入持仓实时止盈止损监控（${pos.length} 只持仓）</h4>
         <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
-          <thead><tr><th>标的 / 股数</th><th>当前仓位占比</th><th>成本 / 实时价</th><th>浮动盈亏</th><th>止损线 / 距离</th><th>止盈线 / 距离</th><th>实时风控状态</th></tr></thead>
-          <tbody>${pWatchRows || `<tr><td colspan="7" class="sp-pick-empty">当前模拟盘空仓</td></tr>`}</tbody>
+          <thead><tr><th>标的 / 股数</th><th>当前仓位占比</th><th>成本 / 实时价</th><th>浮动盈亏</th><th>止损线 / 定线来源</th><th>止盈线 / 回撤</th><th>实时风控状态</th><th>操作</th></tr></thead>
+          <tbody>${pWatchRows || `<tr><td colspan="8" class="sp-pick-empty">当前模拟盘空仓</td></tr>`}</tbody>
         </table></div>
       `;
     } else if (st.paperSub === "positions") {
-      const pRows = pos.map((p) => `
+      const pRows = pos.map((p) => {
+        const lineNote = [
+          p.stop_loss_line_pct != null ? `止损${p.breakeven_active ? "保本" : ""}${p.stop_loss_line_pct > 0 ? "+" : ""}${fmtNum(p.stop_loss_line_pct, 1)}%` : "",
+          p.take_profit_line_pct != null ? `止盈+${fmtNum(p.take_profit_line_pct, 1)}%` : "",
+          p.risk_profile ? esc(p.risk_profile) : "",
+        ].filter(Boolean).join(" · ");
+        return `
         <tr>
           <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button>${p.source_strategy ? `<div class="small muted">来源: ${esc(p.source_strategy)}</div>` : ""}</td>
           <td class="num"><b>${p.shares}</b> 股<div class="small muted">可卖 ${p.sellable_shares}${p.locked_t1_shares > 0 ? ` (T+1锁${p.locked_t1_shares})` : ""}</div></td>
@@ -1195,10 +1208,11 @@
           <td class="num">¥${fmtNum(p.peak_price, p.is_etf ? 3 : 2)}<div class="small muted">回撤 ${fmtNum(p.drawdown_from_peak_pct, 2)}%</div></td>
           <td>${renderWeightBar(p.position_weight_pct, "std")}<div class="small muted">市值 ¥${fmtNum(p.market_value, 2)}</div></td>
           <td class="num"><b class="${pctCls(p.unrealized_pnl)}">${p.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(p.unrealized_pnl, 2)}</b><div class="small ${pctCls(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</div></td>
-          <td class="small ${p.monitor_alert ? "sp-pick-down" : "muted"}">${esc(p.monitor_status || "监控中")}</td>
-          <td><button type="button" class="btn btn-secondary btn-xs" data-sp-sell="${esc(p.code)}">卖出</button></td>
+          <td class="small ${p.monitor_alert ? "sp-pick-down" : "muted"}">${esc(p.monitor_status || "监控中")}${lineNote ? `<div class="small muted">${lineNote}</div>` : ""}</td>
+          <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button> <button type="button" class="btn btn-secondary btn-xs" data-sp-sell="${esc(p.code)}">卖出</button></td>
         </tr>
-      `).join("");
+      `;
+      }).join("");
       inner = `<div class="sp-pick-table-wrap"><table class="sp-pick-table">
         <thead><tr><th>标的 / 来源策略</th><th>持仓 / 可卖</th><th>成本 / 现价</th><th>最高价 / 回撤</th><th>仓位占比 / 市值</th><th>浮动盈亏</th><th>实时风控监控</th><th>操作</th></tr></thead>
         <tbody>${pRows || `<tr><td colspan="8" class="sp-pick-empty">当前模拟盘空仓。可通过「一键执行智能选股」加入待买监控池，或点击「＋ 手动买入」下单。</td></tr>`}</tbody>
@@ -1441,6 +1455,34 @@
 
   function renderTradeModal() {
     if (!st.modalMode) return "";
+    if (st.modalMode === "risk") {
+      const p = st.modalRiskPos || {};
+      const curSl = p.stop_loss_line_pct != null && !p.breakeven_active ? Math.abs(Number(p.stop_loss_line_pct)) : 6;
+      const curTp = p.take_profit_line_pct != null ? Math.abs(Number(p.take_profit_line_pct)) : 15;
+      const curTs = p.trailing_stop_line_pct != null ? Math.abs(Number(p.trailing_stop_line_pct)) : 5;
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:440px">
+            <div class="modal-head">
+              <h3>调整专属止盈止损 · ${esc(p.name || p.code)}</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <div class="small muted" style="margin-bottom:10px">当前来源：<b>${esc(p.risk_profile || "动态ATR")}</b>（保存后切为手动自定义，也可随时恢复 ATR 动态定线）</div>
+              <label class="sp-pick-field"><span>止损幅度（正数 %，如 5 表示 -5%）</span><input id="spRiskSl" type="number" step="0.5" min="0.5" max="50" value="${curSl}" /></label>
+              <label class="sp-pick-field"><span>止盈幅度（%）</span><input id="spRiskTp" type="number" step="0.5" min="0.5" max="200" value="${curTp}" /></label>
+              <label class="sp-pick-field"><span>移动回撤保护线（%）</span><input id="spRiskTs" type="number" step="0.5" min="0.5" max="50" value="${curTs}" /></label>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-secondary btn-sm" id="spRiskResetDynBtn">恢复动态(ATR)</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spRiskSaveBtn">保存自定义</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
     const isBuy = st.modalMode === "buy";
     const p = st.modalSellPos || {};
     return `
@@ -1586,6 +1628,16 @@
       await fetchPaperData(false);
       renderMain();
     });
+    host.querySelectorAll("[data-sp-edit-risk]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const code = btn.dataset.spEditRisk;
+        const pos = ((st.paperDash && st.paperDash.positions) || []).find((x) => x.code === code);
+        if (!pos) return;
+        st.modalMode = "risk";
+        st.modalRiskPos = pos;
+        renderMain();
+      });
+    });
     host.querySelectorAll("[data-sp-sell]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const code = btn.dataset.spSell;
@@ -1644,8 +1696,40 @@
       el.addEventListener("click", () => {
         st.modalMode = "";
         st.modalSellPos = null;
+        st.modalRiskPos = null;
         renderMain();
       });
+    });
+    host.querySelector("#spRiskSaveBtn")?.addEventListener("click", async () => {
+      const p = st.modalRiskPos || {};
+      const res = await reqPost("/api/paper-sim/position/risk", {
+        code: p.code,
+        stop_loss_pct: Number(document.getElementById("spRiskSl").value || 6),
+        take_profit_pct: Number(document.getElementById("spRiskTp").value || 15),
+        trailing_stop_pct: Number(document.getElementById("spRiskTs").value || 5),
+        reset_dynamic: false,
+      });
+      toast(res.message || res.error || "已更新风控线", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRiskPos = null;
+        await fetchPaperData(false);
+        renderMain();
+      }
+    });
+    host.querySelector("#spRiskResetDynBtn")?.addEventListener("click", async () => {
+      const p = st.modalRiskPos || {};
+      const res = await reqPost("/api/paper-sim/position/risk", {
+        code: p.code,
+        reset_dynamic: true,
+      });
+      toast(res.message || res.error || "已恢复动态定线", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRiskPos = null;
+        await fetchPaperData(false);
+        renderMain();
+      }
     });
     host.querySelector("#spModalSubmit")?.addEventListener("click", async () => {
       const code = document.getElementById("spModalCode").value.trim();
@@ -1695,6 +1779,8 @@
             <label><span>模拟盘初始资金 (元)</span><input id="cfgSimCap" type="number" min="1000" step="1000" value="${cap.sim_capital ?? 100000}" /></label>
             <label><span>模拟盘单票上限 (%)</span><input id="cfgSimMaxPct" type="number" min="1" max="100" value="${cap.sim_max_single_pct ?? 20}" /></label>
             <label><span>模拟盘最大持仓 (只)</span><input id="cfgSimMaxPos" type="number" min="1" max="50" value="${cap.sim_max_positions ?? 5}" /></label>
+            <label><span>精选 ETF 最低评分 (分)</span><input id="cfgEtfMinScore" type="number" min="0" max="95" step="1" value="${cap.etf_min_score ?? 55}" /></label>
+            <label><span>单批精选 ETF 上限 (只)</span><input id="cfgEtfMaxPos" type="number" min="0" max="20" step="1" value="${cap.etf_max_positions ?? 3}" /></label>
           </div>
           <div class="sp-pick-cfg-checks">
             <label><input id="cfgSimAutoTrade" type="checkbox" ${cap.sim_auto_trade !== false ? "checked" : ""} /> 选股完成后自动联动模拟盘交易</label>
@@ -1760,15 +1846,17 @@
         <div class="sp-pick-cfg-card">
           <h4>⚙ 模拟盘自动卖出风控规则</h4>
           <div class="sp-pick-cfg-checks">
-            <label><input id="cfgSlOn" type="checkbox" ${ex.stop_loss_enabled !== false ? "checked" : ""} /> 启用固定止损</label>
+            <label><input id="cfgDynamicExitOn" type="checkbox" ${ex.dynamic_exit_enabled !== false ? "checked" : ""} /> 按标的动态止盈止损（14日ATR波动率 + 板块类型 + AI止损位）</label>
+            <label><input id="cfgBreakevenOn" type="checkbox" ${ex.breakeven_protect_enabled !== false ? "checked" : ""} /> 浮盈保本保护（浮盈达止盈目标 50% 后止损上移至 +0.5%）</label>
+            <label><input id="cfgSlOn" type="checkbox" ${ex.stop_loss_enabled !== false ? "checked" : ""} /> 启用止损</label>
             <label><input id="cfgTpOn" type="checkbox" ${ex.take_profit_enabled !== false ? "checked" : ""} /> 启用目标止盈</label>
             <label><input id="cfgTsOn" type="checkbox" ${ex.trailing_stop_enabled !== false ? "checked" : ""} /> 启用移动止盈/回撤保护</label>
             <label><input id="cfgStratSell" type="checkbox" ${ex.strategy_sell_enabled !== false ? "checked" : ""} /> 启用来源策略卖出信号退出</label>
           </div>
           <div class="sp-pick-cfg-grid sp-pick-mt8">
-            <label><span>止损线 (%)</span><input id="cfgSlPct" type="number" step="0.5" value="${ex.stop_loss_pct ?? 6}" /></label>
-            <label><span>止盈线 (%)</span><input id="cfgTpPct" type="number" step="0.5" value="${ex.take_profit_pct ?? 15}" /></label>
-            <label><span>高点回撤卖出线 (%)</span><input id="cfgTsPct" type="number" step="0.5" value="${ex.trailing_stop_pct ?? 5}" /></label>
+            <label><span>默认/固定止损线 (%)</span><input id="cfgSlPct" type="number" step="0.5" value="${ex.stop_loss_pct ?? 6}" /></label>
+            <label><span>默认/固定止盈线 (%)</span><input id="cfgTpPct" type="number" step="0.5" value="${ex.take_profit_pct ?? 15}" /></label>
+            <label><span>默认/固定移动回撤 (%)</span><input id="cfgTsPct" type="number" step="0.5" value="${ex.trailing_stop_pct ?? 5}" /></label>
           </div>
         </div>
 
@@ -1875,6 +1963,8 @@
           sim_realtime_watch: document.getElementById("cfgSimRtWatch").checked,
           sim_enforce_t1: document.getElementById("cfgSimT1").checked,
           etf_exempt_position_limit: document.getElementById("cfgEtfExemptPos").checked,
+          etf_min_score: Number(document.getElementById("cfgEtfMinScore").value ?? 55),
+          etf_max_positions: Number(document.getElementById("cfgEtfMaxPos").value ?? 3),
           overnight_max_gap_pct: Number(document.getElementById("cfgOvernightGap").value || 5),
         },
         scan: {
@@ -1905,6 +1995,8 @@
           require_ai_recommend: document.getElementById("cfgReqAiRec").checked,
         },
         sim_exit_rules: {
+          dynamic_exit_enabled: document.getElementById("cfgDynamicExitOn").checked,
+          breakeven_protect_enabled: document.getElementById("cfgBreakevenOn").checked,
           stop_loss_enabled: document.getElementById("cfgSlOn").checked,
           stop_loss_pct: Number(document.getElementById("cfgSlPct").value || 6),
           take_profit_enabled: document.getElementById("cfgTpOn").checked,

@@ -63,6 +63,8 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "sim_trading_hours_only": True,
         "sim_realtime_watch": True,
         "etf_exempt_position_limit": True,
+        "etf_min_score": 55.0,
+        "etf_max_positions": 3,
         "overnight_max_gap_pct": 5.0,
     },
     "scan": {
@@ -94,6 +96,8 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "require_ai_recommend": False,
     },
     "sim_exit_rules": {
+        "dynamic_exit_enabled": True,
+        "breakeven_protect_enabled": True,
         "stop_loss_enabled": True,
         "stop_loss_pct": 6.0,
         "take_profit_enabled": True,
@@ -306,6 +310,8 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     c["sim_trading_hours_only"] = bool(c.get("sim_trading_hours_only", True))
     c["sim_realtime_watch"] = bool(c.get("sim_realtime_watch", True))
     c["etf_exempt_position_limit"] = bool(c.get("etf_exempt_position_limit", True))
+    c["etf_min_score"] = round(max(0.0, min(95.0, _safe_float(c.get("etf_min_score"), 55.0))), 1)
+    c["etf_max_positions"] = max(0, min(20, int(_safe_float(c.get("etf_max_positions"), 3))))
     c["overnight_max_gap_pct"] = max(1.0, min(15.0, _safe_float(c.get("overnight_max_gap_pct"), 5.0)))
 
     s = out["scan"]
@@ -340,6 +346,8 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     f["require_ai_recommend"] = bool(f.get("require_ai_recommend", False))
 
     e = out["sim_exit_rules"]
+    e["dynamic_exit_enabled"] = bool(e.get("dynamic_exit_enabled", True))
+    e["breakeven_protect_enabled"] = bool(e.get("breakeven_protect_enabled", True))
     e["stop_loss_enabled"] = bool(e.get("stop_loss_enabled", True))
     e["stop_loss_pct"] = max(0.5, min(50.0, _safe_float(e.get("stop_loss_pct"), 6.0)))
     e["take_profit_enabled"] = bool(e.get("take_profit_enabled", True))
@@ -1581,6 +1589,8 @@ def _allocate_for_capital(
     account_label: str = "实盘",
     market_stance: str = "中性震荡",
     etf_exempt_position_limit: bool = True,
+    etf_min_score: float = 55.0,
+    etf_max_positions: int = 3,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     held = already_held_codes or set()
     remaining_cash = max(0.0, float(available_cash))
@@ -1594,9 +1604,14 @@ def _allocate_for_capital(
     else:
         exposure_cap_pct = 75.0
 
-    eligible: list[dict[str, Any]] = []
+    cash_pct = max(0.0, remaining_cash / total_capital * 100.0) if total_capital > 0 else 0.0
+    batch_cap_pct = min(exposure_cap_pct, cash_pct)
+    max_single_budget = min(remaining_cash, total_capital * cap_pct * 1.05 / 100.0) if total_capital > 0 else remaining_cash
+
+    stock_eligible: list[dict[str, Any]] = []
+    stock_reserve: list[dict[str, Any]] = []
+    etf_eligible: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    stock_eligible_count = 0
 
     for c in passed:
         code = c["code"]
@@ -1607,38 +1622,55 @@ def _allocate_for_capital(
         if str(c.get("ai_verdict") or "") == "放弃":
             skipped.append({"code": code, "name": c["name"], "reason": "AI 评级为放弃，不予配仓"})
             continue
-        if not (etf_exempt_position_limit and is_etf_item):
-            used_slots = stock_eligible_count if etf_exempt_position_limit else len(eligible)
-            if used_slots >= open_slots:
-                skipped.append({"code": code, "name": c["name"], "reason": f"达到{account_label}最大{'股票' if etf_exempt_position_limit else ''}持仓槽位上限（{max_positions} 只）"})
-                continue
         price = _safe_float(c.get("price"), 0.0)
         if price <= 0:
             skipped.append({"code": code, "name": c["name"], "reason": "缺乏有效价格"})
             continue
+        lot_cost = price * 100.0
         wt_pct, tier, sizing_rsn = _compute_dynamic_weight(c, max_single_pct=cap_pct)
+
         if etf_exempt_position_limit and is_etf_item:
-            sizing_rsn += " · ETF不占股票持仓槽位"
-        eligible.append({**c, "_target_wt": wt_pct, "_tier": tier, "_sizing_rsn": sizing_rsn})
-        if not is_etf_item:
-            stock_eligible_count += 1
+            f_score = _safe_float(c.get("final_score"), _safe_float(c.get("cv_score"), 0.0))
+            if etf_min_score > 0 and f_score < etf_min_score:
+                skipped.append({
+                    "code": code,
+                    "name": c["name"],
+                    "reason": f"ETF 综合评分 {f_score:.1f} 低于免槽位精选门槛（{etf_min_score:.0f} 分）",
+                })
+                continue
+            if len(etf_eligible) >= max(0, int(etf_max_positions)):
+                skipped.append({
+                    "code": code,
+                    "name": c["name"],
+                    "reason": f"达到单批精选 ETF 上限（{int(etf_max_positions)} 只）",
+                })
+                continue
+            if lot_cost > max_single_budget:
+                skipped.append({
+                    "code": code,
+                    "name": c["name"],
+                    "reason": f"单手成本 ¥{lot_cost:,.0f} 超出单票/现金预算上限（¥{max_single_budget:,.0f}）",
+                })
+                continue
+            etf_eligible.append({**c, "_target_wt": wt_pct, "_tier": tier, "_sizing_rsn": sizing_rsn + " · ETF不占股票持仓槽位"})
+        else:
+            # 占用股票槽位前先校验单手成本，避免高价股买不起却占坑
+            if lot_cost > max_single_budget:
+                skipped.append({
+                    "code": code,
+                    "name": c["name"],
+                    "reason": f"单手成本 ¥{lot_cost:,.0f} 超出单票/现金预算上限（¥{max_single_budget:,.0f}），不占槽位已顺延",
+                })
+                continue
+            item = {**c, "_target_wt": wt_pct, "_tier": tier, "_sizing_rsn": sizing_rsn}
+            if len(stock_eligible) < open_slots:
+                stock_eligible.append(item)
+            else:
+                stock_reserve.append(item)
 
-    # 按市场定调总仓位上限与当前可用现金比例做等比归一化
-    if eligible and total_capital > 0:
-        cash_pct = max(0.0, remaining_cash / total_capital * 100.0)
-        batch_cap_pct = min(exposure_cap_pct, cash_pct)
-        sum_wt = sum(x["_target_wt"] for x in eligible)
-        if sum_wt > batch_cap_pct > 0:
-            scale = batch_cap_pct / sum_wt
-            for x in eligible:
-                x["_target_wt"] = round(x["_target_wt"] * scale, 2)
-                x["_sizing_rsn"] += f" · 按「{market_stance}」总仓上限{exposure_cap_pct:.0f}%归一化"
-
-    picks: list[dict[str, Any]] = []
-    for c in eligible:
+    def _size_one(c: dict[str, Any], target_wt: float) -> tuple[int, float]:
         price = _safe_float(c.get("price"), 0.0)
-        target_wt = float(c["_target_wt"])
-        target_budget = min(remaining_cash, total_capital * target_wt / 100.0)
+        target_budget = min(remaining_cash, total_capital * target_wt / 100.0) if total_capital > 0 else 0.0
         lot_cost = price * 100.0
         raw_lots = target_budget / lot_cost if lot_cost > 0 else 0.0
         lots = int(raw_lots)
@@ -1652,47 +1684,125 @@ def _allocate_for_capital(
             one_wt = (lot_cost / total_capital * 100.0) if total_capital > 0 else 0.0
             if lot_cost <= remaining_cash and one_wt <= cap_pct * 1.05:
                 lots = 1
+        return lots, target_budget
+
+    def _build_pick(c: dict[str, Any], lots: int, target_wt: float) -> dict[str, Any]:
+        nonlocal remaining_cash
+        price = _safe_float(c.get("price"), 0.0)
+        shares = lots * 100
+        est_cost = round(shares * price, 2)
+        remaining_cash = round(remaining_cash - est_cost, 2)
+        weight_pct = round(est_cost / total_capital * 100.0, 2) if total_capital > 0 else 0.0
+        return {
+            "time": c["time"],
+            "code": c["code"],
+            "name": c["name"],
+            "is_etf": c["is_etf"],
+            "price": price,
+            "pct_1d": c["pct_1d"],
+            "pct_5d": c["pct_5d"],
+            "suggested_shares": shares,
+            "suggested_lots": lots,
+            "estimated_cost": est_cost,
+            "target_weight_pct": target_wt,
+            "weight_pct": weight_pct,
+            "position_tier": c["_tier"],
+            "sizing_reason": c["_sizing_rsn"],
+            "cv_score": c["cv_score"],
+            "cv_grade": c["cv_grade"],
+            "ai_verdict": c["ai_verdict"],
+            "ai_score": c["ai_score"],
+            "final_score": c["final_score"],
+            "ai_logic": c["ai_logic"],
+            "ai_risk": c["ai_risk"],
+            "ref_entry": c["ref_entry"],
+            "ref_stop": c["ref_stop"],
+            "buy_strategy_count": c["buy_strategy_count"],
+            "primary_strategy_id": c["primary_strategy_id"],
+            "strategies_summary": "、".join(s["name"] for s in (c.get("buy_strategies") or [])[:4]),
+        }
+
+    # 第二阶段：股票池先独立归一化并配仓（绝不被 ETF 稀释）
+    picks: list[dict[str, Any]] = []
+    stock_picked_count = 0
+    if stock_eligible and total_capital > 0:
+        sum_wt = sum(x["_target_wt"] for x in stock_eligible)
+        if sum_wt > batch_cap_pct > 0:
+            scale = batch_cap_pct / sum_wt
+            for x in stock_eligible:
+                x["_target_wt"] = round(x["_target_wt"] * scale, 2)
+                x["_sizing_rsn"] += f" · 按「{market_stance}」总仓上限{exposure_cap_pct:.0f}%归一化"
+
+    for c in stock_eligible:
+        target_wt = float(c["_target_wt"])
+        lots, target_budget = _size_one(c, target_wt)
         if lots < 1:
+            lot_cost = _safe_float(c.get("price"), 0.0) * 100.0
             skipped.append({
                 "code": c["code"],
                 "name": c["name"],
                 "reason": f"目标仓位 {target_wt:.1f}%（¥{target_budget:,.0f}）不足买 1 手（¥{lot_cost:,.0f}）",
             })
+            # 顺延从替补队列中补足 1 只可买标的
+            while stock_reserve and stock_picked_count < open_slots:
+                rc = stock_reserve.pop(0)
+                rem_pct = (remaining_cash / total_capital * 100.0) if total_capital > 0 else 0.0
+                used_wt = sum(p["weight_pct"] for p in picks)
+                rc_wt = round(min(float(rc["_target_wt"]), max(0.0, min(batch_cap_pct - used_wt, rem_pct))), 2)
+                if rc_wt <= 0:
+                    stock_reserve.insert(0, rc)
+                    break
+                rc_lots, rc_budget = _size_one(rc, rc_wt)
+                if rc_lots >= 1:
+                    rc["_sizing_rsn"] += " · 高价前排未成交顺延替补"
+                    picks.append(_build_pick(rc, rc_lots, rc_wt))
+                    stock_picked_count += 1
+                    break
+                rc_lot_cost = _safe_float(rc.get("price"), 0.0) * 100.0
+                skipped.append({
+                    "code": rc["code"],
+                    "name": rc["name"],
+                    "reason": f"替补目标仓位 {rc_wt:.1f}%（¥{rc_budget:,.0f}）不足买 1 手（¥{rc_lot_cost:,.0f}）",
+                })
             continue
-        shares = lots * 100
-        est_cost = round(shares * price, 2)
-        remaining_cash = round(remaining_cash - est_cost, 2)
-        weight_pct = round(est_cost / total_capital * 100.0, 2) if total_capital > 0 else 0.0
-        picks.append(
-            {
-                "time": c["time"],
-                "code": c["code"],
-                "name": c["name"],
-                "is_etf": c["is_etf"],
-                "price": price,
-                "pct_1d": c["pct_1d"],
-                "pct_5d": c["pct_5d"],
-                "suggested_shares": shares,
-                "suggested_lots": lots,
-                "estimated_cost": est_cost,
-                "target_weight_pct": target_wt,
-                "weight_pct": weight_pct,
-                "position_tier": c["_tier"],
-                "sizing_reason": c["_sizing_rsn"],
-                "cv_score": c["cv_score"],
-                "cv_grade": c["cv_grade"],
-                "ai_verdict": c["ai_verdict"],
-                "ai_score": c["ai_score"],
-                "final_score": c["final_score"],
-                "ai_logic": c["ai_logic"],
-                "ai_risk": c["ai_risk"],
-                "ref_entry": c["ref_entry"],
-                "ref_stop": c["ref_stop"],
-                "buy_strategy_count": c["buy_strategy_count"],
-                "primary_strategy_id": c["primary_strategy_id"],
-                "strategies_summary": "、".join(s["name"] for s in (c.get("buy_strategies") or [])[:4]),
-            }
-        )
+        picks.append(_build_pick(c, lots, target_wt))
+        stock_picked_count += 1
+
+    # 未用到的股票替补候选记入槽位上限
+    for rc in stock_reserve:
+        skipped.append({
+            "code": rc["code"],
+            "name": rc["name"],
+            "reason": f"达到{account_label}最大{'股票' if etf_exempt_position_limit else ''}持仓槽位上限（{max_positions} 只）",
+        })
+
+    # 第三阶段：剩余总仓位/现金预算分配给精选免槽位 ETF
+    if etf_eligible and total_capital > 0:
+        used_stock_wt = sum(p["weight_pct"] for p in picks)
+        rem_cash_pct = (remaining_cash / total_capital * 100.0) if total_capital > 0 else 0.0
+        etf_cap_pct = max(0.0, min(batch_cap_pct - used_stock_wt, rem_cash_pct))
+        sum_etf_wt = sum(x["_target_wt"] for x in etf_eligible)
+        if etf_cap_pct <= 0:
+            for x in etf_eligible:
+                skipped.append({"code": x["code"], "name": x["name"], "reason": "股票配仓后剩余仓位/现金预算不足"})
+        else:
+            if sum_etf_wt > etf_cap_pct > 0:
+                scale = etf_cap_pct / sum_etf_wt
+                for x in etf_eligible:
+                    x["_target_wt"] = round(x["_target_wt"] * scale, 2)
+                    x["_sizing_rsn"] += f" · 按剩余预算上限{etf_cap_pct:.1f}%归一化"
+            for x in etf_eligible:
+                target_wt = float(x["_target_wt"])
+                lots, target_budget = _size_one(x, target_wt)
+                if lots < 1:
+                    lot_cost = _safe_float(x.get("price"), 0.0) * 100.0
+                    skipped.append({
+                        "code": x["code"],
+                        "name": x["name"],
+                        "reason": f"目标仓位 {target_wt:.1f}%（¥{target_budget:,.0f}）不足买 1 手（¥{lot_cost:,.0f}）",
+                    })
+                    continue
+                picks.append(_build_pick(x, lots, target_wt))
     return picks, skipped
 
 
@@ -1815,6 +1925,8 @@ def _run_step4_filter_and_size(
 
     market_stance = str(step3.get("market_stance") or "中性震荡")
     etf_exempt = bool(cap.get("etf_exempt_position_limit", True))
+    etf_min_score = _safe_float(cap.get("etf_min_score"), 55.0)
+    etf_max_positions = int(_safe_float(cap.get("etf_max_positions"), 3))
     real_cap = _safe_float(cap.get("real_capital"), 100000.0)
     real_picks, real_skipped = _allocate_for_capital(
         passed,
@@ -1825,6 +1937,8 @@ def _run_step4_filter_and_size(
         account_label="实盘",
         market_stance=market_stance,
         etf_exempt_position_limit=etf_exempt,
+        etf_min_score=etf_min_score,
+        etf_max_positions=etf_max_positions,
     )
 
     sim_dash = paper_sim.get_dashboard(db, refresh_quotes=False)
@@ -1832,7 +1946,8 @@ def _run_step4_filter_and_size(
     sim_positions = sim_dash.get("positions") or []
     sim_held = {p["code"] for p in sim_positions}
     sim_open_cnt = sum(1 for p in sim_positions if not p.get("is_etf")) if etf_exempt else len(sim_positions)
-    sim_total = max(_safe_float(sim_acc.get("total_equity"), 0.0), _safe_float(cap.get("sim_capital"), 100000.0))
+    sim_acc_eq = _safe_float(sim_acc.get("total_equity"), 0.0)
+    sim_total = sim_acc_eq if sim_acc_eq > 0 else _safe_float(cap.get("sim_capital"), 100000.0)
     sim_cash = _safe_float(sim_acc.get("cash"), sim_total)
     sim_picks, sim_skipped = _allocate_for_capital(
         passed,
@@ -1845,6 +1960,8 @@ def _run_step4_filter_and_size(
         account_label="模拟盘",
         market_stance=market_stance,
         etf_exempt_position_limit=etf_exempt,
+        etf_min_score=etf_min_score,
+        etf_max_positions=etf_max_positions,
     )
 
     return {
@@ -1887,6 +2004,15 @@ def run_smart_pick_pipeline(
         step1_records, step1_summary, bars_cache = _run_step1(db, cfg, progress_cb=progress_cb)
         step2_cands, step2_summary = _run_step2_cross_validate(db, step1_records, bars_cache, progress_cb=progress_cb)
         step3 = _run_step3_ai_analysis(db, step2_cands, cfg, bars_cache=bars_cache, progress_cb=progress_cb)
+        # 在进入第四步配仓与模拟盘联动前刷新最新配置，防止长耗时扫描期间修改资金/风控规则后仍使用旧快照
+        if not overrides:
+            cfg = get_smart_pick_config(db)
+        else:
+            latest_cfg = get_smart_pick_config(db)
+            if "capital" not in overrides:
+                cfg["capital"] = latest_cfg["capital"]
+            if "sim_exit_rules" not in overrides:
+                cfg["sim_exit_rules"] = latest_cfg["sim_exit_rules"]
         step4 = _run_step4_filter_and_size(db, step2_cands, step3, cfg, progress_cb=progress_cb)
 
         if cfg["capital"].get("sim_auto_trade", True):

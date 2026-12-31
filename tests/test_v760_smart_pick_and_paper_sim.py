@@ -594,6 +594,17 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         # 2. Config persistence for open_rules
         saved = smart_pick.save_smart_pick_config(self.db, {
             "capital": {"sim_auto_trade": True, "sim_trading_hours_only": True, "sim_max_positions": 8},
+            "sim_exit_rules": {
+                "dynamic_exit_enabled": False,
+                "breakeven_protect_enabled": False,
+                "stop_loss_enabled": True,
+                "stop_loss_pct": 6.0,
+                "take_profit_enabled": True,
+                "take_profit_pct": 15.0,
+                "trailing_stop_enabled": True,
+                "trailing_stop_pct": 5.0,
+                "strategy_sell_enabled": False,
+            },
             "open_rules": {
                 "limit_up_buy_mode": "skip",
                 "limit_up_hold_lock": True,
@@ -616,8 +627,8 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
 
         # Seed held positions from previous trading day so T+1 allows selling
         dt_prev = datetime(2026, 12, 29, 10, 0, 0)
-        paper_sim.execute_buy(self.db, "600001", 1000, price=10.0, name="涨停锁仓股", now=dt_prev)
-        paper_sim.execute_buy(self.db, "600002", 1000, price=10.0, name="跌停受困股", now=dt_prev)
+        paper_sim.execute_buy(self.db, "600001", 1000, price=10.0, name="涨停锁仓股", exit_rules=cfg["sim_exit_rules"], now=dt_prev)
+        paper_sim.execute_buy(self.db, "600002", 1000, price=10.0, name="跌停受困股", exit_rules=cfg["sim_exit_rules"], now=dt_prev)
 
         # Seed watch candidates
         dt_open = datetime(2026, 12, 30, 9, 31, 0)
@@ -1050,6 +1061,193 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertGreater(dt_sum["total_net_pnl"], 0.0)
         md = paper_sim.export_review_markdown(self.db)
         self.assertIn("日内自动做 T 统计", md)
+
+    def test_allocation_stock_isolation_etf_quality_cap_and_backfill(self) -> None:
+        base = {
+            "time": "2026-12-31 11:20:00", "pct_1d": 1.0, "pct_5d": 2.0,
+            "cv_score": 70.0, "cv_grade": "B 良好", "ai_verdict": "观察",
+            "ai_score": 70.0, "final_score": 70.0, "ai_suggested_weight_pct": 0.0,
+            "ai_logic": "测试", "ai_risk": "中", "ref_stop": 0.0,
+            "buy_strategy_count": 2, "sell_conflict_count": 0, "quant_ai_resonance": False,
+            "fundamental": {"red_flags": []}, "primary_strategy_id": "ma_cross", "buy_strategies": [{"name": "MA"}],
+        }
+        # 模拟盘 ¥10,000, max_single_pct=20% (单票上限 ¥2,000, 弹性 ¥2,100), max_positions=2
+        passed = [
+            {**base, "code": "300454", "name": "深信服", "is_etf": False, "price": 196.49, "ref_entry": 196.49, "final_score": 74.5},
+            {**base, "code": "603259", "name": "药明康德", "is_etf": False, "price": 161.35, "ref_entry": 161.35, "final_score": 73.6},
+            {**base, "code": "000066", "name": "中国长城", "is_etf": False, "price": 13.66, "ref_entry": 13.66, "final_score": 74.2},
+            {**base, "code": "300369", "name": "绿盟科技", "is_etf": False, "price": 10.50, "ref_entry": 10.50, "final_score": 68.0},
+            {**base, "code": "300077", "name": "国民技术", "is_etf": False, "price": 20.05, "ref_entry": 20.05, "final_score": 67.5},
+            # 11 只低分 ETF (<55 分) + 4 只合格 ETF (>=55 分，验证上限 3 只)
+            {**base, "code": "513120", "name": "港股创新药ETF", "is_etf": True, "price": 1.25, "ref_entry": 1.25, "final_score": 47.8},
+            {**base, "code": "510300", "name": "沪深300ETF", "is_etf": True, "price": 4.04, "ref_entry": 4.04, "final_score": 45.8},
+            {**base, "code": "563360", "name": "A500ETF1", "is_etf": True, "price": 1.07, "ref_entry": 1.07, "final_score": 65.0},
+            {**base, "code": "159361", "name": "A500ETF2", "is_etf": True, "price": 1.04, "ref_entry": 1.04, "final_score": 64.0},
+            {**base, "code": "159352", "name": "A500ETF3", "is_etf": True, "price": 1.06, "ref_entry": 1.06, "final_score": 63.0},
+            {**base, "code": "159338", "name": "A500ETF4", "is_etf": True, "price": 1.02, "ref_entry": 1.02, "final_score": 62.0},
+        ]
+        picks, skipped = smart_pick._allocate_for_capital(
+            passed, total_capital=10000.0, available_cash=10000.0,
+            max_single_pct=20.0, max_positions=2, account_label="模拟盘",
+            market_stance="中性震荡", etf_exempt_position_limit=True,
+            etf_min_score=55.0, etf_max_positions=3,
+        )
+        picked_codes = [p["code"] for p in picks]
+        # 高价股深信服/药明康德买不起不占槽位，顺延选出中国长城 + 绿盟科技
+        self.assertIn("000066", picked_codes)
+        self.assertIn("300369", picked_codes)
+        self.assertNotIn("300454", picked_codes)
+        self.assertNotIn("603259", picked_codes)
+        # 低分 ETF 全部被挡；合格 ETF 最多 3 只
+        self.assertNotIn("513120", picked_codes)
+        self.assertNotIn("510300", picked_codes)
+        self.assertEqual(len([p for p in picks if p["is_etf"]]), 3)
+        self.assertNotIn("159338", picked_codes)
+        # 股票不被 ETF 稀释：中国长城 100 股占 ~13.7%
+        cc = next(p for p in picks if p["code"] == "000066")
+        self.assertGreaterEqual(cc["weight_pct"], 10.0)
+        skip_map = {s["code"]: s["reason"] for s in skipped}
+        self.assertIn("不占槽位已顺延", skip_map["300454"])
+        self.assertIn("精选门槛", skip_map["513120"])
+        self.assertIn("精选 ETF 上限", skip_map["159338"])
+
+    def test_step4_uses_live_sim_equity_not_stale_max_capital(self) -> None:
+        cfg = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_capital": 100000.0, "sim_max_single_pct": 20.0, "sim_max_positions": 3},
+            "special_filters": {"min_amount_yi_enabled": False, "exclude_bond_money_etf": True},
+        })["config"]
+        # Simulate account reset to ¥10,000 while stale cfg snapshot still says ¥100,000
+        paper_sim.reset_account(self.db, initial_cash=10000.0)
+        cands = [{
+            "code": "000066", "name": "中国长城", "is_etf": False, "price": 13.66,
+            "pct_1d": 1.0, "pct_5d": 2.0, "amount_yi": 10.0, "cv_score": 74.2, "cv_grade": "A 强共振",
+            "buy_strategy_count": 3, "sell_conflict_count": 0, "quant_ai_resonance": True,
+            "fundamental": {"red_flags": [], "pe_ttm": 30.0}, "primary_strategy_id": "ma_cross",
+            "buy_strategies": [{"name": "MA"}], "ma20": 13.0, "close": 13.66,
+        }]
+        step3 = {"ai_enabled": False, "ai_status": "skipped", "market_stance": "中性震荡", "items_map": {}}
+        s4 = smart_pick._run_step4_filter_and_size(self.db, cands, step3, cfg)
+        self.assertEqual(s4["sim_total_equity"], 10000.0)
+        self.assertEqual(s4["sim_available_cash"], 10000.0)
+        self.assertEqual(len(s4["sim_picks"]), 1)
+        self.assertEqual(s4["sim_picks"][0]["code"], "000066")
+
+    def test_concurrent_watch_tick_prevents_duplicate_buy(self) -> None:
+        import threading
+        paper_sim.reset_account(self.db, initial_cash=20000.0)
+        cfg = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_auto_trade": True, "sim_trading_hours_only": True, "sim_max_positions": 5, "sim_max_single_pct": 20.0},
+        })["config"]
+        paper_sim.enqueue_watch_candidates(self.db, [
+            {"code": "513120", "name": "港股创新药ETF", "is_etf": True, "price": 1.25, "ref_entry": 1.25, "suggested_shares": 400, "target_weight_pct": 5.0},
+        ], trigger_source="morning", now=datetime(2026, 12, 31, 9, 45, 0))
+        dt_open = datetime(2026, 12, 31, 10, 5, 0)
+        results = []
+
+        def _worker() -> None:
+            res = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_open, refresh_quotes=True)
+            results.append(res)
+
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={
+            "513120": {"price": 1.25, "pct": 0.2, "name": "港股创新药ETF"},
+        }), patch("backend.paper_sim._evaluate_realtime_buy_signal", return_value=(True, "模拟信号")):
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+        total_buys = sum(len(r["buys"]) for r in results)
+        self.assertEqual(total_buys, 1)
+        pos = paper_sim.get_dashboard(self.db, refresh_quotes=False)["positions"]
+        self.assertEqual(len(pos), 1)
+        self.assertEqual(pos[0]["code"], "513120")
+
+    def test_dynamic_exit_lines_breakeven_and_manual_override(self) -> None:
+        paper_sim.reset_account(self.db, initial_cash=100000.0)
+        # 1. Verify risk profile differentiation (with synthetic ATR bars)
+        def _fake_bars(pct_swing: float) -> dict[str, object]:
+            bars = []
+            px = 10.0
+            for i in range(25):
+                hi = round(px * (1 + pct_swing / 200.0), 3)
+                lo = round(px * (1 - pct_swing / 200.0), 3)
+                bars.append({"date": f"2026-12-{i + 1:02d}", "open": px, "high": hi, "low": lo, "close": px})
+            return {"bars": bars}
+
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(1.2)):
+            etf_broad = paper_sim.compute_dynamic_exit_lines(self.db, "510300", "沪深300ETF华泰柏瑞", True)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(2.8)):
+            etf_theme = paper_sim.compute_dynamic_exit_lines(self.db, "588170", "科创半导体ETF华夏", True)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(3.2)):
+            main_stk = paper_sim.compute_dynamic_exit_lines(self.db, "600519", "贵州茅台", False, entry_price=100.0, ref_stop=93.5)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(4.5)):
+            cyb_stk = paper_sim.compute_dynamic_exit_lines(self.db, "300454", "深信服", False)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(5.5)):
+            bse_stk = paper_sim.compute_dynamic_exit_lines(self.db, "830001", "北交测试", False)
+
+        self.assertIn("宽基ETF", etf_broad["risk_profile"])
+        self.assertIn("主题ETF", etf_theme["risk_profile"])
+        self.assertIn("AI止损", main_stk["risk_profile"])
+        self.assertEqual(main_stk["stop_loss_pct"], 6.5)
+        self.assertIn("20cm成长", cyb_stk["risk_profile"])
+        self.assertIn("30cm北交所", bse_stk["risk_profile"])
+        self.assertLess(etf_broad["stop_loss_pct"], etf_theme["stop_loss_pct"])
+        self.assertLess(etf_theme["take_profit_pct"], cyb_stk["take_profit_pct"])
+        self.assertLess(cyb_stk["stop_loss_pct"], bse_stk["stop_loss_pct"])
+
+        # 2. Breakeven protection activates once peak_pnl_pct >= 50% of target TP
+        dt_prev = datetime(2026, 12, 30, 10, 0, 0)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(1.2)):
+            paper_sim.execute_buy(self.db, "510300", 1000, price=4.0, name="沪深300ETF", is_etf=True, now=dt_prev)
+        # Update peak to 4.28 (+7%, >= 50% of 8~10% TP) and current to 4.01 (+0.25% <= +0.5%)
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE sim_positions SET peak_price=4.28, last_price=4.01 WHERE code='510300'")
+        dash = paper_sim.get_dashboard(self.db, refresh_quotes=False, exit_rules={"dynamic_exit_enabled": True, "breakeven_protect_enabled": True, "stop_loss_enabled": True, "take_profit_enabled": True, "trailing_stop_enabled": False})
+        p0 = dash["positions"][0]
+        self.assertTrue(p0["breakeven_active"])
+        self.assertEqual(p0["stop_loss_line_pct"], 0.5)
+
+        ex_res = paper_sim.check_positions_for_auto_sell(
+            self.db, {"dynamic_exit_enabled": True, "breakeven_protect_enabled": True, "stop_loss_enabled": True, "take_profit_enabled": True, "trailing_stop_enabled": False, "strategy_sell_enabled": False},
+            refresh_quotes=False, require_market_open=True, now=datetime(2026, 12, 31, 10, 30, 0),
+        )
+        self.assertEqual(ex_res["sold_count"], 1)
+        self.assertEqual(ex_res["sold"][0]["trigger_type"], "AUTO_BREAKEVEN_STOP")
+
+        # 3. Manual override & reset to dynamic
+        paper_sim.execute_buy(self.db, "000066", 1000, price=13.0, name="中国长城", is_etf=False, now=dt_prev)
+        upd = paper_sim.update_position_risk(self.db, "000066", stop_loss_pct=4.5, take_profit_pct=18.0, trailing_stop_pct=3.5)
+        self.assertTrue(upd["ok"])
+        self.assertEqual(upd["risk_mode"], "manual")
+        self.assertEqual(upd["stop_loss_pct"], 4.5)
+        with patch("backend.paper_sim.market.fetch_klines", return_value=_fake_bars(3.0)):
+            rst = paper_sim.update_position_risk(self.db, "000066", reset_dynamic=True)
+        self.assertTrue(rst["ok"])
+        self.assertEqual(rst["risk_mode"], "dynamic")
+        self.assertIn("10cm主板", rst["risk_profile"])
+
+        # 4. HTTP endpoint roundtrip for POST /api/paper-sim/position/risk
+        srv = create_server(host="127.0.0.1", port=0, db=self.db)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/paper-sim/position/risk",
+                data=json.dumps({"code": "000066", "stop_loss_pct": 5.5, "take_profit_pct": 16.0, "trailing_stop_pct": 4.0}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["risk_mode"], "manual")
+            self.assertEqual(body["stop_loss_pct"], 5.5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

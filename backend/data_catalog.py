@@ -745,6 +745,7 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
             {"method": "GET", "path": "/api/paper-sim/actions"},
             {"method": "POST", "path": "/api/paper-sim/buy"},
             {"method": "POST", "path": "/api/paper-sim/sell"},
+            {"method": "POST", "path": "/api/paper-sim/position/risk"},
             {"method": "POST", "path": "/api/paper-sim/check-exits"},
             {"method": "POST", "path": "/api/paper-sim/reset"},
         ],

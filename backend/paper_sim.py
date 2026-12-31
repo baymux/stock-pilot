@@ -27,6 +27,7 @@ WATCH_STATE_KV_KEY = "paper_sim:watch_state"
 LAST_RESET_KV_KEY = "paper_sim:last_reset_at"
 
 _INIT_LOCK = threading.Lock()
+_WATCH_TICK_LOCK = threading.RLock()
 _INITIALIZED_DBS: set[int] = set()
 _LAST_STRAT_CHECK_TS: dict[int, float] = {}
 _ALERT_DEDUP: dict[tuple[int, str, str], float] = {}
@@ -556,6 +557,9 @@ def _ensure_delivery_and_position_columns(db: Database) -> None:
         ("open_scenario", "TEXT DEFAULT ''"),
         ("position_tier", "TEXT DEFAULT ''"),
         ("entry_trigger", "TEXT DEFAULT ''"),
+        ("trailing_stop_pct", "REAL DEFAULT 0.0"),
+        ("risk_mode", "TEXT DEFAULT ''"),
+        ("risk_profile", "TEXT DEFAULT ''"),
     )
     del_migs = (
         ("source_strategy", "TEXT DEFAULT ''"),
@@ -1100,6 +1104,11 @@ def execute_buy(
     run_id: str = "",
     stop_loss_pct: float = 0.0,
     take_profit_pct: float = 0.0,
+    trailing_stop_pct: float = 0.0,
+    risk_mode: str = "",
+    risk_profile: str = "",
+    ref_stop: float = 0.0,
+    exit_rules: dict[str, Any] | None = None,
     require_market_open: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1184,6 +1193,34 @@ def execute_buy(
             )
             return {"ok": False, "error": msg}
 
+        eff_sl = float(stop_loss_pct or 0.0)
+        eff_tp = float(take_profit_pct or 0.0)
+        eff_ts = float(trailing_stop_pct or 0.0)
+        eff_mode = str(risk_mode or "").strip()
+        eff_prof = str(risk_profile or "").strip()
+        if not str(trigger_type or "").startswith("AUTO_DAY_T") and eff_sl <= 0 and eff_tp <= 0:
+            use_dyn = True if exit_rules is None else bool(exit_rules.get("dynamic_exit_enabled", True))
+            if use_dyn:
+                dyn = compute_dynamic_exit_lines(
+                    db, norm, resolved_name, etf_flag,
+                    entry_price=exec_price, ref_stop=ref_stop, use_kline_atr=True,
+                )
+                eff_sl = float(dyn["stop_loss_pct"])
+                eff_tp = float(dyn["take_profit_pct"])
+                eff_ts = float(dyn["trailing_stop_pct"])
+                eff_mode = str(dyn["risk_mode"])
+                eff_prof = str(dyn["risk_profile"])
+            else:
+                er = exit_rules or {}
+                eff_sl = abs(_safe_float(er.get("stop_loss_pct"), 6.0)) if er.get("stop_loss_enabled", True) else 0.0
+                eff_tp = abs(_safe_float(er.get("take_profit_pct"), 15.0)) if er.get("take_profit_enabled", True) else 0.0
+                eff_ts = abs(_safe_float(er.get("trailing_stop_pct"), 5.0)) if er.get("trailing_stop_enabled", True) else 0.0
+                eff_mode = "fixed"
+                eff_prof = "全局固定"
+        elif not eff_mode and (eff_sl > 0 or eff_tp > 0):
+            eff_mode = "fixed"
+            eff_prof = eff_prof or "全局固定"
+
         existing = db._conn.execute("SELECT * FROM sim_positions WHERE code = ?", (norm,)).fetchone()
         if existing:
             old_sh = int(existing["shares"])
@@ -1194,12 +1231,28 @@ def execute_buy(
             old_today_sh = int(existing["today_bought_shares"]) if str(existing["last_buy_date"]) == today_s else 0
             new_today_sh = old_today_sh + lot_shares
             src_strat = str(existing["source_strategy"] or source_strategy or "")
+            ex_mode = str(existing["risk_mode"] or "") if "risk_mode" in existing.keys() else ""
+            ex_prof = str(existing["risk_profile"] or "") if "risk_profile" in existing.keys() else ""
+            ex_ts = _safe_float(existing["trailing_stop_pct"], 0.0) if "trailing_stop_pct" in existing.keys() else 0.0
+            if ex_mode == "manual" or (str(trigger_type or "").startswith("AUTO_DAY_T") and (float(existing["stop_loss_pct"] or 0.0) > 0 or ex_mode)):
+                save_sl = float(existing["stop_loss_pct"] or 0.0)
+                save_tp = float(existing["take_profit_pct"] or 0.0)
+                save_ts = ex_ts
+                save_mode = ex_mode
+                save_prof = ex_prof
+            else:
+                save_sl = float(eff_sl or existing["stop_loss_pct"] or 0.0)
+                save_tp = float(eff_tp or existing["take_profit_pct"] or 0.0)
+                save_ts = float(eff_ts or ex_ts or 0.0)
+                save_mode = eff_mode or ex_mode
+                save_prof = eff_prof or ex_prof
             db._conn.execute(
                 """
                 UPDATE sim_positions
                 SET name=?, is_etf=?, shares=?, avg_cost=?, peak_price=?, last_price=?,
                     source_strategy=?, source_run_id=?, open_scenario=?, position_tier=?, entry_trigger=?,
-                    last_buy_date=?, today_bought_shares=?, stop_loss_pct=?, take_profit_pct=?, updated_at=?
+                    last_buy_date=?, today_bought_shares=?,
+                    stop_loss_pct=?, take_profit_pct=?, trailing_stop_pct=?, risk_mode=?, risk_profile=?, updated_at=?
                 WHERE code=?
                 """,
                 (
@@ -1209,8 +1262,7 @@ def execute_buy(
                     str(existing["position_tier"] or position_tier or ""),
                     str(existing["entry_trigger"] or trigger_type or "MANUAL"),
                     today_s, new_today_sh,
-                    float(stop_loss_pct or existing["stop_loss_pct"] or 0.0),
-                    float(take_profit_pct or existing["take_profit_pct"] or 0.0),
+                    save_sl, save_tp, save_ts, save_mode, save_prof,
                     now_s, norm,
                 ),
             )
@@ -1221,15 +1273,16 @@ def execute_buy(
                 INSERT INTO sim_positions(
                     code, name, is_etf, shares, avg_cost, peak_price, last_price,
                     source_strategy, source_run_id, open_scenario, position_tier, entry_trigger,
-                    last_buy_date, today_bought_shares, stop_loss_pct, take_profit_pct, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_buy_date, today_bought_shares,
+                    stop_loss_pct, take_profit_pct, trailing_stop_pct, risk_mode, risk_profile, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm, resolved_name, 1 if etf_flag else 0, lot_shares, round(new_avg, 4), exec_price, exec_price,
                     str(source_strategy or ""), str(run_id or ""), str(open_scenario or "NORMAL"),
                     str(position_tier or ""), str(trigger_type or "MANUAL"),
                     today_s, lot_shares,
-                    float(stop_loss_pct or 0.0), float(take_profit_pct or 0.0), now_s, now_s,
+                    eff_sl, eff_tp, eff_ts, eff_mode, eff_prof, now_s, now_s,
                 ),
             )
 
@@ -1499,6 +1552,244 @@ def _calc_holding_days(opened_at: str, now: datetime | None = None) -> int:
         return 0
 
 
+_BROAD_ETF_KEYS = (
+    "沪深300", "A500", "中证500", "上证50", "中证1000", "中证2000",
+    "红利", "黄金", "央企", "国企", "银行", "消费", "医药", "公用", "自由现金流",
+)
+_HIGH_BETA_ETF_KEYS = (
+    "半导体", "芯片", "科创", "创业", "创新药", "人工", "AI",
+    "机器人", "算力", "军工", "券商", "恒生科技", "港股科技",
+)
+
+
+def _classify_symbol_risk_profile(code: str, name: str, is_etf: bool) -> dict[str, Any]:
+    """按标的类型与涨跌幅限制板块划分动态止盈/止损/回撤区间（min, max, default）。"""
+    nm = str(name or "").upper()
+    if is_etf:
+        is_broad = any(k in nm for k in _BROAD_ETF_KEYS) and not any(k in nm for k in _HIGH_BETA_ETF_KEYS)
+        if is_broad:
+            return {"profile": "宽基ETF", "sl": (3.0, 4.5, 3.8), "tp": (8.0, 12.0, 10.0), "ts": (2.5, 3.5, 3.0)}
+        return {"profile": "主题ETF", "sl": (4.5, 6.5, 5.5), "tp": (12.0, 18.0, 14.5), "ts": (3.5, 4.5, 4.0)}
+
+    lim = get_price_limit_pct(code, name, False)
+    if lim >= 29.0:
+        return {"profile": "30cm北交所", "sl": (8.0, 12.0, 9.5), "tp": (20.0, 32.0, 25.0), "ts": (6.5, 9.0, 7.5)}
+    if lim >= 19.0:
+        return {"profile": "20cm成长", "sl": (7.0, 10.0, 8.0), "tp": (18.0, 28.0, 22.0), "ts": (5.5, 8.0, 6.5)}
+    return {"profile": "10cm主板", "sl": (5.0, 7.5, 6.0), "tp": (12.0, 20.0, 15.0), "ts": (4.0, 5.5, 4.8)}
+
+
+def _calc_atr14_pct(db: Database, code: str) -> float | None:
+    """计算标的 14 日 ATR 占最新收盘价百分比，数据不足或异常时返回 None。"""
+    try:
+        kd = market.fetch_klines(db, code, period="1d", limit=30)
+        bars = (kd or {}).get("bars") or []
+        if len(bars) < 10:
+            return None
+        trs: list[float] = []
+        for i in range(1, len(bars)):
+            cur = bars[i]
+            prev = bars[i - 1]
+            h = _safe_float(cur.get("high"), 0.0)
+            lo = _safe_float(cur.get("low"), 0.0)
+            pc = _safe_float(prev.get("close"), 0.0)
+            if h <= 0 or lo <= 0 or pc <= 0:
+                continue
+            trs.append(max(h - lo, abs(h - pc), abs(lo - pc)))
+        if len(trs) < 5:
+            return None
+        last_close = _safe_float(bars[-1].get("close"), 0.0)
+        if last_close <= 0:
+            return None
+        window = trs[-14:]
+        return round((sum(window) / len(window)) / last_close * 100.0, 2)
+    except Exception:
+        return None
+
+
+def compute_dynamic_exit_lines(
+    db: Database,
+    code: str,
+    name: str,
+    is_etf: bool,
+    *,
+    entry_price: float = 0.0,
+    ref_stop: float = 0.0,
+    use_kline_atr: bool = True,
+) -> dict[str, Any]:
+    """根据 14 日 ATR% 波动率 + 板块区间 + AI 参考止损位计算单只标的动态止盈止损线。"""
+    prof = _classify_symbol_risk_profile(code, name, is_etf)
+    sl_min, sl_max, sl_def = prof["sl"]
+    tp_min, tp_max, tp_def = prof["tp"]
+    ts_min, ts_max, ts_def = prof["ts"]
+    pname = prof["profile"]
+
+    atr_pct = _calc_atr14_pct(db, code) if use_kline_atr else None
+    if atr_pct is not None and atr_pct > 0:
+        sl = round(max(sl_min, min(sl_max, 2.0 * atr_pct)), 1)
+        tp = round(max(tp_min, min(tp_max, max(4.5 * atr_pct, sl * 2.1))), 1)
+        ts = round(max(ts_min, min(ts_max, 1.5 * atr_pct)), 1)
+        label = f"{pname}·ATR{atr_pct:.1f}%"
+    else:
+        sl, tp, ts = sl_def, tp_def, ts_def
+        label = f"{pname}·默认"
+
+    if ref_stop > 0 and entry_price > 0 and ref_stop < entry_price:
+        ai_sl = round((entry_price - ref_stop) / entry_price * 100.0, 1)
+        if sl_min <= ai_sl <= sl_max:
+            sl = ai_sl
+            tp = round(max(tp_min, min(tp_max, max(tp, sl * 2.1))), 1)
+            label += "·AI止损"
+
+    return {
+        "stop_loss_pct": sl,
+        "take_profit_pct": tp,
+        "trailing_stop_pct": ts,
+        "risk_mode": "dynamic",
+        "risk_profile": label,
+        "atr_pct": atr_pct,
+    }
+
+
+def _resolve_position_exit_lines(
+    db: Database,
+    pos: dict[str, Any],
+    exit_rules: dict[str, Any] | None,
+    *,
+    peak_pnl_pct: float = 0.0,
+) -> dict[str, Any]:
+    rules = exit_rules or {}
+    sl_on = bool(rules.get("stop_loss_enabled", True))
+    tp_on = bool(rules.get("take_profit_enabled", True))
+    ts_on = bool(rules.get("trailing_stop_enabled", True))
+    dyn_on = bool(rules.get("dynamic_exit_enabled", True))
+    be_on = bool(rules.get("breakeven_protect_enabled", True))
+
+    g_sl = abs(_safe_float(rules.get("stop_loss_pct"), 6.0))
+    g_tp = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
+    g_ts = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
+
+    p_mode = str(pos.get("risk_mode") or "").strip()
+    p_prof = str(pos.get("risk_profile") or "").strip()
+    p_sl = abs(_safe_float(pos.get("stop_loss_pct"), 0.0))
+    p_tp = abs(_safe_float(pos.get("take_profit_pct"), 0.0))
+    p_ts = abs(_safe_float(pos.get("trailing_stop_pct"), 0.0))
+
+    if p_mode == "manual":
+        sl_pct = p_sl if p_sl > 0 else g_sl
+        tp_pct = p_tp if p_tp > 0 else g_tp
+        ts_pct = p_ts if p_ts > 0 else g_ts
+        risk_mode = "manual"
+        risk_profile = p_prof or "手动自定义"
+    elif dyn_on:
+        if p_mode == "dynamic" and p_sl > 0 and p_tp > 0:
+            sl_pct = p_sl
+            tp_pct = p_tp
+            ts_pct = p_ts if p_ts > 0 else g_ts
+            risk_mode = "dynamic"
+            risk_profile = p_prof or "动态ATR"
+        else:
+            dyn = compute_dynamic_exit_lines(
+                db, str(pos.get("code") or ""), str(pos.get("name") or ""),
+                bool(pos.get("is_etf")),
+                entry_price=_safe_float(pos.get("avg_cost"), 0.0),
+                use_kline_atr=True,
+            )
+            sl_pct = float(dyn["stop_loss_pct"])
+            tp_pct = float(dyn["take_profit_pct"])
+            ts_pct = float(dyn["trailing_stop_pct"])
+            risk_mode = "dynamic"
+            risk_profile = str(dyn["risk_profile"])
+    else:
+        sl_pct = g_sl
+        tp_pct = g_tp
+        ts_pct = g_ts
+        risk_mode = "fixed"
+        risk_profile = "全局固定"
+
+    breakeven_active = bool(be_on and sl_on and tp_on and tp_pct > 0 and peak_pnl_pct >= tp_pct * 0.5)
+    stop_loss_line_pct = 0.5 if breakeven_active else (-sl_pct if (sl_on and sl_pct > 0) else None)
+    return {
+        "sl_on": sl_on,
+        "tp_on": tp_on,
+        "ts_on": ts_on,
+        "sl_pct": round(sl_pct, 1),
+        "tp_pct": round(tp_pct, 1),
+        "ts_pct": round(ts_pct, 1),
+        "risk_mode": risk_mode,
+        "risk_profile": risk_profile,
+        "breakeven_active": breakeven_active,
+        "stop_loss_line_pct": round(stop_loss_line_pct, 1) if stop_loss_line_pct is not None else None,
+        "take_profit_line_pct": round(tp_pct, 1) if (tp_on and tp_pct > 0) else None,
+        "trailing_stop_line_pct": round(ts_pct, 1) if (ts_on and ts_pct > 0) else None,
+    }
+
+
+def update_position_risk(
+    db: Database,
+    code: str,
+    *,
+    stop_loss_pct: float | None = None,
+    take_profit_pct: float | None = None,
+    trailing_stop_pct: float | None = None,
+    reset_dynamic: bool = False,
+) -> dict[str, Any]:
+    """手动调整单只持仓的止盈/止损/移动回撤线，或一键恢复为按 ATR 动态定线。"""
+    ensure_tables(db)
+    norm = normalize_code(str(code or ""))
+    row = db._conn.execute("SELECT * FROM sim_positions WHERE code = ?", (norm,)).fetchone()
+    if not row:
+        return {"ok": False, "error": f"未找到持仓 {norm}"}
+    name = str(row["name"] or norm)
+    etf_flag = bool(row["is_etf"])
+    avg_cost = _safe_float(row["avg_cost"], 0.0)
+    now_s = _now_str()
+
+    if reset_dynamic:
+        dyn = compute_dynamic_exit_lines(db, norm, name, etf_flag, entry_price=avg_cost, use_kline_atr=True)
+        new_sl = float(dyn["stop_loss_pct"])
+        new_tp = float(dyn["take_profit_pct"])
+        new_ts = float(dyn["trailing_stop_pct"])
+        new_mode = "dynamic"
+        new_prof = str(dyn["risk_profile"])
+        summary = f"已恢复 {name}({norm}) 为动态定线（{new_prof}）：止损 -{new_sl:.1f}% / 止盈 +{new_tp:.1f}% / 回撤 {new_ts:.1f}%"
+    else:
+        cur_sl = abs(_safe_float(row["stop_loss_pct"], 6.0)) or 6.0
+        cur_tp = abs(_safe_float(row["take_profit_pct"], 15.0)) or 15.0
+        cur_ts = abs(_safe_float(row["trailing_stop_pct"], 5.0)) if "trailing_stop_pct" in row.keys() else 5.0
+        new_sl = round(max(0.5, min(50.0, abs(_safe_float(stop_loss_pct, cur_sl)))), 1) if stop_loss_pct is not None else round(cur_sl, 1)
+        new_tp = round(max(0.5, min(200.0, abs(_safe_float(take_profit_pct, cur_tp)))), 1) if take_profit_pct is not None else round(cur_tp, 1)
+        new_ts = round(max(0.5, min(50.0, abs(_safe_float(trailing_stop_pct, cur_ts or 5.0)))), 1) if trailing_stop_pct is not None else round(cur_ts or 5.0, 1)
+        new_mode = "manual"
+        new_prof = "手动自定义"
+        summary = f"手动调整 {name}({norm}) 风控线：止损 -{new_sl:.1f}% / 止盈 +{new_tp:.1f}% / 回撤 {new_ts:.1f}%"
+
+    with db.transaction(immediate=True):
+        db._conn.execute(
+            """
+            UPDATE sim_positions
+            SET stop_loss_pct=?, take_profit_pct=?, trailing_stop_pct=?, risk_mode=?, risk_profile=?, updated_at=?
+            WHERE code=?
+            """,
+            (new_sl, new_tp, new_ts, new_mode, new_prof, now_s, norm),
+        )
+    log_action(
+        db, "RISK_UPDATE", norm, name, "ok", summary,
+        {"stop_loss_pct": new_sl, "take_profit_pct": new_tp, "trailing_stop_pct": new_ts, "risk_mode": new_mode, "risk_profile": new_prof},
+    )
+    return {
+        "ok": True,
+        "code": norm,
+        "name": name,
+        "stop_loss_pct": new_sl,
+        "take_profit_pct": new_tp,
+        "trailing_stop_pct": new_ts,
+        "risk_mode": new_mode,
+        "risk_profile": new_prof,
+        "message": summary,
+    }
+
+
 def _build_position_monitor_info(
     upnl_pct: float,
     dd_peak: float,
@@ -1508,46 +1799,74 @@ def _build_position_monitor_info(
     locked: int,
     exit_rules: dict[str, Any] | None,
     in_open: bool,
+    *,
+    resolved: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     rules = exit_rules or {}
-    sl_on = bool(rules.get("stop_loss_enabled", True))
-    sl_pct = abs(_safe_float(rules.get("stop_loss_pct"), 6.0))
-    tp_on = bool(rules.get("take_profit_enabled", True))
-    tp_pct = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
-    ts_on = bool(rules.get("trailing_stop_enabled", True))
-    ts_pct = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
+    if resolved is None:
+        sl_on = bool(rules.get("stop_loss_enabled", True))
+        sl_pct = abs(_safe_float(rules.get("stop_loss_pct"), 6.0))
+        tp_on = bool(rules.get("take_profit_enabled", True))
+        tp_pct = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
+        ts_on = bool(rules.get("trailing_stop_enabled", True))
+        ts_pct = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
+        resolved = {
+            "sl_on": sl_on,
+            "tp_on": tp_on,
+            "ts_on": ts_on,
+            "sl_pct": sl_pct,
+            "tp_pct": tp_pct,
+            "ts_pct": ts_pct,
+            "risk_mode": "fixed",
+            "risk_profile": "全局固定",
+            "breakeven_active": False,
+            "stop_loss_line_pct": -sl_pct if (sl_on and sl_pct > 0) else None,
+            "take_profit_line_pct": tp_pct if (tp_on and tp_pct > 0) else None,
+            "trailing_stop_line_pct": ts_pct if (ts_on and ts_pct > 0) else None,
+        }
 
-    dist_sl = round(upnl_pct + sl_pct, 2) if (sl_on and sl_pct > 0) else None
-    dist_tp = round(tp_pct - upnl_pct, 2) if (tp_on and tp_pct > 0) else None
+    sl_line = resolved["stop_loss_line_pct"]
+    tp_line = resolved["take_profit_line_pct"]
+    ts_line = resolved["trailing_stop_line_pct"]
+    be_active = bool(resolved.get("breakeven_active"))
 
-    if sl_on and sl_pct > 0 and upnl_pct <= -sl_pct:
-        state_lbl = "触及止损预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及止损线"
+    dist_sl = round(upnl_pct - sl_line, 2) if sl_line is not None else None
+    dist_tp = round(tp_line - upnl_pct, 2) if tp_line is not None else None
+
+    if sl_line is not None and upnl_pct <= sl_line:
+        if be_active:
+            state_lbl = "触及保本保护预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及保本保护线"
+        else:
+            state_lbl = "触及止损预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及止损线"
         alert = True
-    elif tp_on and tp_pct > 0 and upnl_pct >= tp_pct:
+    elif tp_line is not None and upnl_pct >= tp_line:
         state_lbl = "触及止盈预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及止盈线"
         alert = True
-    elif ts_on and ts_pct > 0 and peak_price > avg_cost and dd_peak >= ts_pct:
+    elif ts_line is not None and peak_price > avg_cost and dd_peak >= ts_line:
         state_lbl = "触及回撤预警(T+1锁定)" if sellable <= 0 and locked > 0 else "已触及移动回撤线"
         alert = True
     elif not in_open:
         state_lbl = "休市待开盘（开盘后自动监控止盈/止损）"
         alert = False
     elif sellable <= 0 and locked > 0:
-        state_lbl = f"T+1 锁定中（监控盈亏，次日可卖）"
+        state_lbl = "T+1 锁定中（监控盈亏，次日可卖）"
         alert = False
     else:
         parts = []
         if dist_sl is not None:
-            parts.append(f"距止损 {dist_sl:.1f}%")
+            parts.append(f"距{'保本' if be_active else '止损'} {dist_sl:.1f}%")
         if dist_tp is not None:
             parts.append(f"距止盈 {dist_tp:.1f}%")
         state_lbl = "实时监控中" + (f" · {' / '.join(parts)}" if parts else "")
         alert = False
 
     return {
-        "stop_loss_line_pct": -sl_pct if (sl_on and sl_pct > 0) else None,
-        "take_profit_line_pct": tp_pct if (tp_on and tp_pct > 0) else None,
-        "trailing_stop_line_pct": ts_pct if (ts_on and ts_pct > 0) else None,
+        "stop_loss_line_pct": sl_line,
+        "take_profit_line_pct": tp_line,
+        "trailing_stop_line_pct": ts_line,
+        "risk_mode": resolved["risk_mode"],
+        "risk_profile": resolved["risk_profile"],
+        "breakeven_active": be_active,
         "dist_to_stop_loss_pct": dist_sl,
         "dist_to_take_profit_pct": dist_tp,
         "monitor_status": state_lbl,
@@ -1628,7 +1947,24 @@ def get_dashboard(
             )
             pos_sc_key = pos_sc["scenario_key"]
             pos_sc_lbl = pos_sc["scenario_label"] if pos_sc_key != "NORMAL" else ""
-        mon_info = _build_position_monitor_info(upnl_pct, dd_peak_pct, peak_price, avg_cost, sellable, locked, exit_rules, in_open)
+        peak_pnl_pct = ((peak_price - avg_cost) / avg_cost * 100.0) if avg_cost > 0 else 0.0
+        row_keys = r.keys()
+        pos_risk_ctx = {
+            "code": code,
+            "name": pos_name,
+            "is_etf": etf,
+            "avg_cost": avg_cost,
+            "stop_loss_pct": _safe_float(r["stop_loss_pct"], 0.0) if "stop_loss_pct" in row_keys else 0.0,
+            "take_profit_pct": _safe_float(r["take_profit_pct"], 0.0) if "take_profit_pct" in row_keys else 0.0,
+            "trailing_stop_pct": _safe_float(r["trailing_stop_pct"], 0.0) if "trailing_stop_pct" in row_keys else 0.0,
+            "risk_mode": str(r["risk_mode"] or "") if "risk_mode" in row_keys else "",
+            "risk_profile": str(r["risk_profile"] or "") if "risk_profile" in row_keys else "",
+        }
+        resolved_risk = _resolve_position_exit_lines(db, pos_risk_ctx, exit_rules, peak_pnl_pct=peak_pnl_pct)
+        mon_info = _build_position_monitor_info(
+            upnl_pct, dd_peak_pct, peak_price, avg_cost, sellable, locked, exit_rules, in_open,
+            resolved=resolved_risk,
+        )
         if pos_sc_key == "LIMIT_UP_SEALED" and (open_rules or DEFAULT_OPEN_RULES).get("limit_up_hold_lock", True):
             mon_info["monitor_status"] = f"涨停锁仓保护(+{int(price_limit_pct)}cm)，开板回落再执行止盈"
             mon_info["monitor_alert"] = False
@@ -2355,13 +2691,6 @@ def check_positions_for_auto_sell(
     dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_rules, open_rules=op, now=now)
     positions = dash.get("positions") or []
     rules = exit_rules or {}
-
-    sl_on = bool(rules.get("stop_loss_enabled", True))
-    sl_pct = abs(_safe_float(rules.get("stop_loss_pct"), 6.0))
-    tp_on = bool(rules.get("take_profit_enabled", True))
-    tp_pct = abs(_safe_float(rules.get("take_profit_pct"), 15.0))
-    ts_on = bool(rules.get("trailing_stop_enabled", True))
-    ts_pct = abs(_safe_float(rules.get("trailing_stop_pct"), 5.0))
     st_on = bool(rules.get("strategy_sell_enabled", True)) and check_strategy_sell
 
     sold: list[dict[str, Any]] = []
@@ -2373,8 +2702,15 @@ def check_positions_for_auto_sell(
         etf_flag = bool(p.get("is_etf"))
         pnl_pct = float(p["unrealized_pnl_pct"])
         dd_peak = float(p["drawdown_from_peak_pct"])
+        peak_pnl_pct = ((p["peak_price"] - p["avg_cost"]) / p["avg_cost"] * 100.0) if p["avg_cost"] > 0 else 0.0
         trigger_type = ""
         reason = ""
+
+        sl_line = p.get("stop_loss_line_pct")
+        tp_line = p.get("take_profit_line_pct")
+        ts_line = p.get("trailing_stop_line_pct")
+        be_active = bool(p.get("breakeven_active"))
+        r_prof = str(p.get("risk_profile") or "全局固定")
 
         q = (live_map or {}).get(code) or {}
         day_pct = _safe_float(q.get("pct"), None) if q.get("pct") is not None else p.get("day_pct")
@@ -2382,15 +2718,19 @@ def check_positions_for_auto_sell(
         limit_up_th = round(limit_pct - 0.15, 2)
         limit_down_th = -limit_up_th
 
-        if sl_on and sl_pct > 0 and pnl_pct <= -sl_pct:
-            trigger_type = "AUTO_STOP_LOSS"
-            reason = f"触发止损：当前浮亏 {pnl_pct:.2f}% ≤ -{sl_pct:.2f}%"
-        elif tp_on and tp_pct > 0 and pnl_pct >= tp_pct:
+        if sl_line is not None and pnl_pct <= float(sl_line):
+            if be_active:
+                trigger_type = "AUTO_BREAKEVEN_STOP"
+                reason = f"触发浮盈保本保护({r_prof})：曾最高浮盈 +{peak_pnl_pct:.2f}%，当前回落至 {pnl_pct:+.2f}% ≤ +{float(sl_line):.1f}%"
+            else:
+                trigger_type = "AUTO_STOP_LOSS"
+                reason = f"触发止损({r_prof})：当前浮亏 {pnl_pct:.2f}% ≤ {float(sl_line):.1f}%"
+        elif tp_line is not None and pnl_pct >= float(tp_line):
             trigger_type = "AUTO_TAKE_PROFIT"
-            reason = f"触发止盈：当前浮盈 {pnl_pct:+.2f}% ≥ +{tp_pct:.2f}%"
-        elif ts_on and ts_pct > 0 and p["last_price"] > 0 and p["peak_price"] > p["avg_cost"] and dd_peak >= ts_pct:
+            reason = f"触发止盈({r_prof})：当前浮盈 {pnl_pct:+.2f}% ≥ +{float(tp_line):.1f}%"
+        elif ts_line is not None and p["last_price"] > 0 and p["peak_price"] > p["avg_cost"] and dd_peak >= float(ts_line):
             trigger_type = "AUTO_TRAILING_STOP"
-            reason = f"触发移动止盈/回撤：自高点 ¥{p['peak_price']} 回撤 {dd_peak:.2f}% ≥ {ts_pct:.2f}%"
+            reason = f"触发移动止盈/回撤({r_prof})：自高点 ¥{p['peak_price']} 回撤 {dd_peak:.2f}% ≥ {float(ts_line):.1f}%"
         elif st_on and p.get("source_strategy"):
             strat_id = str(p["source_strategy"])
             if not strat_id.startswith("ai_"):
@@ -2758,6 +3098,18 @@ def run_realtime_watch_tick(
     run_id: str = "",
 ) -> dict[str, Any]:
     """执行一次双轨盘中实时监控（已买持仓止盈止损 + 待买监控池实时信号触发动态仓位买入）。"""
+    with _WATCH_TICK_LOCK:
+        return _run_realtime_watch_tick_locked(db, cfg, now=now, refresh_quotes=refresh_quotes, run_id=run_id)
+
+
+def _run_realtime_watch_tick_locked(
+    db: Database,
+    cfg: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    refresh_quotes: bool = True,
+    run_id: str = "",
+) -> dict[str, Any]:
     ensure_tables(db)
     now_s = _now_str(now)
     sess = get_market_session_state(now)
@@ -2858,6 +3210,11 @@ def run_realtime_watch_tick(
     ) -> tuple[str, str, dict[str, Any] | None]:
         nonlocal avail_cash
         code = item["code"]
+        if code in held_codes:
+            return "TRIGGERED_BOUGHT", "已在模拟盘持仓中，跳过重复买入", None
+        w_row = db._conn.execute("SELECT status FROM sim_watch_queue WHERE code = ?", (code,)).fetchone()
+        if w_row and str(w_row["status"]) != "WATCHING":
+            return str(w_row["status"]), "监控状态已变更，跳过重复买入", None
         eff_scale = max(0.2, min(1.0, _safe_float(pos_scale, 1.0)))
         wt_pct = _safe_float(item.get("target_weight_pct"), 0.0)
         base_wt = min(max_single_pct, wt_pct if wt_pct > 0 else max_single_pct * 0.6)
@@ -2884,8 +3241,8 @@ def run_realtime_watch_tick(
             open_scenario=open_scenario or str(item.get("open_scenario") or "NORMAL"),
             position_tier=str(item.get("position_tier") or ""),
             run_id=run_id or item.get("run_id", ""),
-            stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
-            take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
+            ref_stop=_safe_float(item.get("ref_stop"), 0.0),
+            exit_rules=exit_cfg,
             require_market_open=require_open,
             now=now,
         )

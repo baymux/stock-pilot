@@ -1261,7 +1261,24 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                         reason=str(body.get("reason") or ""),
                         source_strategy=str(body.get("source_strategy") or ""),
                         run_id=str(body.get("run_id") or ""),
+                        exit_rules=sp_cfg.get("sim_exit_rules") or {},
                         require_market_open=req_open,
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/paper-sim/position/risk":
+                    from . import paper_sim
+                    raw_sl = body.get("stop_loss_pct")
+                    raw_tp = body.get("take_profit_pct")
+                    raw_ts = body.get("trailing_stop_pct")
+                    res = paper_sim.update_position_risk(
+                        ctx.db,
+                        str(body.get("code") or ""),
+                        stop_loss_pct=float(raw_sl) if (raw_sl is not None and raw_sl != "") else None,
+                        take_profit_pct=float(raw_tp) if (raw_tp is not None and raw_tp != "") else None,
+                        trailing_stop_pct=float(raw_ts) if (raw_ts is not None and raw_ts != "") else None,
+                        reset_dynamic=bool(body.get("reset_dynamic", False)),
                     )
                     self._send_json(res, status=(200 if res.get("ok") else 400))
                     return
