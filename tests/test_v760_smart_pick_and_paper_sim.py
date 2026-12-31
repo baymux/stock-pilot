@@ -952,6 +952,105 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertIn("donchian_turtle", md)
         self.assertIn("免责声明", md)
 
+    def test_board_filters_and_auto_day_t_positive_and_reverse(self) -> None:
+        # 1. Board filters default OFF (all pass); enabling rejects ChiNext (300/301), STAR (688/689), BSE (8/4/92) while keeping mainboard & normal ETF
+        cfg = smart_pick.get_smart_pick_config(self.db)
+        self.assertFalse(cfg["special_filters"]["exclude_chinext"])
+        self.assertFalse(cfg["special_filters"]["exclude_star"])
+        self.assertFalse(cfg["special_filters"]["exclude_bse"])
+        self.assertTrue(cfg["day_t_rules"]["enabled"])
+
+        mk = lambda code, name, is_etf=False: {
+            "code": code, "name": name, "is_etf": is_etf, "price": 20.0, "pct_1d": 1.0, "pct_5d": 2.0,
+            "amount_yi": 5.0, "above_ma20": True, "buy_strategy_count": 3, "sell_conflict_count": 0,
+            "cv_score": 78.0, "cv_grade": "A 强共振", "buy_strategies": [{"id": "ma_cross", "name": "MA"}],
+            "primary_strategy_id": "ma_cross", "fundamental": {},
+        }
+        cands = [mk("600036", "招商银行"), mk("510300", "沪深300ETF", True), mk("300750", "宁德时代"), mk("688981", "中芯国际"), mk("832982", "锦波生物")]
+        s4_default = smart_pick._run_step4_filter_and_size(self.db, cands, {"ai_enabled": False, "ai_status": "skipped", "market_stance": "中性震荡", "items_map": {}}, cfg)
+        self.assertEqual({x["code"] for x in s4_default["passed_candidates"]}, {"600036", "510300", "300750", "688981", "832982"})
+
+        cfg_excl = smart_pick.save_smart_pick_config(self.db, {"special_filters": {"exclude_chinext": True, "exclude_star": True, "exclude_bse": True}})["config"]
+        s4_excl = smart_pick._run_step4_filter_and_size(self.db, cands, {"ai_enabled": False, "ai_status": "skipped", "market_stance": "中性震荡", "items_map": {}}, cfg_excl)
+        self.assertEqual({x["code"] for x in s4_excl["passed_candidates"]}, {"600036", "510300"})
+        self.assertEqual({x["code"] for x in s4_excl["rejected_candidates"]}, {"300750", "688981", "832982"})
+
+        # 2. Auto Day-T T+1 guard: same-day bought position cannot do Day-T
+        dt_day = datetime(2026, 12, 31, 10, 0, 0)
+        paper_sim.execute_buy(self.db, "600001", 500, price=20.0, name="当日锁定股", now=dt_day)
+        with patch("backend.paper_sim.market.fetch_intraday", return_value={"points": [{"avg_price": 20.0}]}):
+            r_lock = paper_sim.run_day_t_tick(self.db, cfg["day_t_rules"], live_map={"600001": {"price": 19.4, "pct": -3.0}}, now=dt_day)
+        self.assertEqual(r_lock["opened"], 0)
+
+        # 3. Positive T (先买后卖): previous-day 500 shares dips -2.5% -> buys 200 shares -> rebounds +2.0% -> sells 200 shares
+        dt_prev = datetime(2026, 12, 30, 10, 0, 0)
+        paper_sim.execute_buy(self.db, "600010", 500, price=20.0, name="正T测试股", source_strategy="ma_cross", now=dt_prev)
+        with patch("backend.paper_sim.market.fetch_intraday", return_value={"points": [{"avg_price": 20.0}]}):
+            r_pos_open = paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600010": {"price": 19.5, "pct": -2.5, "low_pct": -2.9}},
+                now=datetime(2026, 12, 31, 10, 10, 0),
+            )
+            self.assertEqual(r_pos_open["opened"], 1)
+            self.assertEqual(r_pos_open["buys"][0]["shares"], 200)
+            self.assertEqual(r_pos_open["buys"][0]["trigger_type"], "AUTO_DAY_T_BUY")
+
+            r_pos_close = paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600010": {"price": 19.9, "pct": -0.5}},
+                now=datetime(2026, 12, 31, 10, 40, 0),
+            )
+            self.assertEqual(r_pos_close["closed"], 1)
+            self.assertEqual(r_pos_close["sells"][0]["shares"], 200)
+            self.assertEqual(r_pos_close["sells"][0]["trigger_type"], "AUTO_DAY_T_SELL")
+
+        # 4. Reverse T (先卖后买): previous-day 500 shares surges +3.0% -> sells 200 -> pulls back -2.0% -> buys back 200
+        paper_sim.execute_buy(self.db, "600020", 500, price=20.0, name="反T测试股", source_strategy="macd_cross", now=dt_prev)
+        with patch("backend.paper_sim.market.fetch_intraday", return_value={"points": [{"avg_price": 20.0}]}):
+            r_rev_open = paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600020": {"price": 20.6, "pct": 3.0, "high_pct": 3.5}},
+                now=datetime(2026, 12, 31, 10, 15, 0),
+            )
+            self.assertEqual(r_rev_open["opened"], 1)
+            self.assertEqual(r_rev_open["sells"][0]["shares"], 200)
+
+            r_rev_close = paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600020": {"price": 20.15, "pct": 0.75}},
+                now=datetime(2026, 12, 31, 11, 0, 0),
+            )
+            self.assertEqual(r_rev_close["closed"], 1)
+            self.assertEqual(r_rev_close["buys"][0]["shares"], 200)
+
+        # 5. EOD deadline: open REVERSE_T with reverse_eod_buyback=False marks ABANDONED at 14:46
+        paper_sim.execute_buy(self.db, "600030", 500, price=20.0, name="尾盘弃接股", now=dt_prev)
+        with patch("backend.paper_sim.market.fetch_intraday", return_value={"points": [{"avg_price": 20.0}]}):
+            paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600030": {"price": 20.6, "pct": 3.0, "high_pct": 3.5}},
+                now=datetime(2026, 12, 31, 13, 20, 0),
+            )
+            r_eod = paper_sim.run_day_t_tick(
+                self.db, cfg["day_t_rules"],
+                live_map={"600030": {"price": 20.8, "pct": 4.0}},
+                now=datetime(2026, 12, 31, 14, 46, 0),
+            )
+            self.assertEqual(r_eod["closed"], 1)
+            self.assertEqual(len(r_eod["buys"]), 0)
+
+        # Verify Day-T analytics summary
+        rep = paper_sim.get_performance_review(self.db)
+        dt_sum = rep["day_t"]
+        self.assertEqual(dt_sum["total_rounds"], 3)
+        self.assertEqual(dt_sum["completed_rounds"], 2)
+        self.assertEqual(dt_sum["abandoned_rounds"], 1)
+        self.assertEqual(dt_sum["win_rounds"], 2)
+        self.assertEqual(dt_sum["win_rate_pct"], 100.0)
+        self.assertGreater(dt_sum["total_net_pnl"], 0.0)
+        md = paper_sim.export_review_markdown(self.db)
+        self.assertIn("日内自动做 T 统计", md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -142,6 +142,21 @@ DEFAULT_OPEN_RULES: dict[str, Any] = {
     "limit_down_rebound_pos_scale": 0.4,
 }
 
+DEFAULT_DAY_T_RULES: dict[str, Any] = {
+    "enabled": True,
+    "allow_positive_t": True,
+    "allow_reverse_t": True,
+    "t_ratio_pct": 40.0,
+    "min_sellable_shares": 200,
+    "max_rounds_per_day": 1,
+    "positive_dip_pct": 2.0,
+    "positive_profit_pct": 1.5,
+    "reverse_surge_pct": 2.5,
+    "reverse_pullback_pct": 1.5,
+    "close_deadline_hm": "14:45",
+    "reverse_eod_buyback": False,
+}
+
 
 def get_price_limit_pct(code: str, name: str = "", is_etf: bool = False) -> float:
     """按 A 股板块与品种返回涨跌幅限制百分比（ST 5% / 主板与常规ETF 10% / 双创 20% / 北交所 30%）。"""
@@ -681,6 +696,30 @@ def ensure_tables(db: Database) -> None:
                     win_rate_pct REAL NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS sim_day_t_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_date TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    is_etf INTEGER NOT NULL DEFAULT 0,
+                    mode TEXT NOT NULL,
+                    shares INTEGER NOT NULL,
+                    open_time TEXT NOT NULL,
+                    open_price REAL NOT NULL,
+                    open_fee REAL NOT NULL DEFAULT 0.0,
+                    open_reason TEXT DEFAULT '',
+                    close_time TEXT DEFAULT '',
+                    close_price REAL DEFAULT 0.0,
+                    close_fee REAL DEFAULT 0.0,
+                    close_reason TEXT DEFAULT '',
+                    gross_pnl REAL DEFAULT 0.0,
+                    net_pnl REAL DEFAULT 0.0,
+                    net_pnl_pct REAL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'OPEN',
+                    run_id TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sim_day_t_date_code ON sim_day_t_sessions(trade_date DESC, code);
                 CREATE INDEX IF NOT EXISTS idx_sim_deliveries_date ON sim_deliveries(trade_date DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_sim_action_logs_time ON sim_action_logs(id DESC);
                 CREATE INDEX IF NOT EXISTS idx_sim_watch_status ON sim_watch_queue(status, updated_at DESC);
@@ -764,6 +803,7 @@ def reset_account(db: Database, initial_cash: float | None = None) -> dict[str, 
         db._conn.execute("DELETE FROM sim_action_logs")
         db._conn.execute("DELETE FROM sim_watch_queue")
         db._conn.execute("DELETE FROM sim_daily_snapshots")
+        db._conn.execute("DELETE FROM sim_day_t_sessions")
         now_reset = _now_str()
         db._conn.execute(
             "UPDATE sim_account SET initial_cash = ?, cash = ?, updated_at = ? WHERE id = 1",
@@ -1216,7 +1256,7 @@ def execute_buy(
         delivery_id = int(cur.lastrowid or 0)
         act_type = (
             str(trigger_type)
-            if str(trigger_type) in ("AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY")
+            if str(trigger_type) in ("AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY", "AUTO_DAY_T_BUY")
             else "BUY_FILLED"
         )
         summary = f"买入 {resolved_name}({norm}) {lot_shares} 股 @ ¥{exec_price:.{3 if etf_flag else 2}f}，费用 ¥{fees['total_fee']:.2f}"
@@ -2028,7 +2068,48 @@ def get_performance_review(db: Database) -> dict[str, Any]:
             "detail": f"胜率 {acc.get('win_rate_pct')}% 且盈亏比 {payoff_ratio}，建议维持当前仓位与风控纪律并继续观察不同行情周期稳定性。",
         })
 
-    # 6. 本地 JSONL 审计日志文件清单
+    # 6. 日内自动做 T 归因汇总
+    dt_rows = db._conn.execute("SELECT * FROM sim_day_t_sessions ORDER BY id DESC LIMIT 100").fetchall()
+    dt_sessions = [
+        {
+            "id": int(r["id"]),
+            "trade_date": str(r["trade_date"]),
+            "code": str(r["code"]),
+            "name": str(r["name"]),
+            "is_etf": bool(r["is_etf"]),
+            "mode": str(r["mode"]),
+            "shares": int(r["shares"]),
+            "open_time": str(r["open_time"]),
+            "open_price": float(r["open_price"]),
+            "open_fee": float(r["open_fee"] or 0.0),
+            "open_reason": str(r["open_reason"] or ""),
+            "close_time": str(r["close_time"] or ""),
+            "close_price": float(r["close_price"] or 0.0),
+            "close_fee": float(r["close_fee"] or 0.0),
+            "close_reason": str(r["close_reason"] or ""),
+            "gross_pnl": float(r["gross_pnl"] or 0.0),
+            "net_pnl": float(r["net_pnl"] or 0.0),
+            "net_pnl_pct": float(r["net_pnl_pct"] or 0.0),
+            "status": str(r["status"]),
+            "run_id": str(r["run_id"] or ""),
+        }
+        for r in dt_rows
+    ]
+    dt_done = [x for x in dt_sessions if x["status"] in ("COMPLETED", "EOD_CLOSED")]
+    dt_wins = [x for x in dt_done if x["net_pnl"] > 0]
+    day_t_summary = {
+        "total_rounds": len(dt_sessions),
+        "open_rounds": sum(1 for x in dt_sessions if x["status"] == "OPEN"),
+        "completed_rounds": len(dt_done),
+        "abandoned_rounds": sum(1 for x in dt_sessions if x["status"] == "ABANDONED"),
+        "win_rounds": len(dt_wins),
+        "win_rate_pct": round(len(dt_wins) / len(dt_done) * 100.0, 1) if dt_done else 0.0,
+        "total_net_pnl": round(sum(x["net_pnl"] for x in dt_done), 2),
+        "avg_net_pct": round(sum(x["net_pnl_pct"] for x in dt_done) / len(dt_done), 2) if dt_done else 0.0,
+        "recent_sessions": dt_sessions[:30],
+    }
+
+    # 7. 本地 JSONL 审计日志文件清单
     log_dir = _resolve_log_dir(db)
     log_files = []
     for p in sorted(log_dir.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)[:20]:
@@ -2069,6 +2150,7 @@ def get_performance_review(db: Database) -> dict[str, Any]:
         "by_buy_trigger": by_buy_trigger,
         "by_exit_trigger": by_exit_trigger,
         "by_open_scenario": by_open_scenario,
+        "day_t": day_t_summary,
         "daily_snapshots": daily_snaps,
         "diagnostics": diagnostics,
         "log_files": log_files,
@@ -2119,6 +2201,15 @@ def export_review_markdown(db: Database) -> str:
                 f"| {sn['trade_date']} | ¥{sn['total_equity']:,.2f} | ¥{sn['total_pnl']:+,.2f} ({sn['total_pnl_pct']:+.2f}%) | "
                 f"{sn['position_ratio_pct']:.1f}% | {sn['position_count']} | {sn['win_rate_pct']:.1f}% |"
             )
+    lines.extend([
+        "",
+        "## 五、日内自动做 T 统计",
+    ])
+    dt_s = rep.get("day_t") or {}
+    lines.append(
+        f"- 累计轮次：{dt_s.get('total_rounds', 0)}（进行中 {dt_s.get('open_rounds', 0)} / 已完成 {dt_s.get('completed_rounds', 0)} / 放弃接回 {dt_s.get('abandoned_rounds', 0)}）"
+        f" · 做 T 胜率：{dt_s.get('win_rate_pct', 0.0)}% · 净做 T 收益：¥{_safe_float(dt_s.get('total_net_pnl')):+,.2f}"
+    )
     lines.extend([
         "",
         "---",
@@ -2390,6 +2481,274 @@ def _persist_watch_state(db: Database, state: dict[str, Any]) -> None:
         pass
 
 
+def run_day_t_tick(
+    db: Database,
+    day_t_rules: dict[str, Any] | None = None,
+    *,
+    live_map: dict[str, dict[str, Any]] | None = None,
+    refresh_quotes: bool = True,
+    enforce_t1: bool = True,
+    require_market_open: bool = True,
+    run_id: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """模拟盘底仓日内自动做 T（正 T 先买后卖 / 反 T 先卖后买，严格遵守 A 股 T+1 与涨跌停限制）。"""
+    ensure_tables(db)
+    r = {**DEFAULT_DAY_T_RULES, **(day_t_rules or {})}
+    if not bool(r.get("enabled", True)):
+        return {"ok": True, "buys": [], "sells": [], "closed": 0, "opened": 0}
+    sess = get_market_session_state(now)
+    if require_market_open and not sess["in_trading_session"]:
+        return {"ok": True, "buys": [], "sells": [], "closed": 0, "opened": 0}
+    lmap = live_map or {}
+    if refresh_quotes and not lmap:
+        return {"ok": True, "buys": [], "sells": [], "closed": 0, "opened": 0}
+
+    t_now = now or cal.now_cn()
+    today_s = _today_str(t_now)
+    now_s = _now_str(t_now)
+    cur_hm = t_now.strftime("%H:%M")
+    deadline_hm = str(r.get("close_deadline_hm") or "14:45")
+    allow_pos = bool(r.get("allow_positive_t", True))
+    allow_rev = bool(r.get("allow_reverse_t", True))
+    t_ratio = max(10.0, min(50.0, _safe_float(r.get("t_ratio_pct"), 40.0)))
+    min_sellable = max(200, (int(_safe_float(r.get("min_sellable_shares"), 200)) // 100) * 100)
+    max_rounds = max(1, min(3, int(_safe_float(r.get("max_rounds_per_day"), 1))))
+    pos_dip = max(0.5, _safe_float(r.get("positive_dip_pct"), 2.0))
+    pos_prof = max(0.5, _safe_float(r.get("positive_profit_pct"), 1.5))
+    rev_surge = max(0.5, _safe_float(r.get("reverse_surge_pct"), 2.5))
+    rev_pull = max(0.5, _safe_float(r.get("reverse_pullback_pct"), 1.5))
+    rev_eod = bool(r.get("reverse_eod_buyback", False))
+
+    buys: list[dict[str, Any]] = []
+    sells: list[dict[str, Any]] = []
+    closed_cnt = 0
+    opened_cnt = 0
+
+    def _is_limit_sealed(c: str, nm: str, etf: bool, q: dict[str, Any]) -> bool:
+        pct_v = _safe_float(q.get("pct"), None) if q.get("pct") is not None else None
+        if pct_v is None:
+            return False
+        lim = get_price_limit_pct(c, nm, etf)
+        th = round(lim - 0.15, 2)
+        return pct_v >= th or pct_v <= -th
+
+    # Phase 1: 管理今日已开启但尚未收口的做 T 腿
+    open_rows = db._conn.execute(
+        "SELECT * FROM sim_day_t_sessions WHERE trade_date = ? AND status = 'OPEN' ORDER BY id ASC",
+        (today_s,),
+    ).fetchall()
+    open_codes: set[str] = set()
+    for sr in open_rows:
+        code = str(sr["code"])
+        open_codes.add(code)
+        name = str(sr["name"])
+        etf = bool(sr["is_etf"])
+        mode = str(sr["mode"])
+        sh = int(sr["shares"])
+        open_p = float(sr["open_price"])
+        open_fee = float(sr["open_fee"] or 0.0)
+        q = lmap.get(code) or {}
+        live_p = _safe_float(q.get("price"), 0.0)
+        if refresh_quotes and live_p <= 0:
+            continue
+        if live_p <= 0 or _is_limit_sealed(code, name, etf, q):
+            continue
+
+        if mode == "POSITIVE_T":
+            gain_pct = (live_p - open_p) / open_p * 100.0 if open_p > 0 else 0.0
+            is_tp = gain_pct >= pos_prof
+            is_eod = cur_hm >= deadline_hm
+            if not (is_tp or is_eod):
+                continue
+            reason = (
+                f"正T止盈收口：较买入价 ¥{open_p} 上涨 +{gain_pct:.2f}% ≥ +{pos_prof:.1f}%"
+                if is_tp
+                else f"正T尾盘({deadline_hm})自动收口还原底仓（收益 {gain_pct:+.2f}%）"
+            )
+            res = execute_sell(
+                db, code, shares=sh, price=live_p,
+                trigger_type="AUTO_DAY_T_SELL", reason=reason, run_id=run_id or str(sr["run_id"] or ""),
+                enforce_t1=enforce_t1, require_market_open=require_market_open, now=t_now,
+            )
+            if res.get("ok"):
+                close_fee = _safe_float((res.get("fees") or {}).get("total_fee"))
+                gross = round((live_p - open_p) * sh, 2)
+                net = round(gross - open_fee - close_fee, 2)
+                net_pct = round(net / max(1.0, open_p * sh) * 100.0, 2)
+                st_done = "COMPLETED" if is_tp else "EOD_CLOSED"
+                with db.transaction(immediate=True):
+                    db._conn.execute(
+                        """
+                        UPDATE sim_day_t_sessions
+                        SET close_time=?, close_price=?, close_fee=?, close_reason=?,
+                            gross_pnl=?, net_pnl=?, net_pnl_pct=?, status=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (now_s, live_p, close_fee, reason, gross, net, net_pct, st_done, now_s, int(sr["id"])),
+                    )
+                append_audit_log(db, "paper_sim", "DAY_T_COMPLETED", {"id": int(sr["id"]), "code": code, "name": name, "mode": mode, "shares": sh, "open_price": open_p, "close_price": live_p, "gross_pnl": gross, "net_pnl": net, "net_pnl_pct": net_pct, "status": st_done}, now=t_now)
+                sells.append(res)
+                closed_cnt += 1
+                open_codes.discard(code)
+        elif mode == "REVERSE_T":
+            drop_pct = (open_p - live_p) / open_p * 100.0 if open_p > 0 else 0.0
+            is_pb = drop_pct >= rev_pull
+            is_eod = cur_hm >= deadline_hm
+            if not (is_pb or is_eod):
+                continue
+            if is_pb or rev_eod:
+                reason = (
+                    f"反T回落接回：较高抛价 ¥{open_p} 回落 -{drop_pct:.2f}% ≥ {rev_pull:.1f}%"
+                    if is_pb
+                    else f"反T尾盘({deadline_hm})自动接回还原底仓（差价 {drop_pct:+.2f}%）"
+                )
+                res = execute_buy(
+                    db, code, sh, price=live_p, name=name, is_etf=etf,
+                    trigger_type="AUTO_DAY_T_BUY", reason=reason,
+                    open_scenario="DAY_T_REVERSE_CLOSE", position_tier="日内反T",
+                    run_id=run_id or str(sr["run_id"] or ""),
+                    require_market_open=require_market_open, now=t_now,
+                )
+                if res.get("ok"):
+                    close_fee = _safe_float((res.get("fees") or {}).get("total_fee"))
+                    gross = round((open_p - live_p) * sh, 2)
+                    net = round(gross - open_fee - close_fee, 2)
+                    net_pct = round(net / max(1.0, open_p * sh) * 100.0, 2)
+                    st_done = "COMPLETED" if is_pb else "EOD_CLOSED"
+                    with db.transaction(immediate=True):
+                        db._conn.execute(
+                            """
+                            UPDATE sim_day_t_sessions
+                            SET close_time=?, close_price=?, close_fee=?, close_reason=?,
+                                gross_pnl=?, net_pnl=?, net_pnl_pct=?, status=?, updated_at=?
+                            WHERE id=?
+                            """,
+                            (now_s, live_p, close_fee, reason, gross, net, net_pct, st_done, now_s, int(sr["id"])),
+                        )
+                    append_audit_log(db, "paper_sim", "DAY_T_COMPLETED", {"id": int(sr["id"]), "code": code, "name": name, "mode": mode, "shares": sh, "open_price": open_p, "close_price": live_p, "gross_pnl": gross, "net_pnl": net, "net_pnl_pct": net_pct, "status": st_done}, now=t_now)
+                    buys.append(res)
+                    closed_cnt += 1
+                    open_codes.discard(code)
+            else:
+                reason = f"尾盘({deadline_hm})未回落至接回位，放弃追高接回，已高抛底仓落袋为安"
+                with db.transaction(immediate=True):
+                    db._conn.execute(
+                        "UPDATE sim_day_t_sessions SET close_time=?, close_reason=?, status='ABANDONED', updated_at=? WHERE id=?",
+                        (now_s, reason, now_s, int(sr["id"])),
+                    )
+                log_action(db, "WATCH_ALERT", code, name, "skipped", f"{name}({code}) {reason}", run_id=run_id)
+                closed_cnt += 1
+                open_codes.discard(code)
+
+    # Phase 2: 在截止时间前为符合 T+1 条件的底仓开立新做 T 腿
+    if cur_hm >= deadline_hm or not (allow_pos or allow_rev):
+        return {"ok": True, "buys": buys, "sells": sells, "closed": closed_cnt, "opened": opened_cnt}
+
+    dash = get_dashboard(db, refresh_quotes=False, now=t_now)
+    avail_cash = _safe_float((dash.get("account") or {}).get("cash"), 0.0)
+    cnt_rows = db._conn.execute(
+        "SELECT code, COUNT(*) AS cnt FROM sim_day_t_sessions WHERE trade_date = ? GROUP BY code",
+        (today_s,),
+    ).fetchall()
+    rounds_today = {str(x["code"]): int(x["cnt"] or 0) for x in cnt_rows}
+
+    for p in (dash.get("positions") or []):
+        code = str(p["code"])
+        name = str(p["name"])
+        etf = bool(p["is_etf"])
+        sellable = int(p.get("sellable_shares") or 0)
+        if code in open_codes or rounds_today.get(code, 0) >= max_rounds or sellable < min_sellable:
+            continue
+        q = lmap.get(code) or {}
+        live_p = _safe_float(q.get("price"), 0.0)
+        if (refresh_quotes and live_p <= 0) or live_p <= 0 or _is_limit_sealed(code, name, etf, q):
+            continue
+
+        raw_t_sh = max(100, (int(sellable * t_ratio / 100.0) // 100) * 100)
+        t_shares = min(raw_t_sh, sellable - 100) if sellable >= 200 else raw_t_sh
+        if t_shares < 100:
+            continue
+
+        vwap = 0.0
+        try:
+            intra = market.fetch_intraday(db, code, force_refresh=False)
+            pts = (intra or {}).get("points") or []
+            if pts:
+                vwap = _safe_float(pts[-1].get("avg_price"), 0.0)
+        except Exception:
+            vwap = 0.0
+        if vwap <= 0:
+            continue
+
+        dev_pct = (live_p - vwap) / vwap * 100.0
+        live_pct = _safe_float(q.get("pct"), None) if q.get("pct") is not None else None
+        low_pct = _safe_float(q.get("low_pct"), None) if q.get("low_pct") is not None else None
+        high_pct = _safe_float(q.get("high_pct"), None) if q.get("high_pct") is not None else None
+
+        # 正 T：低于分时均价线急跌企稳先买后卖
+        if allow_pos and dev_pct <= -pos_dip and avail_cash >= t_shares * live_p * 1.002:
+            stabilized = (low_pct is None or live_pct is None or live_pct >= low_pct + 0.3)
+            if stabilized:
+                o_reason = f"正T低吸：现价 ¥{live_p} 低于分时均价 ¥{vwap:.2f} 达 {dev_pct:.2f}%（≤-{pos_dip:.1f}%）且企稳"
+                b_res = execute_buy(
+                    db, code, t_shares, price=live_p, name=name, is_etf=etf,
+                    trigger_type="AUTO_DAY_T_BUY", reason=o_reason,
+                    source_strategy=str(p.get("source_strategy") or ""),
+                    open_scenario="DAY_T_POSITIVE", position_tier="日内正T",
+                    run_id=run_id or str(p.get("source_run_id") or ""),
+                    require_market_open=require_market_open, now=t_now,
+                )
+                if b_res.get("ok"):
+                    avail_cash = _safe_float(b_res.get("cash_after"), avail_cash)
+                    fee = _safe_float((b_res.get("fees") or {}).get("total_fee"))
+                    with db.transaction(immediate=True):
+                        db._conn.execute(
+                            """
+                            INSERT INTO sim_day_t_sessions(
+                                trade_date, code, name, is_etf, mode, shares,
+                                open_time, open_price, open_fee, open_reason, status, run_id, updated_at
+                            ) VALUES (?, ?, ?, ?, 'POSITIVE_T', ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                            """,
+                            (today_s, code, name, 1 if etf else 0, int(b_res["shares"]), now_s, float(b_res["price"]), fee, o_reason, run_id or str(p.get("source_run_id") or ""), now_s),
+                        )
+                    open_codes.add(code)
+                    rounds_today[code] = rounds_today.get(code, 0) + 1
+                    buys.append(b_res)
+                    opened_cnt += 1
+                    continue
+
+        # 反 T：高于分时均价线急拉回落先卖后买
+        if allow_rev and dev_pct >= rev_surge:
+            pulled_back = (high_pct is None or live_pct is None or (high_pct - live_pct) >= 0.3)
+            if pulled_back:
+                o_reason = f"反T高抛：现价 ¥{live_p} 高于分时均价 ¥{vwap:.2f} 达 +{dev_pct:.2f}%（≥+{rev_surge:.1f}%）且冲高回落"
+                s_res = execute_sell(
+                    db, code, shares=t_shares, price=live_p,
+                    trigger_type="AUTO_DAY_T_SELL", reason=o_reason,
+                    run_id=run_id or str(p.get("source_run_id") or ""),
+                    enforce_t1=enforce_t1, require_market_open=require_market_open, now=t_now,
+                )
+                if s_res.get("ok"):
+                    fee = _safe_float((s_res.get("fees") or {}).get("total_fee"))
+                    with db.transaction(immediate=True):
+                        db._conn.execute(
+                            """
+                            INSERT INTO sim_day_t_sessions(
+                                trade_date, code, name, is_etf, mode, shares,
+                                open_time, open_price, open_fee, open_reason, status, run_id, updated_at
+                            ) VALUES (?, ?, ?, ?, 'REVERSE_T', ?, ?, ?, ?, ?, 'OPEN', ?, ?)
+                            """,
+                            (today_s, code, name, 1 if etf else 0, int(s_res["shares"]), now_s, float(s_res["price"]), fee, o_reason, run_id or str(p.get("source_run_id") or ""), now_s),
+                        )
+                    open_codes.add(code)
+                    rounds_today[code] = rounds_today.get(code, 0) + 1
+                    sells.append(s_res)
+                    opened_cnt += 1
+
+    return {"ok": True, "buys": buys, "sells": sells, "closed": closed_cnt, "opened": opened_cnt}
+
+
 def run_realtime_watch_tick(
     db: Database,
     cfg: dict[str, Any],
@@ -2464,6 +2823,19 @@ def run_realtime_watch_tick(
         sells = exit_res.get("sold") or []
         skipped_sells = exit_res.get("skipped") or []
 
+    # 2.5 轨道 C：底仓日内自动做 T（正 T / 反 T，严格遵循 T+1 与涨跌停限制）
+    day_t_rules = {**DEFAULT_DAY_T_RULES, **((cfg or {}).get("day_t_rules") or {})}
+    dt_buys: list[dict[str, Any]] = []
+    dt_sells: list[dict[str, Any]] = []
+    if can_trade and auto_on and pos_rows and ((not refresh_quotes) or bool(live_map)):
+        dt_res = run_day_t_tick(
+            db, day_t_rules, live_map=live_map, refresh_quotes=refresh_quotes,
+            enforce_t1=enforce_t1, require_market_open=require_open, run_id=run_id, now=now,
+        )
+        dt_buys = dt_res.get("buys") or []
+        dt_sells = dt_res.get("sells") or []
+        sells = sells + dt_sells
+
     # 3. 轨道 B：待买监控池实时买入信号监测（动态仓位计算 + 开盘极端行情策略）
     dash = get_dashboard(db, refresh_quotes=False, exit_rules=exit_cfg, open_rules=open_rules, now=now)
     acc = dash.get("account") or {}
@@ -2473,7 +2845,7 @@ def run_realtime_watch_tick(
     total_equity = max(avail_cash, _safe_float(acc.get("total_equity"), 0.0))
 
     today_s = _today_str(now)
-    buys: list[dict[str, Any]] = []
+    buys: list[dict[str, Any]] = list(dt_buys)
     skipped_buys: list[dict[str, Any]] = []
 
     def _try_dynamic_buy(
@@ -2767,6 +3139,7 @@ def get_realtime_watch_view(
     cap_cfg = (cfg or {}).get("capital") or {}
     exit_cfg = (cfg or {}).get("sim_exit_rules") or {}
     open_rules = {**DEFAULT_OPEN_RULES, **((cfg or {}).get("open_rules") or {})}
+    day_t_rules = {**DEFAULT_DAY_T_RULES, **((cfg or {}).get("day_t_rules") or {})}
     timer_cfg = (cfg or {}).get("timer") or {}
     sess = get_market_session_state(now)
     dash = get_dashboard(db, refresh_quotes=refresh_quotes, exit_rules=exit_cfg, open_rules=open_rules, now=now)
@@ -2785,6 +3158,7 @@ def get_realtime_watch_view(
         "watching_count": sum(1 for x in wq if x["status"] == "WATCHING"),
         "exit_rules": exit_cfg,
         "open_rules": open_rules,
+        "day_t_rules": day_t_rules,
         "trading_hours_only": bool(cap_cfg.get("sim_trading_hours_only", True)),
         "watch_enabled": bool(cap_cfg.get("sim_realtime_watch", True)),
         "watch_interval_sec": int(_safe_float(timer_cfg.get("watch_interval_sec"), 30)),

@@ -85,6 +85,9 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "min_amount_yi": 1.0,
         "exclude_st": True,
         "exclude_bond_money_etf": True,
+        "exclude_chinext": False,
+        "exclude_star": False,
+        "exclude_bse": False,
         "max_pe_enabled": False,
         "max_pe": 80.0,
         "min_strategy_hits": 1,
@@ -114,6 +117,20 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "limit_down_rebound_enabled": False,
         "limit_down_rebound_trigger_pct": 2.0,
         "limit_down_rebound_pos_scale": 0.4,
+    },
+    "day_t_rules": {
+        "enabled": True,
+        "allow_positive_t": True,
+        "allow_reverse_t": True,
+        "t_ratio_pct": 40.0,
+        "min_sellable_shares": 200,
+        "max_rounds_per_day": 1,
+        "positive_dip_pct": 2.0,
+        "positive_profit_pct": 1.5,
+        "reverse_surge_pct": 2.5,
+        "reverse_pullback_pct": 1.5,
+        "close_deadline_hm": "14:45",
+        "reverse_eod_buyback": False,
     },
     "timer": {
         "enabled": False,
@@ -314,6 +331,9 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     f["min_amount_yi"] = max(0.0, _safe_float(f.get("min_amount_yi"), 1.0))
     f["exclude_st"] = bool(f.get("exclude_st", True))
     f["exclude_bond_money_etf"] = bool(f.get("exclude_bond_money_etf", True))
+    f["exclude_chinext"] = bool(f.get("exclude_chinext", False))
+    f["exclude_star"] = bool(f.get("exclude_star", False))
+    f["exclude_bse"] = bool(f.get("exclude_bse", False))
     f["max_pe_enabled"] = bool(f.get("max_pe_enabled", False))
     f["max_pe"] = max(1.0, _safe_float(f.get("max_pe"), 80.0))
     f["min_strategy_hits"] = max(1, min(20, int(_safe_float(f.get("min_strategy_hits"), 1))))
@@ -347,6 +367,22 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     op["limit_down_rebound_enabled"] = bool(op.get("limit_down_rebound_enabled", False))
     op["limit_down_rebound_trigger_pct"] = round(max(0.5, min(8.0, _safe_float(op.get("limit_down_rebound_trigger_pct"), 2.0))), 2)
     op["limit_down_rebound_pos_scale"] = round(max(0.2, min(0.8, _safe_float(op.get("limit_down_rebound_pos_scale"), 0.4))), 2)
+
+    dt = out["day_t_rules"]
+    dt["enabled"] = bool(dt.get("enabled", True))
+    dt["allow_positive_t"] = bool(dt.get("allow_positive_t", True))
+    dt["allow_reverse_t"] = bool(dt.get("allow_reverse_t", True))
+    dt["t_ratio_pct"] = round(max(10.0, min(50.0, _safe_float(dt.get("t_ratio_pct"), 40.0))), 1)
+    min_sh_raw = int(_safe_float(dt.get("min_sellable_shares"), 200))
+    dt["min_sellable_shares"] = max(200, min(10000, (min_sh_raw // 100) * 100))
+    dt["max_rounds_per_day"] = max(1, min(3, int(_safe_float(dt.get("max_rounds_per_day"), 1))))
+    dt["positive_dip_pct"] = round(max(0.5, min(8.0, _safe_float(dt.get("positive_dip_pct"), 2.0))), 2)
+    dt["positive_profit_pct"] = round(max(0.5, min(6.0, _safe_float(dt.get("positive_profit_pct"), 1.5))), 2)
+    dt["reverse_surge_pct"] = round(max(0.5, min(8.0, _safe_float(dt.get("reverse_surge_pct"), 2.5))), 2)
+    dt["reverse_pullback_pct"] = round(max(0.5, min(6.0, _safe_float(dt.get("reverse_pullback_pct"), 1.5))), 2)
+    norm_dl = _normalize_run_times([str(dt.get("close_deadline_hm") or "14:45")])
+    dt["close_deadline_hm"] = norm_dl[0] if norm_dl else "14:45"
+    dt["reverse_eod_buyback"] = bool(dt.get("reverse_eod_buyback", False))
 
     t = out["timer"]
     t["enabled"] = bool(t.get("enabled", False))
@@ -1713,6 +1749,15 @@ def _run_step4_filter_and_size(
                 failed_rules.append("债券/货币类低波ETF已排除")
             else:
                 passed_rules.append("非债基/货币ETF")
+
+        if not bool(c.get("is_etf")):
+            cc = str(c["code"])
+            if flt.get("exclude_chinext", False) and cc.startswith(("300", "301")):
+                failed_rules.append("排除创业板(20cm权限限制)")
+            if flt.get("exclude_star", False) and cc.startswith(("688", "689")):
+                failed_rules.append("排除科创板(20cm权限限制)")
+            if flt.get("exclude_bse", False) and cc.startswith(("8", "4", "92")):
+                failed_rules.append("排除北交所(30cm权限限制)")
 
         if flt.get("no_chase_high_enabled", True):
             max_d = _safe_float(flt.get("max_daily_pct"), 6.0)

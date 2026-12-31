@@ -939,6 +939,9 @@
     const chips = [];
     if (flt.exclude_st !== false) chips.push("排除 ST/退市");
     if (flt.exclude_bond_money_etf !== false) chips.push("排除债基/货币ETF");
+    if (flt.exclude_chinext) chips.push("排除创业板(20cm)");
+    if (flt.exclude_star) chips.push("排除科创板(20cm)");
+    if (flt.exclude_bse) chips.push("排除北交所(30cm)");
     if (flt.no_chase_high_enabled !== false) chips.push(`不追高(1日≤${flt.max_daily_pct || 6}% / 5日≤${flt.max_5d_pct || 18}%)`);
     if (flt.no_bottom_fish_enabled) chips.push("不抄底(需MA20之上)");
     if (flt.min_amount_yi_enabled !== false) chips.push(`成交额≥${flt.min_amount_yi || 1}亿`);
@@ -1209,6 +1212,24 @@
       const byExit = rep.by_exit_trigger || [];
       const snaps = rep.daily_snapshots || [];
       const logFiles = rep.log_files || [];
+      const dt = rep.day_t || {};
+      const dtRows = (dt.recent_sessions || []).map((s) => {
+        const mLbl = s.mode === "POSITIVE_T" ? "正T(先买后卖)" : "反T(先卖后买)";
+        const stLbl = s.status === "OPEN" ? "进行中" : (s.status === "COMPLETED" ? "已完成" : (s.status === "EOD_CLOSED" ? "尾盘收口" : "放弃接回"));
+        const stCls = s.status === "OPEN" ? "buy" : (s.status === "COMPLETED" ? "sell" : "");
+        return `
+          <tr>
+            <td class="mono small">${esc(s.trade_date)}</td>
+            <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(s.code)}"><b>${esc(s.name)}</b> <span class="muted">${esc(s.code)}</span></button></td>
+            <td><span class="sp-pick-tag ${s.mode === "POSITIVE_T" ? "is-hi" : ""}">${mLbl}</span></td>
+            <td class="num">${s.shares}</td>
+            <td class="num small">¥${fmtNum(s.open_price, s.is_etf ? 3 : 2)} → ${s.close_price > 0 ? `¥${fmtNum(s.close_price, s.is_etf ? 3 : 2)}` : "--"}</td>
+            <td class="num">${s.status === "COMPLETED" || s.status === "EOD_CLOSED" ? `<b class="${pctCls(s.net_pnl)}">${s.net_pnl >= 0 ? "+" : ""}¥${fmtNum(s.net_pnl, 2)}</b> <span class="small ${pctCls(s.net_pnl_pct)}">(${fmtPct(s.net_pnl_pct)})</span>` : "--"}</td>
+            <td><span class="sp-pick-badge ${stCls}">${stLbl}</span></td>
+            <td class="small muted wrap-reason">${esc(s.close_reason || s.open_reason || "")}</td>
+          </tr>
+        `;
+      }).join("");
 
       const diagHtml = diags.map((d) => `
         <div class="sp-pick-diag-item ${esc(d.level || "info")}">
@@ -1301,6 +1322,11 @@
             </table></div>
           </div>
         </div>
+        <h4 class="sp-pick-h4">⚡ 日内自动做 T 降本归因（累计 ${dt.total_rounds || 0} 轮 · 已完成 ${dt.completed_rounds || 0} / 进行中 ${dt.open_rounds || 0} · 胜率 ${dt.completed_rounds ? fmtNum(dt.win_rate_pct, 1) + "%" : "--"} · 净做 T 收益 <span class="${pctCls(dt.total_net_pnl)}">${(dt.total_net_pnl || 0) >= 0 ? "+" : ""}¥${fmtNum(dt.total_net_pnl || 0, 2)}</span>）</h4>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+          <thead><tr><th>日期</th><th>标的</th><th>模式</th><th class="num">股数</th><th class="num">开仓价 → 平仓价</th><th class="num">净做 T 收益</th><th>状态</th><th>触发与收口说明</th></tr></thead>
+          <tbody>${dtRows || `<tr><td colspan="8" class="sp-pick-empty">暂无日内做 T 记录（需底仓满足次日可卖股数 ≥ 最小做 T 门槛且偏离分时均价线）</td></tr>`}</tbody>
+        </table></div>
         <h4 class="sp-pick-h4">每日净值快照（最近 30 日）</h4>
         <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
           <thead><tr><th>交易日</th><th class="num">总资产</th><th class="num">累计盈亏</th><th class="num">仓位占比</th><th class="num">持仓数</th><th class="num">胜率</th></tr></thead>
@@ -1351,7 +1377,7 @@
         <div class="sp-pick-filter-bar">
           <select id="spActTypeSelect" class="sp-pick-select">
             <option value="">全部动作类型</option>
-            ${["AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY", "OVERNIGHT_QUEUED", "BUY_FILLED", "BUY_DEFERRED", "BUY_SKIPPED", "SELL_FILLED", "SELL_DEFERRED", "SELL_SKIPPED", "AUTO_STOP_LOSS", "AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL", "WATCH_ENQUEUED", "WATCH_ALERT", "WATCH_EXPIRED", "WATCH_REMOVED", "EXIT_CHECK", "ACCOUNT_RESET"].map((k) => `<option value="${k}" ${st.actTypeFilter === k ? "selected" : ""}>${k}</option>`).join("")}
+            ${["AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY", "AUTO_DAY_T_BUY", "AUTO_DAY_T_SELL", "OVERNIGHT_QUEUED", "BUY_FILLED", "BUY_DEFERRED", "BUY_SKIPPED", "SELL_FILLED", "SELL_DEFERRED", "SELL_SKIPPED", "AUTO_STOP_LOSS", "AUTO_TAKE_PROFIT", "AUTO_TRAILING_STOP", "AUTO_STRATEGY_SELL", "WATCH_ENQUEUED", "WATCH_ALERT", "WATCH_EXPIRED", "WATCH_REMOVED", "EXIT_CHECK", "ACCOUNT_RESET"].map((k) => `<option value="${k}" ${st.actTypeFilter === k ? "selected" : ""}>${k}</option>`).join("")}
           </select>
         </div>
         <div class="sp-pick-table-wrap"><table class="sp-pick-table">
@@ -1654,6 +1680,7 @@
     const flt = cfg.special_filters || {};
     const ex = cfg.sim_exit_rules || {};
     const op = cfg.open_rules || {};
+    const dt = cfg.day_t_rules || {};
     const tm = cfg.timer || {};
     const ts = st.timerStatus || {};
 
@@ -1715,6 +1742,9 @@
             <label><input id="cfgMinAmtOn" type="checkbox" ${flt.min_amount_yi_enabled !== false ? "checked" : ""} /> 启用最低成交额过滤</label>
             <label><input id="cfgExcludeSt" type="checkbox" ${flt.exclude_st !== false ? "checked" : ""} /> 排除 ST / 退市风险股</label>
             <label><input id="cfgExcludeBondEtf" type="checkbox" ${flt.exclude_bond_money_etf !== false ? "checked" : ""} /> 排除债券/货币/短融类低波 ETF</label>
+            <label><input id="cfgExcludeChinext" type="checkbox" ${flt.exclude_chinext ? "checked" : ""} /> 排除创业板（300/301，20cm 权限，默认关闭）</label>
+            <label><input id="cfgExcludeStar" type="checkbox" ${flt.exclude_star ? "checked" : ""} /> 排除科创板（688/689，20cm 权限，默认关闭）</label>
+            <label><input id="cfgExcludeBse" type="checkbox" ${flt.exclude_bse ? "checked" : ""} /> 排除北交所（8/4/92，30cm 权限，默认关闭）</label>
             <label><input id="cfgMaxPeOn" type="checkbox" ${flt.max_pe_enabled ? "checked" : ""} /> 启用 PE(TTM) 上限过滤</label>
             <label><input id="cfgReqAiRec" type="checkbox" ${flt.require_ai_recommend ? "checked" : ""} /> 仅保留 AI 评级为「推荐」的标的</label>
           </div>
@@ -1775,6 +1805,26 @@
             <label><input id="cfgLuHoldLock" type="checkbox" ${op.limit_up_hold_lock !== false ? "checked" : ""} /> 已持仓涨停封死锁仓保护（不卖飞，开板回落再止盈）</label>
             <label><input id="cfgLdSellBlock" type="checkbox" ${op.limit_down_sell_block !== false ? "checked" : ""} /> 已持仓跌停封死不虚假成交（盯开板/撬板后第一时间卖出）</label>
             <label><input id="cfgLdRebOn" type="checkbox" ${op.limit_down_rebound_enabled ? "checked" : ""} /> 开启跌停撬板反抽博弈（如 -10cm→-5cm 约 +5.5% 反抽，默认关闭；注意 A 股 T+1 次日方可卖出防尾盘回封）</label>
+          </div>
+        </div>
+
+        <div class="sp-pick-cfg-card">
+          <h4>⚡ 模拟盘底仓自动做 T（正 T / 反 T，严格遵循 A 股 T+1）</h4>
+          <div class="sp-pick-cfg-checks">
+            <label><input id="cfgDtOn" type="checkbox" ${dt.enabled !== false ? "checked" : ""} /> 开启模拟盘底仓日内自动做 T</label>
+            <label><input id="cfgDtPosOn" type="checkbox" ${dt.allow_positive_t !== false ? "checked" : ""} /> 允许正 T（低于均价线急跌企稳先买后卖）</label>
+            <label><input id="cfgDtRevOn" type="checkbox" ${dt.allow_reverse_t !== false ? "checked" : ""} /> 允许反 T（高于均价线急拉回落先卖后买）</label>
+            <label><input id="cfgDtRevEod" type="checkbox" ${dt.reverse_eod_buyback ? "checked" : ""} /> 反 T 尾盘未回落时强制追回还原底仓（关闭则落袋为安）</label>
+          </div>
+          <div class="sp-pick-cfg-grid sp-pick-mt8">
+            <label><span>单轮动用可卖底仓比例 (%)</span><input id="cfgDtRatio" type="number" step="5" min="10" max="50" value="${dt.t_ratio_pct ?? 40}" /></label>
+            <label><span>最小可卖底仓门槛 (股)</span><input id="cfgDtMinSh" type="number" step="100" min="200" value="${dt.min_sellable_shares ?? 200}" /></label>
+            <label><span>单股单日最多做 T 轮数</span><input id="cfgDtMaxR" type="number" min="1" max="3" value="${dt.max_rounds_per_day ?? 1}" /></label>
+            <label><span>正 T 低吸：低于均价线 (%)</span><input id="cfgDtPosDip" type="number" step="0.1" min="0.5" max="8" value="${dt.positive_dip_pct ?? 2.0}" /></label>
+            <label><span>正 T 止盈：盈利目标 (%)</span><input id="cfgDtPosProf" type="number" step="0.1" min="0.5" max="6" value="${dt.positive_profit_pct ?? 1.5}" /></label>
+            <label><span>反 T 高抛：高于均价线 (%)</span><input id="cfgDtRevSurge" type="number" step="0.1" min="0.5" max="8" value="${dt.reverse_surge_pct ?? 2.5}" /></label>
+            <label><span>反 T 接回：回落幅度 (%)</span><input id="cfgDtRevPull" type="number" step="0.1" min="0.5" max="6" value="${dt.reverse_pullback_pct ?? 1.5}" /></label>
+            <label><span>尾盘自动收口时间 (HH:MM)</span><input id="cfgDtDeadline" type="text" maxlength="5" value="${esc(dt.close_deadline_hm || "14:45")}" /></label>
           </div>
         </div>
 
@@ -1846,6 +1896,9 @@
           min_amount_yi: Number(document.getElementById("cfgMinAmt").value || 1),
           exclude_st: document.getElementById("cfgExcludeSt").checked,
           exclude_bond_money_etf: document.getElementById("cfgExcludeBondEtf").checked,
+          exclude_chinext: document.getElementById("cfgExcludeChinext").checked,
+          exclude_star: document.getElementById("cfgExcludeStar").checked,
+          exclude_bse: document.getElementById("cfgExcludeBse").checked,
           max_pe_enabled: document.getElementById("cfgMaxPeOn").checked,
           max_pe: Number(document.getElementById("cfgMaxPe").value || 80),
           min_strategy_hits: Number(document.getElementById("cfgMinHits").value || 1),
@@ -1875,6 +1928,20 @@
           limit_down_rebound_enabled: document.getElementById("cfgLdRebOn").checked,
           limit_down_rebound_trigger_pct: Number(document.getElementById("cfgLdRebTrig").value || 2.0),
           limit_down_rebound_pos_scale: Number(document.getElementById("cfgLdRebScale").value || 0.4),
+        },
+        day_t_rules: {
+          enabled: document.getElementById("cfgDtOn").checked,
+          allow_positive_t: document.getElementById("cfgDtPosOn").checked,
+          allow_reverse_t: document.getElementById("cfgDtRevOn").checked,
+          t_ratio_pct: Number(document.getElementById("cfgDtRatio").value || 40),
+          min_sellable_shares: Number(document.getElementById("cfgDtMinSh").value || 200),
+          max_rounds_per_day: Number(document.getElementById("cfgDtMaxR").value || 1),
+          positive_dip_pct: Number(document.getElementById("cfgDtPosDip").value || 2.0),
+          positive_profit_pct: Number(document.getElementById("cfgDtPosProf").value || 1.5),
+          reverse_surge_pct: Number(document.getElementById("cfgDtRevSurge").value || 2.5),
+          reverse_pullback_pct: Number(document.getElementById("cfgDtRevPull").value || 1.5),
+          close_deadline_hm: document.getElementById("cfgDtDeadline").value.trim() || "14:45",
+          reverse_eod_buyback: document.getElementById("cfgDtRevEod").checked,
         },
         timer: {
           enabled: document.getElementById("cfgTimerOn").checked,
