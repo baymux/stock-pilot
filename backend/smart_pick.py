@@ -1568,11 +1568,11 @@ def _compute_dynamic_weight(
 
 def _is_bond_or_money_etf(code: str, name: str, is_etf: bool) -> bool:
     """识别债券 / 货币 / 短融 / 理财类低波 ETF，避免在默认股票/权益 ETF 选股中占满前排槽位。"""
-    if not is_etf:
-        return False
     c = normalize_code(str(code or ""))
+    if not (is_etf or is_etf_code(c)):
+        return False
     nm = str(name or "")
-    if c.startswith("511"):
+    if c.startswith(("511", "551")):
         return True
     return any(k in nm for k in ("债", "货币", "短融", "添益", "日利", "存单", "国开", "政金", "理财"))
 

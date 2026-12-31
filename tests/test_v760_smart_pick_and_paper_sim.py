@@ -814,6 +814,10 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
 
     def test_bond_etf_filter_and_nearest_lot_sizing(self) -> None:
         # 1. Bond/money ETF detection
+        from backend.config import is_etf_code
+        self.assertTrue(is_etf_code("551520"))
+        self.assertTrue(smart_pick._is_bond_or_money_etf("551520", "科创债ETF汇添富", True))
+        self.assertTrue(smart_pick._is_bond_or_money_etf("551520", "科创债ETF汇添富", False))
         self.assertTrue(smart_pick._is_bond_or_money_etf("511110", "公司债ETF易方达", True))
         self.assertTrue(smart_pick._is_bond_or_money_etf("159115", "科创债ETF华安", True))
         self.assertTrue(smart_pick._is_bond_or_money_etf("511360", "短融ETF海富通", True))

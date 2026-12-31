@@ -147,7 +147,7 @@ def normalize_code(code: str) -> str:
 def is_etf_code(code: str) -> bool:
     """判断 6 位 A 股代码是否属于场内 ETF/LOF 基金。"""
     c = normalize_code(code)
-    return len(c) == 6 and c.startswith(("51", "56", "58", "15", "16"))
+    return len(c) == 6 and c.startswith(("51", "55", "56", "58", "15", "16"))
 
 
 def market_of(code: str) -> int:
