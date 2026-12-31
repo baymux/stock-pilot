@@ -27,6 +27,9 @@
     jobStartedAt: "",
     pollTimer: null,
     watchRefreshTimer: null,
+    watchCountdownTimer: null,
+    watchClockOffsetMs: 0,
+    watchRefreshing: false,
     initialized: false,
     modalMode: "", // "" | "buy" | "sell"
     modalSellPos: null,
@@ -221,9 +224,15 @@
     }, 100);
   }
 
+  function isSmartPickTabActive() {
+    const el = document.getElementById("tab-smartpick");
+    return !!(el && el.classList.contains("active"));
+  }
+
   function jumpToChart(code) {
     if (!code) return;
-    if (window.state) window.state.currentCode = code;
+    if (typeof window.state === "object" && window.state) window.state.currentCode = code;
+    else if (typeof state === "object" && state) state.currentCode = code;
     if (typeof window.switchTab === "function") window.switchTab("desk", "watch");
     setTimeout(() => {
       if (typeof window.loadDesk === "function") window.loadDesk(false, code);
@@ -273,21 +282,78 @@
       clearInterval(st.watchRefreshTimer);
       st.watchRefreshTimer = null;
     }
+    if (st.watchCountdownTimer) {
+      clearInterval(st.watchCountdownTimer);
+      st.watchCountdownTimer = null;
+    }
+  }
+
+  function formatWatchCountdownText() {
+    const wv = st.watchView || {};
+    const sess = wv.session || {};
+    if (!sess.in_trading_session) return "休市暂停";
+    const intervalSec = Math.max(10, Number(wv.watch_interval_sec || 30));
+    const ws = wv.watch_state || {};
+    if (!ws.last_tick_at) return `每 ${intervalSec}s 巡检`;
+    const lastMs = Date.parse(String(ws.last_tick_at).replace(" ", "T") + "+08:00");
+    if (!Number.isFinite(lastMs)) return `每 ${intervalSec}s 巡检`;
+    const nowMs = Date.now() + (st.watchClockOffsetMs || 0);
+    const elapsedSec = Math.max(0, Math.floor((nowMs - lastMs) / 1000));
+    const rem = intervalSec - (elapsedSec % intervalSec);
+    if (st.watchRefreshing || elapsedSec >= intervalSec && (elapsedSec - intervalSec) <= 3) {
+      return "检测中…";
+    }
+    return `下次检测 ${rem}s`;
+  }
+
+  function updateWatchCountdownEl() {
+    const el = document.getElementById("spWatchCountdown");
+    if (!el) return;
+    el.textContent = formatWatchCountdownText();
+    const wv = st.watchView || {};
+    const sess = wv.session || {};
+    if (!sess.in_trading_session || st.watchRefreshing) return;
+    const intervalSec = Math.max(10, Number(wv.watch_interval_sec || 30));
+    const ws = wv.watch_state || {};
+    const lastMs = ws.last_tick_at ? Date.parse(String(ws.last_tick_at).replace(" ", "T") + "+08:00") : NaN;
+    if (!Number.isFinite(lastMs)) return;
+    const nowMs = Date.now() + (st.watchClockOffsetMs || 0);
+    const elapsedSec = Math.floor((nowMs - lastMs) / 1000);
+    // 刚越过一个周期时静默拉取最新状态，避免长时间停留在旧时间戳
+    if (elapsedSec >= intervalSec + 1 && elapsedSec % 5 === 1) {
+      st.watchRefreshing = true;
+      fetchPaperData(false).finally(() => {
+        st.watchRefreshing = false;
+        renderMain();
+      });
+    }
   }
 
   function syncWatchAutoRefresh() {
     const sess = st.watchView && st.watchView.session;
-    const isTabActive = window.state && window.state.activeTab === "smartpick";
+    const isTabActive = isSmartPickTabActive();
     if (isTabActive && st.view === "paper" && sess && sess.in_trading_session) {
       if (!st.watchRefreshTimer) {
         st.watchRefreshTimer = setInterval(async () => {
-          if (!window.state || window.state.activeTab !== "smartpick" || st.view !== "paper" || st.modalMode) {
+          if (!isSmartPickTabActive() || st.view !== "paper" || st.modalMode) {
             stopWatchAutoRefresh();
             return;
           }
           await fetchPaperData(false);
           renderMain();
         }, 15000);
+      }
+      if (!st.watchCountdownTimer) {
+        st.watchCountdownTimer = setInterval(() => {
+          if (!isSmartPickTabActive() || st.view !== "paper" || st.paperSub !== "watch" || st.modalMode) {
+            if (st.watchCountdownTimer) {
+              clearInterval(st.watchCountdownTimer);
+              st.watchCountdownTimer = null;
+            }
+            return;
+          }
+          updateWatchCountdownEl();
+        }, 1000);
       }
     } else {
       stopWatchAutoRefresh();
@@ -302,6 +368,10 @@
         reqGet(`/api/paper-sim/actions?limit=200${st.actTypeFilter ? "&action_type=" + encodeURIComponent(st.actTypeFilter) : ""}`),
       ]);
       if (wRes && wRes.ok) {
+        if (wRes.session && wRes.session.market_time) {
+          const srvMs = Date.parse(String(wRes.session.market_time).replace(" ", "T") + "+08:00");
+          if (Number.isFinite(srvMs)) st.watchClockOffsetMs = srvMs - Date.now();
+        }
         st.watchView = wRes;
         st.paperDash = { ok: true, account: wRes.account, positions: wRes.positions, session: wRes.session };
       }
@@ -1037,6 +1107,7 @@
         <div class="sp-pick-watch-banner ${bannerCls}">
           <span class="sp-pick-pulse"></span>
           <div class="sp-pick-watch-txt"><b>${bannerTxt}</b><div class="small muted">${ws.last_tick_at ? `最近检测 ${esc(ws.last_tick_at)} · ${esc(ws.summary || "")}` : "等待首次实时监控检测"}</div></div>
+          <span id="spWatchCountdown" class="sp-pick-watch-cd mono">${esc(formatWatchCountdownText())}</span>
         </div>
       `;
 
@@ -1711,7 +1782,7 @@
         st.config = res.config;
         if (res.timer_status) st.timerStatus = res.timer_status;
         renderSettingsPanel(panel);
-        if (window.state && window.state.activeTab === "smartpick") {
+        if (isSmartPickTabActive()) {
           await fetchPaperData(false);
           renderMain();
         }
