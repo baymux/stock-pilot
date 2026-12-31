@@ -1907,10 +1907,15 @@ def run_realtime_watch_tick(
     live_map: dict[str, dict[str, Any]] = {}
     if refresh_quotes and all_codes:
         secids = [f"{'1' if c.startswith(('5', '6', '9')) else '0'}.{c}" for c in all_codes]
-        try:
-            live_map = market.fetch_batch_quotes(secids, timeout=5)
-        except Exception:
-            live_map = {}
+        for attempt in range(2):
+            try:
+                live_map = market.fetch_batch_quotes(secids, timeout=5)
+                if live_map:
+                    break
+            except Exception:
+                live_map = {}
+            if attempt == 0:
+                time.sleep(0.5)
 
     # 1. 更新持仓最新价与最高价
     if live_map and pos_rows:
@@ -1934,7 +1939,7 @@ def run_realtime_watch_tick(
     now_mono = time.monotonic()
     last_st_ts = _LAST_STRAT_CHECK_TS.get(id(db), 0.0)
     do_strat_sell = (now_mono - last_st_ts) >= 180.0
-    if can_trade and auto_on and pos_rows:
+    if can_trade and auto_on and pos_rows and ((not refresh_quotes) or bool(live_map)):
         if do_strat_sell:
             _LAST_STRAT_CHECK_TS[id(db)] = now_mono
         exit_res = check_positions_for_auto_sell(
@@ -2013,6 +2018,7 @@ def run_realtime_watch_tick(
     for item in watch_items:
         code = item["code"]
         q = live_map.get(code) or {}
+        has_live_quote = (not refresh_quotes) or bool(q and _safe_float(q.get("price"), 0.0) > 0)
         live_price = _safe_float(q.get("price"), _safe_float(item.get("last_price"), _safe_float(item.get("signal_price"), 0.0)))
         live_pct = _safe_float(q.get("pct"), item["last_pct"]) if (q.get("pct") is not None or item.get("last_pct") is not None) else None
         exec_mode = str(item.get("execution_mode") or "SIGNAL_WATCH")
@@ -2072,6 +2078,8 @@ def run_realtime_watch_tick(
                 sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
         elif len(held_codes) >= max_positions:
             sig_state = f"已达最大持仓数 {max_positions} 只，等待腾出仓位"
+        elif not has_live_quote:
+            sig_state = "本轮未获取到有效实时报价，等待行情就绪（已拦截历史选出价误撮合）"
         else:
             # 先按无需 VWAP 的轻量初筛判断是否属于极端/跳空场景；仅在非 NORMAL 场景下懒加载 VWAP
             pre_sc = classify_open_scenario(

@@ -828,6 +828,29 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertEqual(picks[0]["suggested_lots"], 2)
         self.assertEqual(picks[0]["suggested_shares"], 200)
 
+    def test_watch_tick_blocks_trades_when_live_quote_missing(self) -> None:
+        cfg = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_auto_trade": True, "sim_trading_hours_only": True, "sim_max_positions": 5},
+        })["config"]
+        dt_prev = datetime(2026, 12, 30, 10, 0, 0)
+        # Held position with cost way above current price so stop-loss would fire if stale check ran
+        paper_sim.execute_buy(self.db, "600036", 100, price=50.0, name="招商银行", now=dt_prev)
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE sim_positions SET last_price = 40.0 WHERE code = '600036'")
+        paper_sim.enqueue_watch_candidates(self.db, [
+            {"code": "511110", "name": "公司债ETF易方达", "is_etf": True, "price": 101.491, "ref_entry": 101.491, "suggested_shares": 100, "target_weight_pct": 15.0},
+        ], trigger_source="pre_open", now=datetime(2026, 12, 31, 9, 15, 0))
+
+        dt_open = datetime(2026, 12, 31, 9, 30, 8)
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={}), \
+             patch("backend.paper_sim.time.sleep"):
+            res = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_open, refresh_quotes=True)
+        self.assertEqual(len(res["buys"]), 0)
+        self.assertEqual(len(res["sells"]), 0)
+        wq = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq["511110"]["status"], "WATCHING")
+        self.assertIn("未获取到有效实时报价", wq["511110"]["last_signal_state"])
+
 
 if __name__ == "__main__":
     unittest.main()
