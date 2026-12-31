@@ -888,7 +888,7 @@
         <td class="num">${fmtNum(p.price, p.is_etf ? 3 : 2)} <span class="${pctCls(p.pct_1d)}">${fmtPct(p.pct_1d)}</span></td>
         <td><span class="sp-pick-tier ${tierCls}">${esc(tier)}</span>${weightBar(p.weight_pct, tierCls)}<div class="small muted">${p.suggested_shares} 股 (${p.suggested_lots} 手)${p.target_weight_pct ? ` · 目标${fmtNum(p.target_weight_pct, 1)}%` : ""}</div></td>
         <td class="num">¥${fmtNum(p.estimated_cost, 0)}</td>
-        <td><span class="sp-pick-badge ${p.ai_verdict === "推荐" ? "buy" : ""}">${esc(p.ai_verdict)}</span> <span class="small">${fmtNum(p.final_score, 1)}分</span></td>
+        <td class="nowrap"><span class="sp-pick-badge ${p.ai_verdict === "推荐" ? "buy" : ""}">${esc(p.ai_verdict)}</span> <span class="small">${fmtNum(p.final_score, 1)}分</span></td>
         <td class="small wrap-reason">${p.sizing_reason ? `<div class="sp-pick-rsn">配仓：${esc(p.sizing_reason)}</div>` : ""}${esc(p.ai_logic || p.strategies_summary || "")}</td>
         ${isSim ? `<td><button type="button" class="btn btn-secondary btn-xs" data-sp-watchadd="${esc(p.code)}" data-sp-waname="${esc(p.name)}" data-sp-washares="${p.suggested_shares}" data-sp-wawt="${p.target_weight_pct || p.weight_pct || 0}" data-sp-watier="${esc(tier)}" data-sp-wareason="${esc(p.sizing_reason || "")}" data-sp-waentry="${p.ref_entry || p.price}" data-sp-wastop="${p.ref_stop || 0}" data-sp-wastrat="${esc(p.primary_strategy_id || "")}">加入盯盘</button></td>` : ""}
       </tr>
@@ -1490,6 +1490,7 @@
             <label><input id="cfgSimTradingOnly" type="checkbox" ${cap.sim_trading_hours_only !== false ? "checked" : ""} /> 仅在 A 股开盘时段（09:30-11:30 / 13:00-14:57）允许买卖成交</label>
             <label><input id="cfgSimRtWatch" type="checkbox" ${cap.sim_realtime_watch !== false ? "checked" : ""} /> 开启盘中双轨实时监控（待买信号触发买 + 持仓止盈止损）</label>
             <label><input id="cfgSimT1" type="checkbox" ${cap.sim_enforce_t1 !== false ? "checked" : ""} /> 模拟盘严格遵守 A 股 T+1 卖出限制</label>
+            <label><input id="cfgEtfExemptPos" type="checkbox" ${cap.etf_exempt_position_limit !== false ? "checked" : ""} /> ETF 不占用最大持仓只数上限（正常权益/宽基 ETF 不受只数限制）</label>
           </div>
         </div>
 
@@ -1639,6 +1640,7 @@
           sim_trading_hours_only: document.getElementById("cfgSimTradingOnly").checked,
           sim_realtime_watch: document.getElementById("cfgSimRtWatch").checked,
           sim_enforce_t1: document.getElementById("cfgSimT1").checked,
+          etf_exempt_position_limit: document.getElementById("cfgEtfExemptPos").checked,
           overnight_max_gap_pct: Number(document.getElementById("cfgOvernightGap").value || 5),
         },
         scan: {

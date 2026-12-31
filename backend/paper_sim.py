@@ -1898,6 +1898,7 @@ def run_realtime_watch_tick(
     auto_on = bool(cap_cfg.get("sim_auto_trade", True))
     enforce_t1 = bool(cap_cfg.get("sim_enforce_t1", True))
     max_positions = max(1, int(_safe_float(cap_cfg.get("sim_max_positions"), 5)))
+    etf_exempt = bool(cap_cfg.get("etf_exempt_position_limit", True))
     max_single_pct = max(1.0, min(100.0, _safe_float(cap_cfg.get("sim_max_single_pct"), 30.0)))
 
     pos_rows = db._conn.execute("SELECT code FROM sim_positions").fetchall()
@@ -1954,6 +1955,7 @@ def run_realtime_watch_tick(
     dash = get_dashboard(db, refresh_quotes=False, exit_rules=exit_cfg, open_rules=open_rules, now=now)
     acc = dash.get("account") or {}
     held_codes = {p["code"] for p in (dash.get("positions") or [])}
+    held_stock_codes = {p["code"] for p in (dash.get("positions") or []) if not p.get("is_etf")}
     avail_cash = _safe_float(acc.get("cash"), 0.0)
     total_equity = max(avail_cash, _safe_float(acc.get("total_equity"), 0.0))
 
@@ -2002,6 +2004,8 @@ def run_realtime_watch_tick(
         if b_res.get("ok"):
             avail_cash = _safe_float(b_res.get("cash_after"), avail_cash)
             held_codes.add(code)
+            if not item.get("is_etf"):
+                held_stock_codes.add(code)
             return "TRIGGERED_BOUGHT", f"已买入 {b_res['shares']}股 @ ¥{b_res['price']}（{reason_text}）", b_res
         return "WATCHING", str(b_res.get("error") or reason_text), None
 
@@ -2076,8 +2080,8 @@ def run_realtime_watch_tick(
                 sig_state = f"隔夜单等待开盘（{sess['phase_label']}），09:30 自动校验高开保护并撮合"
             else:
                 sig_state = f"休市待开盘（{sess['phase_label']}），开盘后实时监测买入信号"
-        elif len(held_codes) >= max_positions:
-            sig_state = f"已达最大持仓数 {max_positions} 只，等待腾出仓位"
+        elif (len(held_stock_codes) >= max_positions if etf_exempt else len(held_codes) >= max_positions) and not (etf_exempt and item.get("is_etf")):
+            sig_state = f"已达最大{'股票' if etf_exempt else ''}持仓数 {max_positions} 只，等待腾出仓位"
         elif not has_live_quote:
             sig_state = "本轮未获取到有效实时报价，等待行情就绪（已拦截历史选出价误撮合）"
         else:

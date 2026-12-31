@@ -62,6 +62,7 @@ DEFAULT_SMART_PICK_CONFIG: dict[str, Any] = {
         "sim_enforce_t1": True,
         "sim_trading_hours_only": True,
         "sim_realtime_watch": True,
+        "etf_exempt_position_limit": True,
         "overnight_max_gap_pct": 5.0,
     },
     "scan": {
@@ -287,6 +288,7 @@ def _sanitize_config(cfg: dict[str, Any], *, explicit_run_times: bool = False) -
     c["sim_enforce_t1"] = bool(c.get("sim_enforce_t1", True))
     c["sim_trading_hours_only"] = bool(c.get("sim_trading_hours_only", True))
     c["sim_realtime_watch"] = bool(c.get("sim_realtime_watch", True))
+    c["etf_exempt_position_limit"] = bool(c.get("etf_exempt_position_limit", True))
     c["overnight_max_gap_pct"] = max(1.0, min(15.0, _safe_float(c.get("overnight_max_gap_pct"), 5.0)))
 
     s = out["scan"]
@@ -1327,7 +1329,7 @@ def _run_step3_ai_analysis(
             role="deep",
             system_override=_STEP3_SYSTEM_PROMPT,
             max_tokens=3600,
-            timeout_limit=90.0,
+            timeout_limit=150.0,
         ),
         {"ok": False, "error": "LLM 调用异常"},
     )
@@ -1341,7 +1343,7 @@ def _run_step3_ai_analysis(
                 role="deep",
                 system_override=_STEP3_SYSTEM_PROMPT,
                 max_tokens=3600,
-                timeout_limit=90.0,
+                timeout_limit=150.0,
             ),
             {"ok": False, "error": "LLM 调用异常"},
         )
@@ -1542,6 +1544,7 @@ def _allocate_for_capital(
     already_held_codes: set[str] | None = None,
     account_label: str = "实盘",
     market_stance: str = "中性震荡",
+    etf_exempt_position_limit: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     held = already_held_codes or set()
     remaining_cash = max(0.0, float(available_cash))
@@ -1557,24 +1560,32 @@ def _allocate_for_capital(
 
     eligible: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    stock_eligible_count = 0
 
     for c in passed:
         code = c["code"]
+        is_etf_item = bool(c.get("is_etf"))
         if code in held:
             skipped.append({"code": code, "name": c["name"], "reason": f"已在{account_label}持仓中"})
             continue
         if str(c.get("ai_verdict") or "") == "放弃":
             skipped.append({"code": code, "name": c["name"], "reason": "AI 评级为放弃，不予配仓"})
             continue
-        if len(eligible) >= open_slots:
-            skipped.append({"code": code, "name": c["name"], "reason": f"达到{account_label}最大持仓槽位上限（{max_positions} 只）"})
-            continue
+        if not (etf_exempt_position_limit and is_etf_item):
+            used_slots = stock_eligible_count if etf_exempt_position_limit else len(eligible)
+            if used_slots >= open_slots:
+                skipped.append({"code": code, "name": c["name"], "reason": f"达到{account_label}最大{'股票' if etf_exempt_position_limit else ''}持仓槽位上限（{max_positions} 只）"})
+                continue
         price = _safe_float(c.get("price"), 0.0)
         if price <= 0:
             skipped.append({"code": code, "name": c["name"], "reason": "缺乏有效价格"})
             continue
         wt_pct, tier, sizing_rsn = _compute_dynamic_weight(c, max_single_pct=cap_pct)
+        if etf_exempt_position_limit and is_etf_item:
+            sizing_rsn += " · ETF不占股票持仓槽位"
         eligible.append({**c, "_target_wt": wt_pct, "_tier": tier, "_sizing_rsn": sizing_rsn})
+        if not is_etf_item:
+            stock_eligible_count += 1
 
     # 按市场定调总仓位上限与当前可用现金比例做等比归一化
     if eligible and total_capital > 0:
@@ -1758,6 +1769,7 @@ def _run_step4_filter_and_size(
     passed.sort(key=lambda x: (-x["final_score"], -x["buy_strategy_count"], x["sell_conflict_count"]))
 
     market_stance = str(step3.get("market_stance") or "中性震荡")
+    etf_exempt = bool(cap.get("etf_exempt_position_limit", True))
     real_cap = _safe_float(cap.get("real_capital"), 100000.0)
     real_picks, real_skipped = _allocate_for_capital(
         passed,
@@ -1767,11 +1779,14 @@ def _run_step4_filter_and_size(
         max_positions=int(_safe_float(cap.get("real_max_positions"), 5)),
         account_label="实盘",
         market_stance=market_stance,
+        etf_exempt_position_limit=etf_exempt,
     )
 
     sim_dash = paper_sim.get_dashboard(db, refresh_quotes=False)
     sim_acc = sim_dash.get("account") or {}
-    sim_held = {p["code"] for p in (sim_dash.get("positions") or [])}
+    sim_positions = sim_dash.get("positions") or []
+    sim_held = {p["code"] for p in sim_positions}
+    sim_open_cnt = sum(1 for p in sim_positions if not p.get("is_etf")) if etf_exempt else len(sim_positions)
     sim_total = max(_safe_float(sim_acc.get("total_equity"), 0.0), _safe_float(cap.get("sim_capital"), 100000.0))
     sim_cash = _safe_float(sim_acc.get("cash"), sim_total)
     sim_picks, sim_skipped = _allocate_for_capital(
@@ -1780,10 +1795,11 @@ def _run_step4_filter_and_size(
         available_cash=sim_cash,
         max_single_pct=_safe_float(cap.get("sim_max_single_pct"), 30.0),
         max_positions=int(_safe_float(cap.get("sim_max_positions"), 5)),
-        open_positions_count=len(sim_held),
+        open_positions_count=sim_open_cnt,
         already_held_codes=sim_held,
         account_label="模拟盘",
         market_stance=market_stance,
+        etf_exempt_position_limit=etf_exempt,
     )
 
     return {

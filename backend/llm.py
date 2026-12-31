@@ -241,7 +241,7 @@ def call_llm(
     timeout = max(30, int(m.get("timeout") or 60))
     if prompt_key in ("selection_synthesis", "selection_prompt") and timeout_limit is not None:
         timeout = min(timeout, max(1, timeout_limit))
-    elif prompt_key == "studio_cross" and timeout_limit is not None:
+    elif prompt_key in ("studio_cross", "smart_pick", "smart_pick_stock_deep") and timeout_limit is not None:
         timeout = max(timeout, min(150, int(timeout_limit)))
     temperature = float(m.get("temperature") or 0.3)
 

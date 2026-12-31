@@ -851,6 +851,57 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertEqual(wq["511110"]["status"], "WATCHING")
         self.assertIn("未获取到有效实时报价", wq["511110"]["last_signal_state"])
 
+    def test_etf_exempt_from_position_limit_in_sizing_and_watch(self) -> None:
+        # 1. Step 4 sizing: max_positions=2, 3 stocks + 1 equity ETF (510300) -> 2 stocks + 1 ETF allocated!
+        base = {
+            "time": "2026-12-31 10:00:00", "pct_1d": 1.0, "pct_5d": 2.0,
+            "cv_score": 80.0, "cv_grade": "A 强共振", "ai_verdict": "推荐",
+            "ai_score": 82.0, "final_score": 81.0, "ai_suggested_weight_pct": 0.0,
+            "ai_logic": "测试", "ai_risk": "低", "ref_stop": 0.0,
+            "buy_strategy_count": 3, "sell_conflict_count": 0, "quant_ai_resonance": True,
+            "fundamental": {"red_flags": []}, "primary_strategy_id": "ma_cross", "buy_strategies": [{"name": "MA"}],
+        }
+        passed = [
+            {**base, "code": "600001", "name": "股票A", "is_etf": False, "price": 10.0, "ref_entry": 10.0},
+            {**base, "code": "600002", "name": "股票B", "is_etf": False, "price": 10.0, "ref_entry": 10.0},
+            {**base, "code": "600003", "name": "股票C", "is_etf": False, "price": 10.0, "ref_entry": 10.0},
+            {**base, "code": "510300", "name": "沪深300ETF", "is_etf": True, "price": 4.0, "ref_entry": 4.0},
+        ]
+        picks, skipped = smart_pick._allocate_for_capital(
+            passed, total_capital=100000.0, available_cash=100000.0,
+            max_single_pct=20.0, max_positions=2, account_label="模拟盘",
+            market_stance="偏多", etf_exempt_position_limit=True,
+        )
+        picked_codes = {p["code"] for p in picks}
+        self.assertEqual(picked_codes, {"600001", "600002", "510300"})
+        self.assertIn("600003", {s["code"] for s in skipped})
+
+        # 2. Live watch tick: holding 2 stocks (sim_max_positions=2), watching 1 stock + 1 ETF (510300)
+        cfg = smart_pick.save_smart_pick_config(self.db, {
+            "capital": {"sim_auto_trade": True, "sim_trading_hours_only": True, "sim_max_positions": 2, "etf_exempt_position_limit": True},
+        })["config"]
+        dt_prev = datetime(2026, 12, 30, 10, 0, 0)
+        paper_sim.execute_buy(self.db, "600001", 1000, price=10.0, name="股票A", is_etf=False, now=dt_prev)
+        paper_sim.execute_buy(self.db, "600002", 1000, price=10.0, name="股票B", is_etf=False, now=dt_prev)
+        paper_sim.enqueue_watch_candidates(self.db, [
+            {"code": "600003", "name": "股票C", "is_etf": False, "price": 10.0, "ref_entry": 10.0, "suggested_shares": 1000, "target_weight_pct": 10.0},
+            {"code": "510300", "name": "沪深300ETF", "is_etf": True, "price": 4.0, "ref_entry": 4.0, "suggested_shares": 2500, "target_weight_pct": 10.0},
+        ], trigger_source="morning", now=datetime(2026, 12, 31, 9, 45, 0))
+
+        dt_open = datetime(2026, 12, 31, 10, 5, 0)
+        with patch("backend.paper_sim.market.fetch_batch_quotes", return_value={
+            "600001": {"price": 10.0, "pct": 0.0, "name": "股票A"},
+            "600002": {"price": 10.0, "pct": 0.0, "name": "股票B"},
+            "600003": {"price": 10.0, "pct": 0.5, "name": "股票C"},
+            "510300": {"price": 4.0, "pct": 0.5, "name": "沪深300ETF"},
+        }), patch("backend.paper_sim._evaluate_realtime_buy_signal", return_value=(True, "模拟买入信号")):
+            tick = paper_sim.run_realtime_watch_tick(self.db, cfg, now=dt_open, refresh_quotes=True)
+        self.assertEqual([b["code"] for b in tick["buys"]], ["510300"])
+        wq = {x["code"]: x for x in paper_sim.list_watch_queue(self.db)}
+        self.assertEqual(wq["510300"]["status"], "TRIGGERED_BOUGHT")
+        self.assertEqual(wq["600003"]["status"], "WATCHING")
+        self.assertIn("最大股票持仓数", wq["600003"]["last_signal_state"])
+
 
 if __name__ == "__main__":
     unittest.main()
