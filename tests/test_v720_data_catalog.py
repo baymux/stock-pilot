@@ -62,7 +62,7 @@ class TestV720DataCatalog(unittest.TestCase):
 
         for it in data_catalog.CATALOG_ITEMS:
             for api in it["local_apis"]:
-                p = api["path"].replace("<code>", "600519")
+                p = api["path"].replace("<code>", "600519").replace("<id>", "1")
                 matched = p in exact_paths or any(rx.fullmatch(p) for rx in regex_patterns)
                 self.assertTrue(matched, f"Catalog API {api['method']} {api['path']} (item={it['id']}) not found in server.py")
 

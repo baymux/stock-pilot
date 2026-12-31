@@ -5,7 +5,9 @@
   const SESSION_JOB_KEY = "sp_smart_pick_job_id";
 
   const st = {
-    view: "list",     // list (默认选股列表) | detail (四步智能选股子页面) | paper (模拟盘看板)
+    view: "list",     // list (默认选股列表) | detail (四步智能选股子页面)
+    tradingTab: "sim", // sim (模拟盘) | real (实盘)
+    realSub: "positions", // positions | picks | logs
     stepView: 4,      // 1 | 2 | 3 | 4
     paperSub: "watch", // watch | positions | deliveries | actions
     s1Filter: "all",  // all | buy | sell
@@ -19,6 +21,8 @@
     runs: [],
     paperDash: null,
     watchView: null,
+    realDash: null,
+    realLogs: [],
     analytics: null,
     deliveries: [],
     actions: [],
@@ -32,8 +36,14 @@
     watchClockOffsetMs: 0,
     watchRefreshing: false,
     initialized: false,
-    modalMode: "", // "" | "buy" | "sell"
+    tradingInitialized: false,
+    modalMode: "", // "" | "buy" | "sell" | "risk" | "cond" | "real_account" | "real_buy" | "real_trade" | "real_stop"
     modalSellPos: null,
+    modalRiskPos: null,
+    modalCondItem: null,
+    modalRealPos: null,
+    modalRealAction: "SELL",
+    modalRealPrefill: null,
   };
 
   function setSavedJobId(jobId) {
@@ -230,6 +240,15 @@
     return !!(el && el.classList.contains("active"));
   }
 
+  function isTradingTabActive() {
+    const el = document.getElementById("tab-trading");
+    return !!(el && el.classList.contains("active"));
+  }
+
+  function isTradingSimActive() {
+    return isTradingTabActive() && st.tradingTab === "sim";
+  }
+
   function jumpToChart(code) {
     if (!code) return;
     if (typeof window.state === "object" && window.state) window.state.currentCode = code;
@@ -325,28 +344,28 @@
       st.watchRefreshing = true;
       fetchPaperData(false).finally(() => {
         st.watchRefreshing = false;
-        renderMain();
+        renderTradingMain();
       });
     }
   }
 
   function syncWatchAutoRefresh() {
     const sess = st.watchView && st.watchView.session;
-    const isTabActive = isSmartPickTabActive();
-    if (isTabActive && st.view === "paper" && sess && sess.in_trading_session) {
+    const isSimActive = isTradingSimActive();
+    if (isSimActive && sess && sess.in_trading_session) {
       if (!st.watchRefreshTimer) {
         st.watchRefreshTimer = setInterval(async () => {
-          if (!isSmartPickTabActive() || st.view !== "paper" || st.modalMode) {
+          if (!isTradingSimActive() || st.modalMode) {
             stopWatchAutoRefresh();
             return;
           }
           await fetchPaperData(false);
-          renderMain();
+          renderTradingMain();
         }, 15000);
       }
       if (!st.watchCountdownTimer) {
         st.watchCountdownTimer = setInterval(() => {
-          if (!isSmartPickTabActive() || st.view !== "paper" || st.paperSub !== "watch" || st.modalMode) {
+          if (!isTradingSimActive() || st.paperSub !== "watch" || st.modalMode) {
             if (st.watchCountdownTimer) {
               clearInterval(st.watchCountdownTimer);
               st.watchCountdownTimer = null;
@@ -359,6 +378,17 @@
     } else {
       stopWatchAutoRefresh();
     }
+  }
+
+  async function fetchRealData(refreshQuotes) {
+    try {
+      const [dashRes, logRes] = await Promise.all([
+        reqGet(`/api/real-trade/dashboard?refresh=${refreshQuotes ? "1" : "0"}`),
+        reqGet(`/api/real-trade/logs?limit=200`),
+      ]);
+      if (dashRes && dashRes.ok) st.realDash = dashRes;
+      if (logRes && logRes.ok) st.realLogs = logRes.items || [];
+    } catch (_) {}
   }
 
   async function fetchPaperData(refreshQuotes) {
@@ -386,8 +416,9 @@
 
   async function activate(subtab) {
     if (subtab === "paper") {
-      st.view = "paper";
-    } else if (subtab === "pipeline") {
+      if (typeof window.switchTab === "function") return window.switchTab("trading", "sim");
+    }
+    if (subtab === "pipeline") {
       st.view = (st.activeRun || st.runningJobId) ? "detail" : "list";
     } else {
       st.view = "list";
@@ -396,7 +427,7 @@
     if (!host) return;
     if (!st.initialized) {
       st.initialized = true;
-      host.innerHTML = `<div class="sp-pick-loading">正在加载智能选股工作台与模拟盘看板…</div>`;
+      host.innerHTML = `<div class="sp-pick-loading">正在加载智能选股工作台…</div>`;
     }
     await Promise.all([fetchConfig(), fetchRuns(), fetchPaperData(false)]);
 
@@ -581,11 +612,12 @@
       <div class="sp-pick-wrap">
         <div class="sp-pick-topbar">
           <div class="sp-pick-tabs" role="tablist">
-            <button type="button" class="sp-pick-tab ${st.view === "list" || st.view === "detail" ? "active" : ""}" data-sp-view="list">智能选股 <small>${st.runs.length}</small></button>
-            <button type="button" class="sp-pick-tab ${st.view === "paper" ? "active" : ""}" data-sp-view="paper">模拟盘看板 <small>${acc.position_count || 0}</small></button>
+            <button type="button" class="sp-pick-tab ${st.view === "list" ? "active" : ""}" data-sp-view="list">选股记录列表 <small>${st.runs.length}</small></button>
+            <button type="button" class="sp-pick-tab ${st.view === "detail" ? "active" : ""}" data-sp-view="detail">四步流程详情</button>
           </div>
           <div class="sp-pick-actions">
             ${timerChip}
+            <button type="button" class="btn btn-secondary btn-sm" data-sp-goto-trading="sim">模拟盘看板 →</button>
             <button type="button" class="btn btn-secondary btn-sm" id="spBtnSettings">⚙ 资金与策略设置</button>
             <button type="button" class="btn btn-primary btn-sm" id="spBtnRun" ${st.runningJobId ? "disabled" : ""}>${st.runningJobId ? "执行中…" : "▶ 四步智能选股"}</button>
           </div>
@@ -597,17 +629,190 @@
           </div>
         ` : ""}
         <div class="sp-pick-cap-strip">
-          <span>实盘资金：<b>¥${fmtNum(cap.real_capital || 100000, 0)}</b>（单票上限 ${cap.real_max_single_pct || 20}% · 最多 ${cap.real_max_positions || 5} 只）</span>
-          <span>模拟盘总资产：<b>¥${fmtNum(acc.total_equity || cap.sim_capital || 100000, 2)}</b>（可用 ¥${fmtNum(acc.cash || cap.sim_capital || 100000, 2)} · 持仓 ${acc.position_count || 0} 只 · ${cap.sim_auto_trade !== false ? "已开自动买卖" : "手动模式"}）</span>
+          <span>实盘资金：<b>¥${fmtNum(cap.real_capital || 100000, 0)}</b>（单票上限 ${cap.real_max_single_pct || 20}% · 最多 ${cap.real_max_positions || 5} 只） <button type="button" class="sp-pick-link" data-sp-goto-trading="real">进入实盘 →</button></span>
+          <span>模拟盘总资产：<b>¥${fmtNum(acc.total_equity || cap.sim_capital || 100000, 2)}</b>（可用 ¥${fmtNum(acc.cash || cap.sim_capital || 100000, 2)} · 持仓 ${acc.position_count || 0} 只 · ${cap.sim_auto_trade !== false ? "已开自动买卖" : "手动模式"}） <button type="button" class="sp-pick-link" data-sp-goto-trading="sim">进入模拟盘 →</button></span>
         </div>
         <div id="spViewBody">
-          ${st.view === "detail" ? renderDetailView() : (st.view === "paper" ? renderPaperView() : renderListView())}
+          ${st.view === "detail" ? renderDetailView() : renderListView()}
+        </div>
+      </div>
+    `;
+
+    bindMainEvents(host);
+  }
+
+  async function activateTrading(subtab) {
+    st.tradingTab = subtab === "real" ? "real" : "sim";
+    const host = document.getElementById("tab-trading");
+    if (!host) return;
+    if (!st.tradingInitialized) {
+      st.tradingInitialized = true;
+      host.innerHTML = `<div class="sp-pick-loading">正在加载实盘与模拟盘工作台…</div>`;
+    }
+    await Promise.all([fetchConfig(), fetchPaperData(false), fetchRealData(false)]);
+    syncWatchAutoRefresh();
+    renderTradingMain();
+  }
+
+  function renderTradingMain() {
+    const host = document.getElementById("tab-trading");
+    if (!host) return;
+    const cfg = st.config || {};
+    const cap = cfg.capital || {};
+    const simAcc = (st.paperDash && st.paperDash.account) || {};
+    const realAcc = (st.realDash && st.realDash.account) || {};
+    host.innerHTML = `
+      <div class="sp-pick-wrap">
+        <div class="sp-pick-topbar">
+          <div class="sp-pick-tabs" role="tablist">
+            <button type="button" class="sp-pick-tab ${st.tradingTab === "sim" ? "active" : ""}" data-tr-tab="sim">🤖 模拟盘 <small>${simAcc.position_count || 0}</small></button>
+            <button type="button" class="sp-pick-tab ${st.tradingTab === "real" ? "active" : ""}" data-tr-tab="real">💼 实盘 <small>${realAcc.holding_count || 0}</small></button>
+          </div>
+          <div class="sp-pick-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-tr-goto-sp="1">← 去智能选股</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="trBtnSettings">⚙ 资金与风控设置</button>
+          </div>
+        </div>
+        <div class="sp-pick-cap-strip">
+          <span>模拟盘总资产：<b>¥${fmtNum(simAcc.total_equity || cap.sim_capital || 100000, 2)}</b>（可用 ¥${fmtNum(simAcc.cash || 0, 2)} · 持仓 ${simAcc.position_count || 0} 只 · ${cap.sim_auto_trade !== false ? "已开自动买卖" : "手动模式"}）</span>
+          <span>实盘总资产：<b>¥${fmtNum(realAcc.total_equity || 0, 2)}</b>（可用 ¥${fmtNum(realAcc.cash || 0, 2)} · 持仓 ${realAcc.holding_count || 0} 只 · 选股预算 ¥${fmtNum(cap.real_capital || 100000, 0)}）</span>
+        </div>
+        <div id="trViewBody">
+          ${st.tradingTab === "real" ? renderRealView() : renderPaperView()}
         </div>
       </div>
       ${renderTradeModal()}
     `;
+    bindTradingEvents(host);
+  }
 
-    bindMainEvents(host);
+  function renderRealView() {
+    const dash = st.realDash || { account: {}, holdings: [], latest_real_picks: [], latest_run_meta: {} };
+    const acc = dash.account || {};
+    const holdings = dash.holdings || [];
+    const picks = dash.latest_real_picks || [];
+    const meta = dash.latest_run_meta || {};
+    const validDays = dash.suggested_valid_days || 5;
+
+    const kpis = `
+      <div class="sp-pick-kpi-row cols-6">
+        <div class="sp-pick-kpi"><span>实盘总资产</span><b>¥${fmtNum(acc.total_equity || 0, 2)}</b><small>累计入金 ¥${fmtNum(acc.deposited_capital || 0, 0)}</small></div>
+        <div class="sp-pick-kpi"><span>可用现金</span><b>¥${fmtNum(acc.cash || 0, 2)}</b><small>现金占比 ${fmtNum(acc.cash_weight_pct != null ? acc.cash_weight_pct : 100, 1)}%</small></div>
+        <div class="sp-pick-kpi"><span>持仓市值</span><b>¥${fmtNum(acc.market_value || 0, 2)}</b><small>总仓位 ${fmtNum(acc.position_ratio_pct || 0, 1)}% · ${acc.holding_count || 0} 只</small></div>
+        <div class="sp-pick-kpi"><span>总盈亏</span><b class="${pctCls(acc.total_pnl)}">${(acc.total_pnl || 0) >= 0 ? "+" : ""}¥${fmtNum(acc.total_pnl || 0, 2)}</b><small class="${pctCls(acc.total_pnl_pct)}">${fmtPct(acc.total_pnl_pct || 0)}</small></div>
+        <div class="sp-pick-kpi"><span>已实现盈亏</span><b class="${pctCls(acc.realized_pnl)}">${(acc.realized_pnl || 0) >= 0 ? "+" : ""}¥${fmtNum(acc.realized_pnl || 0, 2)}</b><small>手续费 ¥${fmtNum(acc.total_fees || 0, 2)}</small></div>
+        <div class="sp-pick-kpi"><span>最新选股方案</span><b>${picks.length} 只</b><small>选股预算 ¥${fmtNum(acc.config_real_capital || 0, 0)}</small></div>
+      </div>
+    `;
+
+    const cashPct = Math.max(0, Number(acc.cash_weight_pct != null ? acc.cash_weight_pct : 100));
+    const allocSegs = holdings.map((h, i) => {
+      const col = ALLOC_COLORS[i % ALLOC_COLORS.length];
+      return `<div class="sp-pick-alloc-seg" style="width:${Math.max(0, Number(h.position_weight_pct || 0)).toFixed(2)}%;background:${col}" title="${esc(h.name)} (${esc(h.code)})：${fmtNum(h.position_weight_pct, 2)}%"></div>`;
+    }).join("") + `<div class="sp-pick-alloc-seg cash" style="width:${cashPct.toFixed(2)}%" title="可用现金：${fmtNum(cashPct, 1)}%"></div>`;
+    const allocLegend = holdings.map((h, i) => {
+      const col = ALLOC_COLORS[i % ALLOC_COLORS.length];
+      return `<span class="sp-pick-alloc-leg"><i style="background:${col}"></i>${esc(h.name)} <b>${fmtNum(h.position_weight_pct, 1)}%</b></span>`;
+    }).join("") + `<span class="sp-pick-alloc-leg"><i style="background:#cbd5e1"></i>可用现金 <b>${fmtNum(cashPct, 1)}%</b></span>`;
+
+    const allocCard = `
+      <div class="sp-pick-alloc-card">
+        <div class="sp-pick-alloc-head"><span>实盘仓位占比分布</span><span class="small muted">持仓合计 ${fmtNum(acc.position_ratio_pct || 0, 1)}% · 现金 ${fmtNum(cashPct, 1)}% · 跨节假日建议条件单有效期 <b>${validDays} 自然日</b></span></div>
+        <div class="sp-pick-alloc-strip">${allocSegs}</div>
+        <div class="sp-pick-alloc-legend">${allocLegend}</div>
+      </div>
+    `;
+
+    const toolbar = `
+      <div class="sp-pick-paper-bar">
+        <div class="btn-group">
+          <button type="button" class="chip ${st.realSub === "positions" ? "active" : ""}" data-real-sub="positions">实盘持仓与风控 (${holdings.length})</button>
+          <button type="button" class="chip ${st.realSub === "picks" ? "active" : ""}" data-real-sub="picks">最新选股实盘方案 (${picks.length})</button>
+          <button type="button" class="chip ${st.realSub === "logs" ? "active" : ""}" data-real-sub="logs">实盘交易流水 (${acc.journal_count || st.realLogs.length})</button>
+        </div>
+        <div class="sp-pick-paper-acts">
+          <button type="button" class="btn btn-secondary btn-xs" id="spRealRefresh">↻ 刷新行情</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="spRealAdjust">💰 资金调整</button>
+          <button type="button" class="btn btn-primary btn-xs" id="spRealOpenBuy">＋ 登记买入</button>
+        </div>
+      </div>
+    `;
+
+    let inner = "";
+    if (st.realSub === "positions") {
+      const hRows = holdings.map((h) => {
+        const co = h.cond_order || {};
+        const d = h.is_etf ? 3 : 2;
+        return `
+          <tr>
+            <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(h.code)}"><b>${esc(h.name)}</b> <span class="muted">${esc(h.code)}</span></button><div class="small muted">${esc(h.risk_profile || "")}${h.breakeven_active ? ` · <b class="sp-pick-up">建议上移保本</b>` : ""}</div></td>
+            <td class="num"><b>${h.qty}</b> 股<div class="small muted">${esc(h.bought_date || "")}</div></td>
+            <td class="num">¥${fmtNum(h.avg_cost, d)}<div class="small muted">现价 ¥${fmtNum(h.last_price, d)}</div></td>
+            <td>${renderWeightBar(h.position_weight_pct, "std")}<div class="small muted">市值 ¥${fmtNum(h.market_value, 2)}</div></td>
+            <td class="num"><b class="${pctCls(h.unrealized_pnl)}">${h.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(h.unrealized_pnl, 2)}</b><div class="small ${pctCls(h.unrealized_pnl_pct)}">${fmtPct(h.unrealized_pnl_pct)}</div></td>
+            <td class="num small"><span class="sp-pick-down">止损 ¥${fmtNum(co.stop_loss_price, d)}</span><div class="muted">止盈 ¥${fmtNum(co.take_profit_price, d)} · 回撤 ${fmtNum(co.pullback_pct, 1)}%</div></td>
+            <td class="nowrap">
+              <button type="button" class="btn btn-secondary btn-xs" data-sp-cond-real="${h.id}">条件单</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-real-act="ADD" data-real-id="${h.id}">加</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-real-act="TRIM" data-real-id="${h.id}">减</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-real-act="SELL" data-real-id="${h.id}">清</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-real-stop="${h.id}">止损</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-real-del="${h.id}">删</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      inner = `
+        <div class="sp-pick-note is-ok">💡 <b>配合同花顺条件单使用</b>：点击每行「条件单」即可看到按 14 日 ATR 自动算出的 <b>止盈止损价、回落卖出基准价与回撤%、浮盈保本价</b> 及建议有效期（当前推荐 <b>${validDays} 自然日</b>），可直接照填到同花顺委托端「条件单」。</div>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table">
+          <thead><tr><th>标的 / ATR 画像</th><th>持仓</th><th>成本 / 现价</th><th>仓位占比 / 市值</th><th>浮动盈亏</th><th>条件单参考价</th><th>操作</th></tr></thead>
+          <tbody>${hRows || `<tr><td colspan="7" class="sp-pick-empty">当前实盘账本暂无持仓。可在券商成交后点击「＋ 登记买入」，或切换到「最新选股实盘方案」查看条件单参考参数并一键记入买入。</td></tr>`}</tbody>
+        </table></div>
+      `;
+    } else if (st.realSub === "picks") {
+      const pRows = picks.map((p, idx) => {
+        const d = p.is_etf ? 3 : 2;
+        const co = p.cond_order || {};
+        return `
+          <tr>
+            <td><button type="button" class="sp-pick-link" data-sp-chart="${esc(p.code)}"><b>${esc(p.name)}</b> <span class="muted">${esc(p.code)}</span></button><div class="small muted">${esc(co.risk_profile || "")}</div></td>
+            <td class="num">¥${fmtNum(p.price, d)}<div class="small ${pctCls(p.pct_1d)}">${fmtPct(p.pct_1d)}</div></td>
+            <td>${renderWeightBar(p.weight_pct, "std")}<div class="small muted">${p.suggested_shares} 股 · ¥${fmtNum(p.estimated_cost, 0)}</div></td>
+            <td class="num"><b>${fmtNum(p.final_score, 1)}</b> 分</td>
+            <td class="small muted">${esc(p.sizing_reason || "")}</td>
+            <td class="nowrap">
+              <button type="button" class="btn btn-secondary btn-xs" data-sp-cond-pick="${idx}">条件单</button>
+              <button type="button" class="btn btn-primary btn-xs" data-real-pick-buy="${idx}">＋ 记入买入</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
+      inner = `
+        <div class="sp-pick-note is-ok">来源批次：${meta.id ? `<b>${esc(meta.created_at || "")}</b>（<code>${esc(meta.id)}</code> · ${esc(meta.market_stance || "")} · 预算 ¥${fmtNum(meta.real_capital || 0, 0)}）` : "暂无智能选股批次"} · 点击「条件单」可复制同花顺股价买入 / 反弹买入 / 止盈止损参数。</div>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+          <thead><tr><th>标的 / ATR画像</th><th>选出价 / 涨跌</th><th>动态仓位 / 建议股数</th><th>评分</th><th>配仓依据</th><th>操作</th></tr></thead>
+          <tbody>${pRows || `<tr><td colspan="6" class="sp-pick-empty">最新选股批次暂无实盘推荐标的。</td></tr>`}</tbody>
+        </table></div>
+      `;
+    } else {
+      const lRows = (st.realLogs || []).map((l) => `
+        <tr>
+          <td class="nowrap small">${esc(l.created_at || "")}</td>
+          <td><b>${esc(l.name || l.code)}</b> <span class="muted">${esc(l.code)}</span></td>
+          <td><span class="sp-pick-tag ${l.action === "SELL" || l.action === "TRIM" ? "is-warn" : "is-ok"}">${esc(l.action)}</span></td>
+          <td class="num">${l.qty} 股</td>
+          <td class="num">¥${fmtNum(l.price, 3)}</td>
+          <td class="num small muted">¥${fmtNum(l.fee || 0, 2)}</td>
+          <td class="num ${pctCls(l.net_pnl)}">${l.net_pnl != null ? `${l.net_pnl >= 0 ? "+" : ""}¥${fmtNum(l.net_pnl, 2)}` : "--"}</td>
+          <td class="small muted">${esc(l.reason || "")}</td>
+        </tr>
+      `).join("");
+      inner = `<div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+        <thead><tr><th>时间</th><th>标的</th><th>动作</th><th>股数</th><th>价格</th><th>手续费</th><th>净盈亏</th><th>备注</th></tr></thead>
+        <tbody>${lRows || `<tr><td colspan="8" class="sp-pick-empty">暂无实盘交易流水。</td></tr>`}</tbody>
+      </table></div>`;
+    }
+    return `<div class="sp-pick-card">${kpis}${allocCard}${toolbar}${inner}</div>`;
   }
 
   function renderDetailView() {
@@ -990,9 +1195,9 @@
     let simBanner = "";
     if (simTrade && simTrade.enabled) {
       if (isPreReset) {
-        simBanner = `<div class="sp-pick-note is-warn">⚠ <b>历史批次快照（${esc(runAt)}）</b>：当时模拟盘联动记录为「${esc(simTrade.summary || "")}」；账户已于 <b>${esc(lastResetAt)}</b> 重置清空，当前实况：持仓 <b>${liveAcc.position_count || 0}</b> 只 · 可用现金 <b>¥${fmtNum(liveAcc.cash || 0, 2)}</b>。 <button type="button" class="sp-pick-link" data-sp-view="paper">查看模拟盘看板 →</button></div>`;
+        simBanner = `<div class="sp-pick-note is-warn">⚠ <b>历史批次快照（${esc(runAt)}）</b>：当时模拟盘联动记录为「${esc(simTrade.summary || "")}」；账户已于 <b>${esc(lastResetAt)}</b> 重置清空，当前实况：持仓 <b>${liveAcc.position_count || 0}</b> 只 · 可用现金 <b>¥${fmtNum(liveAcc.cash || 0, 2)}</b>。 <button type="button" class="sp-pick-link" data-sp-goto-trading="sim">查看模拟盘看板 →</button></div>`;
       } else {
-        simBanner = `<div class="sp-pick-note is-ok">🤖 批次联动记录（${esc(runAt || "最新")}）：<b>${esc(simTrade.summary || "")}</b> <button type="button" class="sp-pick-link" data-sp-view="paper">查看模拟盘看板 →</button></div>`;
+        simBanner = `<div class="sp-pick-note is-ok">🤖 批次联动记录（${esc(runAt || "最新")}）：<b>${esc(simTrade.summary || "")}</b> <button type="button" class="sp-pick-link" data-sp-goto-trading="sim">查看模拟盘看板 →</button></div>`;
       }
     }
 
@@ -1175,7 +1380,7 @@
             <td class="num small">${slTxt}${profSub}</td>
             <td class="num small">${p.take_profit_line_pct != null ? `+${fmtNum(p.take_profit_line_pct, 1)}%<div class="muted">距 ${fmtNum(p.dist_to_take_profit_pct, 1)}%</div>` : "关闭"}${p.trailing_stop_line_pct != null ? `<div class="small muted">回撤 ${fmtNum(p.trailing_stop_line_pct, 1)}%</div>` : ""}</td>
             <td class="small ${alertCls}">${esc(p.monitor_status || "监控中")}</td>
-            <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button></td>
+            <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button> <button type="button" class="btn btn-ghost btn-xs" data-sp-cond-sim="${esc(p.code)}">条件单</button></td>
           </tr>
         `;
       }).join("");
@@ -1209,7 +1414,7 @@
           <td>${renderWeightBar(p.position_weight_pct, "std")}<div class="small muted">市值 ¥${fmtNum(p.market_value, 2)}</div></td>
           <td class="num"><b class="${pctCls(p.unrealized_pnl)}">${p.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(p.unrealized_pnl, 2)}</b><div class="small ${pctCls(p.unrealized_pnl_pct)}">${fmtPct(p.unrealized_pnl_pct)}</div></td>
           <td class="small ${p.monitor_alert ? "sp-pick-down" : "muted"}">${esc(p.monitor_status || "监控中")}${lineNote ? `<div class="small muted">${lineNote}</div>` : ""}</td>
-          <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button> <button type="button" class="btn btn-secondary btn-xs" data-sp-sell="${esc(p.code)}">卖出</button></td>
+          <td class="nowrap"><button type="button" class="btn btn-ghost btn-xs" data-sp-edit-risk="${esc(p.code)}">调线</button> <button type="button" class="btn btn-ghost btn-xs" data-sp-cond-sim="${esc(p.code)}">条件单</button> <button type="button" class="btn btn-secondary btn-xs" data-sp-sell="${esc(p.code)}">卖出</button></td>
         </tr>
       `;
       }).join("");
@@ -1455,6 +1660,146 @@
 
   function renderTradeModal() {
     if (!st.modalMode) return "";
+    if (st.modalMode === "cond") {
+      const c = st.modalCondItem || {};
+      const d = c.is_etf ? 3 : 2;
+      const copyText = [
+        `${c.name || ""} (${c.code || ""}) 同花顺条件单参数`,
+        `参考/成本价：¥${fmtNum(c.ref_price, d)}（${c.risk_profile || "动态ATR"}）`,
+        `股价买入触发价：≤ ¥${fmtNum(c.buy_limit_price, d)}`,
+        `反弹买入：下跌 ${fmtNum(c.rebound_drop_pct || 2.5, 1)}% 后自低点反弹 ${fmtNum(c.rebound_bounce_pct || 1.2, 1)}%`,
+        `止盈触发价：≥ ¥${fmtNum(c.take_profit_price, d)} (+${fmtNum(c.take_profit_pct, 1)}%)`,
+        `止损触发价：≤ ¥${fmtNum(c.stop_loss_price, d)} (-${fmtNum(c.stop_loss_pct, 1)}%)`,
+        `回落卖出：涨破 ¥${fmtNum(c.pullback_base_price, d)} 后自高点回落 ${fmtNum(c.pullback_pct, 1)}%`,
+        `浮盈保本价：¥${fmtNum(c.breakeven_price, d)} (+0.5%)`,
+        `建议有效期：${c.suggested_valid_days || 5} 个自然日`,
+      ].join("\n");
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:480px">
+            <div class="modal-head">
+              <h3>📋 同花顺条件单参数 · ${esc(c.name || c.code)}</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <div class="small muted" style="margin-bottom:10px">基准价：<b>¥${fmtNum(c.ref_price, d)}</b> · 定线来源：<b>${esc(c.risk_profile || "动态ATR")}</b> · 建议有效期：<b>${c.suggested_valid_days || 5} 自然日</b></div>
+              <pre id="spCondCopyText" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;font-size:12px;line-height:1.7;white-space:pre-wrap;margin:0">${esc(copyText)}</pre>
+              <div class="small muted sp-pick-mt6">提示：止损委托价建议选「买三/买五价」防急跌未成交；跨节假日请把有效期改为 ${c.suggested_valid_days || 5} 自然日以上。仅供研究参考，不构成投资建议。</div>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spCondCopyBtn">一键复制全部参数</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (st.modalMode === "real_account") {
+      const ra = (st.realDash && st.realDash.account) || {};
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:440px">
+            <div class="modal-head">
+              <h3>实盘资金账本调整</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <label class="sp-pick-field"><span>调整模式</span>
+                <select id="spRealAccMode">
+                  <option value="set">直接校准本金与可用现金</option>
+                  <option value="deposit">追加银证转入（入金）</option>
+                  <option value="withdraw">银证转出（出金）</option>
+                </select>
+              </label>
+              <label class="sp-pick-field"><span>累计入金本金（元，校准模式用）</span><input id="spRealAccDep" type="number" step="100" min="0" value="${ra.deposited_capital ?? 0}" /></label>
+              <label class="sp-pick-field"><span>当前可用现金（元，校准模式用）</span><input id="spRealAccCash" type="number" step="0.01" min="0" value="${ra.cash ?? 0}" /></label>
+              <label class="sp-pick-field"><span>转入 / 转出金额（元，入金/出金模式用）</span><input id="spRealAccAmt" type="number" step="100" min="0" value="0" /></label>
+              <label class="small" style="display:flex;align-items:center;gap:6px;margin-top:8px"><input id="spRealAccSync" type="checkbox" checked /> 同步更新智能选股「实盘资金预算」</label>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spRealAccSubmit">保存资金</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (st.modalMode === "real_buy") {
+      const pf = st.modalRealPrefill || {};
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:440px">
+            <div class="modal-head">
+              <h3>登记实盘买入</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <label class="sp-pick-field"><span>证券代码</span><input id="spRealBuyCode" type="text" value="${esc(pf.code || "")}" placeholder="如 000725 或 510300" /></label>
+              <label class="sp-pick-field"><span>名称（可选）</span><input id="spRealBuyName" type="text" value="${esc(pf.name || "")}" /></label>
+              <label class="sp-pick-field"><span>成交股数（100 股整数倍）</span><input id="spRealBuyShares" type="number" step="100" min="100" value="${pf.suggested_shares || 100}" /></label>
+              <label class="sp-pick-field"><span>实际成交价（留空取实时价）</span><input id="spRealBuyPrice" type="number" step="0.001" value="${pf.price || ""}" /></label>
+              <label class="sp-pick-field"><span>自定义止损价（可选，留空自动按 ATR）</span><input id="spRealBuyStop" type="number" step="0.001" value="" /></label>
+              <label class="sp-pick-field"><span>备注</span><input id="spRealBuyNote" type="text" value="${esc(pf.note || "实盘登记买入")}" /></label>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spRealBuySubmit">确认登记</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (st.modalMode === "real_trade") {
+      const h = st.modalRealPos || {};
+      const act = st.modalRealAction || "SELL";
+      const lbl = { ADD: "加仓", TRIM: "减仓", SELL: "清仓" }[act] || act;
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:440px">
+            <div class="modal-head">
+              <h3>实盘${lbl} · ${esc(h.name || h.code)}</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <label class="sp-pick-field"><span>股数（当前持有 ${h.qty || 0} 股）</span><input id="spRealTrShares" type="number" step="100" min="100" value="${act === "SELL" ? (h.qty || 100) : 100}" ${act === "SELL" ? "readonly" : ""} /></label>
+              <label class="sp-pick-field"><span>实际成交价</span><input id="spRealTrPrice" type="number" step="0.001" value="${h.last_price || ""}" /></label>
+              <label class="sp-pick-field"><span>备注原因</span><input id="spRealTrReason" type="text" value="实盘${lbl}" /></label>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spRealTrSubmit">确认${lbl}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (st.modalMode === "real_stop") {
+      const h = st.modalRealPos || {};
+      const co = h.cond_order || {};
+      return `
+        <div class="modal sp-pick-modal" role="dialog" aria-modal="true">
+          <div class="modal-backdrop" data-sp-mclose="1"></div>
+          <div class="modal-dialog" style="max-width:420px">
+            <div class="modal-head">
+              <h3>修改实盘止损价 · ${esc(h.name || h.code)}</h3>
+              <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">关闭 ✕</button>
+            </div>
+            <div class="modal-body">
+              <div class="small muted" style="margin-bottom:8px">动态 ATR 建议止损价：<b>¥${co.stop_loss_price || "--"}</b>（填 0 表示恢复动态建议）</div>
+              <label class="sp-pick-field"><span>止损触发价（元）</span><input id="spRealStopPx" type="number" step="0.001" min="0" value="${h.stop_loss > 0 ? h.stop_loss : (co.stop_loss_price || 0)}" /></label>
+              <div class="sp-pick-modal-foot">
+                <button type="button" class="btn btn-ghost btn-sm" data-sp-mclose="1">取消</button>
+                <button type="button" class="btn btn-primary btn-sm" id="spRealStopSubmit">保存止损价</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
     if (st.modalMode === "risk") {
       const p = st.modalRiskPos || {};
       const curSl = p.stop_loss_line_pct != null && !p.breakeven_active ? Math.abs(Number(p.stop_loss_line_pct)) : 6;
@@ -1508,11 +1853,370 @@
     `;
   }
 
+  function bindSharedModalEvents(host, rerender) {
+    host.querySelectorAll("[data-sp-mclose]").forEach((el) => {
+      el.addEventListener("click", () => {
+        st.modalMode = "";
+        st.modalSellPos = null;
+        st.modalRiskPos = null;
+        st.modalCondItem = null;
+        st.modalRealPos = null;
+        st.modalRealPrefill = null;
+        rerender();
+      });
+    });
+    host.querySelector("#spCondCopyBtn")?.addEventListener("click", async () => {
+      const txt = document.getElementById("spCondCopyText")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        toast("已复制同花顺条件单参数");
+      } catch (_) {
+        toast("复制失败，请手动选中复制", true);
+      }
+    });
+    host.querySelector("#spRiskSaveBtn")?.addEventListener("click", async () => {
+      const p = st.modalRiskPos || {};
+      const res = await reqPost("/api/paper-sim/position/risk", {
+        code: p.code,
+        stop_loss_pct: Number(document.getElementById("spRiskSl").value || 6),
+        take_profit_pct: Number(document.getElementById("spRiskTp").value || 15),
+        trailing_stop_pct: Number(document.getElementById("spRiskTs").value || 5),
+        reset_dynamic: false,
+      });
+      toast(res.message || res.error || "已更新风控线", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRiskPos = null;
+        await fetchPaperData(false);
+        rerender();
+      }
+    });
+    host.querySelector("#spRiskResetDynBtn")?.addEventListener("click", async () => {
+      const p = st.modalRiskPos || {};
+      const res = await reqPost("/api/paper-sim/position/risk", { code: p.code, reset_dynamic: true });
+      toast(res.message || res.error || "已恢复动态定线", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRiskPos = null;
+        await fetchPaperData(false);
+        rerender();
+      }
+    });
+    host.querySelector("#spModalSubmit")?.addEventListener("click", async () => {
+      const code = document.getElementById("spModalCode").value.trim();
+      const shares = Number(document.getElementById("spModalShares").value || 0);
+      const price = Number(document.getElementById("spModalPrice").value || 0);
+      const reason = document.getElementById("spModalReason").value.trim();
+      const endpoint = st.modalMode === "buy" ? "/api/paper-sim/buy" : "/api/paper-sim/sell";
+      const res = await reqPost(endpoint, { code, shares, price, reason, trigger_type: "MANUAL" });
+      toast(res.message || res.error || "已提交", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalSellPos = null;
+        await fetchPaperData(false);
+        rerender();
+      }
+    });
+    host.querySelector("#spRealAccSubmit")?.addEventListener("click", async () => {
+      const res = await reqPost("/api/real-trade/account", {
+        mode: document.getElementById("spRealAccMode").value,
+        deposited_capital: Number(document.getElementById("spRealAccDep").value || 0),
+        cash: Number(document.getElementById("spRealAccCash").value || 0),
+        amount: Number(document.getElementById("spRealAccAmt").value || 0),
+        sync_smart_pick_capital: document.getElementById("spRealAccSync").checked,
+      });
+      toast(res.message || res.error || "已保存", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        await Promise.all([fetchConfig(), fetchRealData(false)]);
+        rerender();
+      }
+    });
+    host.querySelector("#spRealBuySubmit")?.addEventListener("click", async () => {
+      const res = await reqPost("/api/real-trade/buy", {
+        code: document.getElementById("spRealBuyCode").value.trim(),
+        name: document.getElementById("spRealBuyName").value.trim(),
+        shares: Number(document.getElementById("spRealBuyShares").value || 0),
+        price: Number(document.getElementById("spRealBuyPrice").value || 0),
+        stop_loss: Number(document.getElementById("spRealBuyStop").value || 0),
+        note: document.getElementById("spRealBuyNote").value.trim(),
+      });
+      toast(res.message || res.error || "已登记", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRealPrefill = null;
+        await fetchRealData(false);
+        rerender();
+      }
+    });
+    host.querySelector("#spRealTrSubmit")?.addEventListener("click", async () => {
+      const h = st.modalRealPos || {};
+      const res = await reqPost("/api/real-trade/trade", {
+        holding_id: h.id,
+        action: st.modalRealAction || "SELL",
+        shares: Number(document.getElementById("spRealTrShares").value || 0),
+        price: Number(document.getElementById("spRealTrPrice").value || 0),
+        reason: document.getElementById("spRealTrReason").value.trim(),
+      });
+      toast(res.message || res.error || "已登记", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRealPos = null;
+        await fetchRealData(false);
+        rerender();
+      }
+    });
+    host.querySelector("#spRealStopSubmit")?.addEventListener("click", async () => {
+      const h = st.modalRealPos || {};
+      const res = await reqPost("/api/real-trade/holding/stop", {
+        holding_id: h.id,
+        stop_loss: Number(document.getElementById("spRealStopPx").value || 0),
+      });
+      toast(res.message || res.error || "已更新", !res.ok);
+      if (res.ok) {
+        st.modalMode = "";
+        st.modalRealPos = null;
+        await fetchRealData(false);
+        rerender();
+      }
+    });
+  }
+
+  function bindTradingEvents(host) {
+    host.querySelectorAll("[data-tr-tab]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const next = el.dataset.trTab === "real" ? "real" : "sim";
+        st.tradingTab = next;
+        if (typeof window.switchTab === "function") {
+          return window.switchTab("trading", next);
+        }
+        if (next === "real") await fetchRealData(false);
+        else await fetchPaperData(false);
+        syncWatchAutoRefresh();
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-tr-goto-sp]").forEach((el) => {
+      el.addEventListener("click", () => {
+        if (typeof window.switchTab === "function") window.switchTab("smartpick", "list");
+      });
+    });
+    host.querySelector("#trBtnSettings")?.addEventListener("click", openSettings);
+    host.querySelectorAll("[data-sp-chart]").forEach((el) => {
+      el.addEventListener("click", () => jumpToChart(el.dataset.spChart));
+    });
+
+    // Paper-Sim events
+    host.querySelectorAll("[data-paper-sub]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        st.paperSub = el.dataset.paperSub;
+        await fetchPaperData(false);
+        renderTradingMain();
+      });
+    });
+    host.querySelector("#spPaperWatchTick")?.addEventListener("click", async () => {
+      const res = await reqPost("/api/paper-sim/watch/tick", { refresh_quotes: true });
+      toast(res.summary || "实时监控检测完成");
+      await fetchPaperData(false);
+      renderTradingMain();
+    });
+    host.querySelectorAll("[data-sp-watchdel]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const res = await reqDel(`/api/paper-sim/watch/${encodeURIComponent(btn.dataset.spWatchdel)}`);
+        toast(res.message || res.error || "已移除", !res.ok);
+        await fetchPaperData(false);
+        renderTradingMain();
+      });
+    });
+    host.querySelector("#spPaperRefresh")?.addEventListener("click", async () => {
+      await fetchPaperData(true);
+      toast("模拟盘实时行情已刷新");
+      renderTradingMain();
+    });
+    host.querySelector("#spPaperCheckExits")?.addEventListener("click", async () => {
+      const res = await reqPost("/api/paper-sim/check-exits", { refresh_quotes: true });
+      toast(`风控检查完成：检查 ${res.checked || 0} 只，自动卖出 ${res.sold_count || 0} 只`);
+      await fetchPaperData(false);
+      renderTradingMain();
+    });
+    host.querySelector("#spPaperOpenBuy")?.addEventListener("click", () => {
+      st.modalMode = "buy";
+      st.modalSellPos = null;
+      renderTradingMain();
+    });
+    host.querySelector("#spPaperReset")?.addEventListener("click", async () => {
+      if (!confirm("确认清空模拟盘持仓、交割单与动作日志并重置初始资金吗？")) return;
+      const res = await reqPost("/api/paper-sim/reset", {});
+      toast(res.message || res.error || "已重置", !res.ok);
+      await fetchPaperData(false);
+      renderTradingMain();
+    });
+    host.querySelectorAll("[data-sp-edit-risk]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pos = ((st.paperDash && st.paperDash.positions) || []).find((x) => x.code === btn.dataset.spEditRisk);
+        if (!pos) return;
+        st.modalMode = "risk";
+        st.modalRiskPos = pos;
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-cond-sim]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pos = ((st.paperDash && st.paperDash.positions) || []).find((x) => x.code === btn.dataset.spCondSim);
+        if (!pos) return;
+        const slPct = Math.abs(Number(pos.stop_loss_line_pct != null ? pos.stop_loss_line_pct : 6));
+        const tpPct = Math.abs(Number(pos.take_profit_line_pct != null ? pos.take_profit_line_pct : 15));
+        const tsPct = Math.abs(Number(pos.trailing_stop_line_pct != null ? pos.trailing_stop_line_pct : 5));
+        const px = Number(pos.avg_cost || pos.last_price || 0);
+        const d = pos.is_etf ? 3 : 2;
+        const rd = (v) => Number(v.toFixed(d));
+        st.modalMode = "cond";
+        st.modalCondItem = {
+          code: pos.code,
+          name: pos.name,
+          is_etf: !!pos.is_etf,
+          ref_price: px,
+          risk_profile: pos.risk_profile || "动态ATR",
+          stop_loss_pct: slPct,
+          take_profit_pct: tpPct,
+          trailing_stop_pct: tsPct,
+          stop_loss_price: rd(px * (1 - slPct / 100)),
+          take_profit_price: rd(px * (1 + tpPct / 100)),
+          pullback_base_price: rd(px * (1 + tpPct * 0.5 / 100)),
+          pullback_pct: tsPct,
+          breakeven_price: rd(px * 1.005),
+          buy_limit_price: rd(px),
+          rebound_drop_pct: 2.5,
+          rebound_bounce_pct: 1.2,
+          suggested_valid_days: (st.realDash && st.realDash.suggested_valid_days) || 5,
+        };
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-sell]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pos = ((st.paperDash && st.paperDash.positions) || []).find((x) => x.code === btn.dataset.spSell);
+        if (!pos) return;
+        st.modalMode = "sell";
+        st.modalSellPos = pos;
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-del-side]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        st.delSideFilter = btn.dataset.delSide;
+        await fetchPaperData(false);
+        renderTradingMain();
+      });
+    });
+    host.querySelector("#spActTypeSelect")?.addEventListener("change", async (e) => {
+      st.actTypeFilter = e.target.value;
+      await fetchPaperData(false);
+      renderTradingMain();
+    });
+
+    // Real-Account events
+    host.querySelectorAll("[data-real-sub]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        st.realSub = el.dataset.realSub;
+        await fetchRealData(false);
+        renderTradingMain();
+      });
+    });
+    host.querySelector("#spRealRefresh")?.addEventListener("click", async () => {
+      await fetchRealData(true);
+      toast("实盘持仓实时行情已刷新");
+      renderTradingMain();
+    });
+    host.querySelector("#spRealAdjust")?.addEventListener("click", () => {
+      st.modalMode = "real_account";
+      renderTradingMain();
+    });
+    host.querySelector("#spRealOpenBuy")?.addEventListener("click", () => {
+      st.modalMode = "real_buy";
+      st.modalRealPrefill = null;
+      renderTradingMain();
+    });
+    host.querySelectorAll("[data-sp-cond-real]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hid = Number(btn.dataset.spCondReal);
+        const h = ((st.realDash && st.realDash.holdings) || []).find((x) => x.id === hid);
+        if (!h || !h.cond_order) return;
+        st.modalMode = "cond";
+        st.modalCondItem = h.cond_order;
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-sp-cond-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.spCondPick);
+        const p = ((st.realDash && st.realDash.latest_real_picks) || [])[idx];
+        if (!p || !p.cond_order) return;
+        st.modalMode = "cond";
+        st.modalCondItem = p.cond_order;
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-real-pick-buy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.realPickBuy);
+        const p = ((st.realDash && st.realDash.latest_real_picks) || [])[idx];
+        if (!p) return;
+        st.modalMode = "real_buy";
+        st.modalRealPrefill = {
+          code: p.code,
+          name: p.name,
+          suggested_shares: p.suggested_shares || 100,
+          price: p.price || "",
+          note: "按智能选股实盘方案登记",
+        };
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-real-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hid = Number(btn.dataset.realId);
+        const h = ((st.realDash && st.realDash.holdings) || []).find((x) => x.id === hid);
+        if (!h) return;
+        st.modalMode = "real_trade";
+        st.modalRealPos = h;
+        st.modalRealAction = btn.dataset.realAct || "SELL";
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-real-stop]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hid = Number(btn.dataset.realStop);
+        const h = ((st.realDash && st.realDash.holdings) || []).find((x) => x.id === hid);
+        if (!h) return;
+        st.modalMode = "real_stop";
+        st.modalRealPos = h;
+        renderTradingMain();
+      });
+    });
+    host.querySelectorAll("[data-real-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!confirm("确认删除这条实盘持仓记录及流水吗？")) return;
+        const res = await reqDel(`/api/real-trade/holding/${encodeURIComponent(btn.dataset.realDel)}`);
+        toast(res.message || res.error || "已删除", !res.ok);
+        await fetchRealData(false);
+        renderTradingMain();
+      });
+    });
+
+    bindSharedModalEvents(host, renderTradingMain);
+  }
+
   function bindMainEvents(host) {
+    host.querySelectorAll("[data-sp-goto-trading]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const target = el.dataset.spGotoTrading === "real" ? "real" : "sim";
+        if (typeof window.switchTab === "function") window.switchTab("trading", target);
+      });
+    });
     host.querySelectorAll("[data-sp-view]").forEach((el) => {
       el.addEventListener("click", async () => {
         st.view = el.dataset.spView;
-        if (st.view === "paper") await fetchPaperData(false);
         if (st.view === "list") await fetchRuns();
         renderMain();
       });
@@ -2058,13 +2762,18 @@
           await fetchPaperData(false);
           renderMain();
         }
+        if (isTradingTabActive()) {
+          await Promise.all([fetchPaperData(false), fetchRealData(false)]);
+          renderTradingMain();
+        }
       }
     });
   }
 
   window.smartPick = {
     activate,
+    activateTrading,
     loadSettingsPanel,
-    refreshPaper: () => fetchPaperData(true).then(renderMain),
+    refreshPaper: () => fetchPaperData(true).then(renderTradingMain),
   };
 })();

@@ -1253,6 +1253,92 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_real_trade_module_endpoints_and_trading_tab(self) -> None:
+        from backend import real_trade
+
+        # 1. Verify standalone trading tab in web/index.html
+        html = (Path(__file__).resolve().parent.parent / "web" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-tab="trading"', html)
+        self.assertIn('id="tab-trading"', html)
+
+        # 2. Suggested valid days across New Year holiday (2026-12-31 15:10 -> covers 5 trading days >= 9 cal days)
+        vd_hol = real_trade._calc_suggested_valid_days(datetime(2026, 12, 31, 15, 10, 0))
+        self.assertGreaterEqual(vd_hol, 8)
+        self.assertLessEqual(vd_hol, 15)
+
+        # 3. Real account lifecycle via HTTP endpoints (all 7 routes)
+        srv = create_server(host="127.0.0.1", port=0, db=self.db)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            def _get(path: str):
+                with urllib.request.urlopen(base + path, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            def _post(path: str, data: dict):
+                req = urllib.request.Request(
+                    base + path,
+                    data=json.dumps(data).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+
+            st, acc_res = _post("/api/real-trade/account", {
+                "mode": "set", "deposited_capital": 50000.0, "cash": 50000.0, "sync_smart_pick_capital": True,
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(acc_res["ok"])
+            self.assertTrue(acc_res["synced_smart_pick_capital"])
+            self.assertEqual(smart_pick.get_smart_pick_config(self.db)["capital"]["real_capital"], 50000.0)
+
+            st, buy_res = _post("/api/real-trade/buy", {
+                "code": "000725", "name": "京东方Ａ", "shares": 1000, "price": 4.24, "note": "实盘测试买入",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(buy_res["ok"])
+            hid = buy_res["holding"]["id"]
+
+            st, stop_res = _post("/api/real-trade/holding/stop", {"holding_id": hid, "stop_loss": 4.0})
+            self.assertEqual(st, 200)
+            self.assertEqual(stop_res["stop_loss"], 4.0)
+
+            st, dash = _get("/api/real-trade/dashboard?refresh=0")
+            self.assertEqual(st, 200)
+            self.assertTrue(dash["ok"])
+            self.assertEqual(dash["account"]["holding_count"], 1)
+            h0 = dash["holdings"][0]
+            self.assertEqual(h0["code"], "000725")
+            self.assertEqual(h0["cond_order"]["stop_loss_price"], 4.0)
+            self.assertGreater(h0["cond_order"]["take_profit_price"], 4.24)
+            self.assertGreater(h0["cond_order"]["pullback_base_price"], 4.24)
+
+            st, tr_res = _post("/api/real-trade/trade", {
+                "holding_id": hid, "action": "TRIM", "shares": 500, "price": 4.50, "reason": "减半锁利",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(tr_res["ok"])
+            self.assertGreater(tr_res["net_pnl"], 0.0)
+
+            st, logs_res = _get("/api/real-trade/logs?limit=20")
+            self.assertEqual(st, 200)
+            self.assertEqual(logs_res["total"], 2)
+            self.assertEqual(len(logs_res["items"]), 2)
+
+            req_del = urllib.request.Request(f"{base}/api/real-trade/holding/{hid}", method="DELETE")
+            with urllib.request.urlopen(req_del, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+
+            st, dash2 = _get("/api/real-trade/dashboard?refresh=0")
+            self.assertEqual(dash2["account"]["holding_count"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

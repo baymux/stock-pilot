@@ -529,6 +529,21 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     )
                     return
 
+                if path == "/api/real-trade/dashboard":
+                    from . import real_trade
+                    ref = (qs.get("refresh", ["1"])[0]) not in ("0", "false", "no")
+                    self._send_json(real_trade.get_dashboard(ctx.db, refresh_quotes=ref))
+                    return
+
+                if path == "/api/real-trade/logs":
+                    from . import real_trade
+                    try:
+                        lim = int(qs.get("limit", ["200"])[0])
+                    except ValueError:
+                        lim = 200
+                    self._send_json(real_trade.get_logs(ctx.db, limit=lim))
+                    return
+
                 if path == "/api/system/capabilities":
                     self._send_json({"ok": True, "items": get_data_capability_matrix(ctx.db),
                                      "snapshots": operations.snapshot_status(ctx.db),
@@ -1356,6 +1371,58 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self._send_json(res)
                     return
 
+                if path == "/api/real-trade/account":
+                    from . import real_trade
+                    raw_dep = body.get("deposited_capital")
+                    raw_cash = body.get("cash")
+                    res = real_trade.adjust_account(
+                        ctx.db,
+                        mode=str(body.get("mode") or "set"),
+                        amount=float(body.get("amount") or 0.0),
+                        deposited_capital=float(raw_dep) if (raw_dep is not None and raw_dep != "") else None,
+                        cash=float(raw_cash) if (raw_cash is not None and raw_cash != "") else None,
+                        sync_smart_pick_capital=bool(body.get("sync_smart_pick_capital", False)),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/real-trade/buy":
+                    from . import real_trade
+                    res = real_trade.record_buy(
+                        ctx.db,
+                        code=str(body.get("code") or ""),
+                        shares=int(float(body.get("shares") or 0)),
+                        price=float(body.get("price") or 0.0),
+                        name=str(body.get("name") or ""),
+                        stop_loss=float(body.get("stop_loss") or 0.0),
+                        note=str(body.get("note") or ""),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/real-trade/trade":
+                    from . import real_trade
+                    res = real_trade.record_trade(
+                        ctx.db,
+                        holding_id=int(body.get("holding_id") or 0),
+                        action=str(body.get("action") or "SELL"),
+                        shares=int(float(body.get("shares") or 0)),
+                        price=float(body.get("price") or 0.0),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
+                if path == "/api/real-trade/holding/stop":
+                    from . import real_trade
+                    res = real_trade.update_stop_loss(
+                        ctx.db,
+                        holding_id=int(body.get("holding_id") or 0),
+                        stop_loss=float(body.get("stop_loss") or 0.0),
+                    )
+                    self._send_json(res, status=(200 if res.get("ok") else 400))
+                    return
+
                 self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=404)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
@@ -1409,6 +1476,12 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
             if m_pw_del:
                 from . import paper_sim
                 res = paper_sim.remove_watch_candidate(ctx.db, m_pw_del.group(1))
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            m_rt_del = re.fullmatch(r"/api/real-trade/holding/(\d+)", path)
+            if m_rt_del:
+                from . import real_trade
+                res = real_trade.delete_holding(ctx.db, int(m_rt_del.group(1)))
                 self._send_json(res, status=(200 if res.get("ok") else 404))
                 return
             m_llm_del = re.fullmatch(r"/api/llm/models/([^/]+)", path)

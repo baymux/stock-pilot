@@ -249,7 +249,7 @@ function activateSubtab(barId, dataAttr, prefix, key) {
   });
 }
 
-const VALID_TABS = new Set(["hub", "boards", "themes", "desk", "chat", "strategies", "smartpick", "data"]);
+const VALID_TABS = new Set(["hub", "boards", "themes", "desk", "chat", "strategies", "smartpick", "trading", "data"]);
 const SUBTAB_BARS = {
   desk: ["marketTabs", "mtab"],
 };
@@ -359,8 +359,13 @@ function switchTab(tab, subtab = "") {
     persistRoute("strategies", subtab || "catalog");
     if (window.strategyLib && typeof window.strategyLib.load === "function") window.strategyLib.load(subtab || "");
   } else if (tab === "smartpick") {
+    if (subtab === "paper") return switchTab("trading", "sim");
     persistRoute("smartpick", subtab || "pipeline");
     if (window.smartPick && typeof window.smartPick.activate === "function") window.smartPick.activate(subtab || "pipeline");
+  } else if (tab === "trading") {
+    const key = subtab === "real" ? "real" : "sim";
+    persistRoute("trading", key);
+    if (window.smartPick && typeof window.smartPick.activateTrading === "function") window.smartPick.activateTrading(key);
   } else if (tab === "data") {
     persistRoute("data", "");
     if (window.dataCatalog && typeof window.dataCatalog.load === "function") window.dataCatalog.load(false);
