@@ -740,6 +740,8 @@ CATALOG_ITEMS: list[dict[str, Any]] = [
             {"method": "DELETE", "path": "/api/paper-sim/watch/<code>"},
             {"method": "GET", "path": "/api/paper-sim/deliveries"},
             {"method": "GET", "path": "/api/paper-sim/deliveries.csv"},
+            {"method": "GET", "path": "/api/paper-sim/analytics"},
+            {"method": "GET", "path": "/api/paper-sim/review.md"},
             {"method": "GET", "path": "/api/paper-sim/actions"},
             {"method": "POST", "path": "/api/paper-sim/buy"},
             {"method": "POST", "path": "/api/paper-sim/sell"},

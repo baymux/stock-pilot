@@ -1917,6 +1917,23 @@ def run_smart_pick_pipeline(
                 json.dumps(payload, ensure_ascii=False),
             ),
         )
+    paper_sim.append_audit_log(
+        db, "smart_pick", "SMART_PICK_RUN_COMPLETED",
+        {
+            "run_id": run_id,
+            "trigger_source": trigger_source,
+            "summary": summary,
+            "real_picks": [
+                {"code": p["code"], "name": p["name"], "price": p["price"], "shares": p["suggested_shares"], "weight_pct": p["weight_pct"], "strategy": p.get("primary_strategy_id", "")}
+                for p in (step4.get("real_picks") or [])
+            ],
+            "sim_picks": [
+                {"code": p["code"], "name": p["name"], "price": p["price"], "shares": p["suggested_shares"], "weight_pct": p["weight_pct"], "strategy": p.get("primary_strategy_id", "")}
+                for p in (step4.get("sim_picks") or [])
+            ],
+            "sim_trade_summary": sim_trade_result.get("summary", ""),
+        },
+    )
     if progress_cb:
         progress_cb(100, "智能选股四步流水线全部完成")
     return {"ok": True, "run": payload}

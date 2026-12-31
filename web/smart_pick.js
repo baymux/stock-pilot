@@ -19,6 +19,7 @@
     runs: [],
     paperDash: null,
     watchView: null,
+    analytics: null,
     deliveries: [],
     actions: [],
     runningJobId: "",
@@ -362,10 +363,11 @@
 
   async function fetchPaperData(refreshQuotes) {
     try {
-      const [wRes, delRes, actRes] = await Promise.all([
+      const [wRes, delRes, actRes, anRes] = await Promise.all([
         reqGet(`/api/paper-sim/watch?refresh=${refreshQuotes ? 1 : 0}`),
         reqGet(`/api/paper-sim/deliveries?limit=200${st.delSideFilter ? "&side=" + encodeURIComponent(st.delSideFilter) : ""}`),
         reqGet(`/api/paper-sim/actions?limit=200${st.actTypeFilter ? "&action_type=" + encodeURIComponent(st.actTypeFilter) : ""}`),
+        reqGet("/api/paper-sim/analytics"),
       ]);
       if (wRes && wRes.ok) {
         if (wRes.session && wRes.session.market_time) {
@@ -377,6 +379,7 @@
       }
       if (delRes && delRes.ok) st.deliveries = delRes.items || [];
       if (actRes && actRes.ok) st.actions = actRes.items || [];
+      if (anRes && anRes.ok) st.analytics = anRes;
       syncWatchAutoRefresh();
     } catch (_) {}
   }
@@ -1085,6 +1088,7 @@
           <button type="button" class="chip ${st.paperSub === "watch" ? "active" : ""}" data-paper-sub="watch">实时监控 (${watchingCnt}+${pos.length})</button>
           <button type="button" class="chip ${st.paperSub === "positions" ? "active" : ""}" data-paper-sub="positions">持仓看板 (${pos.length})</button>
           <button type="button" class="chip ${st.paperSub === "deliveries" ? "active" : ""}" data-paper-sub="deliveries">交割单 (${acc.delivery_count || st.deliveries.length})</button>
+          <button type="button" class="chip ${st.paperSub === "analytics" ? "active" : ""}" data-paper-sub="analytics">策略绩效与复盘</button>
           <button type="button" class="chip ${st.paperSub === "actions" ? "active" : ""}" data-paper-sub="actions">交易动作记录 (${acc.action_count || st.actions.length})</button>
         </div>
         <div class="sp-pick-paper-btns">
@@ -1196,6 +1200,115 @@
         <thead><tr><th>标的 / 来源策略</th><th>持仓 / 可卖</th><th>成本 / 现价</th><th>最高价 / 回撤</th><th>仓位占比 / 市值</th><th>浮动盈亏</th><th>实时风控监控</th><th>操作</th></tr></thead>
         <tbody>${pRows || `<tr><td colspan="8" class="sp-pick-empty">当前模拟盘空仓。可通过「一键执行智能选股」加入待买监控池，或点击「＋ 手动买入」下单。</td></tr>`}</tbody>
       </table></div>`;
+    } else if (st.paperSub === "analytics") {
+      const rep = st.analytics || {};
+      const ov = rep.overview || {};
+      const diags = rep.diagnostics || [];
+      const byStrat = rep.by_strategy || [];
+      const byBuy = rep.by_buy_trigger || [];
+      const byExit = rep.by_exit_trigger || [];
+      const snaps = rep.daily_snapshots || [];
+      const logFiles = rep.log_files || [];
+
+      const diagHtml = diags.map((d) => `
+        <div class="sp-pick-diag-item ${esc(d.level || "info")}">
+          <b>${esc(d.title || "")}</b>
+          <div class="small">${esc(d.detail || "")}</div>
+        </div>
+      `).join("");
+
+      const stratRows = byStrat.map((r) => `
+        <tr>
+          <td><span class="sp-pick-tag is-hi">${esc(r.strategy)}</span></td>
+          <td class="num">${r.closed_count} / ${r.open_count}</td>
+          <td class="num">${r.closed_count ? fmtNum(r.win_rate_pct, 1) + "%" : "--"}</td>
+          <td class="num ${pctCls(r.realized_pnl)}">${r.realized_pnl >= 0 ? "+" : ""}¥${fmtNum(r.realized_pnl, 2)}</td>
+          <td class="num ${pctCls(r.unrealized_pnl)}">${r.unrealized_pnl >= 0 ? "+" : ""}¥${fmtNum(r.unrealized_pnl, 2)}</td>
+          <td class="num"><b class="${pctCls(r.total_pnl)}">${r.total_pnl >= 0 ? "+" : ""}¥${fmtNum(r.total_pnl, 2)}</b></td>
+          <td class="num ${pctCls(r.avg_return_pct)}">${r.closed_count ? fmtPct(r.avg_return_pct) : "--"}</td>
+          <td class="num">${r.closed_count ? fmtPct(r.avg_peak_pct) : "--"}</td>
+        </tr>
+      `).join("");
+
+      const buyRows = byBuy.map((r) => `
+        <tr>
+          <td><span class="sp-pick-tag">${esc(r.trigger_type)}</span></td>
+          <td class="num">${r.buy_count}</td>
+          <td class="num">¥${fmtNum(r.total_amount, 2)}</td>
+        </tr>
+      `).join("");
+
+      const exitRows = byExit.map((r) => `
+        <tr>
+          <td><span class="sp-pick-tag">${esc(r.trigger_type)}</span></td>
+          <td class="num">${r.count}</td>
+          <td class="num">${fmtNum(r.win_rate_pct, 1)}%</td>
+          <td class="num ${pctCls(r.realized_pnl)}">${r.realized_pnl >= 0 ? "+" : ""}¥${fmtNum(r.realized_pnl, 2)}</td>
+          <td class="num ${pctCls(r.avg_return_pct)}">${fmtPct(r.avg_return_pct)}</td>
+        </tr>
+      `).join("");
+
+      const snapRows = snaps.slice().reverse().slice(0, 30).map((sn) => `
+        <tr>
+          <td class="mono small">${esc(sn.trade_date)}</td>
+          <td class="num">¥${fmtNum(sn.total_equity, 2)}</td>
+          <td class="num"><b class="${pctCls(sn.total_pnl)}">${sn.total_pnl >= 0 ? "+" : ""}¥${fmtNum(sn.total_pnl, 2)}</b> <span class="small ${pctCls(sn.total_pnl_pct)}">(${fmtPct(sn.total_pnl_pct)})</span></td>
+          <td class="num">${fmtNum(sn.position_ratio_pct, 1)}%</td>
+          <td class="num">${sn.position_count}</td>
+          <td class="num">${sn.sell_trade_count ? fmtNum(sn.win_rate_pct, 1) + "%" : "--"}</td>
+        </tr>
+      `).join("");
+
+      const logChips = logFiles.map((f) => `
+        <div class="sp-pick-log-chip">
+          <code class="small">${esc(f.name)}</code>
+          <span class="small muted">${fmtNum(f.size_kb, 1)} KB · ${esc(f.updated_at)}</span>
+        </div>
+      `).join("");
+
+      inner = `
+        <div class="sp-pick-filter-bar">
+          <div class="small muted">生成时间：${esc(rep.generated_at || "--")} · 持续追踪胜率、盈亏比、策略归因与净值快照</div>
+          <a class="btn btn-secondary btn-sm" href="/api/paper-sim/review.md" download="paper_sim_review.md">⬇ 导出复盘报告 (.md)</a>
+        </div>
+        <div class="sp-pick-kpi-row cols-6">
+          <div class="sp-pick-kpi"><span>平仓胜率</span><b>${ov.closed_count ? fmtNum(ov.win_rate_pct, 1) + "%" : "--"}</b><small>胜 ${ov.win_count || 0} / 负 ${ov.loss_count || 0}</small></div>
+          <div class="sp-pick-kpi"><span>盈亏比 / 利润因子</span><b>${ov.payoff_ratio != null ? fmtNum(ov.payoff_ratio, 2) : "--"}</b><small>PF ${ov.profit_factor != null ? fmtNum(ov.profit_factor, 2) : "--"}</small></div>
+          <div class="sp-pick-kpi"><span>均盈利 / 均亏损</span><b class="sp-pick-up">${ov.closed_count ? fmtPct(ov.avg_win_pct) : "--"}</b><small class="sp-pick-down">${ov.closed_count ? fmtPct(ov.avg_loss_pct) : "--"}</small></div>
+          <div class="sp-pick-kpi"><span>最大回撤</span><b>${fmtNum(ov.max_drawdown_pct || 0, 2)}%</b><small>基于每日净值快照</small></div>
+          <div class="sp-pick-kpi"><span>均持仓天数</span><b>${ov.closed_count ? fmtNum(ov.avg_holding_days, 1) + " 天" : "--"}</b><small>已平 ${ov.closed_count || 0} 笔</small></div>
+          <div class="sp-pick-kpi"><span>均最高浮盈回吐</span><b>${ov.closed_count ? fmtNum(ov.avg_giveback_pct, 2) + "%" : "--"}</b><small>MFE 追踪止盈参考</small></div>
+        </div>
+        ${diagHtml ? `<h4 class="sp-pick-h4">策略调优诊断建议</h4><div class="sp-pick-diag-list">${diagHtml}</div>` : ""}
+        <h4 class="sp-pick-h4">按来源策略归因（已平仓 + 当前持仓）</h4>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+          <thead><tr><th>来源策略</th><th class="num">已平 / 持仓</th><th class="num">胜率</th><th class="num">已实现盈亏</th><th class="num">浮动盈亏</th><th class="num">合计盈亏</th><th class="num">均收益率</th><th class="num">均最高浮盈</th></tr></thead>
+          <tbody>${stratRows || `<tr><td colspan="8" class="sp-pick-empty">暂无策略归因数据</td></tr>`}</tbody>
+        </table></div>
+        <div class="sp-pick-rev-grid">
+          <div>
+            <h4 class="sp-pick-h4">买入触发方式分布</h4>
+            <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+              <thead><tr><th>触发方式</th><th class="num">买入笔数</th><th class="num">累计成交额</th></tr></thead>
+              <tbody>${buyRows || `<tr><td colspan="3" class="sp-pick-empty">暂无买入记录</td></tr>`}</tbody>
+            </table></div>
+          </div>
+          <div>
+            <h4 class="sp-pick-h4">卖出退出方式归因</h4>
+            <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+              <thead><tr><th>退出方式</th><th class="num">平仓笔数</th><th class="num">胜率</th><th class="num">已实现盈亏</th><th class="num">均收益率</th></tr></thead>
+              <tbody>${exitRows || `<tr><td colspan="5" class="sp-pick-empty">暂无平仓记录</td></tr>`}</tbody>
+            </table></div>
+          </div>
+        </div>
+        <h4 class="sp-pick-h4">每日净值快照（最近 30 日）</h4>
+        <div class="sp-pick-table-wrap"><table class="sp-pick-table compact">
+          <thead><tr><th>交易日</th><th class="num">总资产</th><th class="num">累计盈亏</th><th class="num">仓位占比</th><th class="num">持仓数</th><th class="num">胜率</th></tr></thead>
+          <tbody>${snapRows || `<tr><td colspan="6" class="sp-pick-empty">暂无净值快照</td></tr>`}</tbody>
+        </table></div>
+        <h4 class="sp-pick-h4">本地结构化审计日志（JSONL · data/logs/）</h4>
+        <div class="sp-pick-log-chips">${logChips || `<span class="small muted">暂无日志文件</span>`}</div>
+      `;
     } else if (st.paperSub === "deliveries") {
       const dRows = st.deliveries.map((d) => `
         <tr>

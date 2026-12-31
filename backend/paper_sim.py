@@ -16,6 +16,7 @@ import math
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from . import calendar_cn as cal, market
@@ -29,6 +30,53 @@ _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[int] = set()
 _LAST_STRAT_CHECK_TS: dict[int, float] = {}
 _ALERT_DEDUP: dict[tuple[int, str, str], float] = {}
+_LOG_FILE_LOCK = threading.Lock()
+
+
+def _resolve_log_dir(db: Database) -> Path:
+    raw = getattr(db, "path", None) or getattr(db, "db_path", None)
+    if not raw:
+        try:
+            row = db._conn.execute("PRAGMA database_list").fetchone()
+            if row and row[2]:
+                raw = str(row[2])
+        except Exception:
+            raw = None
+    base = Path(str(raw)).resolve().parent if raw else Path("data").resolve()
+    log_dir = base / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir
+
+
+def append_audit_log(
+    db: Database,
+    stream: str,
+    event: str,
+    payload: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> str:
+    """将关键选股/交易/风控事件按月追加写入本地结构化 JSONL 审计日志（失败不阻塞主流程）。"""
+    try:
+        t = now or cal.now_cn()
+        safe_stream = "".join(ch for ch in str(stream or "paper_sim") if ch.isalnum() or ch in ("_", "-")) or "paper_sim"
+        log_dir = _resolve_log_dir(db)
+        fpath = log_dir / f"{safe_stream}_{t.strftime('%Y-%m')}.jsonl"
+        line = json.dumps(
+            {
+                "ts": t.strftime("%Y-%m-%d %H:%M:%S"),
+                "stream": safe_stream,
+                "event": str(event or "INFO"),
+                **(payload or {}),
+            },
+            ensure_ascii=False,
+        ) + "\n"
+        with _LOG_FILE_LOCK:
+            with fpath.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        return str(fpath)
+    except Exception:
+        return ""
 
 
 def _now_str(now: datetime | None = None) -> str:
@@ -487,6 +535,35 @@ def _ensure_watch_columns(db: Database) -> None:
                 pass
 
 
+def _ensure_delivery_and_position_columns(db: Database) -> None:
+    """幂等补齐持仓与交割单的策略归因 / 开盘场景 / 最高浮盈 / 持仓天数扩展字段。"""
+    pos_migs = (
+        ("open_scenario", "TEXT DEFAULT ''"),
+        ("position_tier", "TEXT DEFAULT ''"),
+        ("entry_trigger", "TEXT DEFAULT ''"),
+    )
+    del_migs = (
+        ("source_strategy", "TEXT DEFAULT ''"),
+        ("open_scenario", "TEXT DEFAULT ''"),
+        ("position_tier", "TEXT DEFAULT ''"),
+        ("entry_price", "REAL DEFAULT 0.0"),
+        ("peak_price", "REAL DEFAULT 0.0"),
+        ("peak_pnl_pct", "REAL DEFAULT 0.0"),
+        ("holding_days", "INTEGER DEFAULT 0"),
+    )
+    for tbl, migs in (("sim_positions", pos_migs), ("sim_deliveries", del_migs)):
+        try:
+            cols = {str(r[1]) for r in db._conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        except Exception:
+            continue
+        for col, col_def in migs:
+            if col not in cols:
+                try:
+                    db._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_def}")
+                except Exception:
+                    pass
+
+
 def ensure_tables(db: Database) -> None:
     """幂等建表并确保默认模拟盘账户行与待买监控表存在。"""
     key = id(db)
@@ -589,12 +666,28 @@ def ensure_tables(db: Database) -> None:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS sim_daily_snapshots (
+                    trade_date TEXT PRIMARY KEY,
+                    total_equity REAL NOT NULL,
+                    cash REAL NOT NULL,
+                    market_value REAL NOT NULL,
+                    total_pnl REAL NOT NULL,
+                    total_pnl_pct REAL NOT NULL,
+                    realized_pnl REAL NOT NULL,
+                    unrealized_pnl REAL NOT NULL,
+                    position_ratio_pct REAL NOT NULL,
+                    position_count INTEGER NOT NULL,
+                    sell_trade_count INTEGER NOT NULL,
+                    win_rate_pct REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_sim_deliveries_date ON sim_deliveries(trade_date DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_sim_action_logs_time ON sim_action_logs(id DESC);
                 CREATE INDEX IF NOT EXISTS idx_sim_watch_status ON sim_watch_queue(status, updated_at DESC);
                 """
             )
             _ensure_watch_columns(db)
+            _ensure_delivery_and_position_columns(db)
             row = db._conn.execute("SELECT id FROM sim_account WHERE id = 1").fetchone()
             if not row:
                 db._conn.execute(
@@ -632,7 +725,13 @@ def log_action(
                 str(run_id or ""),
             ),
         )
-        return int(cur.lastrowid or 0)
+        row_id = int(cur.lastrowid or 0)
+    if str(action_type or "") != "EXIT_CHECK":
+        append_audit_log(
+            db, "paper_sim", str(action_type or "INFO"),
+            {"code": str(code or ""), "name": str(name or ""), "status": str(status or "ok"), "summary": str(summary or ""), "detail": detail or {}, "run_id": str(run_id or "")},
+        )
+    return row_id
 
 
 def sync_initial_cash_if_unused(db: Database, new_initial_cash: float) -> bool:
@@ -664,6 +763,7 @@ def reset_account(db: Database, initial_cash: float | None = None) -> dict[str, 
         db._conn.execute("DELETE FROM sim_deliveries")
         db._conn.execute("DELETE FROM sim_action_logs")
         db._conn.execute("DELETE FROM sim_watch_queue")
+        db._conn.execute("DELETE FROM sim_daily_snapshots")
         now_reset = _now_str()
         db._conn.execute(
             "UPDATE sim_account SET initial_cash = ?, cash = ?, updated_at = ? WHERE id = 1",
@@ -955,6 +1055,8 @@ def execute_buy(
     trigger_type: str = "MANUAL",
     reason: str = "",
     source_strategy: str = "",
+    open_scenario: str = "",
+    position_tier: str = "",
     run_id: str = "",
     stop_loss_pct: float = 0.0,
     take_profit_pct: float = 0.0,
@@ -1056,13 +1158,17 @@ def execute_buy(
                 """
                 UPDATE sim_positions
                 SET name=?, is_etf=?, shares=?, avg_cost=?, peak_price=?, last_price=?,
-                    source_strategy=?, source_run_id=?, last_buy_date=?, today_bought_shares=?,
-                    stop_loss_pct=?, take_profit_pct=?, updated_at=?
+                    source_strategy=?, source_run_id=?, open_scenario=?, position_tier=?, entry_trigger=?,
+                    last_buy_date=?, today_bought_shares=?, stop_loss_pct=?, take_profit_pct=?, updated_at=?
                 WHERE code=?
                 """,
                 (
                     resolved_name, 1 if etf_flag else 0, new_sh, round(new_avg, 4), new_peak, exec_price,
-                    src_strat, run_id or str(existing["source_run_id"] or ""), today_s, new_today_sh,
+                    src_strat, run_id or str(existing["source_run_id"] or ""),
+                    str(existing["open_scenario"] or open_scenario or "NORMAL"),
+                    str(existing["position_tier"] or position_tier or ""),
+                    str(existing["entry_trigger"] or trigger_type or "MANUAL"),
+                    today_s, new_today_sh,
                     float(stop_loss_pct or existing["stop_loss_pct"] or 0.0),
                     float(take_profit_pct or existing["take_profit_pct"] or 0.0),
                     now_s, norm,
@@ -1074,13 +1180,15 @@ def execute_buy(
                 """
                 INSERT INTO sim_positions(
                     code, name, is_etf, shares, avg_cost, peak_price, last_price,
-                    source_strategy, source_run_id, last_buy_date, today_bought_shares,
-                    stop_loss_pct, take_profit_pct, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_strategy, source_run_id, open_scenario, position_tier, entry_trigger,
+                    last_buy_date, today_bought_shares, stop_loss_pct, take_profit_pct, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     norm, resolved_name, 1 if etf_flag else 0, lot_shares, round(new_avg, 4), exec_price, exec_price,
-                    str(source_strategy or ""), str(run_id or ""), today_s, lot_shares,
+                    str(source_strategy or ""), str(run_id or ""), str(open_scenario or "NORMAL"),
+                    str(position_tier or ""), str(trigger_type or "MANUAL"),
+                    today_s, lot_shares,
                     float(stop_loss_pct or 0.0), float(take_profit_pct or 0.0), now_s, now_s,
                 ),
             )
@@ -1093,20 +1201,23 @@ def execute_buy(
             INSERT INTO sim_deliveries(
                 created_at, trade_date, code, name, is_etf, side, shares, price,
                 amount, commission, stamp_duty, total_fee, net_amount,
-                realized_pnl, realized_pnl_pct, trigger_type, reason, run_id
-            ) VALUES (?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?)
+                realized_pnl, realized_pnl_pct, trigger_type, reason, run_id,
+                source_strategy, open_scenario, position_tier, entry_price, peak_price, peak_pnl_pct, holding_days
+            ) VALUES (?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0)
             """,
             (
                 now_s, today_s, norm, resolved_name, 1 if etf_flag else 0, lot_shares, exec_price,
                 amount, fees["commission"], fees["stamp_duty"], fees["total_fee"], -net_cost,
                 str(trigger_type or "MANUAL"), str(reason or ""), str(run_id or ""),
+                str(source_strategy or ""), str(open_scenario or "NORMAL"), str(position_tier or ""),
+                exec_price, exec_price,
             ),
         )
         delivery_id = int(cur.lastrowid or 0)
         act_type = (
-            "AUTO_OVERNIGHT_BUY"
-            if str(trigger_type) == "AUTO_OVERNIGHT_BUY"
-            else ("AUTO_SIGNAL_BUY" if str(trigger_type) == "AUTO_SIGNAL_BUY" else "BUY_FILLED")
+            str(trigger_type)
+            if str(trigger_type) in ("AUTO_OVERNIGHT_BUY", "AUTO_PULLBACK_BUY", "AUTO_LOW_DIP_BUY", "AUTO_REBOUND_BUY", "AUTO_SIGNAL_BUY")
+            else "BUY_FILLED"
         )
         summary = f"买入 {resolved_name}({norm}) {lot_shares} 股 @ ¥{exec_price:.{3 if etf_flag else 2}f}，费用 ¥{fees['total_fee']:.2f}"
         if reason:
@@ -1127,6 +1238,20 @@ def execute_buy(
                 str(run_id or ""),
             ),
         )
+
+    append_audit_log(
+        db, "paper_sim", act_type,
+        {
+            "delivery_id": delivery_id, "side": "BUY", "code": norm, "name": resolved_name,
+            "is_etf": etf_flag, "shares": lot_shares, "price": exec_price, "amount": amount,
+            "total_fee": fees["total_fee"], "net_cost": net_cost, "cash_after": new_cash,
+            "trigger_type": trigger_type, "source_strategy": str(source_strategy or ""),
+            "open_scenario": str(open_scenario or "NORMAL"), "position_tier": str(position_tier or ""),
+            "reason": str(reason or ""), "run_id": str(run_id or ""),
+        },
+        now=now,
+    )
+    record_daily_snapshot(db, now=now)
 
     return {
         "ok": True,
@@ -1224,6 +1349,13 @@ def execute_sell(
     cost_basis = avg_cost * sell_sh
     realized_pnl = round(net_proceeds - cost_basis, 2)
     realized_pnl_pct = round(realized_pnl / cost_basis * 100.0, 2) if cost_basis > 0 else 0.0
+    pos_keys = set(row.keys())
+    pos_src_strat = str(row["source_strategy"] or "") if "source_strategy" in pos_keys else ""
+    pos_open_scen = str(row["open_scenario"] or "NORMAL") if "open_scenario" in pos_keys else "NORMAL"
+    pos_tier = str(row["position_tier"] or "") if "position_tier" in pos_keys else ""
+    pos_peak = max(_safe_float(row["peak_price"], avg_cost), exec_price)
+    peak_pnl_pct = round((pos_peak - avg_cost) / avg_cost * 100.0, 2) if avg_cost > 0 else 0.0
+    hold_days = _calc_holding_days(str(row["opened_at"] or ""), now)
 
     with db.transaction(immediate=True):
         acc = db._conn.execute("SELECT cash FROM sim_account WHERE id = 1").fetchone()
@@ -1245,13 +1377,15 @@ def execute_sell(
             INSERT INTO sim_deliveries(
                 created_at, trade_date, code, name, is_etf, side, shares, price,
                 amount, commission, stamp_duty, total_fee, net_amount,
-                realized_pnl, realized_pnl_pct, trigger_type, reason, run_id
-            ) VALUES (?, ?, ?, ?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                realized_pnl, realized_pnl_pct, trigger_type, reason, run_id,
+                source_strategy, open_scenario, position_tier, entry_price, peak_price, peak_pnl_pct, holding_days
+            ) VALUES (?, ?, ?, ?, ?, 'SELL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_s, today_s, norm, pos_name, 1 if etf_flag else 0, sell_sh, exec_price,
                 amount, fees["commission"], fees["stamp_duty"], fees["total_fee"], net_proceeds,
                 realized_pnl, realized_pnl_pct, str(trigger_type or "MANUAL"), str(reason or ""), str(run_id or ""),
+                pos_src_strat, pos_open_scen, pos_tier, round(avg_cost, 4), round(pos_peak, 4), peak_pnl_pct, hold_days,
             ),
         )
         delivery_id = int(cur.lastrowid or 0)
@@ -1278,6 +1412,22 @@ def execute_sell(
             ),
         )
 
+    append_audit_log(
+        db, "paper_sim", act_type,
+        {
+            "delivery_id": delivery_id, "side": "SELL", "code": norm, "name": pos_name,
+            "is_etf": etf_flag, "shares": sell_sh, "entry_price": round(avg_cost, 4),
+            "exit_price": exec_price, "peak_price": round(pos_peak, 4), "peak_pnl_pct": peak_pnl_pct,
+            "holding_days": hold_days, "realized_pnl": realized_pnl, "realized_pnl_pct": realized_pnl_pct,
+            "total_fee": fees["total_fee"], "cash_after": new_cash,
+            "trigger_type": trigger_type, "source_strategy": pos_src_strat,
+            "open_scenario": pos_open_scen, "position_tier": pos_tier,
+            "reason": str(reason or ""), "run_id": str(run_id or ""),
+        },
+        now=now,
+    )
+    record_daily_snapshot(db, now=now)
+
     return {
         "ok": True,
         "delivery_id": delivery_id,
@@ -1293,6 +1443,8 @@ def execute_sell(
         "net_proceeds": net_proceeds,
         "realized_pnl": realized_pnl,
         "realized_pnl_pct": realized_pnl_pct,
+        "peak_pnl_pct": peak_pnl_pct,
+        "holding_days": hold_days,
         "cash_after": new_cash,
         "trigger_type": trigger_type,
         "message": summary,
@@ -1568,30 +1720,39 @@ def list_deliveries(db: Database, *, side: str = "", code: str = "", limit: int 
         f"SELECT * FROM sim_deliveries {where_sql} ORDER BY id DESC LIMIT ?",
         tuple(params),
     ).fetchall()
-    items = [
-        {
-            "id": int(r["id"]),
-            "created_at": str(r["created_at"]),
-            "trade_date": str(r["trade_date"]),
-            "code": str(r["code"]),
-            "name": str(r["name"]),
-            "is_etf": bool(r["is_etf"]),
-            "side": str(r["side"]),
-            "shares": int(r["shares"]),
-            "price": float(r["price"]),
-            "amount": float(r["amount"]),
-            "commission": float(r["commission"]),
-            "stamp_duty": float(r["stamp_duty"]),
-            "total_fee": float(r["total_fee"]),
-            "net_amount": float(r["net_amount"]),
-            "realized_pnl": float(r["realized_pnl"]),
-            "realized_pnl_pct": float(r["realized_pnl_pct"]),
-            "trigger_type": str(r["trigger_type"]),
-            "reason": str(r["reason"] or ""),
-            "run_id": str(r["run_id"] or ""),
-        }
-        for r in rows
-    ]
+    items = []
+    for r in rows:
+        keys = set(r.keys())
+        items.append(
+            {
+                "id": int(r["id"]),
+                "created_at": str(r["created_at"]),
+                "trade_date": str(r["trade_date"]),
+                "code": str(r["code"]),
+                "name": str(r["name"]),
+                "is_etf": bool(r["is_etf"]),
+                "side": str(r["side"]),
+                "shares": int(r["shares"]),
+                "price": float(r["price"]),
+                "amount": float(r["amount"]),
+                "commission": float(r["commission"]),
+                "stamp_duty": float(r["stamp_duty"]),
+                "total_fee": float(r["total_fee"]),
+                "net_amount": float(r["net_amount"]),
+                "realized_pnl": float(r["realized_pnl"]),
+                "realized_pnl_pct": float(r["realized_pnl_pct"]),
+                "trigger_type": str(r["trigger_type"]),
+                "source_strategy": str(r["source_strategy"] or "") if "source_strategy" in keys else "",
+                "open_scenario": str(r["open_scenario"] or "") if "open_scenario" in keys else "",
+                "position_tier": str(r["position_tier"] or "") if "position_tier" in keys else "",
+                "entry_price": float(r["entry_price"] or 0.0) if "entry_price" in keys else 0.0,
+                "peak_price": float(r["peak_price"] or 0.0) if "peak_price" in keys else 0.0,
+                "peak_pnl_pct": float(r["peak_pnl_pct"] or 0.0) if "peak_pnl_pct" in keys else 0.0,
+                "holding_days": int(r["holding_days"] or 0) if "holding_days" in keys else 0,
+                "reason": str(r["reason"] or ""),
+                "run_id": str(r["run_id"] or ""),
+            }
+        )
     return {"ok": True, "count": len(items), "items": items}
 
 
@@ -1602,16 +1763,368 @@ def export_deliveries_csv(db: Database) -> str:
     writer = csv.writer(buf)
     writer.writerow([
         "交割单ID", "成交时间", "交易日期", "代码", "名称", "方向", "成交股数", "成交均价",
-        "成交金额", "佣金", "印花税", "总费用", "净额", "已实现盈亏", "已实现盈亏%", "触发类型", "备注", "关联批次",
+        "成交金额", "佣金", "印花税", "总费用", "净额", "已实现盈亏", "已实现盈亏%",
+        "来源策略", "开盘场景", "仓位档位", "买入均价", "最高价", "最高浮盈%", "持仓天数",
+        "触发类型", "备注", "关联批次",
     ])
     for it in data["items"]:
         writer.writerow([
             it["id"], it["created_at"], it["trade_date"], it["code"], it["name"],
             "买入" if it["side"] == "BUY" else "卖出", it["shares"], it["price"],
             it["amount"], it["commission"], it["stamp_duty"], it["total_fee"], it["net_amount"],
-            it["realized_pnl"], it["realized_pnl_pct"], it["trigger_type"], it["reason"], it["run_id"],
+            it["realized_pnl"], it["realized_pnl_pct"],
+            it["source_strategy"], it["open_scenario"], it["position_tier"],
+            it["entry_price"], it["peak_price"], it["peak_pnl_pct"], it["holding_days"],
+            it["trigger_type"], it["reason"], it["run_id"],
         ])
     return buf.getvalue()
+
+
+def record_daily_snapshot(
+    db: Database,
+    dash: dict[str, Any] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """幂等写入当日模拟盘净值快照（供胜率、回撤与策略复盘追踪）。"""
+    try:
+        ensure_tables(db)
+        d = dash if isinstance(dash, dict) and "account" in dash else get_dashboard(db, refresh_quotes=False, now=now)
+        acc = d.get("account") or {}
+        t_date = _today_str(now)
+        now_s = _now_str(now)
+        with db.transaction(immediate=True):
+            db._conn.execute(
+                """
+                INSERT INTO sim_daily_snapshots(
+                    trade_date, total_equity, cash, market_value, total_pnl, total_pnl_pct,
+                    realized_pnl, unrealized_pnl, position_ratio_pct, position_count,
+                    sell_trade_count, win_rate_pct, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trade_date) DO UPDATE SET
+                    total_equity=excluded.total_equity,
+                    cash=excluded.cash,
+                    market_value=excluded.market_value,
+                    total_pnl=excluded.total_pnl,
+                    total_pnl_pct=excluded.total_pnl_pct,
+                    realized_pnl=excluded.realized_pnl,
+                    unrealized_pnl=excluded.unrealized_pnl,
+                    position_ratio_pct=excluded.position_ratio_pct,
+                    position_count=excluded.position_count,
+                    sell_trade_count=excluded.sell_trade_count,
+                    win_rate_pct=excluded.win_rate_pct,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    t_date,
+                    _safe_float(acc.get("total_equity")),
+                    _safe_float(acc.get("cash")),
+                    _safe_float(acc.get("market_value")),
+                    _safe_float(acc.get("total_pnl")),
+                    _safe_float(acc.get("total_pnl_pct")),
+                    _safe_float(acc.get("realized_pnl")),
+                    _safe_float(acc.get("unrealized_pnl")),
+                    _safe_float(acc.get("position_ratio_pct")),
+                    int(_safe_float(acc.get("position_count"))),
+                    int(_safe_float(acc.get("sell_trade_count"))),
+                    _safe_float(acc.get("win_rate_pct")),
+                    now_s,
+                ),
+            )
+        return {"ok": True, "trade_date": t_date}
+    except Exception:
+        return {"ok": False}
+
+
+def get_performance_review(db: Database) -> dict[str, Any]:
+    """返回模拟盘绩效统计、多维度策略归因、调优诊断建议与本地 JSONL 日志清单。"""
+    ensure_tables(db)
+    dash = get_dashboard(db, refresh_quotes=False)
+    acc = dash.get("account") or {}
+    positions = dash.get("positions") or []
+    deliveries = list_deliveries(db, limit=1000).get("items") or []
+
+    buys = [d for d in deliveries if d["side"] == "BUY"]
+    sells = [d for d in deliveries if d["side"] == "SELL"]
+    closed_cnt = len(sells)
+    wins = [s for s in sells if s["realized_pnl"] > 0]
+    losses = [s for s in sells if s["realized_pnl"] <= 0]
+    gross_profit = round(sum(s["realized_pnl"] for s in wins), 2)
+    gross_loss = round(sum(abs(s["realized_pnl"]) for s in losses), 2)
+    profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else None
+    avg_win_pct = round(sum(s["realized_pnl_pct"] for s in wins) / len(wins), 2) if wins else 0.0
+    avg_loss_pct = round(sum(s["realized_pnl_pct"] for s in losses) / len(losses), 2) if losses else 0.0
+    payoff_ratio = round(avg_win_pct / abs(avg_loss_pct), 2) if avg_loss_pct < 0 else None
+    avg_hold_days = round(sum(s["holding_days"] for s in sells) / closed_cnt, 1) if closed_cnt else 0.0
+    avg_giveback = round(
+        sum(max(0.0, s["peak_pnl_pct"] - s["realized_pnl_pct"]) for s in sells) / closed_cnt, 2
+    ) if closed_cnt else 0.0
+
+    # 每日净值快照与最大回撤
+    snap_rows = db._conn.execute(
+        "SELECT * FROM sim_daily_snapshots ORDER BY trade_date ASC"
+    ).fetchall()
+    daily_snaps = [
+        {
+            "trade_date": str(r["trade_date"]),
+            "total_equity": float(r["total_equity"]),
+            "cash": float(r["cash"]),
+            "market_value": float(r["market_value"]),
+            "total_pnl": float(r["total_pnl"]),
+            "total_pnl_pct": float(r["total_pnl_pct"]),
+            "realized_pnl": float(r["realized_pnl"]),
+            "unrealized_pnl": float(r["unrealized_pnl"]),
+            "position_ratio_pct": float(r["position_ratio_pct"]),
+            "position_count": int(r["position_count"]),
+            "sell_trade_count": int(r["sell_trade_count"]),
+            "win_rate_pct": float(r["win_rate_pct"]),
+            "updated_at": str(r["updated_at"]),
+        }
+        for r in snap_rows[-90:]
+    ]
+    peak_eq = _safe_float(acc.get("initial_cash"), 100000.0)
+    max_dd_pct = 0.0
+    for sn in daily_snaps:
+        eq = sn["total_equity"]
+        if eq > peak_eq:
+            peak_eq = eq
+        if peak_eq > 0:
+            dd = (peak_eq - eq) / peak_eq * 100.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+    max_dd_pct = round(max_dd_pct, 2)
+
+    # 1. 按来源策略归因（已平仓 + 当前持仓）
+    strat_map: dict[str, dict[str, Any]] = {}
+    def _ensure_st(name: str) -> dict[str, Any]:
+        k = name.strip() or "manual"
+        if k not in strat_map:
+            strat_map[k] = {
+                "strategy": k, "closed_count": 0, "open_count": 0, "win_count": 0,
+                "realized_pnl": 0.0, "unrealized_pnl": 0.0, "ret_sum": 0.0, "peak_sum": 0.0,
+            }
+        return strat_map[k]
+
+    for s in sells:
+        g = _ensure_st(s["source_strategy"])
+        g["closed_count"] += 1
+        if s["realized_pnl"] > 0:
+            g["win_count"] += 1
+        g["realized_pnl"] += s["realized_pnl"]
+        g["ret_sum"] += s["realized_pnl_pct"]
+        g["peak_sum"] += s["peak_pnl_pct"]
+
+    for p in positions:
+        g = _ensure_st(str(p.get("source_strategy") or ""))
+        g["open_count"] += 1
+        g["unrealized_pnl"] += _safe_float(p.get("unrealized_pnl"))
+
+    by_strategy = []
+    for g in strat_map.values():
+        cc = g["closed_count"]
+        by_strategy.append({
+            "strategy": g["strategy"],
+            "closed_count": cc,
+            "open_count": g["open_count"],
+            "win_count": g["win_count"],
+            "win_rate_pct": round(g["win_count"] / cc * 100.0, 1) if cc else 0.0,
+            "realized_pnl": round(g["realized_pnl"], 2),
+            "unrealized_pnl": round(g["unrealized_pnl"], 2),
+            "total_pnl": round(g["realized_pnl"] + g["unrealized_pnl"], 2),
+            "avg_return_pct": round(g["ret_sum"] / cc, 2) if cc else 0.0,
+            "avg_peak_pct": round(g["peak_sum"] / cc, 2) if cc else 0.0,
+        })
+    by_strategy.sort(key=lambda x: (-x["total_pnl"], -x["closed_count"], -x["open_count"]))
+
+    # 2. 按买入触发方式
+    buy_trig_map: dict[str, dict[str, Any]] = {}
+    for b in buys:
+        k = b["trigger_type"] or "MANUAL"
+        g = buy_trig_map.setdefault(k, {"trigger_type": k, "buy_count": 0, "total_amount": 0.0})
+        g["buy_count"] += 1
+        g["total_amount"] += b["amount"]
+    by_buy_trigger = [
+        {**g, "total_amount": round(g["total_amount"], 2)}
+        for g in sorted(buy_trig_map.values(), key=lambda x: -x["buy_count"])
+    ]
+
+    # 3. 按卖出退出方式
+    exit_map: dict[str, dict[str, Any]] = {}
+    for s in sells:
+        k = s["trigger_type"] or "MANUAL"
+        g = exit_map.setdefault(k, {"trigger_type": k, "count": 0, "win_count": 0, "realized_pnl": 0.0, "ret_sum": 0.0, "peak_sum": 0.0})
+        g["count"] += 1
+        if s["realized_pnl"] > 0:
+            g["win_count"] += 1
+        g["realized_pnl"] += s["realized_pnl"]
+        g["ret_sum"] += s["realized_pnl_pct"]
+        g["peak_sum"] += s["peak_pnl_pct"]
+    by_exit_trigger = [
+        {
+            "trigger_type": g["trigger_type"],
+            "count": g["count"],
+            "win_count": g["win_count"],
+            "win_rate_pct": round(g["win_count"] / g["count"] * 100.0, 1) if g["count"] else 0.0,
+            "realized_pnl": round(g["realized_pnl"], 2),
+            "avg_return_pct": round(g["ret_sum"] / g["count"], 2) if g["count"] else 0.0,
+            "avg_peak_pct": round(g["peak_sum"] / g["count"], 2) if g["count"] else 0.0,
+        }
+        for g in sorted(exit_map.values(), key=lambda x: -x["count"])
+    ]
+
+    # 4. 按开盘场景
+    scen_map: dict[str, dict[str, Any]] = {}
+    for s in sells:
+        k = s["open_scenario"] or "NORMAL"
+        g = scen_map.setdefault(k, {"scenario": k, "closed_count": 0, "win_count": 0, "realized_pnl": 0.0, "ret_sum": 0.0})
+        g["closed_count"] += 1
+        if s["realized_pnl"] > 0:
+            g["win_count"] += 1
+        g["realized_pnl"] += s["realized_pnl"]
+        g["ret_sum"] += s["realized_pnl_pct"]
+    by_open_scenario = [
+        {
+            "scenario": g["scenario"],
+            "closed_count": g["closed_count"],
+            "win_rate_pct": round(g["win_count"] / g["closed_count"] * 100.0, 1) if g["closed_count"] else 0.0,
+            "realized_pnl": round(g["realized_pnl"], 2),
+            "avg_return_pct": round(g["ret_sum"] / g["closed_count"], 2) if g["closed_count"] else 0.0,
+        }
+        for g in sorted(scen_map.values(), key=lambda x: -x["closed_count"])
+    ]
+
+    # 5. 数据驱动调优诊断建议
+    diagnostics: list[dict[str, str]] = []
+    if closed_cnt < 5:
+        diagnostics.append({
+            "level": "info",
+            "title": f"样本积累阶段（当前已平仓 {closed_cnt} 笔 / 持仓 {len(positions)} 只）",
+            "detail": "系统已开启全链路 JSONL 审计日志与每日净值快照。建议持续积累 ≥10 笔完整平仓样本后再大幅调整参数，避免小样本过拟合。",
+        })
+    for st_row in by_strategy:
+        if st_row["closed_count"] >= 3 and st_row["win_rate_pct"] < 40.0 and st_row["realized_pnl"] < 0:
+            diagnostics.append({
+                "level": "warn",
+                "title": f"策略 {st_row['strategy']} 近期表现偏弱（胜率 {st_row['win_rate_pct']}%）",
+                "detail": f"已平仓 {st_row['closed_count']} 笔、累计已实现盈亏 ¥{st_row['realized_pnl']:+,.2f}，建议复盘该策略触发的市场环境，考虑下调权重或增加过滤条件。",
+            })
+    if closed_cnt >= 3 and avg_giveback >= 4.0:
+        diagnostics.append({
+            "level": "warn",
+            "title": f"最高浮盈回吐偏大（均值 {avg_giveback:.2f}%）",
+            "detail": "持仓曾冲出可观浮盈但回吐较多，建议适当收紧「移动止盈/回撤保护线」（trailing_stop_pct）。",
+        })
+    sl_row = next((x for x in by_exit_trigger if x["trigger_type"] == "AUTO_STOP_LOSS"), None)
+    if sl_row and closed_cnt >= 3 and (sl_row["count"] / closed_cnt) > 0.5:
+        diagnostics.append({
+            "level": "warn",
+            "title": f"止损退出占比偏高（{sl_row['count']}/{closed_cnt} 笔）",
+            "detail": "超过半数平仓触发固定止损，建议检查入场时机、适当提高共振策略数要求或收紧高开追涨阈值。",
+        })
+    if closed_cnt >= 5 and _safe_float(acc.get("win_rate_pct")) >= 55.0 and (payoff_ratio or 0.0) >= 1.5:
+        diagnostics.append({
+            "level": "tip",
+            "title": "正期望表现稳健",
+            "detail": f"胜率 {acc.get('win_rate_pct')}% 且盈亏比 {payoff_ratio}，建议维持当前仓位与风控纪律并继续观察不同行情周期稳定性。",
+        })
+
+    # 6. 本地 JSONL 审计日志文件清单
+    log_dir = _resolve_log_dir(db)
+    log_files = []
+    for p in sorted(log_dir.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)[:20]:
+        st_info = p.stat()
+        log_files.append({
+            "name": p.name,
+            "size_kb": round(st_info.st_size / 1024.0, 2),
+            "updated_at": datetime.fromtimestamp(st_info.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            "path": str(p),
+        })
+
+    return {
+        "ok": True,
+        "generated_at": _now_str(),
+        "overview": {
+            "initial_cash": acc.get("initial_cash", 100000.0),
+            "total_equity": acc.get("total_equity", 100000.0),
+            "total_pnl": acc.get("total_pnl", 0.0),
+            "total_pnl_pct": acc.get("total_pnl_pct", 0.0),
+            "realized_pnl": acc.get("realized_pnl", 0.0),
+            "unrealized_pnl": acc.get("unrealized_pnl", 0.0),
+            "total_fees": acc.get("total_fees", 0.0),
+            "buy_count": len(buys),
+            "closed_count": closed_cnt,
+            "open_positions_count": len(positions),
+            "win_count": len(wins),
+            "loss_count": len(losses),
+            "win_rate_pct": acc.get("win_rate_pct", 0.0),
+            "profit_factor": profit_factor,
+            "avg_win_pct": avg_win_pct,
+            "avg_loss_pct": avg_loss_pct,
+            "payoff_ratio": payoff_ratio,
+            "avg_holding_days": avg_hold_days,
+            "avg_giveback_pct": avg_giveback,
+            "max_drawdown_pct": max_dd_pct,
+        },
+        "by_strategy": by_strategy,
+        "by_buy_trigger": by_buy_trigger,
+        "by_exit_trigger": by_exit_trigger,
+        "by_open_scenario": by_open_scenario,
+        "daily_snapshots": daily_snaps,
+        "diagnostics": diagnostics,
+        "log_files": log_files,
+    }
+
+
+def export_review_markdown(db: Database) -> str:
+    rep = get_performance_review(db)
+    ov = rep["overview"]
+    lines = [
+        f"# Stock Pilot 模拟盘策略绩效与复盘报告",
+        f"> 生成时间：{rep['generated_at']}",
+        "",
+        "## 一、账户与核心指标",
+        "| 指标 | 数值 | 指标 | 数值 |",
+        "| --- | ---: | --- | ---: |",
+        f"| 总资产 | ¥{ov['total_equity']:,.2f} | 累计盈亏 | ¥{ov['total_pnl']:+,.2f} ({ov['total_pnl_pct']:+.2f}%) |",
+        f"| 已实现盈亏 | ¥{ov['realized_pnl']:+,.2f} | 浮动盈亏 | ¥{ov['unrealized_pnl']:+,.2f} |",
+        f"| 平仓笔数 / 胜率 | {ov['closed_count']} 笔 / {ov['win_rate_pct']}% | 盈亏比 / 利润因子 | {ov['payoff_ratio'] if ov['payoff_ratio'] is not None else '--'} / {ov['profit_factor'] if ov['profit_factor'] is not None else '--'} |",
+        f"| 均盈利 / 均亏损 | {ov['avg_win_pct']:+.2f}% / {ov['avg_loss_pct']:+.2f}% | 最大回撤 | {ov['max_drawdown_pct']:.2f}% |",
+        f"| 均持仓天数 | {ov['avg_holding_days']} 天 | 均浮盈回吐 | {ov['avg_giveback_pct']:.2f}% |",
+        "",
+        "## 二、调优诊断建议",
+    ]
+    for d in rep["diagnostics"]:
+        lines.append(f"- **[{d['level'].upper()}] {d['title']}**：{d['detail']}")
+    lines.extend([
+        "",
+        "## 三、按来源策略归因",
+        "| 来源策略 | 已平/持仓 | 胜率 | 已实现盈亏 | 浮动盈亏 | 合计盈亏 | 均收益率 | 均最高浮盈 |",
+        "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for r in rep["by_strategy"]:
+        lines.append(
+            f"| {r['strategy']} | {r['closed_count']}/{r['open_count']} | {r['win_rate_pct']}% | "
+            f"¥{r['realized_pnl']:+,.2f} | ¥{r['unrealized_pnl']:+,.2f} | ¥{r['total_pnl']:+,.2f} | "
+            f"{r['avg_return_pct']:+.2f}% | {r['avg_peak_pct']:+.2f}% |"
+        )
+    if rep["daily_snapshots"]:
+        lines.extend([
+            "",
+            "## 四、每日净值快照",
+            "| 交易日 | 总资产 | 累计盈亏 | 仓位占比 | 持仓数 | 胜率 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for sn in rep["daily_snapshots"][-30:]:
+            lines.append(
+                f"| {sn['trade_date']} | ¥{sn['total_equity']:,.2f} | ¥{sn['total_pnl']:+,.2f} ({sn['total_pnl_pct']:+.2f}%) | "
+                f"{sn['position_ratio_pct']:.1f}% | {sn['position_count']} | {sn['win_rate_pct']:.1f}% |"
+            )
+    lines.extend([
+        "",
+        "---",
+        "*免责声明：本报告与模拟盘记录仅供量化策略研究与复盘优化，不构成任何投资建议。*",
+    ])
+    return "\n".join(lines) + "\n"
 
 
 def list_action_logs(db: Database, *, action_type: str = "", limit: int = 200) -> dict[str, Any]:
@@ -1969,6 +2482,7 @@ def run_realtime_watch_tick(
         trigger_type: str,
         reason_text: str,
         pos_scale: float = 1.0,
+        open_scenario: str = "NORMAL",
     ) -> tuple[str, str, dict[str, Any] | None]:
         nonlocal avail_cash
         code = item["code"]
@@ -1995,6 +2509,8 @@ def run_realtime_watch_tick(
             trigger_type=trigger_type,
             reason=f"{item.get('position_tier') or '动态仓位'}({eff_wt:.1f}%{scale_note}) · {reason_text}"[:200],
             source_strategy=item.get("source_strategy", ""),
+            open_scenario=open_scenario or str(item.get("open_scenario") or "NORMAL"),
+            position_tier=str(item.get("position_tier") or ""),
             run_id=run_id or item.get("run_id", ""),
             stop_loss_pct=_safe_float(exit_cfg.get("stop_loss_pct"), 0.0) if exit_cfg.get("stop_loss_enabled") else 0.0,
             take_profit_pct=_safe_float(exit_cfg.get("take_profit_pct"), 0.0) if exit_cfg.get("take_profit_enabled") else 0.0,
@@ -2128,7 +2644,7 @@ def run_realtime_watch_tick(
                     log_action(db, "WATCH_ALERT", code, item["name"], "skipped", f"{item['name']}({code}) {sig_state}", run_id=item.get("run_id", ""))
                 elif scen_key in ("LOW_GAP_REBOUND", "LIMIT_DOWN_REBOUND"):
                     if sc["buy_signal"] and auto_on:
-                        new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"])
+                        new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"], open_scenario=scen_key)
                         if b_res:
                             buys.append(b_res)
                         elif new_status == "WATCHING":
@@ -2139,7 +2655,7 @@ def run_realtime_watch_tick(
                     new_status, sig_state, b_res = _try_dynamic_buy(
                         item, live_price, "AUTO_OVERNIGHT_BUY",
                         f"隔夜单开盘撮合（涨跌 {live_pct:+.2f}% ≤ +{gap_cap:.1f}%）" if live_pct is not None else "隔夜单开盘撮合",
-                        pos_scale=1.0,
+                        pos_scale=1.0, open_scenario=scen_key,
                     )
                     if b_res:
                         buys.append(b_res)
@@ -2151,7 +2667,7 @@ def run_realtime_watch_tick(
                 sig_state = f"盘前预选开盘高开 {live_pct:+.2f}% 超过保护上限 +{gap_cap:.1f}%，等待回踩信号"
             elif scen_key != "NORMAL":
                 if sc["buy_signal"] and auto_on:
-                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"])
+                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, sc["trigger_type"], sc["analysis"], pos_scale=sc["pos_scale"], open_scenario=scen_key)
                     if b_res:
                         buys.append(b_res)
                     elif new_status == "WATCHING":
@@ -2168,7 +2684,7 @@ def run_realtime_watch_tick(
             else:
                 triggered, sig_reason = _evaluate_realtime_buy_signal(db, item, live_price, live_pct, cfg)
                 if triggered and auto_on:
-                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, "AUTO_SIGNAL_BUY", sig_reason, pos_scale=1.0)
+                    new_status, sig_state, b_res = _try_dynamic_buy(item, live_price, "AUTO_SIGNAL_BUY", sig_reason, pos_scale=1.0, open_scenario=scen_key)
                     if b_res:
                         buys.append(b_res)
                     elif new_status == "WATCHING":
@@ -2224,6 +2740,7 @@ def run_realtime_watch_tick(
         "summary": summary,
     }
     _persist_watch_state(db, watch_state)
+    record_daily_snapshot(db, now=now)
     return {
         "ok": True,
         "session": sess,

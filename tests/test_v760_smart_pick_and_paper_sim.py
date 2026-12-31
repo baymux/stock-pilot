@@ -902,6 +902,56 @@ class TestV760SmartPickAndPaperSim(unittest.TestCase):
         self.assertEqual(wq["600003"]["status"], "WATCHING")
         self.assertIn("最大股票持仓数", wq["600003"]["last_signal_state"])
 
+    def test_audit_logs_daily_snapshots_and_strategy_attribution(self) -> None:
+        dt_buy = datetime(2026, 12, 29, 10, 0, 0)
+        b_res = paper_sim.execute_buy(
+            self.db, "600036", 1000, price=30.0, name="招商银行", is_etf=False,
+            trigger_type="AUTO_SIGNAL_BUY", source_strategy="donchian_turtle",
+            open_scenario="NORMAL", position_tier="标准主仓", run_id="r_log_1", now=dt_buy,
+        )
+        self.assertTrue(b_res["ok"])
+        with self.db.transaction(immediate=True):
+            self.db._conn.execute("UPDATE sim_positions SET peak_price = 36.0, last_price = 33.0 WHERE code = '600036'")
+        dt_sell = datetime(2026, 12, 31, 14, 0, 0)
+        s_res = paper_sim.execute_sell(
+            self.db, "600036", shares=1000, price=33.0,
+            trigger_type="AUTO_TRAILING_STOP", reason="移动回撤卖出", run_id="r_log_1", now=dt_sell,
+        )
+        self.assertTrue(s_res["ok"])
+        self.assertEqual(s_res["holding_days"], 2)
+        self.assertGreater(s_res["peak_pnl_pct"], 15.0)
+
+        # Delivery preserves attribution fields
+        dels = paper_sim.list_deliveries(self.db, side="SELL")["items"]
+        self.assertEqual(len(dels), 1)
+        self.assertEqual(dels[0]["source_strategy"], "donchian_turtle")
+        self.assertEqual(dels[0]["open_scenario"], "NORMAL")
+        self.assertEqual(dels[0]["position_tier"], "标准主仓")
+        self.assertEqual(dels[0]["holding_days"], 2)
+
+        # JSONL log file exists in temp dir (not repo data/logs)
+        rep = paper_sim.get_performance_review(self.db)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["overview"]["closed_count"], 1)
+        self.assertEqual(rep["overview"]["win_rate_pct"], 100.0)
+        self.assertEqual(rep["by_strategy"][0]["strategy"], "donchian_turtle")
+        self.assertEqual(rep["by_exit_trigger"][0]["trigger_type"], "AUTO_TRAILING_STOP")
+        self.assertGreaterEqual(len(rep["daily_snapshots"]), 2)
+        self.assertGreaterEqual(len(rep["log_files"]), 1)
+        db_file = self.db._conn.execute("PRAGMA database_list").fetchone()[2]
+        log_path = rep["log_files"][0]["path"]
+        from pathlib import Path
+        self.assertIn(str(Path(db_file).resolve().parent), log_path)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            lines = [json.loads(ln) for ln in fh if ln.strip()]
+        events = {x["event"] for x in lines}
+        self.assertIn("AUTO_SIGNAL_BUY", events)
+        self.assertIn("AUTO_TRAILING_STOP", events)
+
+        md = paper_sim.export_review_markdown(self.db)
+        self.assertIn("donchian_turtle", md)
+        self.assertIn("免责声明", md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -497,6 +497,23 @@ def make_handler(ctx: AppContext, web_dir: Path = WEB_DIR):
                     self.wfile.write(csv_bytes)
                     return
 
+                if path == "/api/paper-sim/analytics":
+                    from . import paper_sim
+                    self._send_json(paper_sim.get_performance_review(ctx.db))
+                    return
+
+                if path == "/api/paper-sim/review.md":
+                    from . import paper_sim
+                    md_bytes = paper_sim.export_review_markdown(ctx.db).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="paper_sim_review.md"')
+                    self.send_header("Content-Length", str(len(md_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(md_bytes)
+                    return
+
                 if path == "/api/paper-sim/actions":
                     from . import paper_sim
                     try:
